@@ -1,12 +1,40 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Mutex};
 
 use rustsync::{IndexSnapshot, PublishedShare, Receiver, ShareInfo};
-use tauri::{Manager, State, WebviewWindow, async_runtime, ipc::Response};
+use tauri::{
+    Manager, State, WebviewWindow, async_runtime,
+    ipc::{Channel, Response},
+};
 
 #[derive(Default)]
 struct PublisherState(async_runtime::Mutex<Option<PublishedShare>>);
+
+#[derive(Default)]
+struct DirectFeed(Mutex<Option<async_runtime::JoinHandle<()>>>);
+
+#[tauri::command]
+fn watch_direct_peers(
+    receiver: State<'_, Receiver>,
+    feed: State<'_, DirectFeed>,
+    updates: Channel<Vec<String>>,
+) -> Result<(), String> {
+    let mut task = feed.0.lock().map_err(|error| error.to_string())?;
+    if let Some(previous) = task.take() {
+        previous.abort();
+    }
+    let mut peers = receiver.direct_peers();
+    *task = Some(async_runtime::spawn(async move {
+        loop {
+            let active = peers.borrow_and_update().keys().cloned().collect();
+            if updates.send(active).is_err() || peers.changed().await.is_err() {
+                break;
+            }
+        }
+    }));
+    Ok(())
+}
 
 #[tauri::command]
 async fn device_id(receiver: State<'_, Receiver>) -> Result<String, String> {
@@ -136,6 +164,7 @@ async fn stop_share(publisher: State<'_, PublisherState>) -> Result<(), String> 
 fn main() {
     tauri::Builder::default()
         .manage(PublisherState::default())
+        .manage(DirectFeed::default())
         .setup(|app| {
             let state = match std::env::var_os("RUSTSYNC_STATE_DIR") {
                 Some(path) => path.into(),
@@ -146,6 +175,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             device_id,
+            watch_direct_peers,
             list_files,
             sync_index,
             get_file,

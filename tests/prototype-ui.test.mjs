@@ -10,6 +10,7 @@ test('保留原型入口、设置配置目录与切换确认', () => {
   assert.match(html, /data-on-click="openAddRepoModal\(\)"/);
   assert.match(html, /添加同步文件夹/);
   assert.doesNotMatch(html, /发布文件夹/);
+  assert.doesNotMatch(html, /networkIndicator|P2P · 本机/);
   for (const name of ['general', 'index', 'security', 'network']) {
     assert.match(html, new RegExp(`id="sec-${name}"`));
     assert.match(html, new RegExp(`scrollToSettingsSection\\('${name}'\\)`));

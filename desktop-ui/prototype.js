@@ -120,9 +120,13 @@
       return null;
     }
 
-    function isDeviceOnlineInRepo(devName, repo) {
-      const dev = (repo.devices || []).find(d => d.name === devName);
-      return dev?.online ?? null;
+    function deviceInRepo(name, repo) {
+      return (repo.devices || []).find(device => device.name === name);
+    }
+
+    function connectionLabel(device) {
+      if (device?.name === '本机') return '本机';
+      return device?.online ? 'P2P 直连' : '未连接';
     }
 
     function isFileUnavailable(item, repo) {
@@ -269,17 +273,18 @@
 
       container.innerHTML = state.repos.map(repo => {
         const isActive = repo.id === state.activeRepoId;
-        const onlineCount = repo.devices.filter(d => d.online).length;
+        const remoteDevices = repo.devices.filter(device => device.peerId);
+        const directCount = remoteDevices.filter(device => device.online).length;
 
         const devicesHtml = repo.expandedInSidebar ? `
           <div class="pl-6 pr-2 py-1 space-y-1">
             ${repo.devices.map(dev => `
-              <div class="flex items-center justify-between text-[11px] py-0.5 text-slate-500 dark:text-slate-400">
+              <div class="flex items-center justify-between gap-1 text-[11px] py-0.5 text-slate-500 dark:text-slate-400" ${dev.peerId ? `data-peer-id="${escapeText(dev.peerId)}"` : ''}>
                 <div class="flex items-center gap-1.5 min-w-0">
                   <span class="w-1.5 h-1.5 rounded-full ${dev.online ? (DEVICE_COLORS[dev.name] || 'bg-emerald-500') : 'bg-slate-300 dark:bg-slate-700'} shrink-0"></span>
-                  <span class="truncate ${dev.online ? 'text-slate-700 dark:text-slate-300' : 'opacity-60'}">${dev.name}</span>
+                  <span class="truncate ${dev.online ? 'text-slate-700 dark:text-slate-300' : 'opacity-60'}" title="${escapeText(dev.peerId ?? dev.name)}">${escapeText(dev.name)}</span>
                 </div>
-                ${dev.relay ? '<span class="text-[9px] font-mono px-1 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-500">中继</span>' : ''}
+                ${dev.peerId ? `<span class="shrink-0 text-[10px] ${dev.online ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}">${connectionLabel(dev)}</span>` : ''}
               </div>
             `).join('')}
           </div>
@@ -297,9 +302,9 @@
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
                 ${repo.blockStorage && repo.repoPassword ? '<i data-lucide="key-round" class="w-3 h-3 text-amber-500/80" title="已设仓库密码"></i>' : ''}
-                <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400">
-                  ${onlineCount}/${repo.devices.length}
-                </span>
+                ${remoteDevices.length ? `<span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="已直连 / 已知远端设备">
+                  ${directCount}/${remoteDevices.length}
+                </span>` : ''}
               </div>
             </div>
             ${devicesHtml}
@@ -364,7 +369,7 @@
         if (unavailableCount > 0) {
           healthEl.className = 'inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 transition-colors';
           healthEl.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span><span>${unavailableCount} 项无法使用</span>`;
-        } else if (repo.devices.some(device => device.online === null)) {
+        } else if (repo.id === 'incoming') {
           healthEl.className = 'inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400';
           healthEl.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span><span>已同步索引</span>';
         } else {
@@ -428,9 +433,10 @@
         }
 
         const dotsHtml = (item.devices || []).map(devName => {
-          const online = isDeviceOnlineInRepo(devName, targetRepo);
+          const device = deviceInRepo(devName, targetRepo);
+          const online = device?.online;
           const colorCls = online ? (DEVICE_COLORS[devName] || 'bg-sky-500') : 'bg-slate-300 dark:bg-slate-700 opacity-50';
-          return `<span class="w-2 h-2 rounded-full ${colorCls}" title="${devName} (${online ? '在线' : online === false ? '离线' : '状态未知'})"></span>`;
+          return `<span class="w-2 h-2 rounded-full ${colorCls}" title="${escapeText(devName)} (${connectionLabel(device)})"></span>`;
         }).join('');
         const replicaCount = (item.devices || []).length;
 
@@ -799,14 +805,15 @@
       `).join('');
 
       const devicesList = (item.devices || []).map(devName => {
-        const online = isDeviceOnlineInRepo(devName, repo);
+        const device = deviceInRepo(devName, repo);
+        const online = device?.online;
         return `
           <div class="flex items-center justify-between text-xs py-1">
             <div class="flex items-center gap-2">
               <span class="w-2 h-2 rounded-full ${online ? (DEVICE_COLORS[devName] || 'bg-sky-500') : 'bg-slate-300 dark:bg-slate-700'}"></span>
               <span class="${online ? 'text-slate-700 dark:text-slate-200' : 'text-slate-400'}">${devName}</span>
             </div>
-            <span class="text-[11px] ${online ? 'text-emerald-500' : 'text-slate-400'}">${online ? '在线' : online === false ? '离线' : '状态未知'}</span>
+            <span class="text-[11px] ${device?.peerId && online ? 'text-emerald-500' : 'text-slate-400'}">${device?.peerId ? connectionLabel(device) : ''}</span>
           </div>
         `;
       }).join('');

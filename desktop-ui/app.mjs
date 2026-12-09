@@ -18,8 +18,9 @@ let snapshot, publication, publicationName, shareDraft, settingsBackend;
 let connecting = false;
 let starting = false;
 let previewEpoch = 0;
+let directPeers = new Set();
 
-function repository(id, name, records, { path = '', peer = null } = {}) {
+function repository(id, name, records, { path = '', peers = [] } = {}) {
   const previous = state.repos.find((repo) => repo.id === id);
   const expanded = new Set();
   const rememberExpansion = (items) => {
@@ -33,8 +34,8 @@ function repository(id, name, records, { path = '', peer = null } = {}) {
     id, name, backend: 'local', blockStorage: false, localPath: path, encrypted: true,
     repoPassword: '', expandedInSidebar: previous?.expandedInSidebar ?? true,
     devices: [
-      { id: 'self', name: '本机', online: true, relay: false },
-      ...(peer ? [{ id: peer, name: '发布端', online: null, relay: false }] : []),
+      { name: '本机', online: true },
+      ...peers.map(({ peerId, name }) => ({ peerId, name, online: directPeers.has(peerId) ? true : null })),
     ],
     files: indexTree(records, id, identify, expanded, id === 'local'),
   };
@@ -42,8 +43,13 @@ function repository(id, name, records, { path = '', peer = null } = {}) {
 
 function updateRepositories(preferred) {
   state.repos = [
-    ...(snapshot ? [repository('incoming', '接收的同步文件夹', snapshot.files, { peer: snapshot.peer })] : []),
-    ...(publication ? [repository('local', publicationName || publication.directory.split(/[\\/]/).filter(Boolean).at(-1), publication.entries, { path: publication.directory })] : []),
+    ...(snapshot ? [repository('incoming', '接收的同步文件夹', snapshot.files, {
+      peers: [{ peerId: snapshot.peer.split('@', 1)[0], name: '发布端' }],
+    })] : []),
+    ...(publication ? [repository('local', publicationName || publication.directory.split(/[\\/]/).filter(Boolean).at(-1), publication.entries, {
+      path: publication.directory,
+      peers: [...new Set(publication.allowed)].map((peerId) => ({ peerId, name: `接收端 ${peerId.slice(0, 8)}` })),
+    })] : []),
   ];
   if (preferred || !state.repos.some((repo) => repo.id === state.activeRepoId)) {
     selectRepo(preferred ?? state.repos[0]?.id ?? null);
@@ -55,6 +61,24 @@ function updateRepositories(preferred) {
   renderFileTable();
   renderInspector();
   updateFloatingBar();
+}
+
+function updateDirectPeers(active) {
+  directPeers = new Set(active);
+  let changed = false;
+  for (const repo of state.repos) {
+    for (const device of repo.devices) {
+      if (!device.peerId) continue;
+      const online = directPeers.has(device.peerId) ? true : null;
+      if (device.online === online) continue;
+      device.online = online;
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  renderSidebar();
+  renderFileTable();
+  renderInspector();
 }
 
 function revokePreviews() {
@@ -308,7 +332,11 @@ async function initialize() {
   updateRepositories();
   renderTransferBar();
   try {
-    const [id, index, active] = await Promise.all([invoke('device_id'), invoke('list_files'), invoke('active_share')]);
+    const updates = new window.__TAURI__.core.Channel();
+    updates.onmessage = updateDirectPeers;
+    const [id, index, active] = await Promise.all([
+      invoke('device_id'), invoke('list_files'), invoke('active_share'), invoke('watch_direct_peers', { updates }),
+    ]);
     byId('localNodeId').textContent = id;
     snapshot = index;
     publication = active;

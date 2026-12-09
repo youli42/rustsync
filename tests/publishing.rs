@@ -58,3 +58,77 @@ async fn publication_can_stop_and_restart_on_the_same_address() {
     assert_eq!(receiver.sync(&info.pairing).await.unwrap(), 2);
     restarted.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn tracks_only_active_direct_connections_on_both_devices() {
+    use std::time::Duration;
+
+    let root = tempdir().unwrap();
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    let size = 32 * 1024 * 1024;
+    fs::File::create(shared.join("file.bin"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let publisher = Receiver::open(&root.path().join("publisher")).unwrap();
+    let receiver = Receiver::open(&root.path().join("receiver")).unwrap();
+    let receiver_id = receiver.device_id().unwrap();
+    let publisher_id = publisher.device_id().unwrap();
+    let idle_id = Receiver::open(&root.path().join("idle"))
+        .unwrap()
+        .device_id()
+        .unwrap();
+    let running = publisher
+        .start_share(
+            &shared,
+            "127.0.0.1:0".parse().unwrap(),
+            &[receiver_id.clone(), idle_id.clone()],
+        )
+        .await
+        .unwrap();
+
+    receiver.sync(&running.info().pairing).await.unwrap();
+    let mut outgoing = receiver.direct_peers();
+    let mut incoming = publisher.direct_peers();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        incoming.wait_for(|peers| peers.is_empty()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(outgoing.borrow().is_empty());
+
+    let (file, (), ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            receiver.get("file.bin"),
+            async {
+                let peers = outgoing
+                    .wait_for(|peers| peers.contains_key(&publisher_id))
+                    .await
+                    .unwrap();
+                assert_eq!(peers.len(), 1);
+            },
+            async {
+                let peers = incoming
+                    .wait_for(|peers| peers.contains_key(&receiver_id))
+                    .await
+                    .unwrap();
+                assert!(!peers.contains_key(&idle_id));
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::metadata(file.unwrap()).unwrap().len(), size);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        incoming.wait_for(|peers| peers.is_empty()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(outgoing.borrow().is_empty());
+    running.stop().await.unwrap();
+}

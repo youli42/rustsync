@@ -3,6 +3,7 @@ mod network;
 mod thumbnail;
 
 use std::{
+    collections::BTreeMap,
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -17,6 +18,7 @@ use serde::Serialize;
 #[derive(Clone)]
 pub struct Receiver {
     state: PathBuf,
+    direct_peers: network::DirectPeers,
 }
 
 #[derive(Serialize)]
@@ -44,6 +46,7 @@ pub struct ShareInfo {
     pub pairing: String,
     pub files: usize,
     pub entries: Vec<FileStatus>,
+    pub allowed: Vec<String>,
 }
 
 pub struct PublishedShare {
@@ -66,7 +69,10 @@ impl Receiver {
         fs::create_dir_all(state)
             .with_context(|| format!("create state at {}", state.display()))?;
         let state = state.canonicalize().context("resolve state directory")?;
-        Ok(Self { state })
+        Ok(Self {
+            state,
+            direct_peers: network::DirectPeers::default(),
+        })
     }
 
     pub fn device_id(&self) -> Result<String> {
@@ -77,10 +83,17 @@ impl Receiver {
         Catalog::open(&self.state)?.index(&self.state)
     }
 
+    /// Observe device IDs with active direct sessions on this instance.
+    pub fn direct_peers(&self) -> tokio::sync::watch::Receiver<BTreeMap<String, usize>> {
+        self.direct_peers.watch()
+    }
+
     pub async fn sync(&self, pairing: &str) -> Result<usize> {
         let peer = pairing.trim().parse()?;
         let mut catalog = Catalog::open(&self.state)?;
-        let entries = network::fetch_index(catalog.identity()?, peer, &self.state).await?;
+        let entries =
+            network::fetch_index(catalog.identity()?, peer, &self.state, &self.direct_peers)
+                .await?;
         catalog.save_index(peer, &entries)?;
         Ok(entries.len())
     }
@@ -92,7 +105,14 @@ impl Receiver {
             return Ok(path);
         }
 
-        let body = network::fetch_file(catalog.identity()?, peer, &entry, &self.state).await?;
+        let body = network::fetch_file(
+            catalog.identity()?,
+            peer,
+            &entry,
+            &self.state,
+            &self.direct_peers,
+        )
+        .await?;
         catalog
             .materialize(peer, &entry, &self.state, Some(body))?
             .context("downloaded file was not saved to the cache")
@@ -185,12 +205,15 @@ impl Receiver {
                 has_preview: false,
             })
             .collect();
-        let running = network::start_share(identity, bind, allowed, share).await?;
+        let allowed_ids = allowed.iter().map(ToString::to_string).collect();
+        let running =
+            network::start_share(identity, bind, allowed, share, self.direct_peers.clone()).await?;
         let info = ShareInfo {
             directory,
             pairing: running.peer.to_string(),
             files,
             entries,
+            allowed: allowed_ids,
         };
         Ok(PublishedShare { info, running })
     }

@@ -1,5 +1,10 @@
 use std::{
-    collections::BTreeSet, fmt, fs, net::SocketAddr, path::Path, str::FromStr, sync::Arc,
+    collections::{BTreeMap, BTreeSet},
+    fmt, fs,
+    net::SocketAddr,
+    path::Path,
+    str::FromStr,
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,7 +17,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt},
-    sync::oneshot,
+    sync::{oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -27,6 +32,47 @@ const REQUEST_LIMIT: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const PREVIEW_BATCH: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Default)]
+pub(crate) struct DirectPeers(watch::Sender<BTreeMap<String, usize>>);
+
+impl DirectPeers {
+    pub(crate) fn watch(&self) -> watch::Receiver<BTreeMap<String, usize>> {
+        self.0.subscribe()
+    }
+
+    fn track(&self, id: EndpointId) -> DirectConnection {
+        let id = id.to_string();
+        self.0.send_if_modified(|peers| {
+            let connections = peers.entry(id.clone()).or_default();
+            *connections += 1;
+            *connections == 1
+        });
+        DirectConnection {
+            peers: self.clone(),
+            id,
+        }
+    }
+}
+
+struct DirectConnection {
+    peers: DirectPeers,
+    id: String,
+}
+
+impl Drop for DirectConnection {
+    fn drop(&mut self) {
+        self.peers.0.send_if_modified(|peers| {
+            let connections = peers.get_mut(&self.id).expect("tracked connection");
+            *connections -= 1;
+            if *connections == 0 {
+                peers.remove(&self.id);
+                return true;
+            }
+            false
+        });
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Peer {
@@ -147,6 +193,7 @@ pub(crate) async fn start_share(
     bind: SocketAddr,
     allowed: Vec<EndpointId>,
     share: Share,
+    direct_peers: DirectPeers,
 ) -> Result<RunningShare> {
     let index = encode(
         &Response::Index(share.entries.values().cloned().collect()),
@@ -163,7 +210,14 @@ pub(crate) async fn start_share(
         addr,
     };
     let (shutdown, stop) = oneshot::channel();
-    let worker = tokio::spawn(accept_requests(endpoint, share, index, allowed, stop));
+    let worker = tokio::spawn(accept_requests(
+        endpoint,
+        share,
+        index,
+        allowed,
+        direct_peers,
+        stop,
+    ));
     Ok(RunningShare {
         peer,
         shutdown,
@@ -176,6 +230,7 @@ async fn accept_requests(
     share: Share,
     index: Vec<u8>,
     allowed: Vec<EndpointId>,
+    direct_peers: DirectPeers,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let share = Arc::new(share);
@@ -193,10 +248,11 @@ async fn accept_requests(
                     continue;
                 }
                 let (share, index, allowed) = (share.clone(), index.clone(), allowed.clone());
+                let direct_peers = direct_peers.clone();
                 requests.spawn(async move {
                     let result = async {
                         let conn = timeout(IO_TIMEOUT, incoming).await.context("handshake timed out")??;
-                        handle_connection(conn, &allowed, &share, &index).await
+                        handle_connection(conn, &allowed, &share, &index, &direct_peers).await
                     }.await;
                     if let Err(error) = result {
                         eprintln!("Request ended: {error:#}");
@@ -214,12 +270,14 @@ async fn handle_connection(
     allowed: &[EndpointId],
     share: &Share,
     index: &[u8],
+    direct_peers: &DirectPeers,
 ) -> Result<()> {
     if !allowed.contains(&conn.remote_id()) {
         conn.close(1u32.into(), b"device is not authorized");
         return Ok(());
     }
 
+    let _connection = direct_peers.track(conn.remote_id());
     while let Ok(Ok((send, recv))) = timeout(IO_TIMEOUT, conn.accept_bi()).await {
         handle_request(send, recv, share, index).await?;
     }
@@ -279,12 +337,17 @@ async fn handle_request(
     Ok(())
 }
 
-async fn connect(endpoint: &Endpoint, peer: Peer) -> Result<Connection> {
+async fn connect(
+    endpoint: &Endpoint,
+    peer: Peer,
+    direct_peers: &DirectPeers,
+) -> Result<(Connection, DirectConnection)> {
     let addr = EndpointAddr::new(peer.id).with_ip_addr(peer.addr);
     let conn = timeout(IO_TIMEOUT, endpoint.connect(addr, PROTOCOL))
         .await
         .with_context(|| format!("connection timed out: {}", peer.addr))??;
-    Ok(conn)
+    let tracked = direct_peers.track(conn.remote_id());
+    Ok((conn, tracked))
 }
 
 async fn request(conn: &Connection, request: Request) -> Result<(RecvStream, Response)> {
@@ -302,10 +365,14 @@ pub(crate) async fn fetch_index(
     identity: SecretKey,
     peer: Peer,
     state: &Path,
+    direct_peers: &DirectPeers,
 ) -> Result<Vec<FileEntry>> {
     let endpoint = endpoint(identity, None).await?;
     let result = async {
-        let (_, response) = request(&connect(&endpoint, peer).await?, Request::Index).await?;
+        let (_, response) = {
+            let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
+            request(&conn, Request::Index).await?
+        };
         let Response::Index(entries) = response else {
             bail!("expected a directory index")
         };
@@ -324,7 +391,7 @@ pub(crate) async fn fetch_index(
         if missing.is_empty() {
             return Ok(entries);
         }
-        let conn = connect(&endpoint, peer).await?;
+        let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
         for batch in missing.chunks(PREVIEW_BATCH) {
             let (mut recv, response) = request(&conn, Request::Previews(batch.to_vec())).await?;
             ensure!(
@@ -348,12 +415,13 @@ pub(crate) async fn fetch_file(
     peer: Peer,
     entry: &FileEntry,
     state: &Path,
+    direct_peers: &DirectPeers,
 ) -> Result<NamedTempFile> {
     let cache = state.join("cache");
     fs::create_dir_all(&cache)?;
     let endpoint = endpoint(identity, None).await?;
     let result = async {
-        let conn = connect(&endpoint, peer).await?;
+        let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
         let request_file = Request::File {
             path: entry.path.clone(),
             hash: entry.hash.clone(),
