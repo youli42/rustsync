@@ -1,13 +1,8 @@
-mod catalog;
-mod network;
+use std::{net::SocketAddr, path::PathBuf};
 
-use std::{fs, net::SocketAddr, path::PathBuf};
-
-use anyhow::{Context, Result, ensure};
-use catalog::{Catalog, Share};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use iroh::EndpointId;
-use network::Peer;
+use rustsync::Receiver;
 
 #[derive(Parser)]
 #[command(
@@ -34,69 +29,72 @@ enum Command {
         bind: SocketAddr,
         /// Public ID of an authorized receiver. Repeat to allow multiple receivers.
         #[arg(long, required = true)]
-        allow: Vec<EndpointId>,
+        allow: Vec<String>,
     },
-    /// Fetch a paired device's directory index without downloading its files.
+    /// Fetch a paired device's index and thumbnails without downloading the original files.
     Sync {
         /// Pairing address printed by the publisher (device-id@ip:port).
-        peer: Peer,
+        peer: String,
     },
     /// List the saved index and local cache status, including while offline.
     List,
     /// Fetch a file by its relative path in the saved index.
     Get { path: String },
+    /// Print the local JPEG thumbnail path, including while offline.
+    Preview { path: String },
+    /// Release a local file body and keep its index entry and thumbnail.
+    Release { path: String },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let Cli { state, command } = Cli::parse();
-    fs::create_dir_all(&state).with_context(|| format!("create state at {}", state.display()))?;
-    let state = state.canonicalize().context("resolve state directory")?;
-
-    if let Command::Share {
-        directory,
-        bind,
-        allow,
-    } = command
-    {
-        let root = directory
-            .canonicalize()
-            .context("resolve shared directory")?;
-        ensure!(
-            !state.starts_with(&root),
-            "state must be outside the shared directory"
-        );
-        let share = Share::scan(&root)?;
-        let identity = Catalog::open(&state)?.identity()?;
-        return network::serve(identity, bind, allow, share).await;
-    }
-
-    let mut catalog = Catalog::open(&state)?;
+    let receiver = Receiver::open(&state)?;
     match command {
-        Command::Id => println!("{}", catalog.identity()?.public()),
+        Command::Share {
+            directory,
+            bind,
+            allow,
+        } => {
+            let active = receiver.start_share(&directory, bind, &allow).await?;
+            println!("{}", active.info().pairing);
+            eprintln!(
+                "Sharing {} indexed file(s). Press Ctrl+C to stop.",
+                active.info().files
+            );
+            let signal = tokio::signal::ctrl_c().await;
+            active.stop().await?;
+            signal?;
+        }
+        Command::Id => println!("{}", receiver.device_id()?),
         Command::Sync { peer } => {
-            let entries = network::fetch_index(catalog.identity()?, peer).await?;
-            catalog.save_index(peer, &entries)?;
-            println!("Indexed {} file(s) from {}", entries.len(), peer.id);
+            let count = receiver.sync(&peer).await?;
+            let (id, _) = peer
+                .trim()
+                .split_once('@')
+                .context("missing peer address")?;
+            println!("Indexed {count} file(s) from {id}");
         }
         Command::List => {
-            let entries = catalog.entries()?;
+            let index = receiver
+                .index()?
+                .context("no local index yet; run sync first")?;
             println!("STATUS\tBYTES\tPATH");
-            for entry in entries {
-                let cache = state.join("cache").join(&entry.hash);
-                let present = fs::metadata(cache)
-                    .is_ok_and(|meta| meta.is_file() && meta.len() == entry.size);
-                let status = if present { "local" } else { "not-downloaded" };
-                println!("{status}\t{}\t{}", entry.size, entry.path);
+            for file in index.files {
+                let status = if file.local {
+                    "local"
+                } else {
+                    "not-downloaded"
+                };
+                println!("{status}\t{}\t{}", file.size, file.path);
             }
         }
-        Command::Get { path } => {
-            let (peer, entry) = catalog.lookup(&path)?;
-            let destination =
-                network::fetch_file(catalog.identity()?, peer, &entry, &state).await?;
-            println!("{}", destination.display());
+        Command::Get { path } => println!("{}", receiver.get(&path).await?.display()),
+        Command::Preview { path } => println!("{}", receiver.preview(&path)?.path.display()),
+        Command::Release { path } => {
+            let freed = receiver.release(&path)?;
+            println!("Released {path:?} ({freed} bytes freed)");
         }
-        Command::Share { .. } => unreachable!("publisher handled before opening the catalog"),
     }
     Ok(())
 }

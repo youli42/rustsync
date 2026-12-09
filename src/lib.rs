@@ -1,0 +1,197 @@
+mod catalog;
+mod network;
+mod thumbnail;
+
+use std::{
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use catalog::{Catalog, Share};
+use iroh::EndpointId;
+use serde::Serialize;
+
+/// Local device state shared by the CLI and desktop receiver.
+#[derive(Clone)]
+pub struct Receiver {
+    state: PathBuf,
+}
+
+#[derive(Serialize)]
+pub struct IndexSnapshot {
+    pub peer: String,
+    pub files: Vec<FileStatus>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct FileStatus {
+    pub path: String,
+    pub size: u64,
+    pub local: bool,
+    pub has_preview: bool,
+}
+
+pub struct Preview {
+    pub path: PathBuf,
+    pub jpeg: Vec<u8>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ShareInfo {
+    pub directory: PathBuf,
+    pub pairing: String,
+    pub files: usize,
+    pub entries: Vec<FileStatus>,
+}
+
+pub struct PublishedShare {
+    info: ShareInfo,
+    running: network::RunningShare,
+}
+
+impl PublishedShare {
+    pub fn info(&self) -> &ShareInfo {
+        &self.info
+    }
+
+    pub async fn stop(self) -> Result<()> {
+        self.running.stop().await
+    }
+}
+
+impl Receiver {
+    pub fn open(state: &Path) -> Result<Self> {
+        fs::create_dir_all(state)
+            .with_context(|| format!("create state at {}", state.display()))?;
+        let state = state.canonicalize().context("resolve state directory")?;
+        Ok(Self { state })
+    }
+
+    pub fn device_id(&self) -> Result<String> {
+        Ok(Catalog::open(&self.state)?.identity()?.public().to_string())
+    }
+
+    pub fn index(&self) -> Result<Option<IndexSnapshot>> {
+        Catalog::open(&self.state)?.index(&self.state)
+    }
+
+    pub async fn sync(&self, pairing: &str) -> Result<usize> {
+        let peer = pairing.trim().parse()?;
+        let mut catalog = Catalog::open(&self.state)?;
+        let entries = network::fetch_index(catalog.identity()?, peer, &self.state).await?;
+        catalog.save_index(peer, &entries)?;
+        Ok(entries.len())
+    }
+
+    pub async fn get(&self, path: &str) -> Result<PathBuf> {
+        let mut catalog = Catalog::open(&self.state)?;
+        let (peer, entry) = catalog.lookup(path)?;
+        if let Some(path) = catalog.materialize(peer, &entry, &self.state, None)? {
+            return Ok(path);
+        }
+
+        let body = network::fetch_file(catalog.identity()?, peer, &entry, &self.state).await?;
+        catalog
+            .materialize(peer, &entry, &self.state, Some(body))?
+            .context("downloaded file was not saved to the cache")
+    }
+
+    pub fn preview(&self, path: &str) -> Result<Preview> {
+        let (_, entry) = Catalog::open(&self.state)?.lookup(path)?;
+        let hash = entry
+            .preview_hash
+            .context("the index has no thumbnail for this file")?;
+        let jpeg = thumbnail::read(&self.state, &hash)
+            .context("local thumbnail is missing or damaged; sync again")?;
+        Ok(Preview {
+            path: thumbnail::path(&self.state, &hash)?,
+            jpeg,
+        })
+    }
+
+    pub fn release(&self, path: &str) -> Result<u64> {
+        Catalog::open(&self.state)?.release(path, &self.state)
+    }
+
+    pub fn index_sizes(&self) -> Result<[u64; 2]> {
+        let catalog =
+            fs::metadata(self.state.join("index.sqlite3")).map_or(0, |metadata| metadata.len());
+        let mut previews = 0;
+        match fs::read_dir(self.state.join("previews")) {
+            Ok(files) => {
+                for file in files {
+                    let metadata = file?.metadata()?;
+                    if metadata.is_file() {
+                        previews += metadata.len();
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("read thumbnail cache sizes"),
+        }
+        Ok([catalog, previews])
+    }
+
+    pub async fn start_share(
+        &self,
+        directory: &Path,
+        bind: SocketAddr,
+        allowed: &[String],
+    ) -> Result<PublishedShare> {
+        ensure!(
+            !allowed.is_empty(),
+            "authorize at least one receiver device ID"
+        );
+        ensure!(
+            !bind.ip().is_unspecified(),
+            "use a specific IP address for publishing"
+        );
+        let allowed = allowed
+            .iter()
+            .map(|id| id.trim().parse::<EndpointId>())
+            .collect::<Result<Vec<_>, _>>()
+            .context("invalid authorized receiver device ID")?;
+
+        let state = self.state.clone();
+        let directory = directory.to_owned();
+        let (directory, share, identity, allowed) = tokio::task::spawn_blocking(move || {
+            let root = directory
+                .canonicalize()
+                .context("resolve shared directory")?;
+            ensure!(
+                !state.starts_with(&root),
+                "state must be outside the shared directory"
+            );
+            let identity = Catalog::open(&state)?.identity()?;
+            ensure!(
+                !allowed.contains(&identity.public()),
+                "authorize a different device ID"
+            );
+            let share = Share::scan(&root, &state)?;
+            Ok::<_, anyhow::Error>((directory, share, identity, allowed))
+        })
+        .await
+        .context("scan the shared folder")??;
+        let files = share.entries.len();
+        let entries = share
+            .entries
+            .values()
+            .map(|entry| FileStatus {
+                path: entry.path.clone(),
+                size: entry.size,
+                local: true,
+                has_preview: false,
+            })
+            .collect();
+        let running = network::start_share(identity, bind, allowed, share).await?;
+        let info = ShareInfo {
+            directory,
+            pairing: running.peer.to_string(),
+            files,
+            entries,
+        };
+        Ok(PublishedShare { info, running })
+    }
+}

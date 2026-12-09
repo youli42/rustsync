@@ -1,9 +1,5 @@
 use std::{
-    fmt, fs,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    str::FromStr,
-    sync::Arc,
+    collections::BTreeSet, fmt, fs, net::SocketAddr, path::Path, str::FromStr, sync::Arc,
     time::Duration,
 };
 
@@ -16,15 +12,20 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt},
-    sync::Semaphore,
+    sync::oneshot,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 
-use crate::catalog::{FileEntry, Share};
+use crate::{
+    catalog::{FileEntry, Share},
+    thumbnail,
+};
 
 const PROTOCOL: &[u8] = b"rustsync/1";
 const REQUEST_LIMIT: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+const PREVIEW_BATCH: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug)]
@@ -60,12 +61,14 @@ impl FromStr for Peer {
 enum Request {
     Index,
     File { path: String, hash: String },
+    Previews(Vec<String>),
 }
 
 #[derive(Serialize, Deserialize)]
 enum Response {
     Index(Vec<FileEntry>),
     File,
+    Previews,
     Error(String),
 }
 
@@ -89,7 +92,7 @@ async fn write_frame(send: &mut SendStream, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream, limit: usize) -> Result<T> {
+async fn read_payload(recv: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
     timeout(IO_TIMEOUT, async {
         let len = recv.read_u32().await? as usize;
         ensure!(
@@ -98,10 +101,14 @@ async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream, limit: usize) ->
         );
         let mut data = vec![0; len];
         recv.read_exact(&mut data).await?;
-        Ok(serde_json::from_slice(&data)?)
+        Ok(data)
     })
     .await
     .context("receiving protocol message timed out")?
+}
+
+async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream, limit: usize) -> Result<T> {
+    Ok(serde_json::from_slice(&read_payload(recv, limit).await?)?)
 }
 
 async fn endpoint(identity: SecretKey, bind: Option<SocketAddr>) -> Result<Endpoint> {
@@ -121,12 +128,26 @@ async fn endpoint(identity: SecretKey, bind: Option<SocketAddr>) -> Result<Endpo
     builder.bind().await.context("bind RustSync endpoint")
 }
 
-pub(crate) async fn serve(
+pub(crate) struct RunningShare {
+    pub peer: Peer,
+    shutdown: oneshot::Sender<()>,
+    worker: JoinHandle<()>,
+}
+
+impl RunningShare {
+    pub async fn stop(self) -> Result<()> {
+        let _ = self.shutdown.send(());
+        self.worker.await.context("stop publishing task")?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn start_share(
     identity: SecretKey,
     bind: SocketAddr,
     allowed: Vec<EndpointId>,
     share: Share,
-) -> Result<()> {
+) -> Result<RunningShare> {
     let index = encode(
         &Response::Index(share.entries.values().cloned().collect()),
         RESPONSE_LIMIT,
@@ -141,30 +162,38 @@ pub(crate) async fn serve(
         id: endpoint.id(),
         addr,
     };
+    let (shutdown, stop) = oneshot::channel();
+    let worker = tokio::spawn(accept_requests(endpoint, share, index, allowed, stop));
+    Ok(RunningShare {
+        peer,
+        shutdown,
+        worker,
+    })
+}
+
+async fn accept_requests(
+    endpoint: Endpoint,
+    share: Share,
+    index: Vec<u8>,
+    allowed: Vec<EndpointId>,
+    mut shutdown: oneshot::Receiver<()>,
+) {
     let share = Arc::new(share);
     let index = Arc::new(index);
     let allowed = Arc::new(allowed);
-    let slots = Arc::new(Semaphore::new(32));
-    println!("{peer}");
-    eprintln!(
-        "Sharing {} indexed file(s). Press Ctrl+C to stop.",
-        share.entries.len()
-    );
-
-    let shutdown = tokio::signal::ctrl_c();
-    tokio::pin!(shutdown);
+    let mut requests = JoinSet::new();
     loop {
         tokio::select! {
-            result = &mut shutdown => { result?; break; }
+            _ = &mut shutdown => break,
+            _ = requests.join_next(), if !requests.is_empty() => {}
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
-                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                if requests.len() >= 32 {
                     incoming.refuse();
                     continue;
-                };
+                }
                 let (share, index, allowed) = (share.clone(), index.clone(), allowed.clone());
-                tokio::spawn(async move {
-                    let _slot = slot;
+                requests.spawn(async move {
                     let result = async {
                         let conn = timeout(IO_TIMEOUT, incoming).await.context("handshake timed out")??;
                         handle_connection(conn, &allowed, &share, &index).await
@@ -177,7 +206,7 @@ pub(crate) async fn serve(
         }
     }
     endpoint.close().await;
-    Ok(())
+    requests.shutdown().await;
 }
 
 async fn handle_connection(
@@ -191,9 +220,44 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.accept_bi()).await??;
+    while let Ok(Ok((send, recv))) = timeout(IO_TIMEOUT, conn.accept_bi()).await {
+        handle_request(send, recv, share, index).await?;
+    }
+    Ok(())
+}
+
+async fn handle_request(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    share: &Share,
+    index: &[u8],
+) -> Result<()> {
     match read_frame(&mut recv, REQUEST_LIMIT).await? {
         Request::Index => write_frame(&mut send, index).await?,
+        Request::Previews(hashes) => {
+            ensure!(
+                (1..=PREVIEW_BATCH).contains(&hashes.len()),
+                "invalid thumbnail batch size"
+            );
+            let previews = hashes
+                .iter()
+                .map(|hash| share.preview(hash))
+                .collect::<Result<Vec<_>>>();
+            match previews {
+                Ok(previews) => {
+                    write_frame(&mut send, &encode(&Response::Previews, RESPONSE_LIMIT)?).await?;
+                    for preview in previews {
+                        write_frame(&mut send, &preview).await?;
+                    }
+                }
+                Err(_) => {
+                    let reply = Response::Error(
+                        "thumbnail unavailable; sync again after restarting the publisher".into(),
+                    );
+                    write_frame(&mut send, &encode(&reply, RESPONSE_LIMIT)?).await?;
+                }
+            }
+        }
         Request::File { path, hash } => {
             let entry = share.entries.get(&path).filter(|entry| entry.hash == hash);
             let source = entry.and_then(|entry| share.open(entry).ok().map(|file| (entry, file)));
@@ -212,19 +276,18 @@ async fn handle_connection(
         }
     }
     send.finish()?;
-    let _ = timeout(IO_TIMEOUT, conn.closed()).await;
     Ok(())
 }
 
-async fn request(
-    endpoint: &Endpoint,
-    peer: Peer,
-    request: Request,
-) -> Result<(Connection, RecvStream, Response)> {
+async fn connect(endpoint: &Endpoint, peer: Peer) -> Result<Connection> {
     let addr = EndpointAddr::new(peer.id).with_ip_addr(peer.addr);
     let conn = timeout(IO_TIMEOUT, endpoint.connect(addr, PROTOCOL))
         .await
         .with_context(|| format!("connection timed out: {}", peer.addr))??;
+    Ok(conn)
+}
+
+async fn request(conn: &Connection, request: Request) -> Result<(RecvStream, Response)> {
     let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
     write_frame(&mut send, &encode(&request, REQUEST_LIMIT)?).await?;
     send.finish()?;
@@ -232,16 +295,47 @@ async fn request(
     if let Response::Error(message) = response {
         bail!("publisher: {message}");
     }
-    Ok((conn, recv, response))
+    Ok((recv, response))
 }
 
-pub(crate) async fn fetch_index(identity: SecretKey, peer: Peer) -> Result<Vec<FileEntry>> {
+pub(crate) async fn fetch_index(
+    identity: SecretKey,
+    peer: Peer,
+    state: &Path,
+) -> Result<Vec<FileEntry>> {
     let endpoint = endpoint(identity, None).await?;
     let result = async {
-        let (_conn, _recv, response) = request(&endpoint, peer, Request::Index).await?;
+        let (_, response) = request(&connect(&endpoint, peer).await?, Request::Index).await?;
         let Response::Index(entries) = response else {
             bail!("expected a directory index")
         };
+        for entry in &entries {
+            entry.validate()?;
+        }
+        let previews: BTreeSet<_> = entries
+            .iter()
+            .filter_map(|entry| entry.preview_hash.as_ref())
+            .collect();
+        let missing: Vec<_> = previews
+            .into_iter()
+            .filter(|hash| thumbnail::read(state, hash).is_err())
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(entries);
+        }
+        let conn = connect(&endpoint, peer).await?;
+        for batch in missing.chunks(PREVIEW_BATCH) {
+            let (mut recv, response) = request(&conn, Request::Previews(batch.to_vec())).await?;
+            ensure!(
+                matches!(response, Response::Previews),
+                "expected a batch of thumbnails"
+            );
+            for hash in batch {
+                let data = read_payload(&mut recv, thumbnail::MAX_BYTES).await?;
+                thumbnail::store(state, hash, &data)?;
+            }
+        }
         Ok(entries)
     }
     .await;
@@ -254,27 +348,17 @@ pub(crate) async fn fetch_file(
     peer: Peer,
     entry: &FileEntry,
     state: &Path,
-) -> Result<PathBuf> {
+) -> Result<NamedTempFile> {
     let cache = state.join("cache");
     fs::create_dir_all(&cache)?;
-    let path = cache.join(&entry.hash);
-    if let Ok(file) = fs::File::open(&path)
-        && file.metadata()?.len() == entry.size
-    {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update_reader(file)?;
-        if hasher.finalize().to_hex().as_str() == entry.hash {
-            return Ok(path);
-        }
-    }
-
     let endpoint = endpoint(identity, None).await?;
     let result = async {
+        let conn = connect(&endpoint, peer).await?;
         let request_file = Request::File {
             path: entry.path.clone(),
             hash: entry.hash.clone(),
         };
-        let (_conn, mut recv, response) = request(&endpoint, peer, request_file).await?;
+        let (mut recv, response) = request(&conn, request_file).await?;
         ensure!(matches!(response, Response::File), "expected file contents");
         let temporary = NamedTempFile::new_in(&cache)?;
         let mut output = tokio::fs::File::from_std(temporary.as_file().try_clone()?);
@@ -302,10 +386,7 @@ pub(crate) async fn fetch_file(
         output.flush().await?;
         output.sync_all().await?;
         drop(output);
-        temporary
-            .persist(&path)
-            .context("publish verified cache file")?;
-        Ok(path)
+        Ok(temporary)
     }
     .await;
     endpoint.close().await;
