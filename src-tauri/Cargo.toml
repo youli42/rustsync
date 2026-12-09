@@ -1,0 +1,12 @@
+[package]
+name = "rustsync-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+rfd = "0.18"
+rustsync = { path = ".." }
+tauri = { version = "2", default-features = false, features = ["custom-protocol", "wry"] }

@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+
+import { indexTree, parseAttribute } from '../desktop-ui/prototype-bridge.mjs';
+
+const html = readFileSync(new URL('../desktop-ui/index.html', import.meta.url), 'utf8');
+
+test('保留原型入口、设置配置目录与切换确认', () => {
+  assert.match(html, /data-on-click="openAddRepoModal\(\)"/);
+  assert.match(html, /添加同步文件夹/);
+  assert.doesNotMatch(html, /发布文件夹/);
+  for (const name of ['general', 'index', 'security', 'network']) {
+    assert.match(html, new RegExp(`id="sec-${name}"`));
+    assert.match(html, new RegExp(`scrollToSettingsSection\\('${name}'\\)`));
+  }
+  for (const id of ['newRepoAuthFields', 'newRepoBlockPwdRow', 'autoEvictSubPanel', 'cfapiSubPanel', 'storageFormatModal']) {
+    assert.match(html, new RegExp(`id="${id}"`));
+  }
+  assert.doesNotMatch(html, /\son(?:click|input|change|scroll)=|src="https:/);
+});
+
+test('原型事件只解析有限参数并保留调用顺序', () => {
+  const event = {};
+  const element = { value: '待同步', checked: true };
+  assert.deepEqual(parseAttribute("startDownload('entry-1', event); closeContextMenu()", event, element), [
+    { name: 'startDownload', args: ['entry-1', event] },
+    { name: 'closeContextMenu', args: [] },
+  ]);
+  assert.deepEqual(parseAttribute('toggleAutoEvict(this.checked)', event, element)[0].args, [true]);
+  assert.throws(() => parseAttribute('handleSearchInput(document.cookie)', event, element));
+});
+
+test('实际索引映射为原型的目录树并保留展开状态', () => {
+  const entries = [
+    { path: '相册/样片.png', size: 12, local: true, has_preview: true },
+    { path: '相册/远端.jpg', size: 20, local: false, has_preview: true },
+  ];
+  const identify = (repo, file) => `${repo}:${file}`;
+  const [folder] = indexTree(entries, 'incoming', identify, new Set(['incoming:dir:相册']));
+  assert.equal(folder.expanded, true);
+  assert.equal(folder.children[0].availability, 'local');
+  assert.deepEqual(folder.children[0].devices, ['本机', '发布端']);
+  assert.equal(folder.children[1].availability, 'cloud');
+  assert.equal(folder.children[1].hasPreview, true);
+});

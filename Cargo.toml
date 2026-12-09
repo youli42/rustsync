@@ -3,6 +3,10 @@ name = "rustsync"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["src-tauri"]
+default-members = ["."]
+
 [dependencies]
 anyhow = "1"
 blake3 = "1"
