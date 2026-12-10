@@ -33,6 +33,9 @@ const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const PREVIEW_BATCH: usize = 16;
 /// 索引按批发送，单帧不再受 16MB 上限约束。
 const INDEX_BATCH: usize = 1024;
+/// 接收端愿意保存的索引上限；防止对端无限推送把内存吃光。
+const INDEX_MAX_ENTRIES: usize = 2_000_000;
+const INDEX_MAX_BYTES: usize = 512 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// 索引请求可能触发一次全目录扫描，给客户端留更长的等待时间。
 const INDEX_TIMEOUT: Duration = Duration::from_secs(60);
@@ -359,6 +362,21 @@ async fn copy_file(mut file: impl AsyncRead + Unpin, send: &mut SendStream) -> R
     Ok(copied)
 }
 
+/// 索引拆成：响应头、若干批、空帧结束标记。
+fn index_frames(entries: &[FileEntry]) -> Result<Vec<Vec<u8>>> {
+    let mut frames = vec![encode(&Response::Index, RESPONSE_LIMIT)?];
+    for batch in entries.chunks(INDEX_BATCH) {
+        let payload = serde_json::to_vec(batch)?;
+        ensure!(
+            payload.len() <= RESPONSE_LIMIT,
+            "index batch exceeds the {RESPONSE_LIMIT}-byte frame limit"
+        );
+        frames.push(payload);
+    }
+    frames.push(Vec::new());
+    Ok(frames)
+}
+
 async fn handle_request(
     mut send: SendStream,
     mut recv: RecvStream,
@@ -367,17 +385,9 @@ async fn handle_request(
     match read_frame(&mut recv, REQUEST_LIMIT).await? {
         Request::Index => {
             let entries = refreshed_entries(share).await?;
-            write_frame(&mut send, &encode(&Response::Index, RESPONSE_LIMIT)?).await?;
-            for batch in entries.chunks(INDEX_BATCH) {
-                let payload = serde_json::to_vec(batch)?;
-                ensure!(
-                    payload.len() <= RESPONSE_LIMIT,
-                    "index batch exceeds the {} byte frame limit",
-                    RESPONSE_LIMIT
-                );
-                write_frame(&mut send, &payload).await?;
+            for frame in index_frames(&entries)? {
+                write_frame(&mut send, &frame).await?;
             }
-            write_frame(&mut send, &[]).await?;
         }
         Request::Previews(hashes) => {
             ensure!(
@@ -471,16 +481,26 @@ pub(crate) async fn fetch_index(
             _ => bail!("expected a directory index"),
         }
         let mut entries = Vec::new();
+        let mut received = 0usize;
         loop {
             let payload = read_payload(&mut recv, RESPONSE_LIMIT).await?;
             if payload.is_empty() {
                 break;
             }
+            received = received.saturating_add(payload.len());
+            ensure!(
+                received <= INDEX_MAX_BYTES,
+                "publisher index exceeds the {INDEX_MAX_BYTES}-byte limit"
+            );
             let batch: Vec<FileEntry> = serde_json::from_slice(&payload)?;
+            for entry in &batch {
+                entry.validate()?;
+            }
+            ensure!(
+                entries.len() + batch.len() <= INDEX_MAX_ENTRIES,
+                "publisher index exceeds the {INDEX_MAX_ENTRIES}-file limit"
+            );
             entries.extend(batch);
-        }
-        for entry in &entries {
-            entry.validate()?;
         }
         let previews: BTreeSet<_> = entries
             .iter()
@@ -591,6 +611,58 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    fn sample_entry(index: usize, padding: usize) -> FileEntry {
+        FileEntry {
+            path: format!("{index:07}-{}", "p".repeat(padding)),
+            size: 1,
+            hash: "a".repeat(64),
+            preview_hash: None,
+            mtime: None,
+            created: None,
+        }
+    }
+
+    #[test]
+    fn index_frames_split_at_batch_boundaries() {
+        let empty = index_frames(&[]).unwrap();
+        assert_eq!(empty.len(), 2);
+        assert!(empty[1].is_empty());
+
+        for (count, batches) in [(INDEX_BATCH, 1), (INDEX_BATCH + 1, 2)] {
+            let entries: Vec<_> = (0..count).map(|index| sample_entry(index, 8)).collect();
+            let frames = index_frames(&entries).unwrap();
+            assert_eq!(frames.len(), batches + 2);
+            assert!(frames.last().unwrap().is_empty());
+            let mut rebuilt = 0;
+            for frame in &frames[1..frames.len() - 1] {
+                assert!(frame.len() <= RESPONSE_LIMIT);
+                let batch: Vec<FileEntry> = serde_json::from_slice(frame).unwrap();
+                rebuilt += batch.len();
+            }
+            assert_eq!(rebuilt, count);
+        }
+    }
+
+    #[test]
+    fn index_larger_than_one_frame_round_trips() {
+        let entries: Vec<_> = (0..80_000).map(|index| sample_entry(index, 200)).collect();
+        let frames = index_frames(&entries).unwrap();
+        assert!(frames.len() > 2);
+        let mut payload = 0;
+        let mut rebuilt = 0;
+        for frame in &frames[1..frames.len() - 1] {
+            assert!(frame.len() <= RESPONSE_LIMIT);
+            payload += frame.len();
+            let batch: Vec<FileEntry> = serde_json::from_slice(frame).unwrap();
+            rebuilt += batch.len();
+        }
+        assert!(
+            payload > RESPONSE_LIMIT,
+            "构造的索引应超过旧版单帧上限，才能覆盖分页回归"
+        );
+        assert_eq!(rebuilt, entries.len());
+    }
 
     #[tokio::test]
     async fn stalled_receiver_loses_the_connection() {
