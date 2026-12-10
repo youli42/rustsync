@@ -139,6 +139,8 @@ enum Response {
     Index,
     File,
     Previews,
+    /// 请求的版本已经不在发布端索引里，接收端应刷新索引后重试。
+    Stale,
     Error(String),
 }
 
@@ -421,13 +423,13 @@ async fn handle_request(
                 write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT)?).await?;
                 let file = tokio::fs::File::from_std(file).take(entry.size);
                 let copied = copy_file(file, &mut send).await?;
-                ensure!(
-                    copied == entry.size,
-                    "indexed file was truncated during transfer"
-                );
+                if copied != entry.size {
+                    // 让客户端看到干净的流结束，从而按"版本过期"处理并重试。
+                    let _ = send.finish();
+                    bail!("indexed file was truncated during transfer");
+                }
             } else {
-                let reply = Response::Error("file version unavailable; sync again".into());
-                write_frame(&mut send, &encode(&reply, RESPONSE_LIMIT)?).await?;
+                write_frame(&mut send, &encode(&Response::Stale, RESPONSE_LIMIT)?).await?;
             }
         }
     }
@@ -571,7 +573,8 @@ pub(crate) async fn fetch_file(
         match response {
             Response::File => {}
             // 发布端已经没有这个版本：让上层刷新索引后重试。
-            Response::Error(_) => return Err(StaleFile.into()),
+            Response::Stale => return Err(StaleFile.into()),
+            Response::Error(message) => bail!("publisher: {message}"),
             _ => bail!("expected file contents"),
         }
         let temporary = NamedTempFile::new_in(&cache)?;
