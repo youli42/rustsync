@@ -27,10 +27,12 @@ use crate::{
     thumbnail,
 };
 
-const PROTOCOL: &[u8] = b"rustsync/1";
+const PROTOCOL: &[u8] = b"rustsync/2";
 const REQUEST_LIMIT: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const PREVIEW_BATCH: usize = 16;
+/// 索引按批发送，单帧不再受 16MB 上限约束。
+const INDEX_BATCH: usize = 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const TRANSFER_CHUNK: usize = 64 * 1024;
 
@@ -128,7 +130,8 @@ enum Request {
 
 #[derive(Serialize, Deserialize)]
 enum Response {
-    Index(Vec<FileEntry>),
+    /// 后面跟若干批文件和一条空帧作为结束标记。
+    Index,
     File,
     Previews,
     Error(String),
@@ -275,16 +278,15 @@ async fn accept_requests(
 }
 
 /// 每次取索引前先核对共享目录，文件改动不需要重启发布端。
-async fn index_payload(share: &Arc<RwLock<Share>>) -> Result<Vec<u8>> {
+async fn refreshed_entries(share: &Arc<RwLock<Share>>) -> Result<Vec<FileEntry>> {
     let share = share.clone();
-    let entries = tokio::task::spawn_blocking(move || -> Result<Vec<FileEntry>> {
+    tokio::task::spawn_blocking(move || -> Result<Vec<FileEntry>> {
         let mut share = share.blocking_write();
         share.refresh()?;
         Ok(share.entries.values().cloned().collect())
     })
     .await
-    .context("refresh shared index")??;
-    encode(&Response::Index(entries), RESPONSE_LIMIT)
+    .context("refresh shared index")?
 }
 
 async fn handle_connection(
@@ -343,8 +345,18 @@ async fn handle_request(
 ) -> Result<()> {
     match read_frame(&mut recv, REQUEST_LIMIT).await? {
         Request::Index => {
-            let payload = index_payload(share).await?;
-            write_frame(&mut send, &payload).await?;
+            let entries = refreshed_entries(share).await?;
+            write_frame(&mut send, &encode(&Response::Index, RESPONSE_LIMIT)?).await?;
+            for batch in entries.chunks(INDEX_BATCH) {
+                let payload = serde_json::to_vec(batch)?;
+                ensure!(
+                    payload.len() <= RESPONSE_LIMIT,
+                    "index batch exceeds the {} byte frame limit",
+                    RESPONSE_LIMIT
+                );
+                write_frame(&mut send, &payload).await?;
+            }
+            write_frame(&mut send, &[]).await?;
         }
         Request::Previews(hashes) => {
             ensure!(
@@ -430,15 +442,22 @@ pub(crate) async fn fetch_index(
 ) -> Result<Vec<FileEntry>> {
     let endpoint = endpoint(identity, None).await?;
     let result = async {
-        let (_, response) = {
-            let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
-            request(&conn, Request::Index).await?
-        };
-        let entries = match response {
-            Response::Index(entries) => entries,
+        let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
+        let (mut recv, response) = request(&conn, Request::Index).await?;
+        match response {
+            Response::Index => {}
             Response::Error(message) => bail!("publisher: {message}"),
             _ => bail!("expected a directory index"),
-        };
+        }
+        let mut entries = Vec::new();
+        loop {
+            let payload = read_payload(&mut recv, RESPONSE_LIMIT).await?;
+            if payload.is_empty() {
+                break;
+            }
+            let batch: Vec<FileEntry> = serde_json::from_slice(&payload)?;
+            entries.extend(batch);
+        }
         for entry in &entries {
             entry.validate()?;
         }
@@ -454,7 +473,6 @@ pub(crate) async fn fetch_index(
         if missing.is_empty() {
             return Ok(entries);
         }
-        let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
         for batch in missing.chunks(PREVIEW_BATCH) {
             // 缩略图是可再生的附属数据，缺失或损坏不应该连累索引落库。
             if let Err(error) = fetch_previews(&conn, batch, state).await {
@@ -566,10 +584,10 @@ mod tests {
         let client = endpoint(identity, None).await.unwrap();
         let peers = DirectPeers::default();
         let (conn, _tracked) = connect(&client, peer, &peers).await.unwrap();
-        let (_, response) = request(&conn, Request::Index).await.unwrap();
-        let Response::Index(entries) = response else {
-            panic!("expected an index response");
-        };
+        let (mut recv, response) = request(&conn, Request::Index).await.unwrap();
+        assert!(matches!(response, Response::Index));
+        let payload = read_payload(&mut recv, RESPONSE_LIMIT).await.unwrap();
+        let entries: Vec<FileEntry> = serde_json::from_slice(&payload).unwrap();
         let entry = entries.into_iter().next().unwrap();
 
         TEST_TRANSFER_IDLE_MS.store(300, std::sync::atomic::Ordering::Relaxed);
