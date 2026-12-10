@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "build:ui": "tailwindcss -c tailwind.config.cjs -i desktop-ui/styles.css -o desktop-ui/prototype.css --minify && node scripts/copy-ui-assets.mjs",
-    "test:ui": "node --test tests/prototype-ui.test.mjs"
+    "test:ui": "node --test tests/prototype-ui.test.mjs tests/notifications.test.mjs"
   },
   "devDependencies": {
     "@fontsource/inter": "5.3.1",
