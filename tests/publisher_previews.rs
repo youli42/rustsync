@@ -89,7 +89,7 @@ async fn publisher_keeps_thumbnails_referenced_by_local_index() {
         .device_id()
         .unwrap();
     let publishing = device
-        .start_share(&shared, bind(), &[other.clone()])
+        .start_share(&shared, bind(), std::slice::from_ref(&other))
         .await
         .unwrap();
     let after = files(&previews);

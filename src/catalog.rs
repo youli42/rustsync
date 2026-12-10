@@ -94,14 +94,14 @@ impl Share {
         self.entries = scan_tree(&self.root, Some(&previous))?;
         let mut preview_hashes = BTreeSet::new();
         for entry in self.entries.values_mut() {
-            if entry.preview_hash.is_none() {
-                if let Some(data) = thumbnail::generate(&self.root, entry) {
-                    let hash = blake3::hash(&data).to_hex().to_string();
-                    if preview_hashes.insert(hash.clone()) {
-                        thumbnail::store(&self.state, &hash, &data)?;
-                    }
-                    entry.preview_hash = Some(hash);
+            if entry.preview_hash.is_none()
+                && let Some(data) = thumbnail::generate(&self.root, entry)
+            {
+                let hash = blake3::hash(&data).to_hex().to_string();
+                if preview_hashes.insert(hash.clone()) {
+                    thumbnail::store(&self.state, &hash, &data)?;
                 }
+                entry.preview_hash = Some(hash);
             }
             if let Some(hash) = &entry.preview_hash {
                 preview_hashes.insert(hash.clone());
@@ -149,7 +149,7 @@ fn scan_tree(
     previous: Option<&BTreeMap<String, FileEntry>>,
 ) -> Result<BTreeMap<String, FileEntry>> {
     let mut entries = BTreeMap::new();
-    scan_dir(&root, "", &mut entries, previous)?;
+    scan_dir(root, "", &mut entries, previous)?;
     Ok(entries)
 }
 
