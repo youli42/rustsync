@@ -280,6 +280,7 @@ impl Catalog {
     pub fn identity(&self) -> Result<SecretKey> {
         let path = self.1.join("identity.key");
         if let Some(identity) = read_identity(&path)? {
+            self.wipe_legacy_identity()?;
             return Ok(identity);
         }
         let legacy = self.legacy_identity()?;
@@ -291,10 +292,21 @@ impl Catalog {
             }
             Err(error) => return Err(error).context("write device identity"),
         };
-        if legacy.is_some() {
-            self.0.execute("DELETE FROM device", [])?;
-        }
+        self.wipe_legacy_identity()?;
         Ok(identity)
+    }
+
+    /// 旧版本把私钥存在数据库里；删除行时压紧页面，尽量避免密钥字节留在库文件中。
+    fn wipe_legacy_identity(&self) -> Result<()> {
+        let present: bool =
+            self.0
+                .query_row("SELECT EXISTS (SELECT 1 FROM device)", [], |row| row.get(0))?;
+        if !present {
+            return Ok(());
+        }
+        self.0
+            .execute_batch("PRAGMA secure_delete = ON; DELETE FROM device; VACUUM;")?;
+        Ok(())
     }
 
     fn legacy_identity(&self) -> Result<Option<[u8; 32]>> {
@@ -520,7 +532,7 @@ fn read_identity(path: &Path) -> Result<Option<SecretKey>> {
         Ok(bytes) => {
             ensure!(
                 bytes.len() == 32,
-                "device identity file is damaged: {}",
+                "device identity file is damaged ({}); delete it only if you accept re-pairing this device",
                 path.display()
             );
             Ok(Some(SecretKey::from_bytes(

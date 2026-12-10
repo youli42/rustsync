@@ -41,6 +41,12 @@ fn legacy_database_identity_is_migrated() {
         .query_row("SELECT COUNT(*) FROM device", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 0, "迁移后数据库不应再保存密钥");
+    drop(db);
+    let raw = fs::read(state.join("index.sqlite3")).unwrap();
+    assert!(
+        !raw.windows(32).any(|window| window == &key[..]),
+        "旧密钥字节不应残留在数据库文件里"
+    );
 }
 
 #[cfg(unix)]
@@ -56,4 +62,33 @@ fn identity_file_is_private_on_unix() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn legacy_identity_row_is_wiped_even_when_the_file_already_exists() {
+    let root = tempdir().unwrap();
+    let state = root.path().join("state");
+    let receiver = Receiver::open(&state).unwrap();
+    let id = receiver.device_id().unwrap();
+
+    // 模拟上次迁移在写文件后、删行前中断。
+    let key = [9u8; 32];
+    let db = rusqlite::Connection::open(state.join("index.sqlite3")).unwrap();
+    db.execute("INSERT INTO device VALUES (1, ?1)", [key.as_slice()])
+        .unwrap();
+    drop(db);
+
+    let reopened = Receiver::open(&state).unwrap();
+    assert_eq!(reopened.device_id().unwrap(), id, "文件里的身份优先");
+    let db = rusqlite::Connection::open(state.join("index.sqlite3")).unwrap();
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM device", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    drop(db);
+    let raw = fs::read(state.join("index.sqlite3")).unwrap();
+    assert!(
+        !raw.windows(32).any(|window| window == &key[..]),
+        "旧密钥字节不应残留在数据库文件里"
+    );
 }
