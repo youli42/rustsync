@@ -43,6 +43,7 @@ rustsync --state .rustsync release <相对路径>
 - 状态目录：`index.sqlite3`（索引）、`cache/`（正文）、`previews/`（接收端缩略图）、`share-previews/`（发布端缩略图）、`identity.key`（设备私钥）
 - 设备身份是 iroh 的 QUIC 密钥，连接加密；对端必须在授权列表中
 - 文件内容按 BLAKE3 校验；缓存与缩略图按索引存活集合回收，闲置 10 分钟后才删除
+- 索引刷新靠 size/mtime/创建时间判断文件是否变化；在同尺寸且三个时间戳都被保留的替换下可能识别不到，需要重新发布
 - 文件传输逐块 64KB，每块 10 秒空闲超时，不设总期限
 - `identity.key` 在 Unix 上权限为 0600；Windows 依赖用户目录 ACL
 

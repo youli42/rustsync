@@ -33,6 +33,9 @@ pub(crate) struct FileEntry {
     /// 发布端用来判断文件是否被改过，只留在本机，不进索引也不落库。
     #[serde(skip)]
     pub mtime: Option<SystemTime>,
+    /// 创建时间也参与"是否复用旧哈希"的判断，换文件但保留 mtime 时能识别出来。
+    #[serde(skip)]
+    pub created: Option<SystemTime>,
 }
 
 impl FileEntry {
@@ -174,10 +177,18 @@ fn scan_dir(
                 continue;
             };
             let mtime = metadata.modified().ok().map(|time| time.into_std());
+            let created = metadata.created().ok().map(|time| time.into_std());
             let reused = previous
                 .and_then(|previous| previous.get(&path))
                 .filter(|old| {
-                    old.mtime.is_some() && old.mtime == mtime && old.size == metadata.len()
+                    let same_created = match (old.created, created) {
+                        (Some(old), Some(new)) => old == new,
+                        _ => true,
+                    };
+                    old.mtime.is_some()
+                        && old.mtime == mtime
+                        && same_created
+                        && old.size == metadata.len()
                 });
             let entry = match reused {
                 Some(old) => old.clone(),
@@ -199,6 +210,7 @@ fn scan_dir(
                         hash: hasher.finalize().to_hex().to_string(),
                         preview_hash: None,
                         mtime,
+                        created,
                     };
                     entry.validate()?;
                     entry
@@ -580,5 +592,6 @@ fn read_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileEntry> {
         hash: row.get(2)?,
         preview_hash: row.get(3)?,
         mtime: None,
+        created: None,
     })
 }

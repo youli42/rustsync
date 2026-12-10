@@ -77,3 +77,46 @@ async fn non_utf8_names_are_skipped_instead_of_breaking_publish() {
     assert_eq!(receiver.sync(&share.info().pairing).await.unwrap(), 1);
     share.stop().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replaced_file_with_preserved_mtime_is_rehashed() {
+    let root = tempdir().unwrap();
+    let sender = root.path().join("sender");
+    let receiver = root.path().join("receiver");
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    let file = shared.join("note.txt");
+    fs::write(&file, b"AAAA").unwrap();
+    if fs::metadata(&file).unwrap().created().is_err() {
+        return;
+    }
+    age(&file);
+    let old_mtime = fs::metadata(&file).unwrap().modified().unwrap();
+
+    let api = Receiver::open(&receiver).unwrap();
+    let publisher = Receiver::open(&sender).unwrap();
+    let allowed = [api.device_id().unwrap()];
+    let share = publisher
+        .start_share(&shared, "127.0.0.1:0".parse().unwrap(), &allowed)
+        .await
+        .unwrap();
+    api.sync(&share.info().pairing).await.unwrap();
+
+    // 换一个新文件并把修改时间改回去，模拟保留时间戳的替换。
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, b"BBBB").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(old_mtime))
+        .unwrap();
+
+    api.sync(&share.info().pairing).await.unwrap();
+    assert_eq!(
+        fs::read(api.get("note.txt").await.unwrap()).unwrap(),
+        b"BBBB"
+    );
+    share.stop().await.unwrap();
+}
