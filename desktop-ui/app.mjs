@@ -1,9 +1,13 @@
 import { createNotices } from './notices.mjs';
+import { createToasts } from './toast.mjs';
 import { indexTree, parseAttribute } from './prototype-bridge.mjs';
 
 const byId = (id) => document.getElementById(id);
 const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
-const notices = createNotices(byId('notice'));
+const toasts = createToasts(byId('toastContainer'));
+const notices = createNotices(byId('notice'), toasts);
+// 原型脚本是经典脚本，通过 window 复用同一套 toast。
+window.toasts = toasts;
 const setup = byId('share-setup');
 const ids = new Map();
 const previews = new Map();
@@ -126,9 +130,9 @@ async function startDownload(id, event) {
     state.totalSyncedBytes += item.size;
     snapshot = await invoke('list_files');
     updateRepositories();
-    showToast(`已下载 ${item.name}`);
+    toasts.success(`已下载 ${item.name}`);
   } catch (error) {
-    notices.error('下载失败', error);
+    notices.error('下载失败', error, { blocking: true });
   } finally {
     delete state.activeDownloads[id];
     redraw();
@@ -145,9 +149,9 @@ async function freeLocalSpace(id, event) {
     const freed = await invoke('release_file', { path: found.item.path });
     snapshot = await invoke('list_files');
     updateRepositories();
-    showToast(`已释放 ${formatBytes(freed)}`);
+    toasts.success(`已释放 ${formatBytes(freed)}`);
   } catch (error) {
-    notices.error('释放空间失败', error);
+    notices.error('释放空间失败', error, { blocking: true });
   }
 }
 
@@ -174,8 +178,11 @@ function renderTransferBar() {
 }
 
 async function submitIpConnect() {
+  if (connecting) return;
   const address = byId('ipAddressInput').value.trim();
-  if (!address || connecting) return;
+  if (!address) {
+    return notices.error('需要设备配对地址', '请输入设备 ID@IP:端口，或已配对设备的 IP:端口。');
+  }
   const pairing = address.includes('@') ? address : snapshot?.peer.split('@')[1] === address ? snapshot.peer : null;
   if (!pairing) return notices.error('需要设备配对地址', '请输入设备 ID@IP:端口，或已配对设备的 IP:端口。');
   connecting = true;
@@ -186,9 +193,9 @@ async function submitIpConnect() {
     snapshot = await invoke('list_files');
     closeIpConnectModal();
     updateRepositories('incoming');
-    showToast('已同步文件索引');
+    toasts.success('已同步文件索引');
   } catch (error) {
-    notices.error('建立连接失败', error);
+    notices.error('建立连接失败', error, { blocking: true });
   } finally {
     connecting = false;
     renderTransferBar();
@@ -204,6 +211,7 @@ function submitAddRepo() {
   if (!directory) return notices.error('请选择本地文件夹', '请输入本地文件夹的完整路径。');
   shareDraft = { directory, name: byId('newRepoNameInput').value.trim() };
   setup.showModal();
+  toasts.attachToModal(setup);
 }
 
 function updateNetworkSettings() {
@@ -231,9 +239,14 @@ byId('share-setup-form').addEventListener('submit', async (event) => {
     if (state.settingsOpen) toggleSettingsView();
     updateRepositories('local');
     updateNetworkSettings();
-    notices.show({ heading: '同步文件夹已添加', message: publication.pairing });
+    notices.dialog({
+      heading: '同步文件夹已添加',
+      message: `配对地址：${publication.pairing}`,
+      tone: 'success',
+      copy: publication.pairing,
+    });
   } catch (error) {
-    notices.error('创建同步文件夹失败', error);
+    notices.error('创建同步文件夹失败', error, { blocking: true });
   } finally {
     starting = false;
     byId('share-start').disabled = false;
@@ -247,9 +260,9 @@ byId('stopActivePeer').addEventListener('click', async () => {
     publication = null;
     updateRepositories();
     updateNetworkSettings();
-    showToast('已停止此同步文件夹');
+    toasts.success('已停止此同步文件夹');
   } catch (error) {
-    notices.error('停止同步失败', error);
+    notices.error('停止同步失败', error, { blocking: true });
   }
 });
 
@@ -343,7 +356,7 @@ async function initialize() {
     updateRepositories();
     updateNetworkSettings();
   } catch (error) {
-    notices.error('初始化失败', error);
+    notices.error('初始化失败', error, { blocking: true });
   }
 }
 

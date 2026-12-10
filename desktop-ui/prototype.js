@@ -571,7 +571,7 @@
       }
 
       if (isFileUnavailable(item, repo)) {
-        showToast('持有该文件的设备均处于离线状态，暂无法下载');
+        window.toasts?.warn('持有该文件的设备均处于离线状态，暂无法下载');
         return;
       }
 
@@ -1401,19 +1401,6 @@
 
     function closeIpConnectModal() {
       document.getElementById('ipConnectModal').classList.add('hidden');
-    }
-
-    function showToast(msg) {
-      const container = document.getElementById('toastContainer');
-      if (!container) return;
-      const el = document.createElement('div');
-      el.className = 'px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-800 text-white text-xs shadow-lg border border-slate-700/80 transition-opacity duration-300';
-      el.textContent = msg;
-      container.appendChild(el);
-      setTimeout(() => {
-        el.style.opacity = '0';
-        setTimeout(() => el.remove(), 300);
-      }, 2600);
     }
 
     // 全局键盘快捷键与点击空白关闭菜单

@@ -32,6 +32,33 @@ test('原型事件只解析有限参数并保留调用顺序', () => {
   assert.throws(() => parseAttribute('handleSearchInput(document.cookie)', event, element));
 });
 
+const appSource = readFileSync(new URL('../desktop-ui/app.mjs', import.meta.url), 'utf8');
+const prototypeSource = readFileSync(new URL('../desktop-ui/prototype.js', import.meta.url), 'utf8');
+const toastSource = readFileSync(new URL('../desktop-ui/toast.mjs', import.meta.url), 'utf8');
+const noticesSource = readFileSync(new URL('../desktop-ui/notices.mjs', import.meta.url), 'utf8');
+
+test('通知系统只保留 toast 与阻塞对话框两套', () => {
+  assert.match(html, /href="notifications\.css"/);
+  assert.match(html, /id="toastContainer" class="rs-toast-host"/);
+  assert.match(html, /id="toastContainer"[^>]*aria-live="polite"/);
+  assert.match(html, /id="notice-icon"/);
+  assert.match(html, /id="notice-copy"/);
+  assert.doesNotMatch(html, /fixed top-14 right-4 z-50/);
+
+  assert.match(toastSource, /export function createToasts/);
+  assert.doesNotMatch(prototypeSource, /function showToast/);
+  assert.doesNotMatch(appSource, /showToast\(/);
+  assert.match(appSource, /createToasts\(byId\('toastContainer'\)\)/);
+  assert.match(appSource, /notices\.error\('下载失败', error, \{ blocking: true \}\)/);
+  assert.match(noticesSource, /blocking = false/);
+
+  // 原生 <dialog> 在 top layer，普通 z-index 压不上去：toast 必须走 popover。
+  assert.match(html, /id="toastContainer"[^>]*popover="manual"/);
+  const css = readFileSync(new URL('../desktop-ui/notifications.css', import.meta.url), 'utf8');
+  assert.match(css, /\.rs-toast-host:popover-open\s*\{\s*display:\s*flex/);
+  assert.match(toastSource, /showPopover\(\)/);
+});
+
 test('实际索引映射为原型的目录树并保留展开状态', () => {
   const entries = [
     { path: '相册/样片.png', size: 12, local: true, has_preview: true },

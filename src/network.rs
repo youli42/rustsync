@@ -16,7 +16,7 @@ use iroh::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use tokio::{
-    io::{self, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::{oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
@@ -27,11 +27,22 @@ use crate::{
     thumbnail,
 };
 
-const PROTOCOL: &[u8] = b"rustsync/1";
+const PROTOCOL: &[u8] = b"rustsync/2";
 const REQUEST_LIMIT: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const PREVIEW_BATCH: usize = 16;
+/// 索引按批发送，单帧不再受 16MB 上限约束。
+const INDEX_BATCH: usize = 1024;
+/// 接收端愿意保存的索引上限；防止对端无限推送把内存吃光。
+const INDEX_MAX_ENTRIES: usize = 2_000_000;
+const INDEX_MAX_BYTES: usize = 512 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// 索引请求可能触发一次全目录扫描，给客户端留更长的等待时间。
+const INDEX_TIMEOUT: Duration = Duration::from_secs(60);
+const TRANSFER_CHUNK: usize = 64 * 1024;
+
+#[cfg(test)]
+static TEST_TRANSFER_IDLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone, Default)]
 pub(crate) struct DirectPeers(watch::Sender<BTreeMap<String, usize>>);
@@ -74,7 +85,7 @@ impl Drop for DirectConnection {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Peer {
     pub id: EndpointId,
     addr: SocketAddr,
@@ -103,6 +114,18 @@ impl FromStr for Peer {
     }
 }
 
+/// 发布端上的内容和本地索引不一致；接收端据此自动重新取索引再试一次。
+#[derive(Debug)]
+pub(crate) struct StaleFile;
+
+impl fmt::Display for StaleFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the publisher copy changed since it was indexed")
+    }
+}
+
+impl std::error::Error for StaleFile {}
+
 #[derive(Serialize, Deserialize)]
 enum Request {
     Index,
@@ -112,9 +135,12 @@ enum Request {
 
 #[derive(Serialize, Deserialize)]
 enum Response {
-    Index(Vec<FileEntry>),
+    /// 后面跟若干批文件和一条空帧作为结束标记。
+    Index,
     File,
     Previews,
+    /// 请求的版本已经不在发布端索引里，接收端应刷新索引后重试。
+    Stale,
     Error(String),
 }
 
@@ -138,8 +164,12 @@ async fn write_frame(send: &mut SendStream, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn read_payload(recv: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
-    timeout(IO_TIMEOUT, async {
+async fn read_payload_within(
+    recv: &mut RecvStream,
+    limit: usize,
+    wait: Duration,
+) -> Result<Vec<u8>> {
+    timeout(wait, async {
         let len = recv.read_u32().await? as usize;
         ensure!(
             len <= limit,
@@ -153,8 +183,22 @@ async fn read_payload(recv: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
     .context("receiving protocol message timed out")?
 }
 
+async fn read_payload(recv: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
+    read_payload_within(recv, limit, IO_TIMEOUT).await
+}
+
+async fn read_frame_within<T: DeserializeOwned>(
+    recv: &mut RecvStream,
+    limit: usize,
+    wait: Duration,
+) -> Result<T> {
+    Ok(serde_json::from_slice(
+        &read_payload_within(recv, limit, wait).await?,
+    )?)
+}
+
 async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream, limit: usize) -> Result<T> {
-    Ok(serde_json::from_slice(&read_payload(recv, limit).await?)?)
+    read_frame_within(recv, limit, IO_TIMEOUT).await
 }
 
 async fn endpoint(identity: SecretKey, bind: Option<SocketAddr>) -> Result<Endpoint> {
@@ -195,10 +239,6 @@ pub(crate) async fn start_share(
     share: Share,
     direct_peers: DirectPeers,
 ) -> Result<RunningShare> {
-    let index = encode(
-        &Response::Index(share.entries.values().cloned().collect()),
-        RESPONSE_LIMIT,
-    )?;
     let endpoint = endpoint(identity, Some(bind)).await?;
     let addr = endpoint
         .bound_sockets()
@@ -213,7 +253,6 @@ pub(crate) async fn start_share(
     let worker = tokio::spawn(accept_requests(
         endpoint,
         share,
-        index,
         allowed,
         direct_peers,
         stop,
@@ -228,13 +267,11 @@ pub(crate) async fn start_share(
 async fn accept_requests(
     endpoint: Endpoint,
     share: Share,
-    index: Vec<u8>,
     allowed: Vec<EndpointId>,
     direct_peers: DirectPeers,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let share = Arc::new(share);
-    let index = Arc::new(index);
     let allowed = Arc::new(allowed);
     let mut requests = JoinSet::new();
     loop {
@@ -247,12 +284,12 @@ async fn accept_requests(
                     incoming.refuse();
                     continue;
                 }
-                let (share, index, allowed) = (share.clone(), index.clone(), allowed.clone());
+                let (share, allowed) = (share.clone(), allowed.clone());
                 let direct_peers = direct_peers.clone();
                 requests.spawn(async move {
                     let result = async {
                         let conn = timeout(IO_TIMEOUT, incoming).await.context("handshake timed out")??;
-                        handle_connection(conn, &allowed, &share, &index, &direct_peers).await
+                        handle_connection(conn, &allowed, &share, &direct_peers).await
                     }.await;
                     if let Err(error) = result {
                         eprintln!("Request ended: {error:#}");
@@ -265,11 +302,23 @@ async fn accept_requests(
     requests.shutdown().await;
 }
 
+/// 每次取索引前先核对共享目录，文件改动不需要重启发布端。
+/// 同时到达的多个索引请求只跑一次扫描，其余复用结果。
+async fn refreshed_entries(share: &Arc<Share>) -> Result<Vec<FileEntry>> {
+    let share = share.clone();
+    let requested_at = std::time::Instant::now();
+    tokio::task::spawn_blocking(move || -> Result<Vec<FileEntry>> {
+        share.refresh_since(requested_at)?;
+        Ok(share.snapshot())
+    })
+    .await
+    .context("refresh shared index")?
+}
+
 async fn handle_connection(
     conn: Connection,
     allowed: &[EndpointId],
-    share: &Share,
-    index: &[u8],
+    share: &Arc<Share>,
     direct_peers: &DirectPeers,
 ) -> Result<()> {
     if !allowed.contains(&conn.remote_id()) {
@@ -279,19 +328,69 @@ async fn handle_connection(
 
     let _connection = direct_peers.track(conn.remote_id());
     while let Ok(Ok((send, recv))) = timeout(IO_TIMEOUT, conn.accept_bi()).await {
-        handle_request(send, recv, share, index).await?;
+        handle_request(send, recv, share).await?;
     }
     Ok(())
+}
+
+fn transfer_idle_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        let override_ms = TEST_TRANSFER_IDLE_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if override_ms > 0 {
+            return Duration::from_millis(override_ms);
+        }
+    }
+    IO_TIMEOUT
+}
+
+/// 逐块发送；每块都有空闲超时，整次传输不设总期限。
+async fn copy_file(mut file: impl AsyncRead + Unpin, send: &mut SendStream) -> Result<u64> {
+    let idle = transfer_idle_timeout();
+    let mut buffer = vec![0; TRANSFER_CHUNK];
+    let mut copied = 0u64;
+    loop {
+        let count = timeout(idle, file.read(&mut buffer))
+            .await
+            .context("reading shared file timed out")??;
+        if count == 0 {
+            break;
+        }
+        copied += count as u64;
+        timeout(idle, send.write_all(&buffer[..count]))
+            .await
+            .context("sending file data timed out")??;
+    }
+    Ok(copied)
+}
+
+/// 索引拆成：响应头、若干批、空帧结束标记。
+fn index_frames(entries: &[FileEntry]) -> Result<Vec<Vec<u8>>> {
+    let mut frames = vec![encode(&Response::Index, RESPONSE_LIMIT)?];
+    for batch in entries.chunks(INDEX_BATCH) {
+        let payload = serde_json::to_vec(batch)?;
+        ensure!(
+            payload.len() <= RESPONSE_LIMIT,
+            "index batch exceeds the {RESPONSE_LIMIT}-byte frame limit"
+        );
+        frames.push(payload);
+    }
+    frames.push(Vec::new());
+    Ok(frames)
 }
 
 async fn handle_request(
     mut send: SendStream,
     mut recv: RecvStream,
-    share: &Share,
-    index: &[u8],
+    share: &Arc<Share>,
 ) -> Result<()> {
     match read_frame(&mut recv, REQUEST_LIMIT).await? {
-        Request::Index => write_frame(&mut send, index).await?,
+        Request::Index => {
+            let entries = refreshed_entries(share).await?;
+            for frame in index_frames(&entries)? {
+                write_frame(&mut send, &frame).await?;
+            }
+        }
         Request::Previews(hashes) => {
             ensure!(
                 (1..=PREVIEW_BATCH).contains(&hashes.len()),
@@ -317,19 +416,29 @@ async fn handle_request(
             }
         }
         Request::File { path, hash } => {
-            let entry = share.entries.get(&path).filter(|entry| entry.hash == hash);
-            let source = entry.and_then(|entry| share.open(entry).ok().map(|file| (entry, file)));
-            if let Some((entry, file)) = source {
-                write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT)?).await?;
-                let mut file = tokio::fs::File::from_std(file).take(entry.size);
-                let copied = io::copy(&mut file, &mut send).await?;
-                ensure!(
-                    copied == entry.size,
-                    "indexed file was truncated during transfer"
-                );
-            } else {
-                let reply = Response::Error("file version unavailable; restart the publisher if it changed, then sync again".into());
-                write_frame(&mut send, &encode(&reply, RESPONSE_LIMIT)?).await?;
+            let source = share
+                .entry(&path, &hash)
+                .ok_or_else(|| anyhow::Error::from(StaleFile))
+                .and_then(|entry| share.open(&entry).map(|file| (entry, file)));
+            match source {
+                Ok((entry, file)) => {
+                    write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT)?).await?;
+                    let file = tokio::fs::File::from_std(file).take(entry.size);
+                    let copied = copy_file(file, &mut send).await?;
+                    if copied != entry.size {
+                        // 让客户端看到干净的流结束，从而按"版本过期"处理并重试。
+                        let _ = send.finish();
+                        bail!("indexed file was truncated during transfer");
+                    }
+                }
+                Err(error) => {
+                    let reply = if error.is::<StaleFile>() {
+                        Response::Stale
+                    } else {
+                        Response::Error(format!("{error:#}"))
+                    };
+                    write_frame(&mut send, &encode(&reply, RESPONSE_LIMIT)?).await?;
+                }
             }
         }
     }
@@ -350,14 +459,20 @@ async fn connect(
     Ok((conn, tracked))
 }
 
+/// 发请求并读回响应头；错误分支交给各调用方判断（文件请求要区分"版本过期"）。
 async fn request(conn: &Connection, request: Request) -> Result<(RecvStream, Response)> {
+    request_within(conn, request, IO_TIMEOUT).await
+}
+
+async fn request_within(
+    conn: &Connection,
+    request: Request,
+    wait: Duration,
+) -> Result<(RecvStream, Response)> {
     let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
     write_frame(&mut send, &encode(&request, REQUEST_LIMIT)?).await?;
     send.finish()?;
-    let response = read_frame(&mut recv, RESPONSE_LIMIT).await?;
-    if let Response::Error(message) = response {
-        bail!("publisher: {message}");
-    }
+    let response = read_frame_within(&mut recv, RESPONSE_LIMIT, wait).await?;
     Ok((recv, response))
 }
 
@@ -369,15 +484,34 @@ pub(crate) async fn fetch_index(
 ) -> Result<Vec<FileEntry>> {
     let endpoint = endpoint(identity, None).await?;
     let result = async {
-        let (_, response) = {
-            let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
-            request(&conn, Request::Index).await?
-        };
-        let Response::Index(entries) = response else {
-            bail!("expected a directory index")
-        };
-        for entry in &entries {
-            entry.validate()?;
+        let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
+        let (mut recv, response) = request_within(&conn, Request::Index, INDEX_TIMEOUT).await?;
+        match response {
+            Response::Index => {}
+            Response::Error(message) => bail!("publisher: {message}"),
+            _ => bail!("expected a directory index"),
+        }
+        let mut entries = Vec::new();
+        let mut received = 0usize;
+        loop {
+            let payload = read_payload(&mut recv, RESPONSE_LIMIT).await?;
+            if payload.is_empty() {
+                break;
+            }
+            received = received.saturating_add(payload.len());
+            ensure!(
+                received <= INDEX_MAX_BYTES,
+                "publisher index exceeds the {INDEX_MAX_BYTES}-byte limit"
+            );
+            let batch: Vec<FileEntry> = serde_json::from_slice(&payload)?;
+            for entry in &batch {
+                entry.validate()?;
+            }
+            ensure!(
+                entries.len() + batch.len() <= INDEX_MAX_ENTRIES,
+                "publisher index exceeds the {INDEX_MAX_ENTRIES}-file limit"
+            );
+            entries.extend(batch);
         }
         let previews: BTreeSet<_> = entries
             .iter()
@@ -388,19 +522,38 @@ pub(crate) async fn fetch_index(
             .filter(|hash| thumbnail::read(state, hash).is_err())
             .cloned()
             .collect();
-        if missing.is_empty() {
-            return Ok(entries);
-        }
-        let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
         for batch in missing.chunks(PREVIEW_BATCH) {
-            let (mut recv, response) = request(&conn, Request::Previews(batch.to_vec())).await?;
-            ensure!(
-                matches!(response, Response::Previews),
-                "expected a batch of thumbnails"
-            );
-            for hash in batch {
-                let data = read_payload(&mut recv, thumbnail::MAX_BYTES).await?;
-                thumbnail::store(state, hash, &data)?;
+            // 缩略图是可再生的附属数据，缺失或损坏不应该连累索引落库。
+            match fetch_previews(&conn, batch, state).await {
+                Ok(false) if batch.len() > 1 => {
+                    // v2 发布端在任意一张缩略图不可用时会拒绝整批。
+                    for hash in batch {
+                        if let Err(error) =
+                            fetch_previews(&conn, std::slice::from_ref(hash), state).await
+                        {
+                            eprintln!("Thumbnail fallback interrupted: {error:#}");
+                            break;
+                        }
+                    }
+                }
+                Err(error) => eprintln!("Skipped {} thumbnail(s): {error:#}", batch.len()),
+                Ok(_) => {}
+            }
+        }
+        // 没拿到的缩略图不能继续标记为“有预览”，否则 UI 会一直报损坏。
+        if !missing.is_empty() {
+            let unavailable: BTreeSet<_> = missing
+                .into_iter()
+                .filter(|hash| thumbnail::read(state, hash).is_err())
+                .collect();
+            for entry in &mut entries {
+                if entry
+                    .preview_hash
+                    .as_ref()
+                    .is_some_and(|hash| unavailable.contains(hash))
+                {
+                    entry.preview_hash = None;
+                }
             }
         }
         Ok(entries)
@@ -408,6 +561,26 @@ pub(crate) async fn fetch_index(
     .await;
     endpoint.close().await;
     result
+}
+
+async fn fetch_previews(conn: &Connection, batch: &[String], state: &Path) -> Result<bool> {
+    let (mut recv, response) = request(conn, Request::Previews(batch.to_vec())).await?;
+    match response {
+        Response::Previews => {}
+        Response::Error(_) if batch.len() > 1 => return Ok(false),
+        Response::Error(message) => {
+            eprintln!("Thumbnail unavailable: {message}");
+            return Ok(false);
+        }
+        _ => bail!("expected a batch of thumbnails"),
+    }
+    for hash in batch {
+        let data = read_payload(&mut recv, thumbnail::MAX_BYTES).await?;
+        if let Err(error) = thumbnail::store(state, hash, &data) {
+            eprintln!("Could not cache thumbnail {hash}: {error:#}");
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) async fn fetch_file(
@@ -427,7 +600,13 @@ pub(crate) async fn fetch_file(
             hash: entry.hash.clone(),
         };
         let (mut recv, response) = request(&conn, request_file).await?;
-        ensure!(matches!(response, Response::File), "expected file contents");
+        match response {
+            Response::File => {}
+            // 发布端已经没有这个版本：让上层刷新索引后重试。
+            Response::Stale => return Err(StaleFile.into()),
+            Response::Error(message) => bail!("publisher: {message}"),
+            _ => bail!("expected file contents"),
+        }
         let temporary = NamedTempFile::new_in(&cache)?;
         let mut output = tokio::fs::File::from_std(temporary.as_file().try_clone()?);
         let mut hasher = blake3::Hasher::new();
@@ -438,19 +617,16 @@ pub(crate) async fn fetch_file(
             .context("file transfer stalled")??
         {
             received += count as u64;
-            ensure!(
-                received <= entry.size,
-                "received more bytes than the indexed file size"
-            );
+            if received > entry.size {
+                return Err(StaleFile.into());
+            }
             let bytes = &buffer[..count];
             hasher.update(bytes);
             output.write_all(bytes).await?;
         }
-        ensure!(received == entry.size, "received an incomplete file");
-        ensure!(
-            hasher.finalize().to_hex().as_str() == entry.hash,
-            "file hash mismatch; restart the publisher and sync again if the source changed"
-        );
+        if received != entry.size || hasher.finalize().to_hex().as_str() != entry.hash {
+            return Err(StaleFile.into());
+        }
         output.flush().await?;
         output.sync_all().await?;
         drop(output);
@@ -459,4 +635,206 @@ pub(crate) async fn fetch_file(
     .await;
     endpoint.close().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, time::Instant};
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn sample_entry(index: usize, padding: usize) -> FileEntry {
+        FileEntry {
+            path: format!("{index:07}-{}", "p".repeat(padding)),
+            size: 1,
+            hash: "a".repeat(64),
+            preview_hash: None,
+            mtime: None,
+            created: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_download_does_not_retry_against_a_different_publisher() {
+        let root = tempdir().unwrap();
+        let state = root.path().join("receiver");
+        let receiver = crate::Receiver::open(&state).unwrap();
+        let identity = SecretKey::generate();
+        let server = endpoint(identity, Some("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let original = Peer {
+            id: server.id(),
+            addr: server.bound_sockets()[0],
+        };
+        let entry = sample_entry(0, 3);
+        crate::Catalog::open(&state)
+            .unwrap()
+            .save_index(original, std::slice::from_ref(&entry))
+            .unwrap();
+
+        let (requested, wait_requested) = oneshot::channel();
+        let (switched, wait_switched) = oneshot::channel();
+        let publisher = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            assert!(matches!(
+                read_frame(&mut recv, REQUEST_LIMIT).await.unwrap(),
+                Request::File { .. }
+            ));
+            requested.send(()).unwrap();
+            wait_switched.await.unwrap();
+            write_frame(
+                &mut send,
+                &encode(&Response::Stale, RESPONSE_LIMIT).unwrap(),
+            )
+            .await
+            .unwrap();
+            send.finish().unwrap();
+            conn.closed().await;
+        });
+
+        let path = entry.path;
+        let download = tokio::spawn({
+            let receiver = receiver.clone();
+            let path = path.clone();
+            async move { receiver.get(&path).await }
+        });
+        timeout(IO_TIMEOUT, wait_requested).await.unwrap().unwrap();
+
+        let shared = root.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::write(shared.join(&path), b"same path on a different publisher").unwrap();
+        let other = crate::Receiver::open(&root.path().join("other")).unwrap();
+        let active = other
+            .start_share(
+                &shared,
+                "127.0.0.1:0".parse().unwrap(),
+                &[receiver.device_id().unwrap()],
+            )
+            .await
+            .unwrap();
+        receiver.sync(&active.info().pairing).await.unwrap();
+        switched.send(()).unwrap();
+
+        let error = download.await.unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("selected publisher changed"),
+            "{error:#}"
+        );
+        assert_eq!(
+            receiver.index().unwrap().unwrap().peer,
+            active.info().pairing
+        );
+        assert!(!receiver.index().unwrap().unwrap().files[0].local);
+        publisher.await.unwrap();
+        active.stop().await.unwrap();
+    }
+
+    #[test]
+    fn index_frames_split_at_batch_boundaries() {
+        let empty = index_frames(&[]).unwrap();
+        assert_eq!(empty.len(), 2);
+        assert!(empty[1].is_empty());
+
+        for (count, batches) in [(INDEX_BATCH, 1), (INDEX_BATCH + 1, 2)] {
+            let entries: Vec<_> = (0..count).map(|index| sample_entry(index, 8)).collect();
+            let frames = index_frames(&entries).unwrap();
+            assert_eq!(frames.len(), batches + 2);
+            assert!(frames.last().unwrap().is_empty());
+            let mut rebuilt = 0;
+            for frame in &frames[1..frames.len() - 1] {
+                assert!(frame.len() <= RESPONSE_LIMIT);
+                let batch: Vec<FileEntry> = serde_json::from_slice(frame).unwrap();
+                rebuilt += batch.len();
+            }
+            assert_eq!(rebuilt, count);
+        }
+    }
+
+    #[test]
+    fn index_larger_than_one_frame_round_trips() {
+        let entries: Vec<_> = (0..80_000).map(|index| sample_entry(index, 200)).collect();
+        let frames = index_frames(&entries).unwrap();
+        assert!(frames.len() > 2);
+        let mut payload = 0;
+        let mut rebuilt = 0;
+        for frame in &frames[1..frames.len() - 1] {
+            assert!(frame.len() <= RESPONSE_LIMIT);
+            payload += frame.len();
+            let batch: Vec<FileEntry> = serde_json::from_slice(frame).unwrap();
+            rebuilt += batch.len();
+        }
+        assert!(
+            payload > RESPONSE_LIMIT,
+            "构造的索引应超过旧版单帧上限，才能覆盖分页回归"
+        );
+        assert_eq!(rebuilt, entries.len());
+    }
+
+    #[tokio::test]
+    async fn stalled_receiver_loses_the_connection() {
+        let root = tempdir().unwrap();
+        let shared = root.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        let size = 64 * 1024 * 1024u64;
+        fs::File::create(shared.join("big.bin"))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+
+        let publisher = crate::Receiver::open(&root.path().join("publisher")).unwrap();
+        let identity = SecretKey::generate();
+        let allowed = [identity.public().to_string()];
+        let active = publisher
+            .start_share(&shared, "127.0.0.1:0".parse().unwrap(), &allowed)
+            .await
+            .unwrap();
+        let peer: Peer = active.info().pairing.parse().unwrap();
+
+        let client = endpoint(identity, None).await.unwrap();
+        let peers = DirectPeers::default();
+        let (conn, _tracked) = connect(&client, peer, &peers).await.unwrap();
+        let (mut recv, response) = request(&conn, Request::Index).await.unwrap();
+        assert!(matches!(response, Response::Index));
+        let payload = read_payload(&mut recv, RESPONSE_LIMIT).await.unwrap();
+        let entries: Vec<FileEntry> = serde_json::from_slice(&payload).unwrap();
+        let entry = entries.into_iter().next().unwrap();
+
+        TEST_TRANSFER_IDLE_MS.store(300, std::sync::atomic::Ordering::Relaxed);
+        let (mut recv, response) = request(
+            &conn,
+            Request::File {
+                path: entry.path.clone(),
+                hash: entry.hash.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response, Response::File));
+
+        // 完全不读数据，等发布端在空闲超时后主动断开。
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let started = Instant::now();
+        let mut total = 0u64;
+        let outcome = timeout(Duration::from_secs(5), async {
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                match recv.read(&mut buffer).await {
+                    Ok(None) | Err(_) => break,
+                    Ok(Some(count)) => total += count as u64,
+                }
+            }
+        })
+        .await;
+        TEST_TRANSFER_IDLE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+
+        assert!(outcome.is_ok(), "卡住的连接没有被回收");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(total > 0, "读取缓冲数据应能看到服务端已发出内容");
+        assert!(total < size, "客户端不读时服务器不应把文件发完");
+        active.stop().await.unwrap();
+    }
 }

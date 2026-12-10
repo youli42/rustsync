@@ -1,9 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{Mutex, RwLock},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -13,7 +14,15 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::{FileStatus, IndexSnapshot, network::Peer, thumbnail};
+use crate::{
+    FileStatus, IndexSnapshot,
+    network::{Peer, StaleFile},
+    thumbnail,
+};
+
+/// 没有被当前索引引用的缓存副本只有在闲置一段时间后才回收，
+/// 避免和正在读缩略图、写正文缓存的请求抢同一个文件。
+const GARBAGE_GRACE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct FileEntry {
@@ -22,6 +31,12 @@ pub(crate) struct FileEntry {
     pub hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_hash: Option<String>,
+    /// 发布端用来判断文件是否被改过，只留在本机，不进索引也不落库。
+    #[serde(skip)]
+    pub mtime: Option<SystemTime>,
+    /// 创建时间也参与"是否复用旧哈希"的判断，换文件但保留 mtime 时能识别出来。
+    #[serde(skip)]
+    pub created: Option<SystemTime>,
 }
 
 impl FileEntry {
@@ -59,85 +74,248 @@ pub(crate) fn validate_hash(hash: &str) -> Result<()> {
 pub(crate) struct Share {
     root: Dir,
     state: PathBuf,
+    /// 索引快照：刷新时整块替换，读请求只在取条目时短暂持锁。
+    index: RwLock<IndexState>,
+    /// 上次刷新完成时间，用来合并同时到达的索引请求。
+    refreshed_at: Mutex<Option<Instant>>,
+}
+
+struct IndexState {
+    entries: BTreeMap<String, FileEntry>,
     preview_hashes: BTreeSet<String>,
-    pub entries: BTreeMap<String, FileEntry>,
 }
 
 impl Share {
     pub fn scan(path: &Path, state: &Path) -> Result<Self> {
         let root = Dir::open_ambient_dir(path, ambient_authority())
             .with_context(|| format!("open shared directory {}", path.display()))?;
-        let mut entries = BTreeMap::new();
-        scan_dir(&root, "", &mut entries)?;
+        let share = Self {
+            root,
+            state: state.to_owned(),
+            index: RwLock::new(IndexState {
+                entries: BTreeMap::new(),
+                preview_hashes: BTreeSet::new(),
+            }),
+            refreshed_at: Mutex::new(None),
+        };
+        share.refresh_since(Instant::now())?;
+        Ok(share)
+    }
+
+    pub fn snapshot(&self) -> Vec<FileEntry> {
+        self.read_index().entries.values().cloned().collect()
+    }
+
+    pub fn entry(&self, path: &str, hash: &str) -> Option<FileEntry> {
+        self.read_index()
+            .entries
+            .get(path)
+            .filter(|entry| entry.hash == hash)
+            .cloned()
+    }
+
+    /// 扫描一次共享目录并替换索引快照；在 requested_at 之前已经完成的刷新会被复用。
+    /// 扫描失败时保留上一版索引，避免发布端整体失效。
+    pub fn refresh_since(&self, requested_at: Instant) -> Result<bool> {
+        let mut refreshed = self
+            .refreshed_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if refreshed.is_some_and(|at| at >= requested_at) {
+            return Ok(false);
+        }
+        let previous = self.read_index().entries.clone();
+        let preview_directory = thumbnail::share_directory(&self.state);
+        let mut entries = scan_tree(&self.root, Some(&previous))?;
         let mut preview_hashes = BTreeSet::new();
         for entry in entries.values_mut() {
-            if let Some(data) = thumbnail::generate(&root, entry) {
+            if entry.preview_hash.is_none()
+                && let Some(data) = thumbnail::generate(&self.root, entry)
+            {
                 let hash = blake3::hash(&data).to_hex().to_string();
                 if preview_hashes.insert(hash.clone()) {
-                    thumbnail::store(state, &hash, &data)?;
+                    thumbnail::store_in(&preview_directory, &hash, &data)?;
                 }
                 entry.preview_hash = Some(hash);
             }
+            if let Some(hash) = &entry.preview_hash {
+                preview_hashes.insert(hash.clone());
+            }
         }
-        Ok(Self {
-            root,
-            state: state.to_owned(),
-            preview_hashes,
-            entries,
-        })
+        let live = preview_hashes.clone();
+        {
+            let mut index = self
+                .index
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            index.entries = entries;
+            index.preview_hashes = preview_hashes;
+        }
+        *refreshed = Some(Instant::now());
+        sweep_hashed(&preview_directory, &live, Some(".jpg"));
+        Ok(true)
     }
 
     pub fn preview(&self, hash: &str) -> Result<Vec<u8>> {
         ensure!(
-            self.preview_hashes.contains(hash),
+            self.read_index().preview_hashes.contains(hash),
             "thumbnail is not in the published index"
         );
-        thumbnail::read(&self.state, hash)
+        thumbnail::read_in(&thumbnail::share_directory(&self.state), hash)
     }
 
     pub fn open(&self, entry: &FileEntry) -> Result<File> {
-        let file = self.root.open(&entry.path).context("open indexed file")?;
+        let file = match self.root.open(&entry.path) {
+            Ok(file) => file,
+            Err(error) => {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::IsADirectory
+                ) || self
+                    .root
+                    .metadata(&entry.path)
+                    .is_ok_and(|metadata| !metadata.is_file())
+                {
+                    return Err(StaleFile.into());
+                }
+                return Err(error).context("open indexed file");
+            }
+        };
         let metadata = file.metadata()?;
-        ensure!(
-            metadata.is_file() && metadata.len() == entry.size,
-            "file changed since sharing; restart the publisher and sync again"
-        );
+        if !metadata.is_file() || metadata.len() != entry.size {
+            return Err(StaleFile.into());
+        }
         Ok(file.into_std())
+    }
+
+    fn read_index(&self) -> std::sync::RwLockReadGuard<'_, IndexState> {
+        self.index.read().unwrap_or_else(|error| error.into_inner())
     }
 }
 
-fn scan_dir(dir: &Dir, prefix: &str, entries: &mut BTreeMap<String, FileEntry>) -> Result<()> {
+fn scan_tree(
+    root: &Dir,
+    previous: Option<&BTreeMap<String, FileEntry>>,
+) -> Result<BTreeMap<String, FileEntry>> {
+    let mut entries = BTreeMap::new();
+    scan_dir(root, "", &mut entries, previous)?;
+    Ok(entries)
+}
+
+fn scan_dir(
+    dir: &Dir,
+    prefix: &str,
+    entries: &mut BTreeMap<String, FileEntry>,
+    previous: Option<&BTreeMap<String, FileEntry>>,
+) -> Result<()> {
     for child in dir.entries()? {
         let child = child?;
         let filename = child.file_name();
-        let name = filename
-            .to_str()
-            .context("shared filenames must be valid UTF-8")?;
+        let Some(name) = filename.to_str() else {
+            eprintln!("skip non-UTF-8 file name under {prefix:?}");
+            continue;
+        };
         let path = format!("{prefix}{name}");
-        let kind = child.file_type()?;
+        let Ok(kind) = child.file_type() else {
+            keep_previous(entries, previous, &path, false);
+            continue;
+        };
         if kind.is_dir() {
-            scan_dir(&dir.open_dir(&filename)?, &format!("{path}/"), entries)?;
+            match dir.open_dir(&filename) {
+                Ok(child) => scan_dir(&child, &format!("{path}/"), entries, previous)?,
+                Err(error) => {
+                    eprintln!("keep {path:?}: {error}");
+                    keep_previous(entries, previous, &format!("{path}/"), true);
+                }
+            }
         } else if kind.is_file() {
-            let mut file = dir.open(&filename)?;
-            let mut hasher = blake3::Hasher::new();
-            let size = io::copy(&mut file, &mut hasher)
-                .with_context(|| format!("hash shared file {path:?}"))?;
-            let entry = FileEntry {
-                path: path.clone(),
-                size,
-                hash: hasher.finalize().to_hex().to_string(),
-                preview_hash: None,
+            let Ok(metadata) = child.metadata() else {
+                keep_previous(entries, previous, &path, false);
+                continue;
             };
-            entry.validate()?;
+            let mtime = metadata.modified().ok().map(|time| time.into_std());
+            let created = metadata.created().ok().map(|time| time.into_std());
+            let reused = previous
+                .and_then(|previous| previous.get(&path))
+                .filter(|old| {
+                    let same_created = match (old.created, created) {
+                        (Some(old), Some(new)) => old == new,
+                        _ => true,
+                    };
+                    old.mtime.is_some()
+                        && old.mtime == mtime
+                        && same_created
+                        && old.size == metadata.len()
+                });
+            let entry = match reused {
+                Some(old) => old.clone(),
+                None => {
+                    let Ok(mut file) = dir.open(&filename) else {
+                        keep_previous(entries, previous, &path, false);
+                        continue;
+                    };
+                    let mut hasher = blake3::Hasher::new();
+                    let Ok(size) = io::copy(&mut file, &mut hasher)
+                        .with_context(|| format!("hash shared file {path:?}"))
+                    else {
+                        keep_previous(entries, previous, &path, false);
+                        continue;
+                    };
+                    let entry = FileEntry {
+                        path: path.clone(),
+                        size,
+                        hash: hasher.finalize().to_hex().to_string(),
+                        preview_hash: None,
+                        mtime,
+                        created,
+                    };
+                    entry.validate()?;
+                    entry
+                }
+            };
             entries.insert(path, entry);
         }
     }
     Ok(())
 }
 
-pub(crate) struct Catalog(Connection);
+/// 读不了的文件保留上一版索引项，避免一次临时 IO 失败让远端以为文件被删。
+fn keep_previous(
+    entries: &mut BTreeMap<String, FileEntry>,
+    previous: Option<&BTreeMap<String, FileEntry>>,
+    path: &str,
+    prefix_match: bool,
+) {
+    let Some(previous) = previous else { return };
+    for (candidate, entry) in previous {
+        let matches = if prefix_match {
+            candidate.starts_with(path)
+        } else {
+            candidate == path
+        };
+        if matches {
+            entries.insert(candidate.clone(), entry.clone());
+        }
+    }
+}
+
+pub(crate) struct Catalog(Connection, PathBuf);
 
 impl Catalog {
+    pub fn lock_sync(state: &Path) -> Result<File> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(state.join("sync.lock"))
+            .context("open index sync lock")?;
+        file.lock().context("lock index sync")?;
+        Ok(file)
+    }
+
     pub fn open(state: &Path) -> Result<Self> {
         let db = Connection::open(state.join("index.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(5))?;
@@ -165,18 +343,55 @@ impl Catalog {
                 PRIMARY KEY (path, hash)
             );",
         )?;
-        Ok(Self(db))
+        Ok(Self(db, state.to_owned()))
     }
 
+    /// 设备身份单独存文件（Windows 由目录 ACL、Unix 由 0600 保护），
+    /// 旧版本存在数据库里的密钥会在首次使用时迁移出来。
     pub fn identity(&self) -> Result<SecretKey> {
-        self.0.execute(
-            "INSERT OR IGNORE INTO device VALUES (1, ?1)",
-            [SecretKey::generate().to_bytes().as_slice()],
-        )?;
-        let bytes: [u8; 32] = self
+        let path = self.1.join("identity.key");
+        if let Some(identity) = read_identity(&path)? {
+            self.wipe_legacy_identity()?;
+            return Ok(identity);
+        }
+        let legacy = self.legacy_identity()?;
+        let bytes = legacy.unwrap_or_else(|| SecretKey::generate().to_bytes());
+        let identity = match persist_identity(&path, &bytes) {
+            Ok(()) => SecretKey::from_bytes(&bytes),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                read_identity(&path)?.context("device identity vanished while adopting it")?
+            }
+            Err(error) => return Err(error).context("write device identity"),
+        };
+        self.wipe_legacy_identity()?;
+        Ok(identity)
+    }
+
+    /// 旧版本把私钥存在数据库里；删除行时压紧页面，尽量避免密钥字节留在库文件中。
+    fn wipe_legacy_identity(&self) -> Result<()> {
+        let present: bool =
+            self.0
+                .query_row("SELECT EXISTS (SELECT 1 FROM device)", [], |row| row.get(0))?;
+        if !present {
+            return Ok(());
+        }
+        self.0
+            .execute_batch("PRAGMA secure_delete = ON; DELETE FROM device; VACUUM;")?;
+        Ok(())
+    }
+
+    fn legacy_identity(&self) -> Result<Option<[u8; 32]>> {
+        let stored: Option<Vec<u8>> = self
             .0
-            .query_row("SELECT key FROM device", [], |row| row.get(0))?;
-        Ok(SecretKey::from_bytes(&bytes))
+            .query_row("SELECT key FROM device", [], |row| row.get(0))
+            .optional()?;
+        match stored {
+            Some(bytes) => {
+                ensure!(bytes.len() == 32, "stored device key is damaged");
+                Ok(Some(bytes.try_into().expect("length checked")))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn save_index(&mut self, peer: Peer, entries: &[FileEntry]) -> Result<()> {
@@ -248,6 +463,14 @@ impl Catalog {
         lookup(&self.0, path)
     }
 
+    pub fn source(&self) -> Result<Option<Peer>> {
+        let peer: Option<String> = self
+            .0
+            .query_row("SELECT peer FROM source", [], |row| row.get(0))
+            .optional()?;
+        peer.map(|peer| peer.parse()).transpose()
+    }
+
     pub fn materialize(
         &mut self,
         peer: Peer,
@@ -260,9 +483,12 @@ impl Catalog {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (current_peer, current) = lookup(&tx, &entry.path)?;
         ensure!(
-            current_peer.id == peer.id && current.hash == entry.hash && current.size == entry.size,
-            "file version changed during download; try get again"
+            current_peer == peer,
+            "the selected publisher changed during download"
         );
+        if current.hash != entry.hash || current.size != entry.size {
+            return Err(StaleFile.into());
+        }
         let path = state.join("cache").join(&entry.hash);
         match downloaded {
             Some(temp) => {
@@ -310,6 +536,119 @@ impl Catalog {
         tx.commit()?;
         Ok(freed)
     }
+
+    /// 删除索引不再引用的正文缓存与缩略图，返回释放的字节数。
+    pub fn collect_garbage(&mut self, state: &Path) -> Result<u64> {
+        // 和物化正文、更新索引使用同一把 SQLite 写锁，直到磁盘清理完成。
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let bodies = query_hashes(
+            &tx,
+            "SELECT DISTINCT files.hash FROM files WHERE NOT EXISTS (
+                SELECT 1 FROM released_files
+                WHERE released_files.path = files.path AND released_files.hash = files.hash
+            )",
+        )?;
+        let previews = query_hashes(&tx, "SELECT DISTINCT hash FROM file_previews")?;
+        let mut freed = sweep_hashed(&state.join("cache"), &bodies, None);
+        freed += sweep_hashed(&state.join("previews"), &previews, Some(".jpg"));
+        tx.commit()?;
+        Ok(freed)
+    }
+}
+
+fn query_hashes(db: &Connection, sql: &str) -> Result<BTreeSet<String>> {
+    let mut query = db.prepare(sql)?;
+    let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+    let mut hashes = BTreeSet::new();
+    for row in rows {
+        hashes.insert(row?);
+    }
+    Ok(hashes)
+}
+
+/// 删除目录里不在存活集合中的内容哈希文件；best-effort，单个文件失败不影响同步。
+pub(crate) fn sweep_hashed(directory: &Path, live: &BTreeSet<String>, suffix: Option<&str>) -> u64 {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return 0,
+        Err(error) => {
+            eprintln!("skip cleanup of {}: {error}", directory.display());
+            return 0;
+        }
+    };
+    let mut freed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let hash = match suffix {
+            Some(suffix) => name.strip_suffix(suffix),
+            None => Some(name),
+        };
+        let Some(hash) = hash else { continue };
+        if validate_hash(hash).is_err() || live.contains(hash) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let settled = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age >= GARBAGE_GRACE);
+        if !settled {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => freed += metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("keep {}: {error}", entry.path().display()),
+        }
+    }
+    freed
+}
+
+fn read_identity(path: &Path) -> Result<Option<SecretKey>> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            ensure!(
+                bytes.len() == 32,
+                "device identity file is damaged ({}); delete it only if you accept re-pairing this device",
+                path.display()
+            );
+            Ok(Some(SecretKey::from_bytes(
+                &bytes.try_into().expect("length checked"),
+            )))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("read device identity"),
+    }
+}
+
+fn persist_identity(path: &Path, bytes: &[u8; 32]) -> io::Result<()> {
+    let Some(directory) = path.parent() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "identity path has no directory",
+        ));
+    };
+    let mut temp = NamedTempFile::new_in(directory)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    temp.persist_noclobber(path)
+        .map(|_| ())
+        .map_err(|error| error.error)
 }
 
 fn lookup(db: &Connection, path: &str) -> Result<(Peer, FileEntry)> {
@@ -350,5 +689,7 @@ fn read_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileEntry> {
         size: u64::try_from(size).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, size))?,
         hash: row.get(2)?,
         preview_hash: row.get(3)?,
+        mtime: None,
+        created: None,
     })
 }

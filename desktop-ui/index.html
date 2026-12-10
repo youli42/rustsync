@@ -6,6 +6,7 @@
   <title>RustSync · 分布式文件同步</title>
 
   <link rel="stylesheet" href="prototype.css">
+  <link rel="stylesheet" href="notifications.css">
   <script defer src="assets/lucide.min.js"></script>
   <script defer src="prototype.js"></script>
   <script type="module" src="app.mjs"></script>
@@ -744,15 +745,21 @@
     </div>
   </div>
 
-  <!-- 全局轻提示 Toast -->
-  <div id="toastContainer" class="fixed top-14 right-4 z-50 space-y-2 pointer-events-none"></div>
+  <!-- 右上角非阻塞通知（默认通道） -->
+  <div id="toastContainer" class="rs-toast-host" popover="manual" role="region" aria-label="通知" aria-live="polite" aria-relevant="additions text"></div>
 
-
-  <dialog id="notice" class="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 p-5 shadow-xl backdrop:bg-slate-950/60" aria-labelledby="notice-title" aria-describedby="notice-body">
-    <form method="dialog" class="space-y-4">
-      <h2 id="notice-title" class="text-sm font-semibold"></h2>
-      <p id="notice-body" class="text-xs whitespace-pre-wrap break-all select-text text-slate-600 dark:text-slate-300"></p>
-      <div class="flex justify-end"><button id="notice-confirm" autofocus class="px-4 py-1.5 rounded-lg text-xs font-medium bg-rust-500 hover:bg-rust-600 text-white">知道了</button></div>
+  <!-- 全屏阻塞对话框：仅警告/错误与需要复制的关键结果 -->
+  <dialog id="notice" data-tone="info" class="rs-notice w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 p-5 shadow-xl backdrop:bg-slate-950/60" aria-labelledby="notice-title" aria-describedby="notice-body">
+    <form method="dialog" class="rs-notice__form">
+      <div class="rs-notice__head">
+        <span id="notice-icon" class="rs-notice__icon" aria-hidden="true"><i data-lucide="info" class="w-4 h-4"></i></span>
+        <h2 id="notice-title" class="rs-notice__title"></h2>
+      </div>
+      <p id="notice-body" class="rs-notice__body select-text text-slate-600 dark:text-slate-300"></p>
+      <div class="rs-notice__actions">
+        <button id="notice-copy" type="button" class="rs-notice__ghost" hidden>复制详情</button>
+        <button id="notice-confirm" autofocus class="rs-notice__primary">知道了</button>
+      </div>
     </form>
   </dialog>
   <dialog id="share-setup" class="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 p-5 shadow-xl backdrop:bg-slate-950/60" aria-labelledby="share-setup-title">
