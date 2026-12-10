@@ -16,7 +16,7 @@ use iroh::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use tokio::{
-    io::{self, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::{oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
@@ -32,6 +32,15 @@ const REQUEST_LIMIT: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const PREVIEW_BATCH: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// 单次传输的最低保证速率：低于这个速度的连接会被判定为卡住。
+const TRANSFER_MIN_RATE: u64 = 64 * 1024;
+const TRANSFER_MIN_DEADLINE: Duration = Duration::from_secs(30);
+const TRANSFER_MAX_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60);
+const TRANSFER_CHUNK: usize = 64 * 1024;
+
+#[cfg(test)]
+static TEST_TRANSFER_DEADLINE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone, Default)]
 pub(crate) struct DirectPeers(watch::Sender<BTreeMap<String, usize>>);
@@ -284,6 +293,46 @@ async fn handle_connection(
     Ok(())
 }
 
+fn transfer_deadline(size: u64) -> Duration {
+    #[cfg(test)]
+    {
+        let override_ms = TEST_TRANSFER_DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if override_ms > 0 {
+            return Duration::from_millis(override_ms);
+        }
+    }
+    Duration::from_secs(size / TRANSFER_MIN_RATE)
+        .clamp(TRANSFER_MIN_DEADLINE, TRANSFER_MAX_DEADLINE)
+}
+
+/// 逐块发送并给整次传输设总期限，避免一个不读数据的接收端长期占住连接。
+async fn copy_file(
+    mut file: impl AsyncRead + Unpin,
+    send: &mut SendStream,
+    size: u64,
+) -> Result<u64> {
+    let deadline = transfer_deadline(size);
+    timeout(deadline, async move {
+        let mut buffer = vec![0; TRANSFER_CHUNK];
+        let mut copied = 0u64;
+        loop {
+            let count = timeout(IO_TIMEOUT, file.read(&mut buffer))
+                .await
+                .context("reading shared file timed out")??;
+            if count == 0 {
+                break;
+            }
+            copied += count as u64;
+            timeout(IO_TIMEOUT, send.write_all(&buffer[..count]))
+                .await
+                .context("sending file data timed out")??;
+        }
+        Ok::<_, anyhow::Error>(copied)
+    })
+    .await
+    .context("file transfer exceeded its deadline")?
+}
+
 async fn handle_request(
     mut send: SendStream,
     mut recv: RecvStream,
@@ -321,8 +370,8 @@ async fn handle_request(
             let source = entry.and_then(|entry| share.open(entry).ok().map(|file| (entry, file)));
             if let Some((entry, file)) = source {
                 write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT)?).await?;
-                let mut file = tokio::fs::File::from_std(file).take(entry.size);
-                let copied = io::copy(&mut file, &mut send).await?;
+                let file = tokio::fs::File::from_std(file).take(entry.size);
+                let copied = copy_file(file, &mut send, entry.size).await?;
                 ensure!(
                     copied == entry.size,
                     "indexed file was truncated during transfer"
@@ -467,4 +516,86 @@ pub(crate) async fn fetch_file(
     .await;
     endpoint.close().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, time::Instant};
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn transfer_deadline_covers_slow_and_stalled_receivers() {
+        assert_eq!(transfer_deadline(0), TRANSFER_MIN_DEADLINE);
+        assert_eq!(
+            transfer_deadline(16 * 1024 * 1024),
+            Duration::from_secs(256)
+        );
+        assert_eq!(
+            transfer_deadline(64 * 1024 * 1024 * 1024),
+            TRANSFER_MAX_DEADLINE
+        );
+
+        let root = tempdir().unwrap();
+        let shared = root.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        let size = 64 * 1024 * 1024u64;
+        fs::File::create(shared.join("big.bin"))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+
+        let publisher = crate::Receiver::open(&root.path().join("publisher")).unwrap();
+        let identity = SecretKey::generate();
+        let allowed = [identity.public().to_string()];
+        let active = publisher
+            .start_share(&shared, "127.0.0.1:0".parse().unwrap(), &allowed)
+            .await
+            .unwrap();
+        let peer: Peer = active.info().pairing.parse().unwrap();
+
+        let client = endpoint(identity, None).await.unwrap();
+        let peers = DirectPeers::default();
+        let (conn, _tracked) = connect(&client, peer, &peers).await.unwrap();
+        let (_, response) = request(&conn, Request::Index).await.unwrap();
+        let Response::Index(entries) = response else {
+            panic!("expected an index response");
+        };
+        let entry = entries.into_iter().next().unwrap();
+
+        TEST_TRANSFER_DEADLINE_MS.store(300, std::sync::atomic::Ordering::Relaxed);
+        let (mut recv, response) = request(
+            &conn,
+            Request::File {
+                path: entry.path.clone(),
+                hash: entry.hash.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response, Response::File));
+
+        // 完全不读数据，等发布端在总期限后主动断开。
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let started = Instant::now();
+        let mut total = 0u64;
+        let outcome = timeout(Duration::from_secs(5), async {
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                match recv.read(&mut buffer).await {
+                    Ok(None) | Err(_) => break,
+                    Ok(Some(count)) => total += count as u64,
+                }
+            }
+        })
+        .await;
+        TEST_TRANSFER_DEADLINE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+
+        assert!(outcome.is_ok(), "卡住的连接没有被回收");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(total < size, "客户端不读时服务器不应把文件发完");
+        active.stop().await.unwrap();
+    }
 }
