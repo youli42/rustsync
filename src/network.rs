@@ -393,14 +393,9 @@ pub(crate) async fn fetch_index(
         }
         let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
         for batch in missing.chunks(PREVIEW_BATCH) {
-            let (mut recv, response) = request(&conn, Request::Previews(batch.to_vec())).await?;
-            ensure!(
-                matches!(response, Response::Previews),
-                "expected a batch of thumbnails"
-            );
-            for hash in batch {
-                let data = read_payload(&mut recv, thumbnail::MAX_BYTES).await?;
-                thumbnail::store(state, hash, &data)?;
+            // 缩略图是可再生的附属数据，缺失或损坏不应该连累索引落库。
+            if let Err(error) = fetch_previews(&conn, batch, state).await {
+                eprintln!("Skipped {} thumbnail(s): {error:#}", batch.len());
             }
         }
         Ok(entries)
@@ -408,6 +403,19 @@ pub(crate) async fn fetch_index(
     .await;
     endpoint.close().await;
     result
+}
+
+async fn fetch_previews(conn: &Connection, batch: &[String], state: &Path) -> Result<()> {
+    let (mut recv, response) = request(conn, Request::Previews(batch.to_vec())).await?;
+    ensure!(
+        matches!(response, Response::Previews),
+        "expected a batch of thumbnails"
+    );
+    for hash in batch {
+        let data = read_payload(&mut recv, thumbnail::MAX_BYTES).await?;
+        thumbnail::store(state, hash, &data)?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn fetch_file(
