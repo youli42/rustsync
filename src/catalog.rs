@@ -151,20 +151,28 @@ fn scan_dir(
     for child in dir.entries()? {
         let child = child?;
         let filename = child.file_name();
-        let name = filename
-            .to_str()
-            .context("shared filenames must be valid UTF-8")?;
+        let Some(name) = filename.to_str() else {
+            eprintln!("skip non-UTF-8 file name under {prefix:?}");
+            continue;
+        };
         let path = format!("{prefix}{name}");
-        let kind = child.file_type()?;
+        let Ok(kind) = child.file_type() else {
+            keep_previous(entries, previous, &path, false);
+            continue;
+        };
         if kind.is_dir() {
-            scan_dir(
-                &dir.open_dir(&filename)?,
-                &format!("{path}/"),
-                entries,
-                previous,
-            )?;
+            match dir.open_dir(&filename) {
+                Ok(child) => scan_dir(&child, &format!("{path}/"), entries, previous)?,
+                Err(error) => {
+                    eprintln!("keep {path:?}: {error}");
+                    keep_previous(entries, previous, &format!("{path}/"), true);
+                }
+            }
         } else if kind.is_file() {
-            let metadata = child.metadata()?;
+            let Ok(metadata) = child.metadata() else {
+                keep_previous(entries, previous, &path, false);
+                continue;
+            };
             let mtime = metadata.modified().ok().map(|time| time.into_std());
             let reused = previous
                 .and_then(|previous| previous.get(&path))
@@ -174,10 +182,17 @@ fn scan_dir(
             let entry = match reused {
                 Some(old) => old.clone(),
                 None => {
-                    let mut file = dir.open(&filename)?;
+                    let Ok(mut file) = dir.open(&filename) else {
+                        keep_previous(entries, previous, &path, false);
+                        continue;
+                    };
                     let mut hasher = blake3::Hasher::new();
-                    let size = io::copy(&mut file, &mut hasher)
-                        .with_context(|| format!("hash shared file {path:?}"))?;
+                    let Ok(size) = io::copy(&mut file, &mut hasher)
+                        .with_context(|| format!("hash shared file {path:?}"))
+                    else {
+                        keep_previous(entries, previous, &path, false);
+                        continue;
+                    };
                     let entry = FileEntry {
                         path: path.clone(),
                         size,
@@ -193,6 +208,26 @@ fn scan_dir(
         }
     }
     Ok(())
+}
+
+/// 读不了的文件保留上一版索引项，避免一次临时 IO 失败让远端以为文件被删。
+fn keep_previous(
+    entries: &mut BTreeMap<String, FileEntry>,
+    previous: Option<&BTreeMap<String, FileEntry>>,
+    path: &str,
+    prefix_match: bool,
+) {
+    let Some(previous) = previous else { return };
+    for (candidate, entry) in previous {
+        let matches = if prefix_match {
+            candidate.starts_with(path)
+        } else {
+            candidate == path
+        };
+        if matches {
+            entries.insert(candidate.clone(), entry.clone());
+        }
+    }
 }
 
 pub(crate) struct Catalog(Connection, PathBuf);

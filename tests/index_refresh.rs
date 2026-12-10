@@ -53,3 +53,27 @@ async fn index_refreshes_when_shared_files_change() {
     );
     share.stop().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_utf8_names_are_skipped_instead_of_breaking_publish() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempdir().unwrap();
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("ok.txt"), b"ok").unwrap();
+    fs::write(shared.join(OsStr::from_bytes(b"bad-\xff.txt")), b"bad").unwrap();
+
+    let publisher = Receiver::open(&root.path().join("publisher")).unwrap();
+    let receiver = Receiver::open(&root.path().join("receiver")).unwrap();
+    let allowed = [receiver.device_id().unwrap()];
+    let share = publisher
+        .start_share(&shared, "127.0.0.1:0".parse().unwrap(), &allowed)
+        .await
+        .unwrap();
+    assert_eq!(share.info().files, 1);
+    assert_eq!(receiver.sync(&share.info().pairing).await.unwrap(), 1);
+    share.stop().await.unwrap();
+}
