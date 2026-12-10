@@ -165,12 +165,28 @@ impl Share {
     }
 
     pub fn open(&self, entry: &FileEntry) -> Result<File> {
-        let file = self.root.open(&entry.path).context("open indexed file")?;
+        let file = match self.root.open(&entry.path) {
+            Ok(file) => file,
+            Err(error) => {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::IsADirectory
+                ) || self
+                    .root
+                    .metadata(&entry.path)
+                    .is_ok_and(|metadata| !metadata.is_file())
+                {
+                    return Err(StaleFile.into());
+                }
+                return Err(error).context("open indexed file");
+            }
+        };
         let metadata = file.metadata()?;
-        ensure!(
-            metadata.is_file() && metadata.len() == entry.size,
-            "file changed since the index was built; sync again"
-        );
+        if !metadata.is_file() || metadata.len() != entry.size {
+            return Err(StaleFile.into());
+        }
         Ok(file.into_std())
     }
 
@@ -288,6 +304,18 @@ fn keep_previous(
 pub(crate) struct Catalog(Connection, PathBuf);
 
 impl Catalog {
+    pub fn lock_sync(state: &Path) -> Result<File> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(state.join("sync.lock"))
+            .context("open index sync lock")?;
+        file.lock().context("lock index sync")?;
+        Ok(file)
+    }
+
     pub fn open(state: &Path) -> Result<Self> {
         let db = Connection::open(state.join("index.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(5))?;
@@ -435,6 +463,14 @@ impl Catalog {
         lookup(&self.0, path)
     }
 
+    pub fn source(&self) -> Result<Option<Peer>> {
+        let peer: Option<String> = self
+            .0
+            .query_row("SELECT peer FROM source", [], |row| row.get(0))
+            .optional()?;
+        peer.map(|peer| peer.parse()).transpose()
+    }
+
     pub fn materialize(
         &mut self,
         peer: Peer,
@@ -446,7 +482,11 @@ impl Catalog {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (current_peer, current) = lookup(&tx, &entry.path)?;
-        if current_peer.id != peer.id || current.hash != entry.hash || current.size != entry.size {
+        ensure!(
+            current_peer == peer,
+            "the selected publisher changed during download"
+        );
+        if current.hash != entry.hash || current.size != entry.size {
             return Err(StaleFile.into());
         }
         let path = state.join("cache").join(&entry.hash);
@@ -498,8 +538,11 @@ impl Catalog {
     }
 
     /// 删除索引不再引用的正文缓存与缩略图，返回释放的字节数。
-    pub fn collect_garbage(&self, state: &Path) -> Result<u64> {
-        let tx = self.0.unchecked_transaction()?;
+    pub fn collect_garbage(&mut self, state: &Path) -> Result<u64> {
+        // 和物化正文、更新索引使用同一把 SQLite 写锁，直到磁盘清理完成。
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let bodies = query_hashes(
             &tx,
             "SELECT DISTINCT files.hash FROM files WHERE NOT EXISTS (
@@ -508,9 +551,9 @@ impl Catalog {
             )",
         )?;
         let previews = query_hashes(&tx, "SELECT DISTINCT hash FROM file_previews")?;
-        tx.commit()?;
         let mut freed = sweep_hashed(&state.join("cache"), &bodies, None);
         freed += sweep_hashed(&state.join("previews"), &previews, Some(".jpg"));
+        tx.commit()?;
         Ok(freed)
     }
 }

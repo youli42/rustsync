@@ -23,7 +23,7 @@
   pointer-events: none;
 }
 
-/* 作为 popover 打开时进入 top layer，才能盖住原生 <dialog>。 */
+/* 模态框打开时，通知作为其子元素进入顶层并保留交互。 */
 .rs-toast-host:popover-open {
   display: flex;
 }

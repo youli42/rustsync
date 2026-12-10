@@ -90,12 +90,22 @@ impl Receiver {
 
     pub async fn sync(&self, pairing: &str) -> Result<usize> {
         let peer = pairing.trim().parse()?;
-        self.refresh_index(peer).await
+        self.refresh_index(peer, false).await
     }
 
     /// 重新拉取发布端索引并落库；文件改动后不需要重启发布端。
-    async fn refresh_index(&self, peer: network::Peer) -> Result<usize> {
+    async fn refresh_index(&self, peer: network::Peer, only_current: bool) -> Result<usize> {
+        // 串行化同一状态目录的索引同步，包括其他进程。缩略图从检查缓存到
+        // 提交索引之间，不能被另一轮同步的垃圾回收删除。
+        let state = self.state.clone();
+        let _sync_lock = tokio::task::spawn_blocking(move || Catalog::lock_sync(&state)).await??;
         let mut catalog = Catalog::open(&self.state)?;
+        if only_current {
+            ensure!(
+                catalog.source()? == Some(peer),
+                "the selected publisher changed during download"
+            );
+        }
         let entries =
             network::fetch_index(catalog.identity()?, peer, &self.state, &self.direct_peers)
                 .await?;
@@ -108,34 +118,43 @@ impl Receiver {
 
     /// 下载时发现发布端内容和索引不一致，就刷新索引再试一次。
     pub async fn get(&self, path: &str) -> Result<PathBuf> {
-        match self.get_once(path).await {
+        let mut catalog = Catalog::open(&self.state)?;
+        let (peer, entry) = catalog.lookup(path)?;
+        match self.get_once(&mut catalog, peer, &entry).await {
             Ok(path) => Ok(path),
             Err(error) if error.downcast_ref::<network::StaleFile>().is_some() => {
-                let (peer, _) = Catalog::open(&self.state)?.lookup(path)?;
-                self.refresh_index(peer).await?;
-                self.get_once(path).await
+                self.refresh_index(peer, true).await?;
+                let (current, entry) = catalog.lookup(path)?;
+                ensure!(
+                    current == peer,
+                    "the selected publisher changed during download"
+                );
+                self.get_once(&mut catalog, peer, &entry).await
             }
             Err(error) => Err(error),
         }
     }
 
-    async fn get_once(&self, path: &str) -> Result<PathBuf> {
-        let mut catalog = Catalog::open(&self.state)?;
-        let (peer, entry) = catalog.lookup(path)?;
-        if let Some(path) = catalog.materialize(peer, &entry, &self.state, None)? {
+    async fn get_once(
+        &self,
+        catalog: &mut Catalog,
+        peer: network::Peer,
+        entry: &catalog::FileEntry,
+    ) -> Result<PathBuf> {
+        if let Some(path) = catalog.materialize(peer, entry, &self.state, None)? {
             return Ok(path);
         }
 
         let body = network::fetch_file(
             catalog.identity()?,
             peer,
-            &entry,
+            entry,
             &self.state,
             &self.direct_peers,
         )
         .await?;
         catalog
-            .materialize(peer, &entry, &self.state, Some(body))?
+            .materialize(peer, entry, &self.state, Some(body))?
             .context("downloaded file was not saved to the cache")
     }
 

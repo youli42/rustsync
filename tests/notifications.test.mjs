@@ -39,7 +39,8 @@ class StubElement {
   get innerHTML() { return this.html; }
   setAttribute(name, value) { this.attributes[name] = String(value); if (name === 'class') this.className = value; }
   getAttribute(name) { return this.attributes[name] ?? null; }
-  append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
+  get parentNode() { return this.parent; }
+  append(...nodes) { for (const node of nodes) { node.remove(); node.parent = this; this.children.push(node); } }
   appendChild(node) { this.append(node); return node; }
   remove() {
     if (!this.parent) return;
@@ -49,11 +50,14 @@ class StubElement {
   }
   addEventListener(type, fn) {
     const list = this.listeners.get(type) ?? [];
-    list.push(fn);
+    if (!list.includes(fn)) list.push(fn);
     this.listeners.set(type, list);
   }
+  removeEventListener(type, fn) {
+    this.listeners.set(type, (this.listeners.get(type) ?? []).filter((listener) => listener !== fn));
+  }
   dispatch(type, event = {}) {
-    for (const fn of this.listeners.get(type) ?? []) fn({ type, ...event });
+    for (const fn of [...(this.listeners.get(type) ?? [])]) fn({ type, currentTarget: this, ...event });
   }
   focus() {}
   matches(selector) {
@@ -148,6 +152,34 @@ function stubDialog() {
   dialog.querySelector = (selector) => elements.get(selector);
   return { dialog, elements };
 }
+
+test('toast 跟随最上层模态框，关闭后恢复原位置', () => {
+  const body = new StubElement('body');
+  const host = new StubElement('div');
+  body.append(host);
+  const toasts = createToasts(host, { exitMs: 0 });
+  const toast = toasts.info({ message: '状态', duration: 0 });
+
+  const { dialog: setup } = stubDialog();
+  setup.showModal();
+  toasts.attachToModal(setup);
+  assert.equal(host.parentNode, setup);
+  assert.equal(host.popoverOpen, true);
+
+  const { dialog } = stubDialog();
+  const notices = createNotices(dialog, toasts);
+  notices.error('下载失败', '连接超时', { blocking: true });
+  notices.error('释放失败', '拒绝访问', { blocking: true });
+  assert.equal(host.parentNode, dialog);
+  dialog.close();
+  assert.equal(host.parentNode, dialog, '队列里的下一条通知仍是最上层模态框');
+  dialog.close();
+  assert.equal(host.parentNode, setup);
+  setup.close();
+  assert.equal(host.parentNode, body);
+  assert.equal(host.children[0], toast);
+  assert.equal(host.popoverOpen, true);
+});
 
 function fakeToasts() {
   const calls = [];

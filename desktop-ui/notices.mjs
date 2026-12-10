@@ -69,7 +69,10 @@ export function createNotices(dialog, toasts) {
   function present(notice) {
     current = notice;
     paint(notice);
-    if (!dialog.open) dialog.showModal();
+    if (!dialog.open) {
+      dialog.showModal();
+      toasts?.attachToModal?.(dialog);
+    }
     const confirm = parts?.confirm;
     if (confirm && typeof confirm.focus === 'function') confirm.focus();
   }

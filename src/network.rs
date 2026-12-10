@@ -85,7 +85,7 @@ impl Drop for DirectConnection {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Peer {
     pub id: EndpointId,
     addr: SocketAddr,
@@ -418,18 +418,27 @@ async fn handle_request(
         Request::File { path, hash } => {
             let source = share
                 .entry(&path, &hash)
-                .and_then(|entry| share.open(&entry).ok().map(|file| (entry, file)));
-            if let Some((entry, file)) = source {
-                write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT)?).await?;
-                let file = tokio::fs::File::from_std(file).take(entry.size);
-                let copied = copy_file(file, &mut send).await?;
-                if copied != entry.size {
-                    // 让客户端看到干净的流结束，从而按"版本过期"处理并重试。
-                    let _ = send.finish();
-                    bail!("indexed file was truncated during transfer");
+                .ok_or_else(|| anyhow::Error::from(StaleFile))
+                .and_then(|entry| share.open(&entry).map(|file| (entry, file)));
+            match source {
+                Ok((entry, file)) => {
+                    write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT)?).await?;
+                    let file = tokio::fs::File::from_std(file).take(entry.size);
+                    let copied = copy_file(file, &mut send).await?;
+                    if copied != entry.size {
+                        // 让客户端看到干净的流结束，从而按"版本过期"处理并重试。
+                        let _ = send.finish();
+                        bail!("indexed file was truncated during transfer");
+                    }
                 }
-            } else {
-                write_frame(&mut send, &encode(&Response::Stale, RESPONSE_LIMIT)?).await?;
+                Err(error) => {
+                    let reply = if error.is::<StaleFile>() {
+                        Response::Stale
+                    } else {
+                        Response::Error(format!("{error:#}"))
+                    };
+                    write_frame(&mut send, &encode(&reply, RESPONSE_LIMIT)?).await?;
+                }
             }
         }
     }
@@ -513,23 +522,38 @@ pub(crate) async fn fetch_index(
             .filter(|hash| thumbnail::read(state, hash).is_err())
             .cloned()
             .collect();
-        if missing.is_empty() {
-            return Ok(entries);
-        }
-        let missing_set: BTreeSet<String> = missing.iter().cloned().collect();
         for batch in missing.chunks(PREVIEW_BATCH) {
             // 缩略图是可再生的附属数据，缺失或损坏不应该连累索引落库。
-            if let Err(error) = fetch_previews(&conn, batch, state).await {
-                eprintln!("Skipped {} thumbnail(s): {error:#}", batch.len());
+            match fetch_previews(&conn, batch, state).await {
+                Ok(false) if batch.len() > 1 => {
+                    // v2 发布端在任意一张缩略图不可用时会拒绝整批。
+                    for hash in batch {
+                        if let Err(error) =
+                            fetch_previews(&conn, std::slice::from_ref(hash), state).await
+                        {
+                            eprintln!("Thumbnail fallback interrupted: {error:#}");
+                            break;
+                        }
+                    }
+                }
+                Err(error) => eprintln!("Skipped {} thumbnail(s): {error:#}", batch.len()),
+                Ok(_) => {}
             }
         }
         // 没拿到的缩略图不能继续标记为“有预览”，否则 UI 会一直报损坏。
-        for entry in &mut entries {
-            if let Some(hash) = &entry.preview_hash
-                && missing_set.contains(hash)
-                && thumbnail::read(state, hash).is_err()
-            {
-                entry.preview_hash = None;
+        if !missing.is_empty() {
+            let unavailable: BTreeSet<_> = missing
+                .into_iter()
+                .filter(|hash| thumbnail::read(state, hash).is_err())
+                .collect();
+            for entry in &mut entries {
+                if entry
+                    .preview_hash
+                    .as_ref()
+                    .is_some_and(|hash| unavailable.contains(hash))
+                {
+                    entry.preview_hash = None;
+                }
             }
         }
         Ok(entries)
@@ -539,18 +563,24 @@ pub(crate) async fn fetch_index(
     result
 }
 
-async fn fetch_previews(conn: &Connection, batch: &[String], state: &Path) -> Result<()> {
+async fn fetch_previews(conn: &Connection, batch: &[String], state: &Path) -> Result<bool> {
     let (mut recv, response) = request(conn, Request::Previews(batch.to_vec())).await?;
     match response {
         Response::Previews => {}
-        Response::Error(message) => bail!("publisher: {message}"),
+        Response::Error(_) if batch.len() > 1 => return Ok(false),
+        Response::Error(message) => {
+            eprintln!("Thumbnail unavailable: {message}");
+            return Ok(false);
+        }
         _ => bail!("expected a batch of thumbnails"),
     }
     for hash in batch {
         let data = read_payload(&mut recv, thumbnail::MAX_BYTES).await?;
-        thumbnail::store(state, hash, &data)?;
+        if let Err(error) = thumbnail::store(state, hash, &data) {
+            eprintln!("Could not cache thumbnail {hash}: {error:#}");
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) async fn fetch_file(
@@ -624,6 +654,83 @@ mod tests {
             mtime: None,
             created: None,
         }
+    }
+
+    #[tokio::test]
+    async fn stale_download_does_not_retry_against_a_different_publisher() {
+        let root = tempdir().unwrap();
+        let state = root.path().join("receiver");
+        let receiver = crate::Receiver::open(&state).unwrap();
+        let identity = SecretKey::generate();
+        let server = endpoint(identity, Some("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let original = Peer {
+            id: server.id(),
+            addr: server.bound_sockets()[0],
+        };
+        let entry = sample_entry(0, 3);
+        crate::Catalog::open(&state)
+            .unwrap()
+            .save_index(original, std::slice::from_ref(&entry))
+            .unwrap();
+
+        let (requested, wait_requested) = oneshot::channel();
+        let (switched, wait_switched) = oneshot::channel();
+        let publisher = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            assert!(matches!(
+                read_frame(&mut recv, REQUEST_LIMIT).await.unwrap(),
+                Request::File { .. }
+            ));
+            requested.send(()).unwrap();
+            wait_switched.await.unwrap();
+            write_frame(
+                &mut send,
+                &encode(&Response::Stale, RESPONSE_LIMIT).unwrap(),
+            )
+            .await
+            .unwrap();
+            send.finish().unwrap();
+            conn.closed().await;
+        });
+
+        let path = entry.path;
+        let download = tokio::spawn({
+            let receiver = receiver.clone();
+            let path = path.clone();
+            async move { receiver.get(&path).await }
+        });
+        timeout(IO_TIMEOUT, wait_requested).await.unwrap().unwrap();
+
+        let shared = root.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::write(shared.join(&path), b"same path on a different publisher").unwrap();
+        let other = crate::Receiver::open(&root.path().join("other")).unwrap();
+        let active = other
+            .start_share(
+                &shared,
+                "127.0.0.1:0".parse().unwrap(),
+                &[receiver.device_id().unwrap()],
+            )
+            .await
+            .unwrap();
+        receiver.sync(&active.info().pairing).await.unwrap();
+        switched.send(()).unwrap();
+
+        let error = download.await.unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("selected publisher changed"),
+            "{error:#}"
+        );
+        assert_eq!(
+            receiver.index().unwrap().unwrap().peer,
+            active.info().pairing
+        );
+        assert!(!receiver.index().unwrap().unwrap().files[0].local);
+        publisher.await.unwrap();
+        active.stop().await.unwrap();
     }
 
     #[test]

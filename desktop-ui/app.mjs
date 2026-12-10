@@ -211,6 +211,7 @@ function submitAddRepo() {
   if (!directory) return notices.error('请选择本地文件夹', '请输入本地文件夹的完整路径。');
   shareDraft = { directory, name: byId('newRepoNameInput').value.trim() };
   setup.showModal();
+  toasts.attachToModal(setup);
 }
 
 function updateNetworkSettings() {

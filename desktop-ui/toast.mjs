@@ -21,9 +21,11 @@ function createNode(tag, className, text) {
 export function createToasts(host, { max = MAX_VISIBLE, exitMs = EXIT_MS } = {}) {
   if (!host) {
     const noop = () => null;
-    return { show: noop, info: noop, success: noop, warn: noop, error: noop, dismissAll: () => {}, dispose: () => {} };
+    return { show: noop, info: noop, success: noop, warn: noop, error: noop, attachToModal: noop, dismissAll: noop, dispose: noop };
   }
 
+  const home = host.parentNode;
+  const modals = [];
   const live = [];
   const waiting = [];
 
@@ -111,6 +113,31 @@ export function createToasts(host, { max = MAX_VISIBLE, exitMs = EXIT_MS } = {})
     } catch {
       // 忽略关闭失败。
     }
+  }
+
+  function placeHost() {
+    const parent = modals.findLast((dialog) => dialog.open) ?? home;
+    if (!parent || parent === host.parentNode) return;
+    closeHost();
+    parent.append(host);
+    if (live.length) openHost();
+  }
+
+  function modalClosed(event) {
+    const dialog = event.currentTarget;
+    // 关闭事件中可能已经打开了队列里的下一条阻塞通知。
+    if (dialog.open) return;
+    modals.splice(modals.indexOf(dialog), 1);
+    dialog.removeEventListener('close', modalClosed);
+    placeHost();
+  }
+
+  function attachToModal(dialog) {
+    const index = modals.indexOf(dialog);
+    if (index >= 0) modals.splice(index, 1);
+    modals.push(dialog);
+    dialog.addEventListener('close', modalClosed);
+    placeHost();
   }
 
   function schedule(item) {
@@ -232,9 +259,13 @@ export function createToasts(host, { max = MAX_VISIBLE, exitMs = EXIT_MS } = {})
       item.el.remove?.();
     }
     live.length = 0;
+    closeHost();
+    for (const dialog of modals) dialog.removeEventListener('close', modalClosed);
+    modals.length = 0;
+    placeHost();
   }
 
-  const api = { show, dismissAll, dispose };
+  const api = { show, attachToModal, dismissAll, dispose };
   for (const tone of Object.keys(TONE_META)) {
     api[tone] = (input, options) => show(typeof input === 'string'
       ? { message: input, tone, ...options }

@@ -82,3 +82,41 @@ async fn repeated_stale_errors_surface_instead_of_looping() {
     assert!(api.get("a.txt").await.is_err());
     share.stop().await.unwrap();
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn sharing_violation_does_not_refresh_the_index() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = tempdir().unwrap();
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    let file = shared.join("locked.txt");
+    fs::write(&file, b"data").unwrap();
+
+    let api = Receiver::open(&root.path().join("receiver")).unwrap();
+    let publisher = Receiver::open(&root.path().join("sender")).unwrap();
+    let share = publisher
+        .start_share(
+            &shared,
+            "127.0.0.1:0".parse().unwrap(),
+            &[api.device_id().unwrap()],
+        )
+        .await
+        .unwrap();
+    api.sync(&share.info().pairing).await.unwrap();
+    fs::write(shared.join("new.txt"), b"new").unwrap();
+    let _exclusive = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(file)
+        .unwrap();
+
+    let error = api.get("locked.txt").await.unwrap_err();
+    assert!(
+        error.to_string().contains("publisher: open indexed file"),
+        "{error:#}"
+    );
+    assert_eq!(api.index().unwrap().unwrap().files.len(), 1);
+    share.stop().await.unwrap();
+}
