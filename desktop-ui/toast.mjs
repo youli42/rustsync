@@ -95,8 +95,26 @@ export function createToasts(host, { max = MAX_VISIBLE, exitMs = EXIT_MS } = {})
     return el;
   }
 
+  function openHost() {
+    if (!host || typeof host.showPopover !== 'function') return;
+    try {
+      if (!host.matches?.(':popover-open')) host.showPopover();
+    } catch {
+      // 浏览器不支持 popover 时退回普通层叠。
+    }
+  }
+
+  function closeHost() {
+    if (!host || typeof host.hidePopover !== 'function') return;
+    try {
+      if (host.matches?.(':popover-open')) host.hidePopover();
+    } catch {
+      // 忽略关闭失败。
+    }
+  }
+
   function schedule(item) {
-    if (item.hold || item.timer || item.duration <= 0) return;
+    if (item.hold || item.paused || item.timer || item.duration <= 0) return;
     item.startedAt = Date.now();
     item.timer = globalThis.setTimeout(() => {
       item.timer = null;
@@ -105,6 +123,7 @@ export function createToasts(host, { max = MAX_VISIBLE, exitMs = EXIT_MS } = {})
   }
 
   function pause(item) {
+    item.paused = true;
     if (!item.timer) return;
     globalThis.clearTimeout(item.timer);
     item.timer = null;
@@ -112,6 +131,7 @@ export function createToasts(host, { max = MAX_VISIBLE, exitMs = EXIT_MS } = {})
   }
 
   function resume(item) {
+    item.paused = false;
     if (item.timer) return;
     schedule(item);
   }
@@ -122,8 +142,7 @@ export function createToasts(host, { max = MAX_VISIBLE, exitMs = EXIT_MS } = {})
       item.timer = null;
     }
     item.remaining = item.duration;
-    item.hold = false;
-    schedule(item);
+    if (!item.hold && !item.paused) schedule(item);
   }
 
   function pump() {
@@ -144,9 +163,11 @@ export function createToasts(host, { max = MAX_VISIBLE, exitMs = EXIT_MS } = {})
     if (exitMs <= 0 || reduceMotion()) drop();
     else globalThis.setTimeout(drop, exitMs);
     pump();
+    if (!live.length && !waiting.length) closeHost();
   }
 
   function mount(item) {
+    openHost();
     build(item);
     host.append(item.el);
     live.push(item);
@@ -188,7 +209,7 @@ export function createToasts(host, { max = MAX_VISIBLE, exitMs = EXIT_MS } = {})
     const item = {
       tone, key, heading, message,
       details: source.details ? String(source.details) : '',
-      duration, remaining: duration, hold: false, count: 1, timer: null, startedAt: 0,
+      duration, remaining: duration, hold: false, paused: false, count: 1, timer: null, startedAt: 0,
     };
 
     if (waiting.length || live.length >= max) {

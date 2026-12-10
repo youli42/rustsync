@@ -56,6 +56,11 @@ class StubElement {
     for (const fn of this.listeners.get(type) ?? []) fn({ type, ...event });
   }
   focus() {}
+  matches(selector) {
+    return selector === ':popover-open' && !!this.popoverOpen;
+  }
+  showPopover() { this.popoverOpen = true; }
+  hidePopover() { this.popoverOpen = false; }
 }
 
 globalThis.document = {
@@ -87,6 +92,26 @@ test('toast 合并重复消息并显示计数', () => {
   const count = headOf(host.children[0]).children[1];
   assert.equal(count.hidden, false);
   assert.equal(count.textContent, '×2');
+});
+
+test('toast 用 popover 打开，才能盖住原生对话框', () => {
+  const host = new StubElement('div');
+  const toasts = createToasts(host, { max: 1, exitMs: 0 });
+  toasts.info('第一条');
+  assert.equal(host.popoverOpen, true);
+  toasts.dismissAll();
+  assert.equal(host.popoverOpen, false);
+});
+
+test('重复消息不会打断正在展开的详情', () => {
+  const host = new StubElement('div');
+  const toasts = createToasts(host, { max: 3, exitMs: 0 });
+  toasts.error({ heading: '释放失败', message: '拒绝访问', details: '拒绝访问\n路径: D:/a.txt' });
+  const content = contentOf(host.children[0]);
+  content.children[3].dispatch('click');
+  assert.equal(content.children[2].hidden, false);
+  toasts.error({ heading: '释放失败', message: '拒绝访问', details: '拒绝访问\n路径: D:/a.txt' });
+  assert.equal(content.children[2].hidden, false, '重复消息不应收起已展开的详情');
 });
 
 test('toast 到时自动消失', async () => {

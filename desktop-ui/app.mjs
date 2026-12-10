@@ -178,8 +178,11 @@ function renderTransferBar() {
 }
 
 async function submitIpConnect() {
+  if (connecting) return;
   const address = byId('ipAddressInput').value.trim();
-  if (!address || connecting) return;
+  if (!address) {
+    return notices.error('需要设备配对地址', '请输入设备 ID@IP:端口，或已配对设备的 IP:端口。');
+  }
   const pairing = address.includes('@') ? address : snapshot?.peer.split('@')[1] === address ? snapshot.peer : null;
   if (!pairing) return notices.error('需要设备配对地址', '请输入设备 ID@IP:端口，或已配对设备的 IP:端口。');
   connecting = true;

@@ -52,11 +52,11 @@ test('通知系统只保留 toast 与阻塞对话框两套', () => {
   assert.match(appSource, /notices\.error\('下载失败', error, \{ blocking: true \}\)/);
   assert.match(noticesSource, /blocking = false/);
 
-  // 弹窗（z-50）里触发的校验提示必须浮在弹窗之上，否则用户根本看不到。
+  // 原生 <dialog> 在 top layer，普通 z-index 压不上去：toast 必须走 popover。
+  assert.match(html, /id="toastContainer"[^>]*popover="manual"/);
   const css = readFileSync(new URL('../desktop-ui/notifications.css', import.meta.url), 'utf8');
-  const zIndex = Number(/\.rs-toast-host\s*\{[^}]*z-index:\s*(\d+)/.exec(css)?.[1]);
-  assert.ok(zIndex > 50, `toast 层级 ${zIndex} 应高于弹窗`);
-  assert.match(html, /id="ipConnectModal" class="hidden fixed inset-0 z-50/);
+  assert.match(css, /\.rs-toast-host:popover-open\s*\{\s*display:\s*flex/);
+  assert.match(toastSource, /showPopover\(\)/);
 });
 
 test('实际索引映射为原型的目录树并保留展开状态', () => {
