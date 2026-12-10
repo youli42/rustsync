@@ -15,6 +15,10 @@ use tempfile::NamedTempFile;
 
 use crate::{FileStatus, IndexSnapshot, network::Peer, thumbnail};
 
+/// 没有被当前索引引用的缓存副本只有在闲置一段时间后才回收，
+/// 避免和正在读缩略图、写正文缓存的请求抢同一个文件。
+const GARBAGE_GRACE: Duration = Duration::from_secs(10 * 60);
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct FileEntry {
     pub path: String,
@@ -310,6 +314,78 @@ impl Catalog {
         tx.commit()?;
         Ok(freed)
     }
+
+    /// 删除索引不再引用的正文缓存与缩略图，返回释放的字节数。
+    pub fn collect_garbage(&self, state: &Path) -> Result<u64> {
+        let tx = self.0.unchecked_transaction()?;
+        let bodies = query_hashes(
+            &tx,
+            "SELECT DISTINCT files.hash FROM files WHERE NOT EXISTS (
+                SELECT 1 FROM released_files
+                WHERE released_files.path = files.path AND released_files.hash = files.hash
+            )",
+        )?;
+        let previews = query_hashes(&tx, "SELECT DISTINCT hash FROM file_previews")?;
+        tx.commit()?;
+        let mut freed = sweep_hashed(&state.join("cache"), &bodies, None);
+        freed += sweep_hashed(&state.join("previews"), &previews, Some(".jpg"));
+        Ok(freed)
+    }
+}
+
+fn query_hashes(db: &Connection, sql: &str) -> Result<BTreeSet<String>> {
+    let mut query = db.prepare(sql)?;
+    let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+    let mut hashes = BTreeSet::new();
+    for row in rows {
+        hashes.insert(row?);
+    }
+    Ok(hashes)
+}
+
+/// 删除目录里不在存活集合中的内容哈希文件；best-effort，单个文件失败不影响同步。
+pub(crate) fn sweep_hashed(directory: &Path, live: &BTreeSet<String>, suffix: Option<&str>) -> u64 {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return 0,
+        Err(error) => {
+            eprintln!("skip cleanup of {}: {error}", directory.display());
+            return 0;
+        }
+    };
+    let mut freed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let hash = match suffix {
+            Some(suffix) => name.strip_suffix(suffix),
+            None => Some(name),
+        };
+        let Some(hash) = hash else { continue };
+        if validate_hash(hash).is_err() || live.contains(hash) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let settled = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age >= GARBAGE_GRACE);
+        if !settled {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => freed += metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("keep {}: {error}", entry.path().display()),
+        }
+    }
+    freed
 }
 
 fn lookup(db: &Connection, path: &str) -> Result<(Peer, FileEntry)> {

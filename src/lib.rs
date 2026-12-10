@@ -95,6 +95,9 @@ impl Receiver {
             network::fetch_index(catalog.identity()?, peer, &self.state, &self.direct_peers)
                 .await?;
         catalog.save_index(peer, &entries)?;
+        if let Err(error) = catalog.collect_garbage(&self.state) {
+            eprintln!("Cache cleanup skipped: {error:#}");
+        }
         Ok(entries.len())
     }
 
