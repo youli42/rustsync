@@ -64,10 +64,6 @@ fn path_in(directory: &Path, hash: &str) -> Result<PathBuf> {
     Ok(directory.join(format!("{hash}.jpg")))
 }
 
-pub(crate) fn is_cached(state: &Path, hash: &str) -> bool {
-    path(state, hash).is_ok_and(|path| path.is_file())
-}
-
 pub(crate) fn read(state: &Path, hash: &str) -> Result<Vec<u8>> {
     read_in(&directory(state), hash)
 }

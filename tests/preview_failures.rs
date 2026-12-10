@@ -36,7 +36,10 @@ async fn thumbnail_failures_do_not_block_index_sync() {
     assert_eq!(api.sync(&share.info().pairing).await.unwrap(), 2);
     let snapshot = api.index().unwrap().unwrap();
     assert_eq!(snapshot.files.len(), 2);
-    assert!(snapshot.files.iter().any(|file| file.has_preview));
+    assert!(
+        !snapshot.files.iter().any(|file| file.has_preview),
+        "没拿到缩略图时不应再标记为有预览"
+    );
     assert!(
         api.preview("photo.png").is_err(),
         "损坏的缩略图不应写入本地缓存"

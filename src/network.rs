@@ -494,10 +494,20 @@ pub(crate) async fn fetch_index(
         if missing.is_empty() {
             return Ok(entries);
         }
+        let missing_set: BTreeSet<String> = missing.iter().cloned().collect();
         for batch in missing.chunks(PREVIEW_BATCH) {
             // 缩略图是可再生的附属数据，缺失或损坏不应该连累索引落库。
             if let Err(error) = fetch_previews(&conn, batch, state).await {
                 eprintln!("Skipped {} thumbnail(s): {error:#}", batch.len());
+            }
+        }
+        // 没拿到的缩略图不能继续标记为“有预览”，否则 UI 会一直报损坏。
+        for entry in &mut entries {
+            if let Some(hash) = &entry.preview_hash
+                && missing_set.contains(hash)
+                && thumbnail::read(state, hash).is_err()
+            {
+                entry.preview_hash = None;
             }
         }
         Ok(entries)
