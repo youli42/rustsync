@@ -44,7 +44,16 @@ async fn get_recovers_when_the_publisher_copy_changed_after_sync() {
     // 尺寸变化：发布端拒绝旧版本 -> 同样自动刷新并重试。
     fs::write(&new_size, b"YYYYY").unwrap();
     assert_eq!(fs::read(api.get("b.txt").await.unwrap()).unwrap(), b"YYYYY");
-    assert_eq!(api.index().unwrap().unwrap().files.len(), 2);
+    let snapshot = api.index().unwrap().unwrap();
+    assert_eq!(snapshot.files.len(), 2);
+    // 重试前必须真的刷新过索引，否则拿不到新尺寸。
+    assert!(
+        snapshot
+            .files
+            .iter()
+            .any(|file| file.path == "b.txt" && file.size == 5),
+        "失败后应刷新索引再重试"
+    );
     share.stop().await.unwrap();
 }
 

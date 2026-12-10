@@ -726,6 +726,7 @@ mod tests {
 
         assert!(outcome.is_ok(), "卡住的连接没有被回收");
         assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(total > 0, "读取缓冲数据应能看到服务端已发出内容");
         assert!(total < size, "客户端不读时服务器不应把文件发完");
         active.stop().await.unwrap();
     }

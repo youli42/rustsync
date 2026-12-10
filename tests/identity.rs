@@ -92,3 +92,14 @@ fn legacy_identity_row_is_wiped_even_when_the_file_already_exists() {
         "旧密钥字节不应残留在数据库文件里"
     );
 }
+
+#[test]
+fn concurrent_first_open_shares_one_identity() {
+    let root = tempdir().unwrap();
+    let state = root.path().join("state");
+    let first = state.clone();
+    let a = std::thread::spawn(move || Receiver::open(&first).unwrap().device_id().unwrap());
+    let second = state.clone();
+    let b = std::thread::spawn(move || Receiver::open(&second).unwrap().device_id().unwrap());
+    assert_eq!(a.join().unwrap(), b.join().unwrap());
+}
