@@ -1,0 +1,75 @@
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, SystemTime},
+};
+
+use rustsync::Receiver;
+use tempfile::tempdir;
+
+fn age(path: &Path) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    file.set_times(fs::FileTimes::new().set_modified(old))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn get_recovers_when_the_publisher_copy_changed_after_sync() {
+    let root = tempdir().unwrap();
+    let sender = root.path().join("sender");
+    let receiver = root.path().join("receiver");
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    let same_size = shared.join("a.txt");
+    let new_size = shared.join("b.txt");
+    fs::write(&same_size, b"AAAA").unwrap();
+    fs::write(&new_size, b"XXXX").unwrap();
+    age(&same_size);
+    age(&new_size);
+
+    let api = Receiver::open(&receiver).unwrap();
+    let publisher = Receiver::open(&sender).unwrap();
+    let allowed = [api.device_id().unwrap()];
+    let share = publisher
+        .start_share(&shared, "127.0.0.1:0".parse().unwrap(), &allowed)
+        .await
+        .unwrap();
+    assert_eq!(api.sync(&share.info().pairing).await.unwrap(), 2);
+
+    // 同尺寸改内容：下载时哈希不匹配 -> 自动刷新索引 -> 重试。
+    fs::write(&same_size, b"BBBB").unwrap();
+    assert_eq!(fs::read(api.get("a.txt").await.unwrap()).unwrap(), b"BBBB");
+
+    // 尺寸变化：发布端拒绝旧版本 -> 同样自动刷新并重试。
+    fs::write(&new_size, b"YYYYY").unwrap();
+    assert_eq!(fs::read(api.get("b.txt").await.unwrap()).unwrap(), b"YYYYY");
+    assert_eq!(api.index().unwrap().unwrap().files.len(), 2);
+    share.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_stale_errors_surface_instead_of_looping() {
+    let root = tempdir().unwrap();
+    let sender = root.path().join("sender");
+    let receiver = root.path().join("receiver");
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    let file = shared.join("a.txt");
+    fs::write(&file, b"AAAA").unwrap();
+    age(&file);
+
+    let api = Receiver::open(&receiver).unwrap();
+    let publisher = Receiver::open(&sender).unwrap();
+    let allowed = [api.device_id().unwrap()];
+    let share = publisher
+        .start_share(&shared, "127.0.0.1:0".parse().unwrap(), &allowed)
+        .await
+        .unwrap();
+    api.sync(&share.info().pairing).await.unwrap();
+
+    // 索引里的文件被删掉：重试一次后仍然失败，错误要正常返回。
+    fs::remove_file(&file).unwrap();
+    assert!(api.get("a.txt").await.is_err());
+    share.stop().await.unwrap();
+}

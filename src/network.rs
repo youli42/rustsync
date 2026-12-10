@@ -107,6 +107,18 @@ impl FromStr for Peer {
     }
 }
 
+/// 发布端上的内容和本地索引不一致；接收端据此自动重新取索引再试一次。
+#[derive(Debug)]
+pub(crate) struct StaleFile;
+
+impl fmt::Display for StaleFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the publisher copy changed since it was indexed")
+    }
+}
+
+impl std::error::Error for StaleFile {}
+
 #[derive(Serialize, Deserialize)]
 enum Request {
     Index,
@@ -401,14 +413,12 @@ async fn connect(
     Ok((conn, tracked))
 }
 
+/// 发请求并读回响应头；错误分支交给各调用方判断（文件请求要区分"版本过期"）。
 async fn request(conn: &Connection, request: Request) -> Result<(RecvStream, Response)> {
     let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
     write_frame(&mut send, &encode(&request, REQUEST_LIMIT)?).await?;
     send.finish()?;
     let response = read_frame(&mut recv, RESPONSE_LIMIT).await?;
-    if let Response::Error(message) = response {
-        bail!("publisher: {message}");
-    }
     Ok((recv, response))
 }
 
@@ -424,8 +434,10 @@ pub(crate) async fn fetch_index(
             let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
             request(&conn, Request::Index).await?
         };
-        let Response::Index(entries) = response else {
-            bail!("expected a directory index")
+        let entries = match response {
+            Response::Index(entries) => entries,
+            Response::Error(message) => bail!("publisher: {message}"),
+            _ => bail!("expected a directory index"),
         };
         for entry in &entries {
             entry.validate()?;
@@ -458,10 +470,11 @@ pub(crate) async fn fetch_index(
 
 async fn fetch_previews(conn: &Connection, batch: &[String], state: &Path) -> Result<()> {
     let (mut recv, response) = request(conn, Request::Previews(batch.to_vec())).await?;
-    ensure!(
-        matches!(response, Response::Previews),
-        "expected a batch of thumbnails"
-    );
+    match response {
+        Response::Previews => {}
+        Response::Error(message) => bail!("publisher: {message}"),
+        _ => bail!("expected a batch of thumbnails"),
+    }
     for hash in batch {
         let data = read_payload(&mut recv, thumbnail::MAX_BYTES).await?;
         thumbnail::store(state, hash, &data)?;
@@ -486,7 +499,12 @@ pub(crate) async fn fetch_file(
             hash: entry.hash.clone(),
         };
         let (mut recv, response) = request(&conn, request_file).await?;
-        ensure!(matches!(response, Response::File), "expected file contents");
+        match response {
+            Response::File => {}
+            // 发布端已经没有这个版本：让上层刷新索引后重试。
+            Response::Error(_) => return Err(StaleFile.into()),
+            _ => bail!("expected file contents"),
+        }
         let temporary = NamedTempFile::new_in(&cache)?;
         let mut output = tokio::fs::File::from_std(temporary.as_file().try_clone()?);
         let mut hasher = blake3::Hasher::new();
@@ -497,19 +515,16 @@ pub(crate) async fn fetch_file(
             .context("file transfer stalled")??
         {
             received += count as u64;
-            ensure!(
-                received <= entry.size,
-                "received more bytes than the indexed file size"
-            );
+            if received > entry.size {
+                return Err(StaleFile.into());
+            }
             let bytes = &buffer[..count];
             hasher.update(bytes);
             output.write_all(bytes).await?;
         }
-        ensure!(received == entry.size, "received an incomplete file");
-        ensure!(
-            hasher.finalize().to_hex().as_str() == entry.hash,
-            "file hash mismatch; restart the publisher and sync again if the source changed"
-        );
+        if received != entry.size || hasher.finalize().to_hex().as_str() != entry.hash {
+            return Err(StaleFile.into());
+        }
         output.flush().await?;
         output.sync_all().await?;
         drop(output);

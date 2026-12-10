@@ -13,7 +13,11 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::{FileStatus, IndexSnapshot, network::Peer, thumbnail};
+use crate::{
+    FileStatus, IndexSnapshot,
+    network::{Peer, StaleFile},
+    thumbnail,
+};
 
 /// 没有被当前索引引用的缓存副本只有在闲置一段时间后才回收，
 /// 避免和正在读缩略图、写正文缓存的请求抢同一个文件。
@@ -326,10 +330,9 @@ impl Catalog {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (current_peer, current) = lookup(&tx, &entry.path)?;
-        ensure!(
-            current_peer.id == peer.id && current.hash == entry.hash && current.size == entry.size,
-            "file version changed during download; try get again"
-        );
+        if current_peer.id != peer.id || current.hash != entry.hash || current.size != entry.size {
+            return Err(StaleFile.into());
+        }
         let path = state.join("cache").join(&entry.hash);
         match downloaded {
             Some(temp) => {

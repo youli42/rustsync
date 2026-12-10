@@ -90,6 +90,11 @@ impl Receiver {
 
     pub async fn sync(&self, pairing: &str) -> Result<usize> {
         let peer = pairing.trim().parse()?;
+        self.refresh_index(peer).await
+    }
+
+    /// 重新拉取发布端索引并落库；文件改动后不需要重启发布端。
+    async fn refresh_index(&self, peer: network::Peer) -> Result<usize> {
         let mut catalog = Catalog::open(&self.state)?;
         let entries =
             network::fetch_index(catalog.identity()?, peer, &self.state, &self.direct_peers)
@@ -101,7 +106,20 @@ impl Receiver {
         Ok(entries.len())
     }
 
+    /// 下载时发现发布端内容和索引不一致，就刷新索引再试一次。
     pub async fn get(&self, path: &str) -> Result<PathBuf> {
+        match self.get_once(path).await {
+            Ok(path) => Ok(path),
+            Err(error) if error.downcast_ref::<network::StaleFile>().is_some() => {
+                let (peer, _) = Catalog::open(&self.state)?.lookup(path)?;
+                self.refresh_index(peer).await?;
+                self.get_once(path).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn get_once(&self, path: &str) -> Result<PathBuf> {
         let mut catalog = Catalog::open(&self.state)?;
         let (peer, entry) = catalog.lookup(path)?;
         if let Some(path) = catalog.materialize(peer, &entry, &self.state, None)? {
