@@ -3,7 +3,8 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    sync::{Mutex, RwLock},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -73,29 +74,59 @@ pub(crate) fn validate_hash(hash: &str) -> Result<()> {
 pub(crate) struct Share {
     root: Dir,
     state: PathBuf,
+    /// 索引快照：刷新时整块替换，读请求只在取条目时短暂持锁。
+    index: RwLock<IndexState>,
+    /// 上次刷新完成时间，用来合并同时到达的索引请求。
+    refreshed_at: Mutex<Option<Instant>>,
+}
+
+struct IndexState {
+    entries: BTreeMap<String, FileEntry>,
     preview_hashes: BTreeSet<String>,
-    pub entries: BTreeMap<String, FileEntry>,
 }
 
 impl Share {
     pub fn scan(path: &Path, state: &Path) -> Result<Self> {
         let root = Dir::open_ambient_dir(path, ambient_authority())
             .with_context(|| format!("open shared directory {}", path.display()))?;
-        let mut share = Self {
+        let share = Self {
             root,
             state: state.to_owned(),
-            preview_hashes: BTreeSet::new(),
-            entries: BTreeMap::new(),
+            index: RwLock::new(IndexState {
+                entries: BTreeMap::new(),
+                preview_hashes: BTreeSet::new(),
+            }),
+            refreshed_at: Mutex::new(None),
         };
-        share.refresh()?;
+        share.refresh_since(Instant::now())?;
         Ok(share)
     }
 
-    /// 重新核对共享目录：只对大小或修改时间变化的文件重算哈希，缺图补图。
+    pub fn snapshot(&self) -> Vec<FileEntry> {
+        self.read_index().entries.values().cloned().collect()
+    }
+
+    pub fn entry(&self, path: &str, hash: &str) -> Option<FileEntry> {
+        self.read_index()
+            .entries
+            .get(path)
+            .filter(|entry| entry.hash == hash)
+            .cloned()
+    }
+
+    /// 扫描一次共享目录并替换索引快照；在 requested_at 之前已经完成的刷新会被复用。
     /// 扫描失败时保留上一版索引，避免发布端整体失效。
-    pub fn refresh(&mut self) -> Result<()> {
-        let mut entries = scan_tree(&self.root, Some(&self.entries))?;
+    pub fn refresh_since(&self, requested_at: Instant) -> Result<bool> {
+        let mut refreshed = self
+            .refreshed_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if refreshed.is_some_and(|at| at >= requested_at) {
+            return Ok(false);
+        }
+        let previous = self.read_index().entries.clone();
         let preview_directory = thumbnail::share_directory(&self.state);
+        let mut entries = scan_tree(&self.root, Some(&previous))?;
         let mut preview_hashes = BTreeSet::new();
         for entry in entries.values_mut() {
             if entry.preview_hash.is_none()
@@ -111,15 +142,23 @@ impl Share {
                 preview_hashes.insert(hash.clone());
             }
         }
-        self.entries = entries;
-        self.preview_hashes = preview_hashes;
-        sweep_hashed(&preview_directory, &self.preview_hashes, Some(".jpg"));
-        Ok(())
+        let live = preview_hashes.clone();
+        {
+            let mut index = self
+                .index
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            index.entries = entries;
+            index.preview_hashes = preview_hashes;
+        }
+        *refreshed = Some(Instant::now());
+        sweep_hashed(&preview_directory, &live, Some(".jpg"));
+        Ok(true)
     }
 
     pub fn preview(&self, hash: &str) -> Result<Vec<u8>> {
         ensure!(
-            self.preview_hashes.contains(hash),
+            self.read_index().preview_hashes.contains(hash),
             "thumbnail is not in the published index"
         );
         thumbnail::read_in(&thumbnail::share_directory(&self.state), hash)
@@ -133,6 +172,10 @@ impl Share {
             "file changed since the index was built; sync again"
         );
         Ok(file.into_std())
+    }
+
+    fn read_index(&self) -> std::sync::RwLockReadGuard<'_, IndexState> {
+        self.index.read().unwrap_or_else(|error| error.into_inner())
     }
 }
 

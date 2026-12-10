@@ -215,10 +215,10 @@ impl Receiver {
         })
         .await
         .context("scan the shared folder")??;
-        let files = share.entries.len();
-        let entries = share
-            .entries
-            .values()
+        let index = share.snapshot();
+        let files = index.len();
+        let entries = index
+            .into_iter()
             .map(|entry| FileStatus {
                 path: entry.path.clone(),
                 size: entry.size,

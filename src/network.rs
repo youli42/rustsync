@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    sync::{RwLock, oneshot, watch},
+    sync::{oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -34,6 +34,8 @@ const PREVIEW_BATCH: usize = 16;
 /// 索引按批发送，单帧不再受 16MB 上限约束。
 const INDEX_BATCH: usize = 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// 索引请求可能触发一次全目录扫描，给客户端留更长的等待时间。
+const INDEX_TIMEOUT: Duration = Duration::from_secs(60);
 const TRANSFER_CHUNK: usize = 64 * 1024;
 
 #[cfg(test)]
@@ -157,8 +159,12 @@ async fn write_frame(send: &mut SendStream, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn read_payload(recv: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
-    timeout(IO_TIMEOUT, async {
+async fn read_payload_within(
+    recv: &mut RecvStream,
+    limit: usize,
+    wait: Duration,
+) -> Result<Vec<u8>> {
+    timeout(wait, async {
         let len = recv.read_u32().await? as usize;
         ensure!(
             len <= limit,
@@ -172,8 +178,22 @@ async fn read_payload(recv: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
     .context("receiving protocol message timed out")?
 }
 
+async fn read_payload(recv: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
+    read_payload_within(recv, limit, IO_TIMEOUT).await
+}
+
+async fn read_frame_within<T: DeserializeOwned>(
+    recv: &mut RecvStream,
+    limit: usize,
+    wait: Duration,
+) -> Result<T> {
+    Ok(serde_json::from_slice(
+        &read_payload_within(recv, limit, wait).await?,
+    )?)
+}
+
 async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream, limit: usize) -> Result<T> {
-    Ok(serde_json::from_slice(&read_payload(recv, limit).await?)?)
+    read_frame_within(recv, limit, IO_TIMEOUT).await
 }
 
 async fn endpoint(identity: SecretKey, bind: Option<SocketAddr>) -> Result<Endpoint> {
@@ -246,7 +266,7 @@ async fn accept_requests(
     direct_peers: DirectPeers,
     mut shutdown: oneshot::Receiver<()>,
 ) {
-    let share = Arc::new(RwLock::new(share));
+    let share = Arc::new(share);
     let allowed = Arc::new(allowed);
     let mut requests = JoinSet::new();
     loop {
@@ -278,12 +298,13 @@ async fn accept_requests(
 }
 
 /// 每次取索引前先核对共享目录，文件改动不需要重启发布端。
-async fn refreshed_entries(share: &Arc<RwLock<Share>>) -> Result<Vec<FileEntry>> {
+/// 同时到达的多个索引请求只跑一次扫描，其余复用结果。
+async fn refreshed_entries(share: &Arc<Share>) -> Result<Vec<FileEntry>> {
     let share = share.clone();
+    let requested_at = std::time::Instant::now();
     tokio::task::spawn_blocking(move || -> Result<Vec<FileEntry>> {
-        let mut share = share.blocking_write();
-        share.refresh()?;
-        Ok(share.entries.values().cloned().collect())
+        share.refresh_since(requested_at)?;
+        Ok(share.snapshot())
     })
     .await
     .context("refresh shared index")?
@@ -292,7 +313,7 @@ async fn refreshed_entries(share: &Arc<RwLock<Share>>) -> Result<Vec<FileEntry>>
 async fn handle_connection(
     conn: Connection,
     allowed: &[EndpointId],
-    share: &Arc<RwLock<Share>>,
+    share: &Arc<Share>,
     direct_peers: &DirectPeers,
 ) -> Result<()> {
     if !allowed.contains(&conn.remote_id()) {
@@ -341,7 +362,7 @@ async fn copy_file(mut file: impl AsyncRead + Unpin, send: &mut SendStream) -> R
 async fn handle_request(
     mut send: SendStream,
     mut recv: RecvStream,
-    share: &Arc<RwLock<Share>>,
+    share: &Arc<Share>,
 ) -> Result<()> {
     match read_frame(&mut recv, REQUEST_LIMIT).await? {
         Request::Index => {
@@ -363,13 +384,10 @@ async fn handle_request(
                 (1..=PREVIEW_BATCH).contains(&hashes.len()),
                 "invalid thumbnail batch size"
             );
-            let previews = {
-                let share = share.read().await;
-                hashes
-                    .iter()
-                    .map(|hash| share.preview(hash))
-                    .collect::<Result<Vec<_>>>()
-            };
+            let previews = hashes
+                .iter()
+                .map(|hash| share.preview(hash))
+                .collect::<Result<Vec<_>>>();
             match previews {
                 Ok(previews) => {
                     write_frame(&mut send, &encode(&Response::Previews, RESPONSE_LIMIT)?).await?;
@@ -386,14 +404,9 @@ async fn handle_request(
             }
         }
         Request::File { path, hash } => {
-            let source = {
-                let share = share.read().await;
-                share
-                    .entries
-                    .get(&path)
-                    .filter(|entry| entry.hash == hash)
-                    .and_then(|entry| share.open(entry).ok().map(|file| (entry.clone(), file)))
-            };
+            let source = share
+                .entry(&path, &hash)
+                .and_then(|entry| share.open(&entry).ok().map(|file| (entry, file)));
             if let Some((entry, file)) = source {
                 write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT)?).await?;
                 let file = tokio::fs::File::from_std(file).take(entry.size);
@@ -427,10 +440,18 @@ async fn connect(
 
 /// 发请求并读回响应头；错误分支交给各调用方判断（文件请求要区分"版本过期"）。
 async fn request(conn: &Connection, request: Request) -> Result<(RecvStream, Response)> {
+    request_within(conn, request, IO_TIMEOUT).await
+}
+
+async fn request_within(
+    conn: &Connection,
+    request: Request,
+    wait: Duration,
+) -> Result<(RecvStream, Response)> {
     let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
     write_frame(&mut send, &encode(&request, REQUEST_LIMIT)?).await?;
     send.finish()?;
-    let response = read_frame(&mut recv, RESPONSE_LIMIT).await?;
+    let response = read_frame_within(&mut recv, RESPONSE_LIMIT, wait).await?;
     Ok((recv, response))
 }
 
@@ -443,7 +464,7 @@ pub(crate) async fn fetch_index(
     let endpoint = endpoint(identity, None).await?;
     let result = async {
         let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
-        let (mut recv, response) = request(&conn, Request::Index).await?;
+        let (mut recv, response) = request_within(&conn, Request::Index, INDEX_TIMEOUT).await?;
         match response {
             Response::Index => {}
             Response::Error(message) => bail!("publisher: {message}"),
