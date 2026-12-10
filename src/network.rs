@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    sync::{oneshot, watch},
+    sync::{RwLock, oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -199,10 +199,6 @@ pub(crate) async fn start_share(
     share: Share,
     direct_peers: DirectPeers,
 ) -> Result<RunningShare> {
-    let index = encode(
-        &Response::Index(share.entries.values().cloned().collect()),
-        RESPONSE_LIMIT,
-    )?;
     let endpoint = endpoint(identity, Some(bind)).await?;
     let addr = endpoint
         .bound_sockets()
@@ -217,7 +213,6 @@ pub(crate) async fn start_share(
     let worker = tokio::spawn(accept_requests(
         endpoint,
         share,
-        index,
         allowed,
         direct_peers,
         stop,
@@ -232,13 +227,11 @@ pub(crate) async fn start_share(
 async fn accept_requests(
     endpoint: Endpoint,
     share: Share,
-    index: Vec<u8>,
     allowed: Vec<EndpointId>,
     direct_peers: DirectPeers,
     mut shutdown: oneshot::Receiver<()>,
 ) {
-    let share = Arc::new(share);
-    let index = Arc::new(index);
+    let share = Arc::new(RwLock::new(share));
     let allowed = Arc::new(allowed);
     let mut requests = JoinSet::new();
     loop {
@@ -251,12 +244,12 @@ async fn accept_requests(
                     incoming.refuse();
                     continue;
                 }
-                let (share, index, allowed) = (share.clone(), index.clone(), allowed.clone());
+                let (share, allowed) = (share.clone(), allowed.clone());
                 let direct_peers = direct_peers.clone();
                 requests.spawn(async move {
                     let result = async {
                         let conn = timeout(IO_TIMEOUT, incoming).await.context("handshake timed out")??;
-                        handle_connection(conn, &allowed, &share, &index, &direct_peers).await
+                        handle_connection(conn, &allowed, &share, &direct_peers).await
                     }.await;
                     if let Err(error) = result {
                         eprintln!("Request ended: {error:#}");
@@ -269,11 +262,23 @@ async fn accept_requests(
     requests.shutdown().await;
 }
 
+/// 每次取索引前先核对共享目录，文件改动不需要重启发布端。
+async fn index_payload(share: &Arc<RwLock<Share>>) -> Result<Vec<u8>> {
+    let share = share.clone();
+    let entries = tokio::task::spawn_blocking(move || -> Result<Vec<FileEntry>> {
+        let mut share = share.blocking_write();
+        share.refresh()?;
+        Ok(share.entries.values().cloned().collect())
+    })
+    .await
+    .context("refresh shared index")??;
+    encode(&Response::Index(entries), RESPONSE_LIMIT)
+}
+
 async fn handle_connection(
     conn: Connection,
     allowed: &[EndpointId],
-    share: &Share,
-    index: &[u8],
+    share: &Arc<RwLock<Share>>,
     direct_peers: &DirectPeers,
 ) -> Result<()> {
     if !allowed.contains(&conn.remote_id()) {
@@ -283,7 +288,7 @@ async fn handle_connection(
 
     let _connection = direct_peers.track(conn.remote_id());
     while let Ok(Ok((send, recv))) = timeout(IO_TIMEOUT, conn.accept_bi()).await {
-        handle_request(send, recv, share, index).await?;
+        handle_request(send, recv, share).await?;
     }
     Ok(())
 }
@@ -322,20 +327,25 @@ async fn copy_file(mut file: impl AsyncRead + Unpin, send: &mut SendStream) -> R
 async fn handle_request(
     mut send: SendStream,
     mut recv: RecvStream,
-    share: &Share,
-    index: &[u8],
+    share: &Arc<RwLock<Share>>,
 ) -> Result<()> {
     match read_frame(&mut recv, REQUEST_LIMIT).await? {
-        Request::Index => write_frame(&mut send, index).await?,
+        Request::Index => {
+            let payload = index_payload(share).await?;
+            write_frame(&mut send, &payload).await?;
+        }
         Request::Previews(hashes) => {
             ensure!(
                 (1..=PREVIEW_BATCH).contains(&hashes.len()),
                 "invalid thumbnail batch size"
             );
-            let previews = hashes
-                .iter()
-                .map(|hash| share.preview(hash))
-                .collect::<Result<Vec<_>>>();
+            let previews = {
+                let share = share.read().await;
+                hashes
+                    .iter()
+                    .map(|hash| share.preview(hash))
+                    .collect::<Result<Vec<_>>>()
+            };
             match previews {
                 Ok(previews) => {
                     write_frame(&mut send, &encode(&Response::Previews, RESPONSE_LIMIT)?).await?;
@@ -352,8 +362,14 @@ async fn handle_request(
             }
         }
         Request::File { path, hash } => {
-            let entry = share.entries.get(&path).filter(|entry| entry.hash == hash);
-            let source = entry.and_then(|entry| share.open(entry).ok().map(|file| (entry, file)));
+            let source = {
+                let share = share.read().await;
+                share
+                    .entries
+                    .get(&path)
+                    .filter(|entry| entry.hash == hash)
+                    .and_then(|entry| share.open(entry).ok().map(|file| (entry.clone(), file)))
+            };
             if let Some((entry, file)) = source {
                 write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT)?).await?;
                 let file = tokio::fs::File::from_std(file).take(entry.size);
@@ -363,7 +379,7 @@ async fn handle_request(
                     "indexed file was truncated during transfer"
                 );
             } else {
-                let reply = Response::Error("file version unavailable; restart the publisher if it changed, then sync again".into());
+                let reply = Response::Error("file version unavailable; sync again".into());
                 write_frame(&mut send, &encode(&reply, RESPONSE_LIMIT)?).await?;
             }
         }

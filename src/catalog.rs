@@ -3,7 +3,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -26,6 +26,9 @@ pub(crate) struct FileEntry {
     pub hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_hash: Option<String>,
+    /// 发布端用来判断文件是否被改过，只留在本机，不进索引也不落库。
+    #[serde(skip)]
+    pub mtime: Option<SystemTime>,
 }
 
 impl FileEntry {
@@ -71,34 +74,51 @@ impl Share {
     pub fn scan(path: &Path, state: &Path) -> Result<Self> {
         let root = Dir::open_ambient_dir(path, ambient_authority())
             .with_context(|| format!("open shared directory {}", path.display()))?;
-        let mut entries = BTreeMap::new();
-        scan_dir(&root, "", &mut entries)?;
+        let mut share = Self {
+            root,
+            state: state.to_owned(),
+            preview_hashes: BTreeSet::new(),
+            entries: BTreeMap::new(),
+        };
+        share.refresh()?;
+        Ok(share)
+    }
+
+    /// 重新核对共享目录：只对大小或修改时间变化的文件重算哈希，缺图补图。
+    pub fn refresh(&mut self) -> Result<()> {
+        let previous = std::mem::take(&mut self.entries);
+        self.entries = scan_tree(&self.root, Some(&previous))?;
         let mut preview_hashes = BTreeSet::new();
-        for entry in entries.values_mut() {
-            if let Some(data) = thumbnail::generate(&root, entry) {
-                let hash = blake3::hash(&data).to_hex().to_string();
-                if preview_hashes.insert(hash.clone()) {
-                    thumbnail::store(state, &hash, &data)?;
+        for entry in self.entries.values_mut() {
+            if entry.preview_hash.is_none() {
+                if let Some(data) = thumbnail::generate(&self.root, entry) {
+                    let hash = blake3::hash(&data).to_hex().to_string();
+                    if preview_hashes.insert(hash.clone()) {
+                        thumbnail::store(&self.state, &hash, &data)?;
+                    }
+                    entry.preview_hash = Some(hash);
                 }
-                entry.preview_hash = Some(hash);
+            }
+            if let Some(hash) = &entry.preview_hash {
+                preview_hashes.insert(hash.clone());
             }
         }
+        self.preview_hashes = preview_hashes;
+        self.sweep_previews();
+        Ok(())
+    }
+
+    fn sweep_previews(&self) {
         // 发布端状态目录里的缩略图也要回收；同一设备可能同时是接收端，
         // 所以存活集合要把本地索引引用的缩略图并进来，不能只看本次发布。
-        let mut live = preview_hashes.clone();
-        match Catalog::open(state).and_then(|catalog| catalog.preview_hashes()) {
+        let mut live = self.preview_hashes.clone();
+        match Catalog::open(&self.state).and_then(|catalog| catalog.preview_hashes()) {
             Ok(indexed) => {
                 live.extend(indexed);
-                sweep_hashed(&state.join("previews"), &live, Some(".jpg"));
+                sweep_hashed(&self.state.join("previews"), &live, Some(".jpg"));
             }
             Err(error) => eprintln!("Thumbnail cleanup skipped: {error:#}"),
         }
-        Ok(Self {
-            root,
-            state: state.to_owned(),
-            preview_hashes,
-            entries,
-        })
     }
 
     pub fn preview(&self, hash: &str) -> Result<Vec<u8>> {
@@ -114,13 +134,27 @@ impl Share {
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file() && metadata.len() == entry.size,
-            "file changed since sharing; restart the publisher and sync again"
+            "file changed since the index was built; sync again"
         );
         Ok(file.into_std())
     }
 }
 
-fn scan_dir(dir: &Dir, prefix: &str, entries: &mut BTreeMap<String, FileEntry>) -> Result<()> {
+fn scan_tree(
+    root: &Dir,
+    previous: Option<&BTreeMap<String, FileEntry>>,
+) -> Result<BTreeMap<String, FileEntry>> {
+    let mut entries = BTreeMap::new();
+    scan_dir(&root, "", &mut entries, previous)?;
+    Ok(entries)
+}
+
+fn scan_dir(
+    dir: &Dir,
+    prefix: &str,
+    entries: &mut BTreeMap<String, FileEntry>,
+    previous: Option<&BTreeMap<String, FileEntry>>,
+) -> Result<()> {
     for child in dir.entries()? {
         let child = child?;
         let filename = child.file_name();
@@ -130,19 +164,38 @@ fn scan_dir(dir: &Dir, prefix: &str, entries: &mut BTreeMap<String, FileEntry>) 
         let path = format!("{prefix}{name}");
         let kind = child.file_type()?;
         if kind.is_dir() {
-            scan_dir(&dir.open_dir(&filename)?, &format!("{path}/"), entries)?;
+            scan_dir(
+                &dir.open_dir(&filename)?,
+                &format!("{path}/"),
+                entries,
+                previous,
+            )?;
         } else if kind.is_file() {
-            let mut file = dir.open(&filename)?;
-            let mut hasher = blake3::Hasher::new();
-            let size = io::copy(&mut file, &mut hasher)
-                .with_context(|| format!("hash shared file {path:?}"))?;
-            let entry = FileEntry {
-                path: path.clone(),
-                size,
-                hash: hasher.finalize().to_hex().to_string(),
-                preview_hash: None,
+            let metadata = child.metadata()?;
+            let mtime = metadata.modified().ok().map(|time| time.into_std());
+            let reused = previous
+                .and_then(|previous| previous.get(&path))
+                .filter(|old| {
+                    old.mtime.is_some() && old.mtime == mtime && old.size == metadata.len()
+                });
+            let entry = match reused {
+                Some(old) => old.clone(),
+                None => {
+                    let mut file = dir.open(&filename)?;
+                    let mut hasher = blake3::Hasher::new();
+                    let size = io::copy(&mut file, &mut hasher)
+                        .with_context(|| format!("hash shared file {path:?}"))?;
+                    let entry = FileEntry {
+                        path: path.clone(),
+                        size,
+                        hash: hasher.finalize().to_hex().to_string(),
+                        preview_hash: None,
+                        mtime,
+                    };
+                    entry.validate()?;
+                    entry
+                }
             };
-            entry.validate()?;
             entries.insert(path, entry);
         }
     }
@@ -440,5 +493,6 @@ fn read_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileEntry> {
         size: u64::try_from(size).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, size))?,
         hash: row.get(2)?,
         preview_hash: row.get(3)?,
+        mtime: None,
     })
 }
