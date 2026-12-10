@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -206,7 +206,7 @@ fn scan_dir(
     Ok(())
 }
 
-pub(crate) struct Catalog(Connection);
+pub(crate) struct Catalog(Connection, PathBuf);
 
 impl Catalog {
     pub fn open(state: &Path) -> Result<Self> {
@@ -236,18 +236,43 @@ impl Catalog {
                 PRIMARY KEY (path, hash)
             );",
         )?;
-        Ok(Self(db))
+        Ok(Self(db, state.to_owned()))
     }
 
+    /// 设备身份单独存文件（Windows 由目录 ACL、Unix 由 0600 保护），
+    /// 旧版本存在数据库里的密钥会在首次使用时迁移出来。
     pub fn identity(&self) -> Result<SecretKey> {
-        self.0.execute(
-            "INSERT OR IGNORE INTO device VALUES (1, ?1)",
-            [SecretKey::generate().to_bytes().as_slice()],
-        )?;
-        let bytes: [u8; 32] = self
+        let path = self.1.join("identity.key");
+        if let Some(identity) = read_identity(&path)? {
+            return Ok(identity);
+        }
+        let legacy = self.legacy_identity()?;
+        let bytes = legacy.unwrap_or_else(|| SecretKey::generate().to_bytes());
+        let identity = match persist_identity(&path, &bytes) {
+            Ok(()) => SecretKey::from_bytes(&bytes),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                read_identity(&path)?.context("device identity vanished while adopting it")?
+            }
+            Err(error) => return Err(error).context("write device identity"),
+        };
+        if legacy.is_some() {
+            self.0.execute("DELETE FROM device", [])?;
+        }
+        Ok(identity)
+    }
+
+    fn legacy_identity(&self) -> Result<Option<[u8; 32]>> {
+        let stored: Option<Vec<u8>> = self
             .0
-            .query_row("SELECT key FROM device", [], |row| row.get(0))?;
-        Ok(SecretKey::from_bytes(&bytes))
+            .query_row("SELECT key FROM device", [], |row| row.get(0))
+            .optional()?;
+        match stored {
+            Some(bytes) => {
+                ensure!(bytes.len() == 32, "stored device key is damaged");
+                Ok(Some(bytes.try_into().expect("length checked")))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn save_index(&mut self, peer: Peer, entries: &[FileEntry]) -> Result<()> {
@@ -456,6 +481,44 @@ pub(crate) fn sweep_hashed(directory: &Path, live: &BTreeSet<String>, suffix: Op
         }
     }
     freed
+}
+
+fn read_identity(path: &Path) -> Result<Option<SecretKey>> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            ensure!(
+                bytes.len() == 32,
+                "device identity file is damaged: {}",
+                path.display()
+            );
+            Ok(Some(SecretKey::from_bytes(
+                &bytes.try_into().expect("length checked"),
+            )))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("read device identity"),
+    }
+}
+
+fn persist_identity(path: &Path, bytes: &[u8; 32]) -> io::Result<()> {
+    let Some(directory) = path.parent() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "identity path has no directory",
+        ));
+    };
+    let mut temp = NamedTempFile::new_in(directory)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    temp.persist_noclobber(path)
+        .map(|_| ())
+        .map_err(|error| error.error)
 }
 
 fn lookup(db: &Connection, path: &str) -> Result<(Peer, FileEntry)> {
