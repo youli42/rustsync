@@ -83,6 +83,16 @@ impl Share {
                 entry.preview_hash = Some(hash);
             }
         }
+        // 发布端状态目录里的缩略图也要回收；同一设备可能同时是接收端，
+        // 所以存活集合要把本地索引引用的缩略图并进来，不能只看本次发布。
+        let mut live = preview_hashes.clone();
+        match Catalog::open(state).and_then(|catalog| catalog.preview_hashes()) {
+            Ok(indexed) => {
+                live.extend(indexed);
+                sweep_hashed(&state.join("previews"), &live, Some(".jpg"));
+            }
+            Err(error) => eprintln!("Thumbnail cleanup skipped: {error:#}"),
+        }
         Ok(Self {
             root,
             state: state.to_owned(),
@@ -313,6 +323,10 @@ impl Catalog {
         };
         tx.commit()?;
         Ok(freed)
+    }
+
+    pub fn preview_hashes(&self) -> Result<BTreeSet<String>> {
+        query_hashes(&self.0, "SELECT DISTINCT hash FROM file_previews")
     }
 
     /// 删除索引不再引用的正文缓存与缩略图，返回释放的字节数。
