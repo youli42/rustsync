@@ -2,7 +2,7 @@
 name = "rustsync-desktop"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.92"
 
 [build-dependencies]
 tauri-build = "2"
