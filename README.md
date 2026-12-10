@@ -40,7 +40,7 @@ rustsync --state .rustsync release <相对路径>
 
 ## 数据与安全
 
-- 状态目录：`index.sqlite3`（索引）、`cache/`（正文）、`previews/`（缩略图）、`identity.key`（设备私钥）
+- 状态目录：`index.sqlite3`（索引）、`cache/`（正文）、`previews/`（接收端缩略图）、`share-previews/`（发布端缩略图）、`identity.key`（设备私钥）
 - 设备身份是 iroh 的 QUIC 密钥，连接加密；对端必须在授权列表中
 - 文件内容按 BLAKE3 校验；缓存与缩略图按索引存活集合回收，闲置 10 分钟后才删除
 - 文件传输逐块 64KB，每块 10 秒空闲超时，不设总期限

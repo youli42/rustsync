@@ -89,17 +89,18 @@ impl Share {
     }
 
     /// 重新核对共享目录：只对大小或修改时间变化的文件重算哈希，缺图补图。
+    /// 扫描失败时保留上一版索引，避免发布端整体失效。
     pub fn refresh(&mut self) -> Result<()> {
-        let previous = std::mem::take(&mut self.entries);
-        self.entries = scan_tree(&self.root, Some(&previous))?;
+        let mut entries = scan_tree(&self.root, Some(&self.entries))?;
+        let preview_directory = thumbnail::share_directory(&self.state);
         let mut preview_hashes = BTreeSet::new();
-        for entry in self.entries.values_mut() {
+        for entry in entries.values_mut() {
             if entry.preview_hash.is_none()
                 && let Some(data) = thumbnail::generate(&self.root, entry)
             {
                 let hash = blake3::hash(&data).to_hex().to_string();
                 if preview_hashes.insert(hash.clone()) {
-                    thumbnail::store(&self.state, &hash, &data)?;
+                    thumbnail::store_in(&preview_directory, &hash, &data)?;
                 }
                 entry.preview_hash = Some(hash);
             }
@@ -107,22 +108,10 @@ impl Share {
                 preview_hashes.insert(hash.clone());
             }
         }
+        self.entries = entries;
         self.preview_hashes = preview_hashes;
-        self.sweep_previews();
+        sweep_hashed(&preview_directory, &self.preview_hashes, Some(".jpg"));
         Ok(())
-    }
-
-    fn sweep_previews(&self) {
-        // 发布端状态目录里的缩略图也要回收；同一设备可能同时是接收端，
-        // 所以存活集合要把本地索引引用的缩略图并进来，不能只看本次发布。
-        let mut live = self.preview_hashes.clone();
-        match Catalog::open(&self.state).and_then(|catalog| catalog.preview_hashes()) {
-            Ok(indexed) => {
-                live.extend(indexed);
-                sweep_hashed(&self.state.join("previews"), &live, Some(".jpg"));
-            }
-            Err(error) => eprintln!("Thumbnail cleanup skipped: {error:#}"),
-        }
     }
 
     pub fn preview(&self, hash: &str) -> Result<Vec<u8>> {
@@ -130,7 +119,7 @@ impl Share {
             self.preview_hashes.contains(hash),
             "thumbnail is not in the published index"
         );
-        thumbnail::read(&self.state, hash)
+        thumbnail::read_in(&thumbnail::share_directory(&self.state), hash)
     }
 
     pub fn open(&self, entry: &FileEntry) -> Result<File> {
@@ -404,10 +393,6 @@ impl Catalog {
         };
         tx.commit()?;
         Ok(freed)
-    }
-
-    pub fn preview_hashes(&self) -> Result<BTreeSet<String>> {
-        query_hashes(&self.0, "SELECT DISTINCT hash FROM file_previews")
     }
 
     /// 删除索引不再引用的正文缓存与缩略图，返回释放的字节数。

@@ -25,7 +25,7 @@ async fn thumbnail_failures_do_not_block_index_sync() {
         .unwrap();
 
     // 破坏发布端的缩略图缓存，模拟单张缩略图读不出来。
-    let previews = sender.join("previews");
+    let previews = sender.join("share-previews");
     let entries: Vec<_> = fs::read_dir(&previews)
         .unwrap()
         .map(|e| e.unwrap().path())
