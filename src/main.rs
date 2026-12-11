@@ -40,7 +40,7 @@ enum Command {
         #[arg(long)]
         clear_hosts: bool,
     },
-    /// Fetch a paired device's index and thumbnails without downloading the original files.
+    /// Refresh the shared folder. Use --all to keep every file available offline.
     Sync {
         /// Share code or pairing address printed by the publisher.
         peer: String,
@@ -50,6 +50,9 @@ enum Command {
         /// Remove saved predefined hosts when this sync succeeds.
         #[arg(long)]
         clear_hosts: bool,
+        /// Fetch all files, reusing unchanged content from previous downloads.
+        #[arg(long)]
+        all: bool,
     },
     /// List the saved index and local cache status, including while offline.
     List,
@@ -121,13 +124,25 @@ async fn main() -> Result<()> {
             peer,
             hosts,
             clear_hosts,
+            all,
         } => {
-            let count = if clear_hosts || !hosts.is_empty() {
-                receiver.sync_with_hosts(&peer, &hosts).await?
+            let override_hosts = clear_hosts || !hosts.is_empty();
+            if all {
+                let report = receiver
+                    .sync_all(&peer, override_hosts.then_some(&hosts))
+                    .await?;
+                println!(
+                    "Synced {} file(s), downloaded {} file bytes",
+                    report.files, report.downloaded_bytes
+                );
             } else {
-                receiver.sync(&peer).await?
-            };
-            println!("Indexed {count} file(s)");
+                let count = if override_hosts {
+                    receiver.sync_with_hosts(&peer, &hosts).await?
+                } else {
+                    receiver.sync(&peer).await?
+                };
+                println!("Indexed {count} file(s)");
+            }
         }
         Command::List => {
             let index = receiver

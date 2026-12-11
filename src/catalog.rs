@@ -338,6 +338,10 @@ impl Catalog {
                 path TEXT PRIMARY KEY NOT NULL,
                 hash TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS delta_bases (
+                path TEXT PRIMARY KEY NOT NULL,
+                hash TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS released_files (
                 path TEXT NOT NULL,
                 hash TEXT NOT NULL,
@@ -425,6 +429,36 @@ impl Catalog {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let peer = peer.to_string();
+        let same_source: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM source WHERE peer = ?1)",
+            [&peer],
+            |row| row.get(0),
+        )?;
+        if same_source {
+            let mut previous = tx.prepare(
+                "SELECT hash, size FROM files WHERE path = ?1 AND hash <> ?2
+                 AND NOT EXISTS (SELECT 1 FROM released_files
+                    WHERE released_files.path = files.path AND released_files.hash = files.hash)",
+            )?;
+            let mut save = tx.prepare("INSERT OR REPLACE INTO delta_bases VALUES (?1, ?2)")?;
+            for entry in entries {
+                let basis = previous
+                    .query_row(params![entry.path, entry.hash], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+                    })
+                    .optional()?;
+                if let Some((hash, size)) = basis
+                    && size >= crate::delta::MIN_FILE_SIZE
+                    && validate_hash(&hash).is_ok()
+                    && fs::metadata(self.1.join("cache").join(&hash))
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == size)
+                {
+                    save.execute(params![entry.path, hash])?;
+                }
+            }
+        } else {
+            tx.execute("DELETE FROM delta_bases", [])?;
+        }
         tx.execute("INSERT OR REPLACE INTO source VALUES (1, ?1)", [&peer])?;
         if let Some(hosts) = predefined_hosts {
             write_predefined_hosts(&tx, "received", peer.as_bytes(), hosts)?;
@@ -442,6 +476,12 @@ impl Catalog {
                 }
             }
         }
+        tx.execute(
+            "DELETE FROM delta_bases WHERE NOT EXISTS (
+                SELECT 1 FROM files WHERE files.path = delta_bases.path AND files.hash <> delta_bases.hash
+            )",
+            [],
+        )?;
         tx.execute(
             "DELETE FROM released_files WHERE NOT EXISTS (
                 SELECT 1 FROM files
@@ -588,6 +628,45 @@ impl Catalog {
         lookup(&self.0, path)
     }
 
+    pub fn check_index(&self, peer: Peer, expected: &[FileEntry]) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        let same_source: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM source WHERE peer = ?1)",
+            [peer.to_string()],
+            |row| row.get(0),
+        )?;
+        let mut statement = tx.prepare("SELECT path, size, hash FROM files ORDER BY path")?;
+        let mut rows = statement.query([])?;
+        let changed = || anyhow::anyhow!("the folder index changed during sync; retry folder sync");
+        ensure!(same_source, changed());
+        for entry in expected {
+            let row = rows.next()?.ok_or_else(changed)?;
+            ensure!(
+                row.get_ref(0)?.as_str()? == entry.path
+                    && row.get::<_, i64>(1)? as u64 == entry.size
+                    && row.get_ref(2)?.as_str()? == entry.hash,
+                changed()
+            );
+        }
+        ensure!(rows.next()?.is_none(), changed());
+        Ok(())
+    }
+
+    pub fn delta_basis(&self, peer: Peer, path: &str) -> Result<Option<PathBuf>> {
+        let hash: Option<String> = self
+            .0
+            .query_row(
+                "SELECT hash FROM delta_bases WHERE path = ?1
+                 AND EXISTS (SELECT 1 FROM source WHERE peer = ?2)",
+                params![path, peer.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(hash
+            .filter(|hash| validate_hash(hash).is_ok())
+            .map(|hash| self.1.join("cache").join(hash)))
+    }
+
     pub fn source(&self) -> Result<Option<Peer>> {
         let peer: Option<String> = self
             .0
@@ -622,6 +701,7 @@ impl Catalog {
             None if !body_is_valid(&path, entry)? => return Ok(None),
             None => {}
         }
+        tx.execute("DELETE FROM delta_bases WHERE path = ?1", [&entry.path])?;
         tx.execute(
             "DELETE FROM released_files WHERE path = ?1 AND hash = ?2",
             params![entry.path, entry.hash],
@@ -635,29 +715,41 @@ impl Catalog {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (_, entry) = lookup(&tx, path)?;
+        let basis: Option<String> = tx
+            .query_row(
+                "DELETE FROM delta_bases WHERE path = ?1 RETURNING hash",
+                [path],
+                |row| row.get(0),
+            )
+            .optional()?;
         tx.execute(
             "INSERT OR IGNORE INTO released_files VALUES (?1, ?2)",
             params![entry.path, entry.hash],
         )?;
-        let retained: bool = tx.query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM files WHERE files.hash = ?1 AND NOT EXISTS (
-                    SELECT 1 FROM released_files WHERE released_files.path = files.path
-                    AND released_files.hash = files.hash
-                )
-            )",
-            [&entry.hash],
-            |row| row.get(0),
-        )?;
-        let freed = if retained {
-            0
-        } else {
-            match fs::remove_file(state.join("cache").join(&entry.hash)) {
-                Ok(()) => entry.size,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-                Err(error) => return Err(error).context("remove local file cache"),
+        let mut freed = 0;
+        for hash in std::iter::once(entry.hash).chain(basis) {
+            validate_hash(&hash)?;
+            let retained: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM delta_bases WHERE hash = ?1)
+                 OR EXISTS (
+                    SELECT 1 FROM files WHERE files.hash = ?1 AND NOT EXISTS (
+                        SELECT 1 FROM released_files WHERE released_files.path = files.path
+                        AND released_files.hash = files.hash
+                    )
+                 )",
+                [&hash],
+                |row| row.get(0),
+            )?;
+            if !retained {
+                let path = state.join("cache").join(hash);
+                let size = fs::metadata(&path).map_or(0, |metadata| metadata.len());
+                match fs::remove_file(path) {
+                    Ok(()) => freed += size,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("remove local file cache"),
+                }
             }
-        };
+        }
         tx.commit()?;
         Ok(freed)
     }
@@ -673,7 +765,7 @@ impl Catalog {
             "SELECT DISTINCT files.hash FROM files WHERE NOT EXISTS (
                 SELECT 1 FROM released_files
                 WHERE released_files.path = files.path AND released_files.hash = files.hash
-            )",
+            ) UNION SELECT hash FROM delta_bases",
         )?;
         let previews = query_hashes(&tx, "SELECT DISTINCT hash FROM file_previews")?;
         let mut freed = sweep_hashed(&state.join("cache"), &bodies, None);

@@ -2,7 +2,9 @@
 
 use std::{path::PathBuf, sync::Mutex};
 
-use rustsync::{IndexSnapshot, PublishedShare, Receiver, ShareCodeKind, ShareInfo};
+use rustsync::{
+    FolderSyncReport, IndexSnapshot, PublishedShare, Receiver, ShareCodeKind, ShareInfo,
+};
 use tauri::{
     Manager, State, WebviewWindow, async_runtime,
     ipc::{Channel, Response},
@@ -63,6 +65,17 @@ async fn sync_index(receiver: State<'_, Receiver>, pairing: String) -> Result<us
 }
 
 #[tauri::command]
+async fn sync_all_files(
+    receiver: State<'_, Receiver>,
+    pairing: String,
+) -> Result<FolderSyncReport, String> {
+    receiver
+        .sync_all(&pairing, None)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
 async fn set_received_predefined_hosts(
     receiver: State<'_, Receiver>,
     pairing: String,
@@ -79,11 +92,11 @@ async fn set_received_predefined_hosts(
 }
 
 #[tauri::command]
-async fn get_file(receiver: State<'_, Receiver>, path: String) -> Result<String, String> {
+async fn get_file(receiver: State<'_, Receiver>, path: String) -> Result<(String, u64), String> {
     receiver
-        .get(&path)
+        .get_with_stats(&path)
         .await
-        .map(|saved| saved.display().to_string())
+        .map(|(saved, bytes)| (saved.display().to_string(), bytes))
         .map_err(|error| format!("{error:#}"))
 }
 
@@ -240,6 +253,7 @@ fn main() {
             watch_direct_peers,
             list_files,
             sync_index,
+            sync_all_files,
             set_received_predefined_hosts,
             get_file,
             preview_file,

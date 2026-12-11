@@ -144,8 +144,8 @@ async function startDownload(id, event) {
   state.activeDownloads[id] = { size: item.size, progress: 0, sources: [] };
   redraw();
   try {
-    await invoke('get_file', { path: item.path });
-    state.totalSyncedBytes += item.size;
+    const [, downloadedBytes] = await invoke('get_file', { path: item.path });
+    state.totalSyncedBytes += downloadedBytes;
     snapshot = await invoke('list_files');
     updateRepositories();
     toasts.success(`已下载 ${item.name}`);
@@ -195,19 +195,33 @@ function renderTransferBar() {
     : (count ? '正在从发布端同步' : '当前无活跃传输节点');
 }
 
-async function syncIncoming(pairing, fromDialog = false) {
+async function syncIncoming(pairing, { fromDialog = false, allFiles = false } = {}) {
   if (connecting) return;
   connecting = true;
   renderTransferBar();
   try {
-    await invoke('sync_index', { pairing });
+    const report = await invoke(allFiles ? 'sync_all_files' : 'sync_index', { pairing });
     revokePreviews();
     snapshot = await invoke('list_files');
     if (fromDialog) closeIpConnectModal();
     updateRepositories(fromDialog ? 'incoming' : undefined);
-    toasts.success('已同步文件索引');
+    if (allFiles) {
+      state.totalSyncedBytes += report.downloaded_bytes;
+      toasts.success(`已同步 ${report.files} 个文件，下载 ${formatBytes(report.downloaded_bytes)}`);
+    } else {
+      toasts.success('已同步文件索引');
+    }
   } catch (error) {
-    notices.error('建立连接失败', error, { blocking: true });
+    if (allFiles) {
+      try {
+        snapshot = await invoke('list_files');
+        revokePreviews();
+        updateRepositories();
+      } catch {
+        // Keep the last view if reloading local status also fails.
+      }
+    }
+    notices.error(allFiles ? '文件夹同步失败' : '建立连接失败', error, { blocking: true });
   } finally {
     connecting = false;
     renderTransferBar();
@@ -218,7 +232,7 @@ function submitIpConnect() {
   const details = byId('ipAddressInput').value.trim();
   if (!details) return notices.error('需要共享码', '请粘贴共享创建者提供的共享码。');
   const pairing = snapshot?.peer.split('@')[1] === details ? snapshot.peer : details;
-  return syncIncoming(pairing, true);
+  return syncIncoming(pairing, { fromDialog: true });
 }
 
 function openAddRepoModal() {
@@ -394,6 +408,9 @@ for (const button of document.querySelectorAll('[data-share-code]')) {
 }
 byId('syncReceivedShare').addEventListener('click', () => {
   if (snapshot && state.activeRepoId === 'incoming') void syncIncoming(snapshot.peer);
+});
+byId('syncAllReceivedFiles').addEventListener('click', () => {
+  if (snapshot && state.activeRepoId === 'incoming') void syncIncoming(snapshot.peer, { allFiles: true });
 });
 
 byId('share-back').addEventListener('click', () => setup.close());

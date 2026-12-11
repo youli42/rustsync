@@ -24,8 +24,9 @@ use tokio::{
 
 use crate::{
     catalog::{Catalog, FileEntry, Share},
-    hosts, thumbnail,
+    delta, hosts, thumbnail,
 };
+use tokio_stream::StreamExt;
 
 const PROTOCOL: &[u8] = b"rustsync/2";
 const REQUEST_LIMIT: usize = 16 * 1024;
@@ -128,9 +129,16 @@ impl std::error::Error for StaleFile {}
 
 #[derive(Serialize, Deserialize)]
 enum Request {
-    Join { token: [u8; 32] },
+    Join {
+        token: [u8; 32],
+    },
     Index,
-    File { path: String, hash: String },
+    File {
+        path: String,
+        hash: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delta: bool,
+    },
     Previews(Vec<String>),
 }
 
@@ -140,6 +148,7 @@ enum Response {
     /// 后面跟若干批文件和一条空帧作为结束标记。
     Index,
     File,
+    Delta,
     Previews,
     /// 请求的版本已经不在发布端索引里，接收端应刷新索引后重试。
     Stale,
@@ -381,7 +390,7 @@ async fn handle_connection(
                 }
             }
             request if tracked.is_some() => {
-                handle_request(send, request, share).await?;
+                handle_request(send, &mut recv, request, share).await?;
                 continue;
             }
             _ => Response::Error("此设备尚未获得访问权限，请使用共享码。".into()),
@@ -423,6 +432,39 @@ async fn copy_file(mut file: impl AsyncRead + Unpin, send: &mut SendStream) -> R
     Ok(copied)
 }
 
+async fn send_delta(
+    file: impl AsyncRead + Unpin,
+    size: u64,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+) -> Result<()> {
+    let idle = transfer_idle_timeout();
+    let data = read_payload_within(recv, delta::SIGNATURE_LIMIT, idle).await?;
+    let signature = delta::Signature::decode(&data)?;
+    let mut chunker = signature.chunks(file);
+    let chunks = chunker.as_stream();
+    tokio::pin!(chunks);
+    let mut processed = 0;
+    while let Some(chunk) = timeout(idle, chunks.next())
+        .await
+        .context("reading delta timed out")?
+    {
+        let chunk = chunk?;
+        processed += chunk.length as u64;
+        if let Some(index) = signature.find(&chunk.data) {
+            timeout(idle, send.write_u32(delta::COPY_FLAG | index)).await??;
+        } else {
+            write_frame(send, &chunk.data).await?;
+        }
+    }
+    ensure!(
+        processed == size,
+        "indexed file was truncated during delta transfer"
+    );
+    timeout(idle, send.write_u32(0)).await??;
+    Ok(())
+}
+
 /// 索引拆成：响应头、若干批、空帧结束标记。
 fn index_frames(entries: &[FileEntry]) -> Result<Vec<Vec<u8>>> {
     let mut frames = vec![encode(&Response::Index, RESPONSE_LIMIT)?];
@@ -438,7 +480,12 @@ fn index_frames(entries: &[FileEntry]) -> Result<Vec<Vec<u8>>> {
     Ok(frames)
 }
 
-async fn handle_request(mut send: SendStream, request: Request, share: &Arc<Share>) -> Result<()> {
+async fn handle_request(
+    mut send: SendStream,
+    recv: &mut RecvStream,
+    request: Request,
+    share: &Arc<Share>,
+) -> Result<()> {
     match request {
         Request::Join { .. } => bail!("share enrollment is handled by the connection"),
         Request::Index => {
@@ -471,12 +518,17 @@ async fn handle_request(mut send: SendStream, request: Request, share: &Arc<Shar
                 }
             }
         }
-        Request::File { path, hash } => {
+        Request::File { path, hash, delta } => {
             let source = share
                 .entry(&path, &hash)
                 .ok_or_else(|| anyhow::Error::from(StaleFile))
                 .and_then(|entry| share.open(&entry).map(|file| (entry, file)));
             match source {
+                Ok((entry, file)) if delta && entry.size >= delta::MIN_FILE_SIZE => {
+                    write_frame(&mut send, &encode(&Response::Delta, RESPONSE_LIMIT)?).await?;
+                    let file = tokio::fs::File::from_std(file).take(entry.size);
+                    send_delta(file, entry.size, &mut send, recv).await?;
+                }
                 Ok((entry, file)) => {
                     write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT)?).await?;
                     let file = tokio::fs::File::from_std(file).take(entry.size);
@@ -660,52 +712,155 @@ pub(crate) async fn fetch_file(
     entry: &FileEntry,
     state: &Path,
     direct_peers: &DirectPeers,
-) -> Result<NamedTempFile> {
+    basis_path: Option<std::path::PathBuf>,
+) -> Result<(NamedTempFile, u64)> {
     let cache = state.join("cache");
     fs::create_dir_all(&cache)?;
+    let basis = match basis_path.filter(|_| entry.size >= delta::MIN_FILE_SIZE) {
+        Some(path) => tokio::task::spawn_blocking(move || delta::Basis::open(&path))
+            .await?
+            .unwrap_or(None),
+        None => None,
+    };
     let endpoint = endpoint(identity, None).await?;
+    let mut downloaded = 0;
     let result = async {
         let (conn, _tracked) = connect(&endpoint, peer, predefined_hosts, direct_peers).await?;
-        let request_file = Request::File {
-            path: entry.path.clone(),
-            hash: entry.hash.clone(),
-        };
-        let (mut recv, response) = request(&conn, request_file).await?;
-        match response {
-            Response::File => {}
-            // 发布端已经没有这个版本：让上层刷新索引后重试。
-            Response::Stale => return Err(StaleFile.into()),
-            Response::Error(message) => bail!("publisher: {message}"),
-            _ => bail!("expected file contents"),
-        }
-        let temporary = NamedTempFile::new_in(&cache)?;
-        let mut output = tokio::fs::File::from_std(temporary.as_file().try_clone()?);
-        let mut hasher = blake3::Hasher::new();
-        let mut received = 0;
-        let mut buffer = vec![0; 64 * 1024];
-        while let Some(count) = timeout(IO_TIMEOUT, recv.read(&mut buffer))
-            .await
-            .context("file transfer stalled")??
-        {
-            received += count as u64;
-            if received > entry.size {
-                return Err(StaleFile.into());
+        match transfer_file(&conn, entry, &cache, basis, &mut downloaded).await? {
+            Some(file) => Ok(file),
+            None => {
+                conn.close(0u32.into(), b"retrying whole file");
+                let (conn, _tracked) =
+                    connect(&endpoint, peer, predefined_hosts, direct_peers).await?;
+                transfer_file(&conn, entry, &cache, None, &mut downloaded)
+                    .await?
+                    .context("expected whole file")
             }
-            let bytes = &buffer[..count];
-            hasher.update(bytes);
-            output.write_all(bytes).await?;
         }
-        if received != entry.size || hasher.finalize().to_hex().as_str() != entry.hash {
-            return Err(StaleFile.into());
-        }
-        output.flush().await?;
-        output.sync_all().await?;
-        drop(output);
-        Ok(temporary)
     }
     .await;
     endpoint.close().await;
-    result
+    Ok((result?, downloaded))
+}
+
+/// An old publisher ignores the optional delta flag and sends a normal file response.
+/// Only send the signature after a publisher has opted in.
+async fn transfer_file(
+    conn: &Connection,
+    entry: &FileEntry,
+    cache: &Path,
+    mut basis: Option<delta::Basis>,
+    downloaded: &mut u64,
+) -> Result<Option<NamedTempFile>> {
+    let request_file = Request::File {
+        path: entry.path.clone(),
+        hash: entry.hash.clone(),
+        delta: basis.is_some(),
+    };
+    let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
+    write_frame(&mut send, &encode(&request_file, REQUEST_LIMIT)?).await?;
+    if basis.is_none() {
+        send.finish()?;
+    }
+    match read_frame(&mut recv, RESPONSE_LIMIT).await? {
+        Response::File => Ok(Some(
+            receive_file(&mut recv, entry, cache, None, downloaded).await?,
+        )),
+        Response::Delta => {
+            let basis = basis
+                .as_mut()
+                .context("publisher sent an unsolicited delta")?;
+            let result = async {
+                write_frame(&mut send, basis.signature()).await?;
+                send.finish()?;
+                receive_file(&mut recv, entry, cache, Some(basis), downloaded).await
+            }
+            .await;
+            match result {
+                Ok(file) => Ok(Some(file)),
+                Err(error) => {
+                    eprintln!(
+                        "Delta for {:?} failed; fetching the whole file: {error:#}",
+                        entry.path
+                    );
+                    Ok(None)
+                }
+            }
+        }
+        Response::Stale => Err(StaleFile.into()),
+        Response::Error(message) => bail!("publisher: {message}"),
+        _ => bail!("expected file contents"),
+    }
+}
+
+async fn receive_file(
+    recv: &mut RecvStream,
+    entry: &FileEntry,
+    cache: &Path,
+    mut basis: Option<&mut delta::Basis>,
+    downloaded: &mut u64,
+) -> Result<NamedTempFile> {
+    let temporary = NamedTempFile::new_in(cache)?;
+    let mut output = tokio::fs::File::from_std(temporary.as_file().try_clone()?);
+    let mut hasher = blake3::Hasher::new();
+    let mut reconstructed = 0;
+    let mut buffer = vec![
+        0;
+        basis
+            .as_ref()
+            .map_or(TRANSFER_CHUNK, |basis| basis.max_chunk)
+    ];
+    loop {
+        let count = if let Some(basis) = &mut basis {
+            read_delta_block(recv, basis, &mut buffer, downloaded).await?
+        } else {
+            let count = timeout(IO_TIMEOUT, recv.read(&mut buffer))
+                .await
+                .context("file transfer stalled")??;
+            *downloaded = downloaded.saturating_add(count.unwrap_or(0) as u64);
+            count
+        };
+        let Some(count) = count else { break };
+        reconstructed += count as u64;
+        if reconstructed > entry.size {
+            return Err(StaleFile.into());
+        }
+        let bytes = &buffer[..count];
+        hasher.update(bytes);
+        output.write_all(bytes).await?;
+    }
+    if reconstructed != entry.size || hasher.finalize().to_hex().as_str() != entry.hash {
+        return Err(StaleFile.into());
+    }
+    output.flush().await?;
+    output.sync_all().await?;
+    drop(output);
+    Ok(temporary)
+}
+
+async fn read_delta_block(
+    recv: &mut RecvStream,
+    basis: &mut delta::Basis,
+    buffer: &mut [u8],
+    downloaded: &mut u64,
+) -> Result<Option<usize>> {
+    timeout(IO_TIMEOUT, async {
+        let code = recv.read_u32().await?;
+        if code == 0 {
+            return Ok(None);
+        }
+        if code & delta::COPY_FLAG != 0 {
+            let len = basis.copy_block(code & !delta::COPY_FLAG, buffer).await?;
+            return Ok(Some(len));
+        }
+        let len = code as usize;
+        ensure!(len <= buffer.len(), "delta literal exceeds the chunk size");
+        recv.read_exact(&mut buffer[..len]).await?;
+        *downloaded = downloaded.saturating_add(len as u64);
+        Ok(Some(len))
+    })
+    .await
+    .context("receiving delta block timed out")?
 }
 
 #[cfg(test)]
@@ -880,6 +1035,7 @@ mod tests {
             Request::File {
                 path: entry.path.clone(),
                 hash: entry.hash.clone(),
+                delta: false,
             },
         )
         .await
@@ -907,5 +1063,84 @@ mod tests {
         assert!(total > 0, "读取缓冲数据应能看到服务端已发出内容");
         assert!(total < size, "客户端不读时服务器不应把文件发完");
         active.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bad_delta_is_discarded_and_an_old_publisher_can_send_a_full_file() {
+        #[derive(Deserialize)]
+        enum LegacyRequest {
+            File { path: String, hash: String },
+        }
+
+        let root = tempdir().unwrap();
+        let size = delta::MIN_FILE_SIZE as usize;
+        let old = vec![0; size];
+        let basis_path = root.path().join(blake3::hash(&old).to_hex().as_str());
+        fs::write(&basis_path, old).unwrap();
+        let contents = vec![1_u8; size];
+        let mut entry = sample_entry(0, 0);
+        entry.size = size as u64;
+        entry.hash = blake3::hash(&contents).to_hex().to_string();
+        let server = endpoint(SecretKey::generate(), Some("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let peer = Peer {
+            id: server.id(),
+            addr: server.bound_sockets()[0],
+        };
+        let expected = contents.clone();
+        let expected_entry = entry.clone();
+        let publisher = tokio::spawn(async move {
+            for use_legacy in [false, true, true] {
+                let connection = server.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                if use_legacy {
+                    let LegacyRequest::File { path, hash } =
+                        read_frame(&mut recv, REQUEST_LIMIT).await.unwrap();
+                    assert_eq!(path, expected_entry.path);
+                    assert_eq!(hash, expected_entry.hash);
+                    write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT).unwrap())
+                        .await
+                        .unwrap();
+                    send.write_all(&expected).await.unwrap();
+                } else {
+                    assert!(matches!(
+                        read_frame(&mut recv, REQUEST_LIMIT).await.unwrap(),
+                        Request::File { delta: true, .. }
+                    ));
+                    write_frame(
+                        &mut send,
+                        &encode(&Response::Delta, RESPONSE_LIMIT).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    read_payload(&mut recv, delta::SIGNATURE_LIMIT)
+                        .await
+                        .unwrap();
+                    // This is a real basis block, but it does not match the indexed target.
+                    send.write_u32(delta::COPY_FLAG).await.unwrap();
+                    send.write_u32(0).await.unwrap();
+                }
+                send.finish().unwrap();
+                connection.closed().await;
+            }
+        });
+
+        for _ in 0..2 {
+            let (file, bytes) = fetch_file(
+                SecretKey::generate(),
+                peer,
+                &[],
+                &entry,
+                root.path(),
+                &DirectPeers::default(),
+                Some(basis_path.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(bytes, size as u64);
+            assert_eq!(fs::read(file.path()).unwrap(), contents);
+        }
+        publisher.await.unwrap();
     }
 }

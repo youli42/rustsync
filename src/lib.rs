@@ -1,4 +1,5 @@
 mod catalog;
+mod delta;
 mod hosts;
 mod network;
 mod share_code;
@@ -42,6 +43,13 @@ pub struct FileStatus {
 pub struct Preview {
     pub path: PathBuf,
     pub jpeg: Vec<u8>,
+}
+
+#[derive(Serialize)]
+pub struct FolderSyncReport {
+    pub files: usize,
+    /// Bytes received as file data, excluding protocol framing and thumbnails.
+    pub downloaded_bytes: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -140,19 +148,43 @@ impl Receiver {
     }
 
     pub async fn sync(&self, connection: &str) -> Result<usize> {
-        self.sync_connection(connection, None).await
+        Ok(self.sync_connection(connection, None).await?.1.len())
     }
 
     /// Try the supplied routes and persist them when the index is saved.
     pub async fn sync_with_hosts(&self, connection: &str, hosts: &[String]) -> Result<usize> {
-        self.sync_connection(connection, Some(hosts)).await
+        Ok(self.sync_connection(connection, Some(hosts)).await?.1.len())
+    }
+
+    /// Refresh the shared folder and make all its current file versions available offline.
+    pub async fn sync_all(
+        &self,
+        connection: &str,
+        hosts: Option<&[String]>,
+    ) -> Result<FolderSyncReport> {
+        let (peer, mut entries) = self.sync_connection(connection, hosts).await?;
+        entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        let mut catalog = Catalog::open(&self.state)?;
+        let mut downloaded_bytes = 0_u64;
+        for entry in &entries {
+            let (_, received) = self
+                .get_once(&mut catalog, peer, entry)
+                .await
+                .with_context(|| format!("sync {}", entry.path))?;
+            downloaded_bytes = downloaded_bytes.saturating_add(received);
+        }
+        catalog.check_index(peer, &entries)?;
+        Ok(FolderSyncReport {
+            files: entries.len(),
+            downloaded_bytes,
+        })
     }
 
     async fn sync_connection(
         &self,
         connection: &str,
         host_override: Option<&[String]>,
-    ) -> Result<usize> {
+    ) -> Result<(network::Peer, Vec<catalog::FileEntry>)> {
         let connection = connection.trim();
         let (peer, mut hosts, token) = if let Some(code) = share_code::decode(connection)? {
             (code.peer, code.hosts, Some(code.token))
@@ -166,8 +198,10 @@ impl Receiver {
         }
         let hosts = hosts::normalize(&hosts)?;
         let save_hosts = host_override.is_some() || !hosts.is_empty();
-        self.refresh_index(peer, false, save_hosts.then_some(hosts.as_slice()), token)
-            .await
+        let entries = self
+            .refresh_index(peer, false, save_hosts.then_some(hosts.as_slice()), token)
+            .await?;
+        Ok((peer, entries))
     }
 
     pub fn set_predefined_hosts(&self, pairing: &str, hosts: &[String]) -> Result<Vec<String>> {
@@ -188,7 +222,7 @@ impl Receiver {
         only_current: bool,
         host_override: Option<&[String]>,
         token: Option<[u8; 32]>,
-    ) -> Result<usize> {
+    ) -> Result<Vec<catalog::FileEntry>> {
         // 串行化同一状态目录的索引同步，包括其他进程。缩略图从检查缓存到
         // 提交索引之间，不能被另一轮同步的垃圾回收删除。
         let state = self.state.clone();
@@ -221,15 +255,19 @@ impl Receiver {
         if let Err(error) = catalog.collect_garbage(&self.state) {
             eprintln!("Cache cleanup skipped: {error:#}");
         }
-        Ok(entries.len())
+        Ok(entries)
     }
 
     /// 下载时发现发布端内容和索引不一致，就刷新索引再试一次。
     pub async fn get(&self, path: &str) -> Result<PathBuf> {
+        Ok(self.get_with_stats(path).await?.0)
+    }
+
+    /// Fetch a file and return its local path and transferred file bytes.
+    pub async fn get_with_stats(&self, path: &str) -> Result<(PathBuf, u64)> {
         let mut catalog = Catalog::open(&self.state)?;
         let (peer, entry) = catalog.lookup(path)?;
         match self.get_once(&mut catalog, peer, &entry).await {
-            Ok(path) => Ok(path),
             Err(error) if error.downcast_ref::<network::StaleFile>().is_some() => {
                 self.refresh_index(peer, true, None, None).await?;
                 let (current, entry) = catalog.lookup(path)?;
@@ -239,7 +277,7 @@ impl Receiver {
                 );
                 self.get_once(&mut catalog, peer, &entry).await
             }
-            Err(error) => Err(error),
+            result => result,
         }
     }
 
@@ -248,23 +286,25 @@ impl Receiver {
         catalog: &mut Catalog,
         peer: network::Peer,
         entry: &catalog::FileEntry,
-    ) -> Result<PathBuf> {
+    ) -> Result<(PathBuf, u64)> {
         if let Some(path) = catalog.materialize(peer, entry, &self.state, None)? {
-            return Ok(path);
+            return Ok((path, 0));
         }
 
-        let body = network::fetch_file(
+        let (body, received) = network::fetch_file(
             catalog.identity()?,
             peer,
             &catalog.predefined_hosts("received", peer.to_string().as_bytes())?,
             entry,
             &self.state,
             &self.direct_peers,
+            catalog.delta_basis(peer, &entry.path)?,
         )
         .await?;
-        catalog
+        let path = catalog
             .materialize(peer, entry, &self.state, Some(body))?
-            .context("downloaded file was not saved to the cache")
+            .context("downloaded file was not saved to the cache")?;
+        Ok((path, received))
     }
 
     pub fn preview(&self, path: &str) -> Result<Preview> {
