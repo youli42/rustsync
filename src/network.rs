@@ -1,8 +1,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
-    net::SocketAddr,
-    path::Path,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
     time::Duration,
@@ -23,8 +23,8 @@ use tokio::{
 };
 
 use crate::{
-    catalog::{FileEntry, Share},
-    thumbnail,
+    catalog::{Catalog, FileEntry, Share},
+    hosts, thumbnail,
 };
 
 const PROTOCOL: &[u8] = b"rustsync/2";
@@ -128,6 +128,7 @@ impl std::error::Error for StaleFile {}
 
 #[derive(Serialize, Deserialize)]
 enum Request {
+    Join { token: [u8; 32] },
     Index,
     File { path: String, hash: String },
     Previews(Vec<String>),
@@ -135,6 +136,7 @@ enum Request {
 
 #[derive(Serialize, Deserialize)]
 enum Response {
+    Joined,
     /// 后面跟若干批文件和一条空帧作为结束标记。
     Index,
     File,
@@ -206,10 +208,6 @@ async fn endpoint(identity: SecretKey, bind: Option<SocketAddr>) -> Result<Endpo
         .relay_mode(RelayMode::Disabled)
         .secret_key(identity);
     if let Some(addr) = bind {
-        ensure!(
-            !addr.ip().is_unspecified(),
-            "bind to a specific LAN or loopback IP to publish a pairing address"
-        );
         builder = builder
             .clear_ip_transports()
             .bind_addr(addr)?
@@ -220,6 +218,8 @@ async fn endpoint(identity: SecretKey, bind: Option<SocketAddr>) -> Result<Endpo
 
 pub(crate) struct RunningShare {
     pub peer: Peer,
+    pub bound: SocketAddr,
+    pub local_hosts: Vec<String>,
     shutdown: oneshot::Sender<()>,
     worker: JoinHandle<()>,
 }
@@ -232,33 +232,76 @@ impl RunningShare {
     }
 }
 
+pub(crate) enum ShareAccess {
+    Devices(Vec<EndpointId>),
+    Codes { state: PathBuf, folder: PathBuf },
+}
+
+impl ShareAccess {
+    async fn permits(&self, device: EndpointId, token: Option<[u8; 32]>) -> Result<bool> {
+        match self {
+            Self::Devices(allowed) => Ok(token.is_none() && allowed.contains(&device)),
+            Self::Codes { state, folder } => {
+                let (state, folder) = (state.clone(), folder.clone());
+                tokio::task::spawn_blocking(move || {
+                    let mut catalog = Catalog::open(&state)?;
+                    let folder = folder.as_os_str().as_encoded_bytes();
+                    let device = device.to_string();
+                    match token {
+                        Some(token) => catalog.authorize_share_code(folder, &token, &device),
+                        None => catalog.share_member(folder, &device),
+                    }
+                })
+                .await?
+            }
+        }
+    }
+}
+
 pub(crate) async fn start_share(
     identity: SecretKey,
     bind: SocketAddr,
-    allowed: Vec<EndpointId>,
+    access: ShareAccess,
     share: Share,
     direct_peers: DirectPeers,
 ) -> Result<RunningShare> {
     let endpoint = endpoint(identity, Some(bind)).await?;
-    let addr = endpoint
+    let bound = endpoint
         .bound_sockets()
         .into_iter()
         .next()
         .context("no bound socket")?;
+    let mut local_hosts = Vec::new();
+    let addr = if bound.ip().is_unspecified() {
+        let mut addresses: Vec<_> = endpoint
+            .addr()
+            .ip_addrs()
+            .copied()
+            .filter(|addr| !addr.ip().is_unspecified() && addr.port() == bound.port())
+            .collect();
+        addresses.sort_by_key(|addr| (addr.ip().is_loopback(), *addr));
+        local_hosts.extend(addresses.iter().skip(1).map(|addr| addr.ip().to_string()));
+        addresses.first().copied().unwrap_or_else(|| {
+            let ip = if bound.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            };
+            SocketAddr::new(ip, bound.port())
+        })
+    } else {
+        bound
+    };
     let peer = Peer {
         id: endpoint.id(),
         addr,
     };
     let (shutdown, stop) = oneshot::channel();
-    let worker = tokio::spawn(accept_requests(
-        endpoint,
-        share,
-        allowed,
-        direct_peers,
-        stop,
-    ));
+    let worker = tokio::spawn(accept_requests(endpoint, share, access, direct_peers, stop));
     Ok(RunningShare {
         peer,
+        bound,
+        local_hosts,
         shutdown,
         worker,
     })
@@ -267,12 +310,12 @@ pub(crate) async fn start_share(
 async fn accept_requests(
     endpoint: Endpoint,
     share: Share,
-    allowed: Vec<EndpointId>,
+    access: ShareAccess,
     direct_peers: DirectPeers,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let share = Arc::new(share);
-    let allowed = Arc::new(allowed);
+    let access = Arc::new(access);
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
@@ -284,12 +327,12 @@ async fn accept_requests(
                     incoming.refuse();
                     continue;
                 }
-                let (share, allowed) = (share.clone(), allowed.clone());
+                let (share, access) = (share.clone(), access.clone());
                 let direct_peers = direct_peers.clone();
                 requests.spawn(async move {
                     let result = async {
                         let conn = timeout(IO_TIMEOUT, incoming).await.context("handshake timed out")??;
-                        handle_connection(conn, &allowed, &share, &direct_peers).await
+                        handle_connection(conn, &access, &share, &direct_peers).await
                     }.await;
                     if let Err(error) = result {
                         eprintln!("Request ended: {error:#}");
@@ -317,18 +360,34 @@ async fn refreshed_entries(share: &Arc<Share>) -> Result<Vec<FileEntry>> {
 
 async fn handle_connection(
     conn: Connection,
-    allowed: &[EndpointId],
+    access: &ShareAccess,
     share: &Arc<Share>,
     direct_peers: &DirectPeers,
 ) -> Result<()> {
-    if !allowed.contains(&conn.remote_id()) {
-        conn.close(1u32.into(), b"device is not authorized");
-        return Ok(());
-    }
-
-    let _connection = direct_peers.track(conn.remote_id());
-    while let Ok(Ok((send, recv))) = timeout(IO_TIMEOUT, conn.accept_bi()).await {
-        handle_request(send, recv, share).await?;
+    let device = conn.remote_id();
+    let mut tracked = access
+        .permits(device, None)
+        .await?
+        .then(|| direct_peers.track(device));
+    while let Ok(Ok((mut send, mut recv))) = timeout(IO_TIMEOUT, conn.accept_bi()).await {
+        let request = read_frame(&mut recv, REQUEST_LIMIT).await?;
+        let response = match request {
+            Request::Join { token } => {
+                if access.permits(device, Some(token)).await? {
+                    tracked.get_or_insert_with(|| direct_peers.track(device));
+                    Response::Joined
+                } else {
+                    Response::Error("共享码无效、已过期或已被另一台设备使用。".into())
+                }
+            }
+            request if tracked.is_some() => {
+                handle_request(send, request, share).await?;
+                continue;
+            }
+            _ => Response::Error("此设备尚未获得访问权限，请使用共享码。".into()),
+        };
+        write_frame(&mut send, &encode(&response, RESPONSE_LIMIT)?).await?;
+        send.finish()?;
     }
     Ok(())
 }
@@ -379,12 +438,9 @@ fn index_frames(entries: &[FileEntry]) -> Result<Vec<Vec<u8>>> {
     Ok(frames)
 }
 
-async fn handle_request(
-    mut send: SendStream,
-    mut recv: RecvStream,
-    share: &Arc<Share>,
-) -> Result<()> {
-    match read_frame(&mut recv, REQUEST_LIMIT).await? {
+async fn handle_request(mut send: SendStream, request: Request, share: &Arc<Share>) -> Result<()> {
+    match request {
+        Request::Join { .. } => bail!("share enrollment is handled by the connection"),
         Request::Index => {
             let entries = refreshed_entries(share).await?;
             for frame in index_frames(&entries)? {
@@ -449,12 +505,17 @@ async fn handle_request(
 async fn connect(
     endpoint: &Endpoint,
     peer: Peer,
+    predefined_hosts: &[String],
     direct_peers: &DirectPeers,
 ) -> Result<(Connection, DirectConnection)> {
-    let addr = EndpointAddr::new(peer.id).with_ip_addr(peer.addr);
+    let mut addr = EndpointAddr::new(peer.id).with_ip_addr(peer.addr);
+    for resolved in hosts::resolve(predefined_hosts, peer.addr.port()).await {
+        addr = addr.with_ip_addr(resolved);
+    }
     let conn = timeout(IO_TIMEOUT, endpoint.connect(addr, PROTOCOL))
         .await
-        .with_context(|| format!("connection timed out: {}", peer.addr))??;
+        .context("connection timed out")?
+        .with_context(|| format!("connect to {peer}"))?;
     let tracked = direct_peers.track(conn.remote_id());
     Ok((conn, tracked))
 }
@@ -479,12 +540,21 @@ async fn request_within(
 pub(crate) async fn fetch_index(
     identity: SecretKey,
     peer: Peer,
+    predefined_hosts: &[String],
+    token: Option<[u8; 32]>,
     state: &Path,
     direct_peers: &DirectPeers,
 ) -> Result<Vec<FileEntry>> {
     let endpoint = endpoint(identity, None).await?;
     let result = async {
-        let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
+        let (conn, _tracked) = connect(&endpoint, peer, predefined_hosts, direct_peers).await?;
+        if let Some(token) = token {
+            match request(&conn, Request::Join { token }).await?.1 {
+                Response::Joined => {}
+                Response::Error(message) => bail!("{message}"),
+                _ => bail!("publisher does not support share codes"),
+            }
+        }
         let (mut recv, response) = request_within(&conn, Request::Index, INDEX_TIMEOUT).await?;
         match response {
             Response::Index => {}
@@ -586,6 +656,7 @@ async fn fetch_previews(conn: &Connection, batch: &[String], state: &Path) -> Re
 pub(crate) async fn fetch_file(
     identity: SecretKey,
     peer: Peer,
+    predefined_hosts: &[String],
     entry: &FileEntry,
     state: &Path,
     direct_peers: &DirectPeers,
@@ -594,7 +665,7 @@ pub(crate) async fn fetch_file(
     fs::create_dir_all(&cache)?;
     let endpoint = endpoint(identity, None).await?;
     let result = async {
-        let (conn, _tracked) = connect(&endpoint, peer, direct_peers).await?;
+        let (conn, _tracked) = connect(&endpoint, peer, predefined_hosts, direct_peers).await?;
         let request_file = Request::File {
             path: entry.path.clone(),
             hash: entry.hash.clone(),
@@ -672,7 +743,7 @@ mod tests {
         let entry = sample_entry(0, 3);
         crate::Catalog::open(&state)
             .unwrap()
-            .save_index(original, std::slice::from_ref(&entry))
+            .save_index(original, std::slice::from_ref(&entry), None)
             .unwrap();
 
         let (requested, wait_requested) = oneshot::channel();
@@ -796,7 +867,7 @@ mod tests {
 
         let client = endpoint(identity, None).await.unwrap();
         let peers = DirectPeers::default();
-        let (conn, _tracked) = connect(&client, peer, &peers).await.unwrap();
+        let (conn, _tracked) = connect(&client, peer, &[], &peers).await.unwrap();
         let (mut recv, response) = request(&conn, Request::Index).await.unwrap();
         assert!(matches!(response, Response::Index));
         let payload = read_payload(&mut recv, RESPONSE_LIMIT).await.unwrap();

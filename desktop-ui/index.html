@@ -55,14 +55,15 @@
 
     <!-- 右侧操作栏 -->
     <div class="flex items-center gap-1.5 shrink-0">
-      <button
-        data-on-click="openAddRepoModal()"
-        class="h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-medium bg-rust-500/10 text-rust-600 dark:text-rust-400 hover:bg-rust-500 hover:text-white transition-colors"
-        title="添加同步文件夹"
-      >
-        <i data-lucide="folder-plus" class="w-3.5 h-3.5"></i>
-        <span class="hidden sm:inline">添加同步文件夹</span>
-      </button>
+      <details class="repo-menu relative">
+        <summary aria-label="添加共享" title="添加共享" class="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer bg-rust-500/10 text-rust-600 dark:text-rust-400 hover:bg-rust-500 hover:text-white">
+          <i data-lucide="plus" class="w-4 h-4"></i>
+        </summary>
+        <div class="absolute right-0 top-full mt-1 w-44 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg p-1">
+          <button type="button" data-on-click="openAddRepoModal()" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">创建共享文件夹</button>
+          <button type="button" data-on-click="openIpConnectModal()" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">打开其他人的共享</button>
+        </div>
+      </details>
       <button
         data-on-click="toggleTheme()"
         class="w-8 h-8 rounded-lg flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
@@ -87,10 +88,6 @@
     <aside id="leftSidebar" class="w-60 bg-slate-100/60 dark:bg-slate-900/70 border-r border-slate-200/80 dark:border-slate-800 flex flex-col shrink-0 transition-all duration-200 overflow-hidden">
       <div class="px-3.5 pt-3 pb-2 flex items-center justify-between">
         <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">同步文件夹</span>
-        <button data-on-click="openIpConnectModal()" class="text-[11px] text-slate-500 hover:text-rust-500 flex items-center gap-1 transition-colors" title="IP 直连节点">
-          <i data-lucide="cable" class="w-3 h-3"></i>
-          <span>IP 直连</span>
-        </button>
       </div>
 
       <div id="repoListContainer" class="flex-1 overflow-y-auto px-2 space-y-1"></div>
@@ -99,12 +96,12 @@
       <div class="p-2 border-t border-slate-200/80 dark:border-slate-800">
         <button
           id="settingsNavBtn"
-          data-on-click="toggleSettingsView()"
+          data-on-click="openAppSettings()"
           class="w-full px-3 py-2 rounded-xl flex items-center justify-between text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 transition-colors"
         >
           <span class="flex items-center gap-2">
             <i data-lucide="settings" class="w-4 h-4 text-slate-400"></i>
-            <span>设置</span>
+            <span>软件设置</span>
           </span>
           <i data-lucide="chevron-right" class="w-3.5 h-3.5 text-slate-400"></i>
         </button>
@@ -120,17 +117,11 @@
         <div class="px-6 py-3 border-b border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div class="flex items-center gap-2.5 min-w-0">
             <h1 id="currentRepoTitle" class="text-sm font-semibold text-slate-900 dark:text-white truncate">同步文件夹</h1>
-            <span id="currentRepoBackendPill" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 shrink-0">LOCAL · 文件</span>
-            <i id="currentRepoLockIcon" data-lucide="shield-check" class="w-3.5 h-3.5 text-emerald-500 shrink-0" title="端到端传输加密已默认开启"></i>
-            <button
-              id="repoHealthPill"
-              data-on-click="toggleUnavailableFilter()"
-              class="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 transition-colors"
-              title="点击筛选无法使用的文件"
-            >
-              <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-              <span>可完整还原</span>
-            </button>
+            <div id="currentRepoDetails" class="hidden flex items-center gap-2.5 shrink-0">
+              <span id="currentRepoBackendPill" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 shrink-0"></span>
+              <i id="currentRepoLockIcon" data-lucide="shield-check" class="w-3.5 h-3.5 text-emerald-500 shrink-0"></i>
+              <button id="repoHealthPill" data-on-click="toggleUnavailableFilter()" title="点击筛选无法使用的文件"></button>
+            </div>
           </div>
 
           <!-- 紧凑筛选与排序触发器 + 悬浮筛选框 -->
@@ -238,7 +229,7 @@
           <!-- 空状态 -->
           <div id="emptyState" class="hidden flex-col items-center justify-center py-20 text-slate-400">
             <i data-lucide="folder-search" class="w-10 h-10 mb-2 opacity-30"></i>
-            <span class="text-xs">未找到匹配的文件或目录</span>
+            <span id="emptyStateMessage" class="text-xs">尚未添加同步文件夹</span>
           </div>
 
           <!-- 底部悬浮多选批量操作胶囊 -->
@@ -291,298 +282,136 @@
         </div>
       </div>
 
-      <!-- 视图 B：独立设置页面（始终置顶返回栏 + 连续下滑 + 右侧目录） -->
+      <!-- 软件设置与仓库设置共用返回栏 -->
       <div id="settingsView" class="hidden flex-1 flex flex-col min-h-0 bg-slate-50/70 dark:bg-slate-950">
-        <!-- 始终置顶返回导航栏 -->
-        <div class="sticky top-0 z-20 h-12 px-6 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between shrink-0">
-          <div class="flex items-center gap-3">
-            <button
-              data-on-click="toggleSettingsView()"
-              class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors"
-            >
-              <i data-lucide="arrow-left" class="w-3.5 h-3.5"></i>
-              <span>返回文件</span>
-            </button>
-            <div class="h-4 w-px bg-slate-200 dark:bg-slate-800"></div>
-            <span id="settingsActiveRepoName" class="text-sm font-semibold text-slate-900 dark:text-white">同步文件夹</span>
-            <span id="settingsActiveRepoTag" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-rust-500/10 text-rust-600 dark:text-rust-400">LOCAL</span>
-          </div>
-          <span class="text-[11px] text-slate-400">点击左侧仓库可切换配置对象</span>
+        <div class="h-12 px-6 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 flex items-center gap-3 shrink-0">
+          <button type="button" data-on-click="closeSettings()" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700">
+            <i data-lucide="arrow-left" class="w-3.5 h-3.5"></i>
+            返回文件
+          </button>
+          <h1 id="settingsTitle" class="text-sm font-semibold truncate"></h1>
+          <span id="settingsRepoName" data-settings-scope="repo" hidden class="truncate text-xs text-slate-500 dark:text-slate-400"></span>
         </div>
 
-        <div class="flex-1 flex min-h-0 overflow-hidden">
-          <!-- 连续下滑设置表单 -->
-          <div id="settingsScrollContainer" data-on-scroll="handleSettingsScroll()" class="flex-1 overflow-y-auto px-6 py-6 space-y-8">
-
-            <!-- 板块 1：常规与存储 -->
-            <section id="sec-general" data-sec="general" class="settings-section space-y-4 scroll-mt-6">
-              <div class="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                <i data-lucide="hard-drive" class="w-3.5 h-3.5 text-rust-500"></i>
-                <span>常规与存储</span>
+        <div id="settingsScrollContainer" class="flex-1 overflow-y-auto px-6 py-6">
+          <div data-settings-scope="app" hidden class="max-w-3xl mx-auto space-y-6">
+            <section aria-labelledby="networkSettingsHeading">
+              <h2 id="networkSettingsHeading" class="settings-heading"><i data-lucide="radio" class="w-4 h-4"></i>网络与节点</h2>
+              <div class="settings-card">
+                <form id="listenSettingsForm" class="space-y-3 border-b border-slate-100 dark:border-slate-800 px-4 py-3" aria-describedby="listenSettingsHint">
+                  <div class="grid grid-cols-2 gap-3">
+                    <label class="space-y-1 text-xs">
+                      <span class="block">监听地址</span>
+                      <input id="configuredListenAddress" type="text" required spellcheck="false" class="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono" />
+                    </label>
+                    <label class="space-y-1 text-xs">
+                      <span class="block">监听端口</span>
+                      <input id="configuredListenPort" type="number" required min="0" max="65535" step="1" class="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono" />
+                    </label>
+                  </div>
+                  <div class="flex items-center justify-between gap-3">
+                    <p id="listenSettingsHint" class="text-[11px] text-slate-500 dark:text-slate-400">下次创建共享时使用。0.0.0.0 自动使用本机 IPv4 地址，端口填 0 由系统分配。</p>
+                    <button type="submit" class="settings-button shrink-0">保存</button>
+                  </div>
+                </form>
+                <dl>
+                  <div class="setting-row">
+                    <dt>发布监听状态</dt>
+                    <dd id="listenStatus" role="status">正在读取</dd>
+                  </div>
+                  <div class="setting-row">
+                    <dt>实际监听地址</dt>
+                    <dd id="listenAddress" class="font-mono select-all">—</dd>
+                  </div>
+                  <div class="setting-row">
+                    <dt>实际监听端口</dt>
+                    <dd id="listenPort" class="font-mono select-all">—</dd>
+                  </div>
+                  <div class="setting-row">
+                    <dt>本机节点 ID</dt>
+                    <dd id="localNodeId" class="font-mono break-all text-right select-all">—</dd>
+                  </div>
+                  <div class="setting-row"><dt>传输端到端加密</dt><dd>默认开启</dd></div>
+                  <div class="setting-row"><dt>软件级统一监听</dt><dd class="setting-unavailable">暂不可用</dd></div>
+                  <div class="setting-row"><dt>中继与索引节点</dt><dd class="setting-unavailable">暂不可用</dd></div>
+                </dl>
               </div>
+            </section>
 
-              <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-5 space-y-5">
-                <!-- 存储后端 -->
-                <div class="space-y-2.5">
-                  <div class="flex items-center justify-between">
-                    <span class="text-sm font-medium text-slate-800 dark:text-slate-200">存储后端</span>
-                    <div class="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800" id="backendSegmented">
-                      <button type="button" data-on-click="selectBackendType('local')" data-backend="local" class="backend-btn px-3 py-1 rounded-md text-xs font-medium transition-all">本地目录</button>
-                      <button type="button" data-on-click="selectBackendType('smb')" data-backend="smb" class="backend-btn px-3 py-1 rounded-md text-xs font-medium transition-all">SMB</button>
-                      <button type="button" data-on-click="selectBackendType('webdav')" data-backend="webdav" class="backend-btn px-3 py-1 rounded-md text-xs font-medium transition-all">WebDAV</button>
-                    </div>
-                  </div>
-                  <div class="flex items-center gap-2">
-                    <input id="backendPathInput" type="text" class="flex-1 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-slate-800 dark:text-slate-200 outline-none focus:border-rust-500" />
-                    <button type="button" data-on-click="saveBackendPath()" class="px-3 py-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors shrink-0">保存路径</button>
-                  </div>
-                </div>
-
-                <div class="h-px bg-slate-100 dark:bg-slate-800"></div>
-
-                <!-- 存储形态（去重 / 文件） -->
-                <div class="flex items-center justify-between">
-                  <div>
-                    <span class="text-sm font-medium text-slate-800 dark:text-slate-200">存储形态</span>
-                    <span id="storageFormatHint" class="block text-[11px] text-slate-400">保留原始文件结构，可直接通过系统目录访问</span>
-                  </div>
-                  <div class="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800" id="storageFormatSegmented">
-                    <button type="button" data-on-click="requestStorageFormatChange(false)" data-format="plain" class="format-btn px-3 py-1 rounded-md text-xs font-medium transition-all">文件</button>
-                    <button type="button" data-on-click="requestStorageFormatChange(true)" data-format="block" class="format-btn px-3 py-1 rounded-md text-xs font-medium transition-all">去重</button>
-                  </div>
-                </div>
-
-                <div class="h-px bg-slate-100 dark:bg-slate-800"></div>
-
-                <!-- 性能预设 -->
-                <div class="flex items-center justify-between">
-                  <span class="text-sm font-medium text-slate-800 dark:text-slate-200">同步性能预设</span>
-                  <div class="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800" id="perfSegmented">
-                    <button type="button" data-on-click="selectPerfPreset('balanced')" data-perf="balanced" class="perf-btn px-3 py-1 rounded-md text-xs font-medium transition-all">默认均衡</button>
-                    <button type="button" data-on-click="selectPerfPreset('largefile')" data-perf="largefile" class="perf-btn px-3 py-1 rounded-md text-xs font-medium transition-all">大文件优化</button>
-                  </div>
-                </div>
-
-                <div class="h-px bg-slate-100 dark:bg-slate-800"></div>
-
-                <!-- 自动释放闲置本地缓存（带折叠子项） -->
-                <div class="space-y-3">
-                  <div class="flex items-center justify-between">
-                    <span class="text-sm font-medium text-slate-800 dark:text-slate-200">自动释放闲置本地文件</span>
-                    <label class="relative inline-flex items-center cursor-pointer">
-                      <input id="autoEvictToggle" type="checkbox" checked data-on-change="toggleAutoEvict(this.checked)" class="sr-only peer" />
-                      <div class="w-9 h-5 bg-slate-200 dark:bg-slate-700 rounded-full peer peer-checked:bg-rust-500 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-4"></div>
-                    </label>
-                  </div>
-                  <div id="autoEvictSubPanel" class="pl-3 border-l-2 border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
-                    <span class="text-slate-500 dark:text-slate-400">未访问超过此期限自动转为在线可用（跳过始终可用）</span>
-                    <div class="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
-                      <button type="button" data-on-click="selectEvictDays(7)" data-days="7" class="evict-day-btn px-2.5 py-1 rounded-md font-mono text-[11px]">7 天</button>
-                      <button type="button" data-on-click="selectEvictDays(30)" data-days="30" class="evict-day-btn px-2.5 py-1 rounded-md font-mono text-[11px] bg-white dark:bg-slate-900 shadow-2xs">30 天</button>
-                      <button type="button" data-on-click="selectEvictDays(90)" data-days="90" class="evict-day-btn px-2.5 py-1 rounded-md font-mono text-[11px]">90 天</button>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Windows 资源管理器云同步集成（本地明文目录时自动隐藏） -->
-                <div id="cfapiIntegrationCard" class="pt-2 space-y-3 border-t border-slate-100 dark:border-slate-800">
-                  <div class="flex items-center justify-between">
-                    <div class="flex items-center gap-2">
-                      <i data-lucide="layout-grid" class="w-4 h-4 text-sky-500"></i>
-                      <span class="text-sm font-medium text-slate-800 dark:text-slate-200">Windows 资源管理器云同步集成</span>
-                    </div>
-                    <label class="relative inline-flex items-center cursor-pointer">
-                      <input id="cfapiToggle" type="checkbox" checked data-on-change="toggleCfapiSubPanel(this.checked)" class="sr-only peer" />
-                      <div class="w-9 h-5 bg-slate-200 dark:bg-slate-700 rounded-full peer peer-checked:bg-sky-500 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-4"></div>
-                    </label>
-                  </div>
-                  <div id="cfapiSubPanel" class="pl-3 border-l-2 border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
-                    <span class="text-slate-500 dark:text-slate-400">注册系统云盘状态图标与右键菜单快捷同步</span>
-                    <span class="font-mono text-[11px] text-sky-600 dark:text-sky-400">Cloud Files API</span>
-                  </div>
+            <section aria-labelledby="appearanceSettingsHeading">
+              <h2 id="appearanceSettingsHeading" class="settings-heading"><i data-lucide="palette" class="w-4 h-4"></i>外观</h2>
+              <div class="settings-card">
+                <div class="setting-row">
+                  <div class="flex items-center gap-2">主题 <span id="settingsTheme" class="text-slate-500 dark:text-slate-400">—</span></div>
+                  <button type="button" data-on-click="toggleTheme()" class="settings-button">切换主题</button>
                 </div>
               </div>
             </section>
 
-            <!-- 板块 2：本地索引 -->
-            <section id="sec-index" data-sec="index" class="settings-section space-y-4 scroll-mt-6">
-              <div class="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                <i data-lucide="database" class="w-3.5 h-3.5 text-indigo-500"></i>
-                <span>本地索引</span>
-              </div>
-
-              <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-5 space-y-5">
-                <!-- 离线缩略图开关与折叠配置 -->
-                <div class="space-y-3">
-                  <div class="flex items-center justify-between">
-                    <span class="text-sm font-medium text-slate-800 dark:text-slate-200">离线低清缩略图与音频片段缓存</span>
-                    <label class="relative inline-flex items-center cursor-pointer">
-                      <input id="offlineThumbToggle" type="checkbox" checked data-on-change="toggleOfflineThumb(this.checked)" class="sr-only peer" />
-                      <div class="w-9 h-5 bg-slate-200 dark:bg-slate-700 rounded-full peer peer-checked:bg-indigo-500 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-4"></div>
-                    </label>
-                  </div>
-                  <div id="offlineThumbSubPanel" class="pl-3 border-l-2 border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
-                    <span class="text-slate-500 dark:text-slate-400">生成 WebP 微缩图与 Opus 音频摘录（节点离线时仍可预览）</span>
-                    <span class="font-mono text-[11px] text-slate-500">上限 512 MB</span>
-                  </div>
-                </div>
-
-                <div class="h-px bg-slate-100 dark:bg-slate-800"></div>
-
-                <!-- 扩展元数据索引 -->
-                <div class="flex items-center justify-between">
-                  <span class="text-sm font-medium text-slate-800 dark:text-slate-200">扩展元数据与全文摘要索引 (EXIF · FTS5)</span>
-                  <label class="relative inline-flex items-center cursor-pointer">
-                    <input id="extMetaToggle" type="checkbox" checked data-on-change="toggleExtMeta(this.checked)" class="sr-only peer" />
-                    <div class="w-9 h-5 bg-slate-200 dark:bg-slate-700 rounded-full peer peer-checked:bg-indigo-500 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-4"></div>
-                  </label>
-                </div>
-
-                <div class="h-px bg-slate-100 dark:bg-slate-800"></div>
-
-                <!-- 索引空间占用检查与清理 -->
-                <div class="space-y-2.5">
-                  <div class="flex items-center justify-between text-xs">
-                    <span class="text-slate-500 dark:text-slate-400">本地索引总占用</span>
-                    <span id="indexTotalSizeLabel" class="font-mono font-medium text-slate-800 dark:text-slate-200">—</span>
-                  </div>
-                  <div class="h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex">
-                    <div id="indexMetaBar" class="bg-indigo-500 h-full transition-all" style="width: 0%"></div>
-                    <div id="indexThumbBar" class="bg-sky-400 h-full transition-all" style="width: 0%"></div>
-                  </div>
-                  <div class="flex items-center justify-between text-[11px] text-slate-400">
-                    <div class="flex items-center gap-3">
-                      <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-indigo-500"></span>元数据 <span id="indexMetaSizeText" class="font-mono">—</span></span>
-                      <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-sky-400"></span>缩略图 <span id="indexThumbSizeText" class="font-mono">—</span></span>
-                    </div>
-                    <div class="flex items-center gap-2">
-                      <button data-on-click="cleanThumbCache()" class="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition-colors">清理缩略图</button>
-                      <button data-on-click="compactLocalIndex()" class="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition-colors">整理碎片</button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            <!-- 板块 3：安全 -->
-            <section id="sec-security" data-sec="security" class="settings-section space-y-4 scroll-mt-6">
-              <div class="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                <i data-lucide="shield" class="w-3.5 h-3.5 text-amber-500"></i>
-                <span>安全</span>
-              </div>
-
-              <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-5 space-y-5">
-                <!-- 无感默认端到端加密 -->
-                <div class="flex items-center justify-between">
-                  <div class="flex items-center gap-2.5">
-                    <i data-lucide="shield-check" class="w-4 h-4 text-emerald-500"></i>
-                    <div>
-                      <span class="text-sm font-medium text-slate-800 dark:text-slate-200">传输端到端加密</span>
-                      <span class="block text-[11px] text-slate-400">基于 QUIC / TLS 协议全自动协商，无需手动配置</span>
-                    </div>
-                  </div>
-                  <span class="inline-flex items-center gap-1 text-[11px] font-mono px-2.5 py-1 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-                    <i data-lucide="lock" class="w-3 h-3"></i> 默认开启
-                  </span>
-                </div>
-
-                <div class="h-px bg-slate-100 dark:bg-slate-800"></div>
-
-                <!-- 块级仓库访问密码 -->
-                <div class="space-y-3">
-                  <div class="flex items-center justify-between">
-                    <div class="flex items-center gap-2.5">
-                      <i data-lucide="key-round" class="w-4 h-4 text-amber-500"></i>
-                      <div>
-                        <span class="text-sm font-medium text-slate-800 dark:text-slate-200">仓库访问密码</span>
-                        <span class="block text-[11px] text-slate-400">仅块级仓库支持，新设备接入同步时需验证此密码</span>
-                      </div>
-                    </div>
-                    <span id="repoPasswordStatusPill" class="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
-                      未设置密码
-                    </span>
-                  </div>
-
-                  <div id="blockPasswordConfigBox" class="space-y-2.5 pt-1">
-                    <div class="flex items-center gap-2">
-                      <input
-                        id="repoPasswordInput"
-                        type="password"
-                        placeholder="设置新设备连接密码（留空则免密接入）"
-                        class="flex-1 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-slate-800 dark:text-slate-200 focus:border-amber-500 outline-none"
-                      />
-                      <button
-                        type="button"
-                        data-on-click="saveRepoPassword()"
-                        class="px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-xs font-medium text-white transition-colors shrink-0"
-                      >
-                        保存密码
-                      </button>
-                      <button
-                        type="button"
-                        id="clearRepoPasswordBtn"
-                        data-on-click="clearRepoPassword()"
-                        class="hidden px-2.5 py-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs text-slate-600 dark:text-slate-300 transition-colors shrink-0"
-                      >
-                        清除
-                      </button>
-                    </div>
-                  </div>
-
-                  <div id="plainPasswordNoticeBox" class="hidden flex items-center justify-between px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                    <span>当前为明文目录，切换为“块级仓库”后可配置连接密码</span>
-                    <button type="button" data-on-click="scrollToSettingsSection('general')" class="text-rust-500 hover:underline font-medium shrink-0 ml-2">前往切换</button>
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            <!-- 板块 4：网络与节点 -->
-            <section id="sec-network" data-sec="network" class="settings-section space-y-4 scroll-mt-6 pb-12">
-              <div class="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                <i data-lucide="radio" class="w-3.5 h-3.5 text-emerald-500"></i>
-                <span>网络与节点</span>
-              </div>
-
-              <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-5 space-y-5">
-                <div class="flex items-center justify-between">
-                  <div>
-                    <span class="text-sm font-medium text-slate-800 dark:text-slate-200">本机充当中继与索引节点</span>
-                    <span class="block text-[11px] text-slate-400">允许其他设备通过本机发现彼此并中继加密数据块</span>
-                  </div>
-                  <label class="relative inline-flex items-center cursor-pointer">
-                    <input type="checkbox" data-on-change="toggleRelay(this.checked)" class="sr-only peer" />
-                    <div class="w-9 h-5 bg-slate-200 dark:bg-slate-700 rounded-full peer peer-checked:bg-emerald-500 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-4"></div>
-                  </label>
-                </div>
-
-                <div class="h-px bg-slate-100 dark:bg-slate-800"></div>
-
-                <div class="flex items-center justify-between text-xs">
-                  <span class="text-slate-500 dark:text-slate-400">本机节点 ID (iroh NodeId)</span>
-                  <span class="font-mono text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 px-2.5 py-1 rounded-md truncate select-all max-w-[70%]" id="localNodeId">—</span>
-                </div>
-                <div id="activePeerControls" class="hidden space-y-2 text-xs">
-                  <label for="activePeerAddress" class="text-slate-500 dark:text-slate-400">同步配对地址</label>
-                  <div class="flex gap-2">
-                    <input id="activePeerAddress" readonly class="min-w-0 flex-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-3 py-1.5 font-mono select-all">
-                    <button id="stopActivePeer" type="button" class="px-3 py-1.5 rounded-lg text-rose-600 dark:text-rose-400 bg-rose-500/10">停止同步</button>
-                  </div>
-                </div>
+            <section aria-labelledby="indexSettingsHeading">
+              <h2 id="indexSettingsHeading" class="settings-heading"><i data-lucide="database" class="w-4 h-4"></i>本地索引</h2>
+              <div class="settings-card">
+                <dl>
+                  <div class="setting-row"><dt>总占用</dt><dd id="indexTotalSizeLabel" class="font-mono">—</dd></div>
+                  <div class="setting-row"><dt>元数据</dt><dd id="indexMetaSizeText" class="font-mono">—</dd></div>
+                  <div class="setting-row"><dt>缩略图</dt><dd id="indexThumbSizeText" class="font-mono">—</dd></div>
+                  <div class="setting-row"><dt>离线预览缓存设置</dt><dd class="setting-unavailable">暂不可用</dd></div>
+                  <div class="setting-row"><dt>扩展元数据与全文索引</dt><dd class="setting-unavailable">暂不可用</dd></div>
+                  <div class="setting-row"><dt>清理缩略图</dt><dd class="setting-unavailable">暂不可用</dd></div>
+                  <div class="setting-row"><dt>整理索引碎片</dt><dd class="setting-unavailable">暂不可用</dd></div>
+                </dl>
               </div>
             </section>
           </div>
 
-          <!-- 右侧目录导航 -->
-          <nav class="hidden lg:block w-44 p-5 border-l border-slate-200/80 dark:border-slate-800 shrink-0">
-            <div class="sticky top-6 space-y-1 text-xs">
-              <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400 px-2.5 pb-1.5">配置目录</div>
-              <button data-on-click="scrollToSettingsSection('general')" data-toc="general" class="toc-btn w-full text-left px-2.5 py-1.5 rounded-lg font-medium bg-rust-500/10 text-rust-600 dark:text-rust-400 transition-colors">常规与存储</button>
-              <button data-on-click="scrollToSettingsSection('index')" data-toc="index" class="toc-btn w-full text-left px-2.5 py-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">本地索引</button>
-              <button data-on-click="scrollToSettingsSection('security')" data-toc="security" class="toc-btn w-full text-left px-2.5 py-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">安全</button>
-              <button data-on-click="scrollToSettingsSection('network')" data-toc="network" class="toc-btn w-full text-left px-2.5 py-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">网络与节点</button>
-            </div>
-          </nav>
+          <div data-settings-scope="repo" hidden class="max-w-3xl mx-auto space-y-6">
+            <section aria-labelledby="storageSettingsHeading">
+              <h2 id="storageSettingsHeading" class="settings-heading"><i data-lucide="hard-drive" class="w-4 h-4"></i>存储与同步</h2>
+              <div class="settings-card">
+                <dl>
+                  <div class="setting-row"><dt>仓库类型</dt><dd id="settingsRepoType"></dd></div>
+                  <div data-local-repo hidden class="setting-row"><dt>存储后端</dt><dd>本地目录</dd></div>
+                  <div data-local-repo hidden class="setting-row"><dt>本地路径</dt><dd id="settingsRepoPath" class="font-mono break-all text-right select-all"></dd></div>
+                  <div data-local-repo hidden class="setting-row"><dt>存储形态</dt><dd id="settingsRepoFormat"></dd></div>
+                  <div data-local-repo hidden class="setting-row"><dt>更换目录或存储形态</dt><dd class="setting-unavailable">暂不可用</dd></div>
+                  <div class="setting-row"><dt>同步性能预设</dt><dd class="setting-unavailable">暂不可用</dd></div>
+                  <div class="setting-row"><dt>自动释放闲置文件</dt><dd class="setting-unavailable">暂不可用</dd></div>
+                  <div class="setting-row"><dt>Windows 资源管理器集成</dt><dd class="setting-unavailable">暂不可用</dd></div>
+                </dl>
+              </div>
+            </section>
+
+            <section aria-labelledby="sharingSettingsHeading">
+              <h2 id="sharingSettingsHeading" class="settings-heading"><i data-lucide="link" class="w-4 h-4"></i>设备与访问</h2>
+              <div class="settings-card">
+                <dl>
+                  <div class="setting-row">
+                    <dt id="settingsPeerLabel">同步配对地址</dt>
+                    <dd id="settingsPeerAddress" class="font-mono break-all text-right select-all">—</dd>
+                  </div>
+                  <div data-local-repo hidden class="setting-row">
+                    <dt>已授权的接收端</dt>
+                    <dd><ul id="settingsAuthorizedPeerList" class="font-mono space-y-1 break-all text-right select-all"></ul></dd>
+                  </div>
+                  <div class="setting-row"><dt>仓库访问密码</dt><dd class="setting-unavailable">暂不可用</dd></div>
+                </dl>
+                <form id="predefinedHostsForm" class="border-t border-slate-100 dark:border-slate-800 px-4 py-3 space-y-2">
+                  <label for="predefinedHostsInput" class="block text-xs font-medium">预定义主机</label>
+                  <textarea id="predefinedHostsInput" rows="3" spellcheck="false" aria-describedby="predefinedHostsHint" placeholder="192.168.1.20&#10;nas.example.com" class="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs font-mono select-text"></textarea>
+                  <p id="predefinedHostsHint" class="text-[11px] text-slate-500 dark:text-slate-400"></p>
+                  <div class="flex flex-wrap justify-end gap-2">
+                    <button id="syncReceivedShare" type="button" data-received-repo hidden class="settings-button">刷新索引</button>
+                    <button id="savePredefinedHosts" type="submit" class="settings-button">保存主机</button>
+                  </div>
+                </form>
+                <div id="activePeerControls" data-local-repo hidden class="border-t border-slate-100 dark:border-slate-800 px-4 py-3 text-right">
+                  <button type="button" data-share-code="permanent" class="settings-button">复制永久共享码</button>
+                  <button type="button" data-share-code="temporary" class="settings-button">生成临时共享码</button>
+                  <button id="stopActivePeer" type="button" class="settings-button text-rose-700 dark:text-rose-300">停止发布</button>
+                </div>
+              </div>
+            </section>
+          </div>
         </div>
       </div>
     </main>
@@ -596,148 +425,15 @@
   <!-- 右键上下文菜单 -->
   <div id="contextMenu" class="hidden fixed z-50 w-52 bg-white dark:bg-slate-900 rounded-xl shadow-xl border border-slate-200 dark:border-slate-800 py-1.5 text-xs"></div>
 
-  <!-- 存储形态切换对比确认弹窗 -->
-  <div id="storageFormatModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-    <div class="w-full max-w-lg bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
-      <div class="flex items-center gap-2.5 text-amber-500">
-        <i data-lucide="alert-triangle" class="w-5 h-5"></i>
-        <h3 class="text-sm font-semibold text-slate-900 dark:text-white">切换存储形态将重新索引并全量同步</h3>
-      </div>
-
-      <div class="grid grid-cols-2 gap-3 text-xs">
-        <div id="compareCardBlock" class="rounded-xl border p-3.5 space-y-2 transition-all">
-          <div class="font-semibold text-slate-900 dark:text-white flex items-center justify-between">
-            <span>去重存储</span>
-            <span class="text-[10px] font-mono text-indigo-500">去重</span>
-          </div>
-          <ul class="space-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-            <li class="text-emerald-600 dark:text-emerald-400">+ 跨文件块级去重与秒传</li>
-            <li class="text-emerald-600 dark:text-emerald-400">+ 支持仓库连接密码</li>
-            <li class="text-emerald-600 dark:text-emerald-400">+ 启动后资源管理器云集成直接访问</li>
-            <li class="text-amber-600 dark:text-amber-400">- 底层目录为数据块碎片</li>
-          </ul>
-        </div>
-        <div id="compareCardPlain" class="rounded-xl border p-3.5 space-y-2 transition-all">
-          <div class="font-semibold text-slate-900 dark:text-white flex items-center justify-between">
-            <span>文件存储</span>
-            <span class="text-[10px] font-mono text-slate-400">文件</span>
-          </div>
-          <ul class="space-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-            <li class="text-emerald-600 dark:text-emerald-400">+ 保留原始文件可直接读写</li>
-            <li class="text-emerald-600 dark:text-emerald-400">+ 本地路径支持块级差异传输</li>
-            <li class="text-amber-600 dark:text-amber-400">- SMB/WebDAV 退化为整文件同步</li>
-          </ul>
-        </div>
-      </div>
-
-      <div class="flex justify-end gap-2 pt-1">
-        <button data-on-click="closeStorageFormatModal()" class="px-3.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">取消</button>
-        <button data-on-click="confirmStorageFormatChange()" class="px-4 py-1.5 rounded-lg text-xs font-medium bg-rust-500 hover:bg-rust-600 text-white">确认切换并重建</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- 添加同步文件夹引导向导 -->
-  <div id="addRepoModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-    <div class="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
-      <div class="flex items-center justify-between">
-        <div class="flex items-center gap-2">
-          <i data-lucide="folder-plus" class="w-4 h-4 text-rust-500"></i>
-          <h3 class="text-sm font-semibold text-slate-900 dark:text-white">添加同步文件夹</h3>
-        </div>
-        <button data-on-click="closeAddRepoModal()" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200">
-          <i data-lucide="x" class="w-4 h-4"></i>
-        </button>
-      </div>
-
-      <div class="space-y-3 text-xs">
-        <div>
-          <label class="block text-slate-500 dark:text-slate-400 mb-1">同步文件夹名称</label>
-          <input id="newRepoNameInput" type="text" placeholder="例如：项目设计稿 / 个人知识库" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-slate-900 dark:text-white outline-none focus:border-rust-500" />
-        </div>
-
-        <div>
-          <label class="block text-slate-500 dark:text-slate-400 mb-1">选择存储位置</label>
-          <div class="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800" id="newRepoBackendTabs">
-            <button type="button" data-on-click="selectNewRepoBackend('local')" data-nbackend="local" class="nbackend-btn py-1.5 rounded-lg font-medium flex items-center justify-center gap-1.5 bg-white dark:bg-slate-900 shadow-2xs">
-              <i data-lucide="folder" class="w-3.5 h-3.5 text-amber-500"></i>本地目录
-            </button>
-            <button type="button" data-on-click="selectNewRepoBackend('smb')" data-nbackend="smb" class="nbackend-btn py-1.5 rounded-lg font-medium flex items-center justify-center gap-1.5 text-slate-500">
-              <i data-lucide="server" class="w-3.5 h-3.5 text-sky-500"></i>SMB 共享
-            </button>
-            <button type="button" data-on-click="selectNewRepoBackend('webdav')" data-nbackend="webdav" class="nbackend-btn py-1.5 rounded-lg font-medium flex items-center justify-center gap-1.5 text-slate-500">
-              <i data-lucide="globe" class="w-3.5 h-3.5 text-indigo-500"></i>WebDAV
-            </button>
-          </div>
-        </div>
-
-        <div>
-          <label id="newRepoPathLabel" class="block text-slate-500 dark:text-slate-400 mb-1">本地文件夹路径</label>
-          <input id="newRepoPathInput" type="text" class="w-full font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-slate-900 dark:text-white outline-none focus:border-rust-500" />
-        </div>
-
-        <!-- 远端认证凭据（SMB / WebDAV 时展开） -->
-        <div id="newRepoAuthFields" class="hidden grid-cols-2 gap-2">
-          <div>
-            <label class="block text-slate-500 dark:text-slate-400 mb-1">账号</label>
-            <input id="newRepoUserInput" type="text" placeholder="用户名" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-slate-900 dark:text-white outline-none focus:border-rust-500" />
-          </div>
-          <div>
-            <label class="block text-slate-500 dark:text-slate-400 mb-1">密码</label>
-            <input id="newRepoPassInput" type="password" placeholder="••••••••" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-slate-900 dark:text-white outline-none focus:border-rust-500" />
-          </div>
-        </div>
-
-        <!-- 存储形态与安全选项 -->
-        <div class="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 p-3 space-y-2.5">
-          <div class="flex items-center justify-between">
-            <span class="text-slate-600 dark:text-slate-300 font-medium">存储形态</span>
-            <div class="inline-flex p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800" id="newRepoFormatSegmented">
-              <button type="button" data-on-click="selectNewRepoFormat(false)" data-nformat="plain" class="nformat-btn px-2.5 py-1 rounded-md text-[11px] font-medium transition-all">文件</button>
-              <button type="button" data-on-click="selectNewRepoFormat(true)" data-nformat="block" class="nformat-btn px-2.5 py-1 rounded-md text-[11px] font-medium transition-all">去重</button>
-            </div>
-          </div>
-
-          <div id="newRepoBlockPwdRow" class="hidden space-y-1.5 pt-1 border-t border-slate-200/60 dark:border-slate-800">
-            <div class="flex items-center justify-between text-[11px]">
-              <span class="text-slate-600 dark:text-slate-300 font-medium flex items-center gap-1">
-                <i data-lucide="key-round" class="w-3 h-3 text-amber-500"></i> 仓库访问密码
-              </span>
-              <span class="text-slate-400">新设备连接时校验</span>
-            </div>
-            <input
-              id="newRepoBlockPwdInput"
-              type="password"
-              placeholder="设置连接密码（可选）"
-              class="w-full font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1.5 focus:border-amber-500 outline-none"
-            />
-          </div>
-
-          <div class="h-px bg-slate-200/60 dark:bg-slate-800"></div>
-          <div class="flex items-center justify-between text-[11px]">
-            <span class="text-slate-600 dark:text-slate-300 font-medium flex items-center gap-1.5">
-              <i data-lucide="shield-check" class="w-3.5 h-3.5 text-emerald-500"></i> 端到端传输加密
-            </span>
-            <span class="font-mono text-emerald-600 dark:text-emerald-400">默认开启</span>
-          </div>
-        </div>
-      </div>
-
-      <div class="flex justify-end gap-2 pt-1">
-        <button data-on-click="closeAddRepoModal()" class="px-3.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">取消</button>
-        <button data-on-click="submitAddRepo()" class="px-4 py-1.5 rounded-lg text-xs font-medium bg-rust-500 hover:bg-rust-600 text-white">创建并开始同步</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- IP 直连弹窗 -->
+  <!-- 打开共享弹窗 -->
   <div id="ipConnectModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
     <div class="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
       <div class="flex items-center justify-between">
-        <span class="text-sm font-semibold">通过 IP 直连设备</span>
+        <span class="text-sm font-semibold">打开其他人的共享</span>
         <button data-on-click="closeIpConnectModal()" class="text-slate-400 hover:text-slate-600"><i data-lucide="x" class="w-4 h-4"></i></button>
       </div>
-      <input id="ipAddressInput" type="text" placeholder="192.168.1.88:22000" class="w-full text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 outline-none focus:border-rust-500" />
+      <label for="ipAddressInput" class="block text-xs">共享码</label>
+      <textarea id="ipAddressInput" rows="4" spellcheck="false" placeholder="粘贴共享码" class="w-full text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 outline-none focus:border-rust-500"></textarea>
       <div class="flex justify-end gap-2">
         <button data-on-click="closeIpConnectModal()" class="px-3 py-1.5 rounded-lg text-xs text-slate-500">取消</button>
         <button data-on-click="submitIpConnect()" class="px-4 py-1.5 rounded-lg text-xs font-medium bg-rust-500 text-white">建立连接</button>
@@ -762,14 +458,27 @@
       </div>
     </form>
   </dialog>
-  <dialog id="share-setup" class="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 p-5 shadow-xl backdrop:bg-slate-950/60" aria-labelledby="share-setup-title">
-    <form id="share-setup-form" class="space-y-3 text-xs">
-      <h2 id="share-setup-title" class="text-sm font-semibold">授权同步设备</h2>
-      <label for="share-listen" class="block text-slate-500">本机监听地址</label>
-      <input id="share-listen" required value="127.0.0.1:48222" class="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono">
-      <label for="share-allowed" class="block text-slate-500">接收端节点 ID（每行一个）</label>
-      <textarea id="share-allowed" required rows="2" class="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono"></textarea>
-      <div class="flex justify-end gap-2"><button id="share-back" type="button" class="px-3 py-1.5 rounded-lg">返回</button><button id="share-start" class="px-4 py-1.5 rounded-lg bg-rust-500 hover:bg-rust-600 text-white">开始同步</button></div>
+  <dialog id="share-setup" class="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 p-5 shadow-xl backdrop:bg-slate-950/60" aria-labelledby="share-setup-title">
+    <form id="share-setup-form" class="space-y-4 text-xs">
+      <h2 id="share-setup-title" class="text-sm font-semibold">创建共享文件夹</h2>
+      <div class="space-y-1.5">
+        <label for="newRepoPathInput" class="block text-slate-600 dark:text-slate-300">本地文件夹</label>
+        <div class="flex gap-2">
+          <input id="newRepoPathInput" type="text" required placeholder="选择文件夹或输入完整路径" class="min-w-0 flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono" />
+          <button id="share-browse" type="button" class="settings-button shrink-0">浏览…</button>
+        </div>
+      </div>
+      <div class="space-y-1.5">
+        <label for="share-code-kind" class="block text-slate-600 dark:text-slate-300">共享码类型</label>
+        <select id="share-code-kind" class="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2">
+          <option value="temporary">临时共享码 · 15 分钟内可授权一台设备</option>
+          <option value="permanent">永久共享码 · 可重复授权设备</option>
+        </select>
+      </div>
+      <div class="flex justify-end gap-2">
+        <button id="share-back" type="button" class="settings-button">取消</button>
+        <button id="share-start" type="submit" class="px-4 py-1.5 rounded-lg bg-rust-500 hover:bg-rust-600 text-white disabled:opacity-50">创建共享</button>
+      </div>
     </form>
   </dialog>
 </body>

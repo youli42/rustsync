@@ -4,7 +4,7 @@
 
 ## 功能
 
-- 发布本地文件夹，仅允许指定设备 ID 的接收端连接
+- 创建本地共享文件夹，接收端粘贴永久或临时共享码后自动授权
 - 接收端同步目录索引，按需下载文件并做 BLAKE3 校验
 - 离线缩略图预览，可释放本地正文缓存
 - 发布端按需刷新索引（文件改动无需重启）；同步后回收无引用的缓存与缩略图
@@ -23,9 +23,8 @@ cargo build -p rustsync-desktop   # 桌面应用
 ## 使用
 
 ```bash
-rustsync --state .rustsync id
-rustsync --state .rustsync share <目录> --bind 192.168.1.10:48222 --allow <接收端设备ID>
-rustsync --state .rustsync sync <设备ID@IP:端口>
+rustsync --state .rustsync share <目录>
+rustsync --state .rustsync sync <共享码>
 rustsync --state .rustsync list
 rustsync --state .rustsync get <相对路径>
 rustsync --state .rustsync preview <相对路径>
@@ -34,9 +33,19 @@ rustsync --state .rustsync release <相对路径>
 
 桌面端状态目录默认在系统应用数据目录，可用 `RUSTSYNC_STATE_DIR` 覆盖。
 
+桌面端从「＋」创建共享，选本地目录和共享码类型即可。接收端从「＋ → 打开其他人的共享」粘贴共享码，连接后自动授权该设备。临时共享码在 15 分钟内可以授权一台设备，永久共享码可以多次使用。已经授权的设备可直接重连。CLI 的 `share` 默认生成临时共享码，传入 `--permanent` 可获取永久共享码。旧的 `id` 和 `share --allow` 仍可用于手动配对。
+
+在「仓库设置 → 设备与访问」可以复制共享码并管理预定义主机，每行填写一个 IP 或域名。共享码会附上发布端配置的主机列表。接收端也可以修改自己的列表，连接时会解析域名并使用发布端监听端口。
+
+CLI 可以重复传入 `--host`。`share` 用它设置并输出共享的地址候选，`sync` 则用它连接并在索引拉取成功后保存。两条命令都支持 `--clear-hosts`。
+
+```bash
+rustsync --state .rustsync sync <共享码> --host 192.168.1.20 --host nas.example.com
+```
+
 ## 协议与兼容
 
-当前协议为 `rustsync/2`，收发两端需同时升级；开发阶段不保证跨版本兼容。
+当前协议为 `rustsync/2`。共享码功能需要在两端使用支持共享码的版本。开发阶段不保证跨版本兼容。
 
 ## 数据与安全
 

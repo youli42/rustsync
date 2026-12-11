@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, sync::Mutex};
 
-use rustsync::{IndexSnapshot, PublishedShare, Receiver, ShareInfo};
+use rustsync::{IndexSnapshot, PublishedShare, Receiver, ShareCodeKind, ShareInfo};
 use tauri::{
     Manager, State, WebviewWindow, async_runtime,
     ipc::{Channel, Response},
@@ -60,6 +60,22 @@ async fn sync_index(receiver: State<'_, Receiver>, pairing: String) -> Result<us
         .sync(&pairing)
         .await
         .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn set_received_predefined_hosts(
+    receiver: State<'_, Receiver>,
+    pairing: String,
+    hosts: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let receiver = receiver.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        receiver
+            .set_predefined_hosts(&pairing, &hosts)
+            .map_err(|error| format!("{error:#}"))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -121,7 +137,46 @@ async fn choose_folder(window: WebviewWindow) -> Result<Option<PathBuf>, String>
 #[tauri::command]
 async fn active_share(publisher: State<'_, PublisherState>) -> Result<Option<ShareInfo>, String> {
     let active = publisher.0.lock().await;
-    Ok(active.as_ref().map(|share| share.info().clone()))
+    let Some(share) = active.as_ref() else {
+        return Ok(None);
+    };
+    share
+        .current_info()
+        .await
+        .map(Some)
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn get_share_code(
+    publisher: State<'_, PublisherState>,
+    kind: ShareCodeKind,
+) -> Result<String, String> {
+    let active = publisher.0.lock().await;
+    let share = active
+        .as_ref()
+        .ok_or_else(|| "共享文件夹已停止。".to_owned())?;
+    share
+        .share_code(kind)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn set_published_predefined_hosts(
+    publisher: State<'_, PublisherState>,
+    directory: PathBuf,
+    pairing: String,
+    hosts: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let mut active = publisher.0.lock().await;
+    let share = active
+        .as_mut()
+        .filter(|share| share.info().directory == directory && share.info().pairing == pairing)
+        .ok_or_else(|| "共享文件夹已切换或停止。".to_owned())?;
+    share
+        .set_predefined_hosts(&hosts)
+        .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -130,8 +185,8 @@ async fn start_share(
     publisher: State<'_, PublisherState>,
     directory: PathBuf,
     bind: String,
-    allowed: Vec<String>,
-) -> Result<ShareInfo, String> {
+    kind: ShareCodeKind,
+) -> Result<(ShareInfo, String), String> {
     if !directory.is_absolute() {
         return Err("请选择或输入文件夹的完整路径。".into());
     }
@@ -144,12 +199,19 @@ async fn start_share(
         return Err("请先停止当前发布。".into());
     }
     let share = receiver
-        .start_share(&directory, bind, &allowed)
+        .create_share(&directory, bind)
         .await
         .map_err(|error| format!("{error:#}"))?;
+    let code = match share.share_code(kind).await {
+        Ok(code) => code,
+        Err(error) => {
+            let _ = share.stop().await;
+            return Err(format!("{error:#}"));
+        }
+    };
     let info = share.info().clone();
     *active = Some(share);
-    Ok(info)
+    Ok((info, code))
 }
 
 #[tauri::command]
@@ -178,12 +240,15 @@ fn main() {
             watch_direct_peers,
             list_files,
             sync_index,
+            set_received_predefined_hosts,
             get_file,
             preview_file,
             release_file,
             index_sizes,
             choose_folder,
             active_share,
+            get_share_code,
+            set_published_predefined_hosts,
             start_share,
             stop_share
         ])

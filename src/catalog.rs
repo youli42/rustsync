@@ -17,6 +17,7 @@ use tempfile::NamedTempFile;
 use crate::{
     FileStatus, IndexSnapshot,
     network::{Peer, StaleFile},
+    share_code::ShareCodeKind,
     thumbnail,
 };
 
@@ -341,6 +342,26 @@ impl Catalog {
                 path TEXT NOT NULL,
                 hash TEXT NOT NULL,
                 PRIMARY KEY (path, hash)
+            );
+            CREATE TABLE IF NOT EXISTS predefined_hosts (
+                scope TEXT NOT NULL,
+                folder BLOB NOT NULL,
+                hosts TEXT NOT NULL,
+                PRIMARY KEY (scope, folder)
+            );
+            CREATE TABLE IF NOT EXISTS share_codes (
+                folder BLOB NOT NULL,
+                token BLOB NOT NULL CHECK (length(token) = 32),
+                expires_at INTEGER,
+                used_by TEXT,
+                PRIMARY KEY (folder, token)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS permanent_share_code ON share_codes(folder)
+                WHERE expires_at IS NULL;
+            CREATE TABLE IF NOT EXISTS share_members (
+                folder BLOB NOT NULL,
+                device TEXT NOT NULL,
+                PRIMARY KEY (folder, device)
             );",
         )?;
         Ok(Self(db, state.to_owned()))
@@ -394,14 +415,20 @@ impl Catalog {
         }
     }
 
-    pub fn save_index(&mut self, peer: Peer, entries: &[FileEntry]) -> Result<()> {
+    pub fn save_index(
+        &mut self,
+        peer: Peer,
+        entries: &[FileEntry],
+        predefined_hosts: Option<&[String]>,
+    ) -> Result<()> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO source VALUES (1, ?1)",
-            [peer.to_string()],
-        )?;
+        let peer = peer.to_string();
+        tx.execute("INSERT OR REPLACE INTO source VALUES (1, ?1)", [&peer])?;
+        if let Some(hosts) = predefined_hosts {
+            write_predefined_hosts(&tx, "received", peer.as_bytes(), hosts)?;
+        }
         tx.execute("DELETE FROM files", [])?;
         tx.execute("DELETE FROM file_previews", [])?;
         {
@@ -429,7 +456,7 @@ impl Catalog {
     pub fn index(&self, state: &Path) -> Result<Option<IndexSnapshot>> {
         let tx = self.0.unchecked_transaction()?;
         let peer = tx
-            .query_row("SELECT peer FROM source", [], |row| row.get(0))
+            .query_row("SELECT peer FROM source", [], |row| row.get::<_, String>(0))
             .optional()?;
         let Some(peer) = peer else { return Ok(None) };
         let mut query = tx.prepare(
@@ -455,8 +482,106 @@ impl Catalog {
             });
         }
         drop(query);
+        let predefined_hosts = read_predefined_hosts(&tx, "received", peer.as_bytes())?;
         tx.commit()?;
-        Ok(Some(IndexSnapshot { peer, files }))
+        Ok(Some(IndexSnapshot {
+            peer,
+            files,
+            predefined_hosts,
+        }))
+    }
+
+    pub fn predefined_hosts(&self, scope: &str, folder: &[u8]) -> Result<Vec<String>> {
+        read_predefined_hosts(&self.0, scope, folder)
+    }
+
+    pub fn set_predefined_hosts(&self, scope: &str, folder: &[u8], hosts: &[String]) -> Result<()> {
+        write_predefined_hosts(&self.0, scope, folder, hosts)
+    }
+
+    pub fn share_code(&mut self, folder: &[u8], kind: ShareCodeKind) -> Result<[u8; 32]> {
+        let token = SecretKey::generate().to_bytes();
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let token = match kind {
+            ShareCodeKind::Permanent => {
+                tx.execute(
+                    "INSERT INTO share_codes (folder, token) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                    params![folder, token.as_slice()],
+                )?;
+                let existing: Vec<u8> = tx.query_row(
+                    "SELECT token FROM share_codes WHERE folder = ?1 AND expires_at IS NULL",
+                    [folder],
+                    |row| row.get(0),
+                )?;
+                existing
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("stored share code is damaged"))?
+            }
+            ShareCodeKind::Temporary => {
+                tx.execute(
+                    "DELETE FROM share_codes WHERE folder = ?1 AND expires_at <= unixepoch()",
+                    [folder],
+                )?;
+                tx.execute(
+                    "INSERT INTO share_codes (folder, token, expires_at) VALUES (?1, ?2, unixepoch() + 900)",
+                    params![folder, token.as_slice()],
+                )?;
+                token
+            }
+        };
+        tx.commit()?;
+        Ok(token)
+    }
+
+    pub fn authorize_share_code(
+        &mut self,
+        folder: &[u8],
+        token: &[u8; 32],
+        device: &str,
+    ) -> Result<bool> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let allowed: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM share_codes WHERE folder = ?1 AND token = ?2
+                    AND (expires_at IS NULL OR expires_at > unixepoch())
+                    AND (used_by IS NULL OR used_by = ?3)
+            )",
+            params![folder, token.as_slice(), device],
+            |row| row.get(0),
+        )?;
+        if allowed {
+            tx.execute(
+                "INSERT OR IGNORE INTO share_members VALUES (?1, ?2)",
+                params![folder, device],
+            )?;
+            tx.execute(
+                "UPDATE share_codes SET used_by = ?3 WHERE folder = ?1 AND token = ?2 AND expires_at IS NOT NULL",
+                params![folder, token.as_slice(), device],
+            )?;
+        }
+        tx.commit()?;
+        Ok(allowed)
+    }
+
+    pub fn share_member(&self, folder: &[u8], device: &str) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM share_members WHERE folder = ?1 AND device = ?2)",
+            params![folder, device],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn share_members(&self, folder: &[u8]) -> Result<Vec<String>> {
+        let mut query = self
+            .0
+            .prepare("SELECT device FROM share_members WHERE folder = ?1 ORDER BY device")?;
+        Ok(query
+            .query_map([folder], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn lookup(&self, path: &str) -> Result<(Peer, FileEntry)> {
@@ -556,6 +681,40 @@ impl Catalog {
         tx.commit()?;
         Ok(freed)
     }
+}
+
+fn read_predefined_hosts(db: &Connection, scope: &str, folder: &[u8]) -> Result<Vec<String>> {
+    let hosts = db
+        .query_row(
+            "SELECT hosts FROM predefined_hosts WHERE scope = ?1 AND folder = ?2",
+            params![scope, folder],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    match hosts {
+        Some(hosts) => Ok(serde_json::from_str(&hosts)?),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn write_predefined_hosts(
+    db: &Connection,
+    scope: &str,
+    folder: &[u8],
+    hosts: &[String],
+) -> Result<()> {
+    if hosts.is_empty() {
+        db.execute(
+            "DELETE FROM predefined_hosts WHERE scope = ?1 AND folder = ?2",
+            params![scope, folder],
+        )?;
+    } else {
+        db.execute(
+            "INSERT OR REPLACE INTO predefined_hosts (scope, folder, hosts) VALUES (?1, ?2, ?3)",
+            params![scope, folder, serde_json::to_string(hosts)?],
+        )?;
+    }
+    Ok(())
 }
 
 fn query_hashes(db: &Connection, sql: &str) -> Result<BTreeSet<String>> {
