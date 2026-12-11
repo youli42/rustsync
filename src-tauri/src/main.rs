@@ -1,39 +1,222 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use rustsync::{
-    FolderSyncReport, IndexSnapshot, PeerNode, PublishedShare, Receiver, ShareCodeKind, ShareInfo,
-    SharedConnection,
+    FolderReplica, FolderSyncReport, HostedShare, IndexSnapshot, PeerNode, Receiver,
+    ReplicaRegistration, ShareCodeKind, ShareInfo, SharedConnection,
 };
+use serde::{Deserialize, Serialize};
 use tauri::{
     Manager, State, WebviewWindow, async_runtime,
     ipc::{Channel, Response},
 };
 
 #[derive(Default)]
-struct PublisherState(async_runtime::Mutex<Option<PublishedShare>>);
-
-#[derive(Default)]
 struct DirectFeed(Mutex<Option<async_runtime::JoinHandle<()>>>);
-
 #[derive(Default)]
 struct SharedFeed(Mutex<Option<async_runtime::JoinHandle<()>>>);
 
-#[derive(Default)]
-struct LocalPeer(async_runtime::Mutex<Option<PeerNode>>);
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Preferences {
+    bind: SocketAddr,
+    hosts: Vec<SocketAddr>,
+    name: String,
+    published: Vec<PathBuf>,
+    received: BTreeMap<String, IncomingConfig>,
+}
 
-async fn ensure_peer(receiver: &Receiver, local: &LocalPeer) -> Result<(), String> {
-    let mut node = local.0.lock().await;
-    if node.is_none() {
-        *node = Some(
-            receiver
-                .start_peer("0.0.0.0:0".parse().expect("valid peer address"))
-                .await
-                .map_err(|error| format!("{error:#}"))?,
-        );
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::from(([0, 0, 0, 0], 48222)),
+            hosts: Vec::new(),
+            name: std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .ok()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "RustSync".into()),
+            published: Vec::new(),
+            received: BTreeMap::new(),
+        }
     }
-    Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct IncomingConfig {
+    directory: PathBuf,
+    pairing: String,
+}
+
+struct Incoming {
+    config: IncomingConfig,
+    folder: FolderReplica,
+    sync: async_runtime::Mutex<()>,
+    _registration: ReplicaRegistration,
+}
+
+impl Incoming {
+    fn new(folder: FolderReplica, config: IncomingConfig) -> Self {
+        let registration = folder.serve();
+        Self {
+            config,
+            folder,
+            sync: async_runtime::Mutex::new(()),
+            _registration: registration,
+        }
+    }
+
+    async fn sync(&self, force: bool) -> Result<FolderSyncReport, String> {
+        let _guard = self.sync.lock().await;
+        let backup_deleted = self.folder.backup_deleted().map_err(message)?;
+        self.folder
+            .sync(&self.config.pairing, backup_deleted, force)
+            .await
+            .map_err(message)
+    }
+}
+
+struct Desktop {
+    settings_path: PathBuf,
+    preferences: Mutex<Preferences>,
+    listener: async_runtime::Mutex<Option<PeerNode>>,
+    published: async_runtime::Mutex<BTreeMap<String, HostedShare>>,
+    received: async_runtime::Mutex<BTreeMap<String, Arc<Incoming>>>,
+    folder_changes: async_runtime::Mutex<()>,
+}
+
+impl Desktop {
+    fn save(&self, update: impl FnOnce(&mut Preferences)) -> Result<(), String> {
+        let mut current = self.preferences.lock().unwrap();
+        let mut next = current.clone();
+        update(&mut next);
+        let mut temp = tempfile::NamedTempFile::new_in(self.settings_path.parent().unwrap())
+            .map_err(message)?;
+        serde_json::to_writer(&mut temp, &next).map_err(message)?;
+        temp.as_file().sync_all().map_err(message)?;
+        temp.persist(&self.settings_path).map_err(message)?;
+        *current = next;
+        Ok(())
+    }
+
+    fn check_overlap(&self, directory: &Path) -> Result<(), String> {
+        let config = self.preferences.lock().unwrap();
+        if config
+            .published
+            .iter()
+            .chain(config.received.values().map(|entry| &entry.directory))
+            .any(|other| directory.starts_with(other) || other.starts_with(directory))
+        {
+            return Err("同步目录不能重叠，请选择其他目录。".into());
+        }
+        if self.settings_path.starts_with(directory) {
+            return Err("同步目录不能包含应用数据目录。".into());
+        }
+        Ok(())
+    }
+
+    async fn incoming(&self, id: &str) -> Result<Arc<Incoming>, String> {
+        self.received
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| "接收文件夹已停止。".into())
+    }
+}
+
+fn message(error: impl std::fmt::Display) -> String {
+    format!("{error:#}")
+}
+
+#[derive(Serialize)]
+struct NetworkSettings {
+    bind: SocketAddr,
+    actual: Option<SocketAddr>,
+    hosts: Vec<SocketAddr>,
+    name: String,
+}
+
+#[tauri::command]
+async fn network_settings(desktop: State<'_, Desktop>) -> Result<NetworkSettings, String> {
+    let listener = desktop.listener.lock().await;
+    let prefs = desktop.preferences.lock().unwrap();
+    Ok(NetworkSettings {
+        bind: prefs.bind,
+        actual: listener.as_ref().map(PeerNode::bound),
+        hosts: prefs.hosts.clone(),
+        name: prefs.name.clone(),
+    })
+}
+
+#[tauri::command]
+async fn configure_listener(
+    desktop: State<'_, Desktop>,
+    receiver: State<'_, Receiver>,
+    bind: SocketAddr,
+) -> Result<(), String> {
+    let mut listener = desktop.listener.lock().await;
+    let previous = desktop.preferences.lock().unwrap().bind;
+    if previous == bind && listener.is_some() {
+        return Ok(());
+    }
+    if let Some(node) = listener.take() {
+        node.stop().await.map_err(message)?;
+    }
+    let result = match receiver.start_peer(bind).await {
+        Ok(node) => match desktop.save(|prefs| prefs.bind = bind) {
+            Ok(()) => {
+                *listener = Some(node);
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = node.stop().await;
+                error
+            }
+        },
+        Err(error) => message(error),
+    };
+    *listener = receiver.start_peer(previous).await.ok();
+    Err(result)
+}
+
+#[tauri::command]
+fn save_device(
+    desktop: State<'_, Desktop>,
+    receiver: State<'_, Receiver>,
+    name: String,
+    hosts: Vec<SocketAddr>,
+) -> Result<(), String> {
+    let name = name.trim();
+    if name.chars().count() > 80 || name.chars().any(char::is_control) {
+        return Err("设备名称最多 80 个字符，且不能包含控制字符。".into());
+    }
+    if hosts.len() > 32
+        || hosts
+            .iter()
+            .any(|addr| addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast())
+    {
+        return Err("请输入可访问的 IP 和监听端口，最多 32 个地址。".into());
+    }
+    let name = if name.is_empty() {
+        Preferences::default().name
+    } else {
+        name.to_owned()
+    };
+    desktop.save(|prefs| {
+        prefs.name = name.clone();
+        prefs.hosts = hosts.clone();
+    })?;
+    receiver.set_device_name(name);
+    receiver.set_direct_hosts(&hosts).map_err(message)
 }
 
 #[tauri::command]
@@ -81,228 +264,359 @@ fn watch_shared_connections(
 }
 
 #[tauri::command]
-async fn device_id(receiver: State<'_, Receiver>) -> Result<String, String> {
-    let receiver = receiver.inner().clone();
-    async_runtime::spawn_blocking(move || {
-        receiver.device_id().map_err(|error| format!("{error:#}"))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+fn device_id(receiver: State<'_, Receiver>) -> Result<String, String> {
+    receiver.device_id().map_err(message)
+}
+
+#[derive(Serialize)]
+struct ReceivedInfo {
+    id: String,
+    directory: PathBuf,
+    backup_deleted: bool,
+    index: IndexSnapshot,
 }
 
 #[tauri::command]
-async fn list_files(receiver: State<'_, Receiver>) -> Result<Option<IndexSnapshot>, String> {
-    let receiver = receiver.inner().clone();
-    async_runtime::spawn_blocking(move || receiver.index().map_err(|error| format!("{error:#}")))
-        .await
-        .map_err(|error| error.to_string())?
+async fn list_folders(
+    desktop: State<'_, Desktop>,
+) -> Result<(Vec<ShareInfo>, Vec<ReceivedInfo>), String> {
+    let published = desktop.published.lock().await;
+    let mut local = Vec::with_capacity(published.len());
+    for share in published.values() {
+        local.push(share.info().await.map_err(message)?);
+    }
+    drop(published);
+    let received = desktop.received.lock().await;
+    let mut remote = Vec::with_capacity(received.len());
+    for (id, repo) in received.iter() {
+        if let Some(index) = repo.folder.index().map_err(message)? {
+            remote.push(ReceivedInfo {
+                id: id.clone(),
+                directory: repo.config.directory.clone(),
+                backup_deleted: repo.folder.backup_deleted().map_err(message)?,
+                index,
+            });
+        }
+    }
+    Ok((local, remote))
 }
 
 #[tauri::command]
-async fn sync_index(
+async fn sync_folder(
+    desktop: State<'_, Desktop>,
+    id: String,
+) -> Result<Option<FolderSyncReport>, String> {
+    {
+        let published = desktop.published.lock().await;
+        if let Some(share) = published.get(&id) {
+            share.refresh(true).await.map_err(message)?;
+            return Ok(None);
+        }
+    }
+    desktop.incoming(&id).await?.sync(true).await.map(Some)
+}
+
+#[tauri::command]
+async fn join_share(
+    desktop: State<'_, Desktop>,
     receiver: State<'_, Receiver>,
-    local: State<'_, LocalPeer>,
     pairing: String,
-) -> Result<usize, String> {
-    ensure_peer(&receiver, &local).await?;
-    receiver
-        .sync(&pairing)
+    directory: PathBuf,
+) -> Result<Option<String>, String> {
+    let _guard = desktop.folder_changes.lock().await;
+    let directory = directory.canonicalize().map_err(message)?;
+    let id = receiver.folder_id(&pairing).map_err(message)?;
+    if desktop.received.lock().await.contains_key(&id) {
+        return Err("此共享文件夹已添加。".into());
+    }
+    desktop.check_overlap(&directory)?;
+    let folder = FolderReplica::open(&receiver, &directory).map_err(message)?;
+    if let Some(index) = folder.index().map_err(message)?
+        && receiver.folder_id(&index.peer).map_err(message)? != id
+    {
+        return Err("该目录已用于接收另一个共享，请选择其他目录。".into());
+    }
+    let backup_deleted = folder.backup_deleted().map_err(message)?;
+    let result = folder.sync(&pairing, backup_deleted, true).await;
+    let Some(index) = folder.index().map_err(message)? else {
+        return result.map(|_| None).map_err(message);
+    };
+    let config = IncomingConfig {
+        directory,
+        pairing: index.peer,
+    };
+    desktop.save(|prefs| {
+        prefs.received.insert(id.clone(), config.clone());
+    })?;
+    desktop
+        .received
+        .lock()
         .await
-        .map_err(|error| format!("{error:#}"))
+        .insert(id, Arc::new(Incoming::new(folder, config)));
+    // Retain the verified pairing after a partial transfer so a retry needs no new code.
+    Ok(result.err().map(message))
 }
 
 #[tauri::command]
-async fn sync_all_files(
-    receiver: State<'_, Receiver>,
-    local: State<'_, LocalPeer>,
-    pairing: String,
-) -> Result<FolderSyncReport, String> {
-    ensure_peer(&receiver, &local).await?;
-    receiver
-        .sync_all(&pairing, None)
-        .await
-        .map_err(|error| format!("{error:#}"))
+async fn set_backup_deleted(
+    desktop: State<'_, Desktop>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let incoming = desktop.incoming(&id).await?;
+    incoming.folder.set_backup_deleted(enabled).map_err(message)
 }
 
 #[tauri::command]
-async fn set_received_predefined_hosts(
-    receiver: State<'_, Receiver>,
-    pairing: String,
-    hosts: Vec<String>,
-) -> Result<Vec<String>, String> {
-    let receiver = receiver.inner().clone();
+async fn preview_file(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+) -> Result<Response, String> {
+    let incoming = desktop.incoming(&id).await?;
     async_runtime::spawn_blocking(move || {
-        receiver
-            .set_predefined_hosts(&pairing, &hosts)
-            .map_err(|error| format!("{error:#}"))
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn get_file(receiver: State<'_, Receiver>, path: String) -> Result<(String, u64), String> {
-    receiver
-        .get_with_stats(&path)
-        .await
-        .map(|(saved, bytes)| (saved.display().to_string(), bytes))
-        .map_err(|error| format!("{error:#}"))
-}
-
-#[tauri::command]
-async fn preview_file(receiver: State<'_, Receiver>, path: String) -> Result<Response, String> {
-    let receiver = receiver.inner().clone();
-    async_runtime::spawn_blocking(move || {
-        receiver
+        incoming
+            .folder
             .preview(&path)
             .map(|preview| Response::new(preview.jpeg))
-            .map_err(|error| format!("{error:#}"))
+            .map_err(message)
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(message)?
 }
 
 #[tauri::command]
-async fn release_file(receiver: State<'_, Receiver>, path: String) -> Result<u64, String> {
-    let receiver = receiver.inner().clone();
-    async_runtime::spawn_blocking(move || {
-        receiver
-            .release(&path)
-            .map_err(|error| format!("{error:#}"))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+async fn download_file(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+) -> Result<u64, String> {
+    let incoming = desktop.incoming(&id).await?;
+    let _guard = incoming.sync.lock().await;
+    incoming.folder.download(&path).await.map_err(message)
 }
 
 #[tauri::command]
-async fn index_sizes(receiver: State<'_, Receiver>) -> Result<[u64; 2], String> {
-    let receiver = receiver.inner().clone();
-    async_runtime::spawn_blocking(move || {
-        receiver.index_sizes().map_err(|error| format!("{error:#}"))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+async fn release_file(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+) -> Result<u64, String> {
+    let incoming = desktop.incoming(&id).await?;
+    let _guard = incoming.sync.lock().await;
+    incoming.folder.release(&path).await.map_err(message)
 }
 
 #[tauri::command]
-async fn choose_folder(window: WebviewWindow) -> Result<Option<PathBuf>, String> {
+async fn open_file(desktop: State<'_, Desktop>, id: String, path: String) -> Result<(), String> {
+    let directory = desktop
+        .published
+        .lock()
+        .await
+        .get(&id)
+        .map(|share| share.directory().to_owned());
+    let path = if let Some(directory) = directory {
+        let full = directory.join(path).canonicalize().map_err(message)?;
+        if !full.starts_with(&directory) || !full.is_file() {
+            return Err("文件路径无效。".into());
+        }
+        full
+    } else {
+        desktop
+            .incoming(&id)
+            .await?
+            .folder
+            .local_path(&path)
+            .map_err(message)?
+    };
+    open::that_detached(path).map_err(message)
+}
+
+#[tauri::command]
+async fn index_sizes(desktop: State<'_, Desktop>, id: String) -> Result<[u64; 2], String> {
+    let published = desktop.published.lock().await;
+    let directory = if let Some(share) = published.get(&id) {
+        share.directory().to_owned()
+    } else {
+        drop(published);
+        desktop.incoming(&id).await?.folder.directory.clone()
+    };
+    let state = directory.join(".RustSync");
+    let metadata = fs::metadata(state.join("index.sqlite3")).map_or(0, |stat| stat.len());
+    let previews = ["previews", "share-previews"]
+        .iter()
+        .map(|subdir| {
+            fs::read_dir(state.join(subdir))
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.metadata().ok())
+                .filter(|stat| stat.is_file())
+                .map(|stat| stat.len())
+                .sum::<u64>()
+        })
+        .sum();
+    Ok([metadata, previews])
+}
+
+#[tauri::command]
+async fn choose_folder(window: WebviewWindow, receiving: bool) -> Result<Option<PathBuf>, String> {
     async_runtime::spawn_blocking(move || {
         rfd::FileDialog::new()
             .set_parent(&window)
-            .set_title("选择要发布的文件夹")
+            .set_title(if receiving {
+                "选择接收文件的存放位置"
+            } else {
+                "选择同步文件夹"
+            })
             .pick_folder()
     })
     .await
-    .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-async fn active_share(publisher: State<'_, PublisherState>) -> Result<Option<ShareInfo>, String> {
-    let active = publisher.0.lock().await;
-    let Some(share) = active.as_ref() else {
-        return Ok(None);
-    };
-    share
-        .current_info()
-        .await
-        .map(Some)
-        .map_err(|error| format!("{error:#}"))
-}
-
-#[tauri::command]
-async fn get_share_code(
-    publisher: State<'_, PublisherState>,
-    kind: ShareCodeKind,
-) -> Result<String, String> {
-    let active = publisher.0.lock().await;
-    let share = active
-        .as_ref()
-        .ok_or_else(|| "共享文件夹已停止。".to_owned())?;
-    share
-        .share_code(kind)
-        .await
-        .map_err(|error| format!("{error:#}"))
-}
-
-#[tauri::command]
-async fn set_published_predefined_hosts(
-    publisher: State<'_, PublisherState>,
-    directory: PathBuf,
-    pairing: String,
-    hosts: Vec<String>,
-) -> Result<Vec<String>, String> {
-    let mut active = publisher.0.lock().await;
-    let share = active
-        .as_mut()
-        .filter(|share| share.info().directory == directory && share.info().pairing == pairing)
-        .ok_or_else(|| "共享文件夹已切换或停止。".to_owned())?;
-    share
-        .set_predefined_hosts(&hosts)
-        .map_err(|error| format!("{error:#}"))
+    .map_err(message)
 }
 
 #[tauri::command]
 async fn start_share(
+    desktop: State<'_, Desktop>,
     receiver: State<'_, Receiver>,
-    publisher: State<'_, PublisherState>,
     directory: PathBuf,
-    bind: String,
-    kind: ShareCodeKind,
-) -> Result<(ShareInfo, String), String> {
-    if !directory.is_absolute() {
-        return Err("请选择或输入文件夹的完整路径。".into());
-    }
-    let bind = bind
-        .trim()
-        .parse()
-        .map_err(|_| "监听地址应为 IP:端口，例如 192.168.1.20:48222。")?;
-    let mut active = publisher.0.lock().await;
-    if active.is_some() {
-        return Err("请先停止当前发布。".into());
-    }
-    let share = receiver
-        .create_share(&directory, bind)
-        .await
-        .map_err(|error| format!("{error:#}"))?;
-    let code = match share.share_code(kind).await {
-        Ok(code) => code,
-        Err(error) => {
-            let _ = share.stop().await;
-            return Err(format!("{error:#}"));
-        }
-    };
-    let info = share.info().clone();
-    *active = Some(share);
-    Ok((info, code))
+) -> Result<String, String> {
+    let _guard = desktop.folder_changes.lock().await;
+    let directory = directory.canonicalize().map_err(message)?;
+    desktop.check_overlap(&directory)?;
+    let share = receiver.host_folder(&directory).await.map_err(message)?;
+    let id = share.id();
+    desktop.save(|prefs| prefs.published.push(directory))?;
+    desktop.published.lock().await.insert(id.clone(), share);
+    Ok(id)
 }
 
 #[tauri::command]
-async fn stop_share(publisher: State<'_, PublisherState>) -> Result<(), String> {
-    let mut active = publisher.0.lock().await;
-    if let Some(share) = active.take() {
-        share.stop().await.map_err(|error| format!("{error:#}"))?;
+async fn get_share_code(
+    desktop: State<'_, Desktop>,
+    id: String,
+    kind: ShareCodeKind,
+) -> Result<String, String> {
+    let published = desktop.published.lock().await;
+    published
+        .get(&id)
+        .ok_or_else(|| "共享文件夹已停止。".to_owned())?
+        .share_code(kind)
+        .await
+        .map_err(message)
+}
+
+#[tauri::command]
+async fn stop_share(desktop: State<'_, Desktop>, id: String) -> Result<(), String> {
+    let _guard = desktop.folder_changes.lock().await;
+    let mut published = desktop.published.lock().await;
+    if let Some(share) = published.get(&id) {
+        desktop.save(|prefs| prefs.published.retain(|path| path != share.directory()))?;
+        published.remove(&id);
+    } else {
+        desktop.save(|prefs| {
+            prefs.received.remove(&id);
+        })?;
+        desktop.received.lock().await.remove(&id);
     }
     Ok(())
 }
 
+async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
+    for directory in prefs.published {
+        match receiver.host_folder(&directory).await {
+            Ok(share) => {
+                desktop.published.lock().await.insert(share.id(), share);
+            }
+            Err(error) => eprintln!("Restore {}: {error:#}", directory.display()),
+        }
+    }
+    for (id, config) in prefs.received {
+        match FolderReplica::open(receiver, &config.directory) {
+            Ok(folder) => {
+                desktop
+                    .received
+                    .lock()
+                    .await
+                    .insert(id, Arc::new(Incoming::new(folder, config)));
+            }
+            Err(error) => eprintln!("Restore {}: {error:#}", config.directory.display()),
+        }
+    }
+}
+
+async fn run_scheduler(handle: tauri::AppHandle) {
+    let desktop = handle.state::<Desktop>();
+    let mut interval = tokio::time::interval(Duration::from_secs(3));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        interval.tick().await;
+        {
+            let published = desktop.published.lock().await;
+            for share in published.values() {
+                if let Err(error) = share.refresh(false).await {
+                    eprintln!("Scan {}: {error:#}", share.directory().display());
+                }
+            }
+        }
+        while tasks.try_join_next().is_some() {}
+        for incoming in desktop.received.lock().await.values().cloned() {
+            if incoming.sync.try_lock().is_ok() {
+                tasks.spawn(async move {
+                    if let Err(error) = incoming.sync(false).await {
+                        eprintln!("Sync {}: {error}", incoming.folder.directory.display());
+                    }
+                });
+            }
+        }
+    }
+}
+
 fn main() {
     tauri::Builder::default()
-        .manage(PublisherState::default())
         .manage(DirectFeed::default())
         .manage(SharedFeed::default())
-        .manage(LocalPeer::default())
         .setup(|app| {
             let state = match std::env::var_os("RUSTSYNC_STATE_DIR") {
                 Some(path) => path.into(),
                 None => app.path().app_local_data_dir()?,
             };
             let receiver = Receiver::open(&state)?;
+            let settings_path = state.canonicalize()?.join("desktop.json");
+            let prefs = match fs::File::open(&settings_path) {
+                Ok(file) => serde_json::from_reader::<_, Preferences>(file)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Preferences::default()
+                }
+                Err(error) => return Err(error.into()),
+            };
+            receiver.set_direct_hosts(&prefs.hosts)?;
+            receiver.set_device_name(prefs.name.clone());
             app.manage(receiver.clone());
+            app.manage(Desktop {
+                settings_path,
+                preferences: Mutex::new(prefs.clone()),
+                listener: Default::default(),
+                published: Default::default(),
+                received: Default::default(),
+                folder_changes: Default::default(),
+            });
             let handle = app.handle().clone();
             async_runtime::spawn(async move {
-                if let Err(error) = ensure_peer(&receiver, &handle.state::<LocalPeer>()).await {
-                    eprintln!("Could not start the peer listener: {error}");
+                let desktop = handle.state::<Desktop>();
+                {
+                    let mut listener = desktop.listener.lock().await;
+                    match receiver.start_peer(prefs.bind).await {
+                        Ok(node) => *listener = Some(node),
+                        Err(error) => eprintln!("Start listener: {error:#}"),
+                    }
                 }
+                {
+                    let _guard = desktop.folder_changes.lock().await;
+                    restore(&desktop, &receiver, prefs).await;
+                }
+                run_scheduler(handle.clone()).await;
             });
             Ok(())
         })
@@ -310,18 +624,20 @@ fn main() {
             device_id,
             watch_direct_peers,
             watch_shared_connections,
-            list_files,
-            sync_index,
-            sync_all_files,
-            set_received_predefined_hosts,
-            get_file,
+            network_settings,
+            configure_listener,
+            save_device,
+            list_folders,
+            sync_folder,
+            join_share,
+            set_backup_deleted,
             preview_file,
+            download_file,
             release_file,
+            open_file,
             index_sizes,
             choose_folder,
-            active_share,
             get_share_code,
-            set_published_predefined_hosts,
             start_share,
             stop_share
         ])

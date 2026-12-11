@@ -117,7 +117,7 @@
     }
 
     function connectionLabel(device) {
-      if (device?.name === '本机') return '本机';
+      if (device?.local) return '本机';
       if (!device?.online) return '未连接';
       return device.direct === false ? '共享内已连接' : 'P2P 直连';
     }
@@ -306,6 +306,12 @@
                   <i data-lucide="ellipsis" class="w-4 h-4"></i>
                 </summary>
                 <div class="absolute right-0 top-full z-20 mt-1 w-32 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1 shadow-lg">
+                  ${repo.received ? '' : `<button type="button" data-on-click="openShareDialog('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                    <i data-lucide="share-2" class="w-3.5 h-3.5"></i>分享
+                  </button>`}
+                  <button type="button" data-on-click="forceSync('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                    <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>强制同步
+                  </button>
                   <button type="button" data-on-click="openRepoSettings('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="settings" class="w-3.5 h-3.5"></i>仓库设置
                   </button>
@@ -377,7 +383,7 @@
         if (unavailableCount > 0) {
           healthEl.className = 'inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 transition-colors';
           healthEl.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span><span>${unavailableCount} 项无法使用</span>`;
-        } else if (repo.id === 'incoming') {
+        } else if (repo.received) {
           healthEl.className = 'inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400';
           healthEl.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span><span>已同步索引</span>';
         } else {
@@ -1015,8 +1021,8 @@
       renderFileTable();
     }
 
-    function setDeviceFilter(devName) {
-      state.deviceFilter = devName;
+    function setDeviceFilter(index) {
+      state.deviceFilter = getActiveRepo().devices[index - 1]?.name ?? 'all';
       renderFilterControls();
       renderFileTable();
     }
@@ -1122,12 +1128,12 @@
       const deviceGroup = document.getElementById('filterDeviceGroup');
       if (deviceGroup) {
         const devOptions = [{ name: 'all', label: '全部设备' }, ...(repo.devices || []).map(d => ({ name: d.name, label: d.name }))];
-        deviceGroup.innerHTML = devOptions.map(opt => {
+        deviceGroup.innerHTML = devOptions.map((opt, index) => {
           const active = state.deviceFilter === opt.name;
           const cls = active
             ? 'px-2 py-1 rounded-md text-[11px] font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900'
             : 'px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700';
-          return `<button type="button" data-on-click="setDeviceFilter('${opt.name}')" class="${cls}">${opt.label}</button>`;
+          return `<button type="button" data-on-click="setDeviceFilter(${index})" class="${cls}">${escapeText(opt.label)}</button>`;
         }).join('');
       }
     }

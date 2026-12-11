@@ -13,9 +13,9 @@ test('软件设置从侧栏进入，仓库设置从各自菜单进入', () => {
   assert.match(html, /id="settingsNavBtn"\s+data-on-click="openAppSettings\(\)"/);
   assert.match(prototypeSource, /class="repo-menu[\s\S]*?data-on-click="openRepoSettings\('/);
   assert.match(html, /data-settings-scope="app"[\s\S]*?id="listenStatus"/);
-  assert.match(html, /data-settings-scope="repo"[\s\S]*?id="activePeerControls" data-local-repo hidden/);
+  assert.match(html, /data-settings-scope="repo"[\s\S]*?id="backupDeleted"/);
   assert.match(html, /创建共享文件夹/);
-  assert.match(html, /软件级统一监听<\/dt><dd class="setting-unavailable">暂不可用/);
+  assert.match(html, /统一监听状态[\s\S]*?id="listenStatus"/);
   assert.doesNotMatch(html, /发布文件夹|networkIndicator|P2P · 本机|storageFormatModal/);
   assert.doesNotMatch(html, /\son(?:click|input|change|scroll)=|src="https:/);
 });
@@ -35,7 +35,7 @@ const appSource = readFileSync(new URL('../desktop-ui/app.mjs', import.meta.url)
 const toastSource = readFileSync(new URL('../desktop-ui/toast.mjs', import.meta.url), 'utf8');
 const noticesSource = readFileSync(new URL('../desktop-ui/notices.mjs', import.meta.url), 'utf8');
 
-test('创建共享填写本地目录并选择共享码类型，无需输入接收设备 ID', () => {
+test('创建只选目录，分享时选择共享码类型，接收时选择存放位置', () => {
   const settings = html.match(/<form id="listenSettingsForm"[\s\S]*?<\/form>/)?.[0];
   const wizard = html.match(/<form id="share-setup-form"[\s\S]*?<\/form>/)?.[0];
   assert.match(settings, /id="configuredListenAddress"/);
@@ -43,9 +43,11 @@ test('创建共享填写本地目录并选择共享码类型，无需输入接�
   assert.deepEqual([...wizard.matchAll(/<(?:input|textarea) id="([^"]+)"/g)].map((match) => match[1]), [
     'newRepoPathInput',
   ]);
-  assert.match(wizard, /id="share-code-kind"[\s\S]*value="temporary"[\s\S]*value="permanent"/);
-  assert.match(appSource, /invoke\('start_share', \{ directory, bind: listenBind\(\), kind \}\)/);
-  assert.match(html, /data-share-code="permanent"[\s\S]*data-share-code="temporary"/);
+  assert.doesNotMatch(wizard, /共享码|data-share-code/);
+  assert.match(appSource, /invoke\('start_share', \{ directory \}\)/);
+  assert.match(appSource, /invoke\('configure_listener'/);
+  assert.match(html, /id="ipConnectModal"[\s\S]*id="receivePath"/);
+  assert.match(html, /id="share-options"[\s\S]*data-share-code="temporary"[\s\S]*data-share-code="permanent"/);
 });
 
 test('通知系统只保留 toast 与阻塞对话框两套', () => {
@@ -60,7 +62,7 @@ test('通知系统只保留 toast 与阻塞对话框两套', () => {
   assert.doesNotMatch(prototypeSource, /function showToast/);
   assert.doesNotMatch(appSource, /showToast\(/);
   assert.match(appSource, /createToasts\(byId\('toastContainer'\)\)/);
-  assert.match(appSource, /notices\.error\('下载失败', error, \{ blocking: true \}\)/);
+  assert.match(appSource, /notices\.error\('打开文件失败', error, \{ blocking: true \}\)/);
   assert.match(noticesSource, /blocking = false/);
 
   // 原生 <dialog> 在 top layer，普通 z-index 压不上去：toast 必须走 popover。
