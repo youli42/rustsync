@@ -243,5 +243,5 @@ test('pending 走 toast，不再阻塞', () => {
   notices.pending('清理缩略图');
   assert.equal(dialog.open, false);
   assert.equal(toasts.calls[0].tone, 'info');
-  assert.equal(toasts.calls[0].payload.message, '「清理缩略图」正在实现中');
+  assert.equal(toasts.calls[0].payload.message, '「清理缩略图」暂不可用');
 });

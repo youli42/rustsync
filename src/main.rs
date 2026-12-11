@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rustsync::Receiver;
+use rustsync::{Receiver, ShareCodeKind};
 
 #[derive(Parser)]
 #[command(
@@ -25,16 +25,42 @@ enum Command {
     Share {
         directory: PathBuf,
         /// Local socket address. Use this computer's LAN IP to share across devices.
-        #[arg(long, default_value = "127.0.0.1:0")]
-        bind: SocketAddr,
-        /// Public ID of an authorized receiver. Repeat to allow multiple receivers.
-        #[arg(long, required = true)]
+        #[arg(long)]
+        bind: Option<SocketAddr>,
+        /// Manually authorize a receiver. Omit to generate a share code.
+        #[arg(long, conflicts_with = "permanent")]
         allow: Vec<String>,
+        /// Generate a reusable share code. By default the code is valid once for 15 minutes.
+        #[arg(long)]
+        permanent: bool,
+        /// IP address or DNS name to include in the pairing details. Repeat for multiple hosts.
+        #[arg(long = "host", conflicts_with = "clear_hosts")]
+        hosts: Vec<String>,
+        /// Remove saved predefined hosts for this folder.
+        #[arg(long)]
+        clear_hosts: bool,
     },
-    /// Fetch a paired device's index and thumbnails without downloading the original files.
+    /// Refresh the shared folder. Use --all to keep every file available offline.
     Sync {
-        /// Pairing address printed by the publisher (device-id@ip:port).
+        /// Share code or pairing address printed by the publisher.
         peer: String,
+        /// IP address or DNS name to try on the publisher's port. Repeat to set multiple hosts.
+        #[arg(long = "host", conflicts_with = "clear_hosts")]
+        hosts: Vec<String>,
+        /// Remove saved predefined hosts when this sync succeeds.
+        #[arg(long)]
+        clear_hosts: bool,
+        /// Fetch all files, reusing unchanged content from previous downloads.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Serve this member's cached files, optionally joining a share first.
+    Serve {
+        /// Share code or pairing address. Omit to serve the current share.
+        peer: Option<String>,
+        /// Local address on which other members can reach this node.
+        #[arg(long, default_value = "0.0.0.0:48223")]
+        bind: SocketAddr,
     },
     /// List the saved index and local cache status, including while offline.
     List,
@@ -55,9 +81,44 @@ async fn main() -> Result<()> {
             directory,
             bind,
             allow,
+            permanent,
+            hosts,
+            clear_hosts,
         } => {
-            let active = receiver.start_share(&directory, bind, &allow).await?;
-            println!("{}", active.info().pairing);
+            let uses_code = allow.is_empty();
+            let bind = bind.unwrap_or_else(|| {
+                if uses_code {
+                    "0.0.0.0:48222"
+                } else {
+                    "127.0.0.1:0"
+                }
+                .parse()
+                .expect("default bind is valid")
+            });
+            let mut active = if uses_code {
+                receiver.create_share(&directory, bind).await?
+            } else {
+                receiver.start_share(&directory, bind, &allow).await?
+            };
+            if (clear_hosts || !hosts.is_empty())
+                && let Err(error) = active.set_predefined_hosts(&hosts)
+            {
+                let _ = active.stop().await;
+                return Err(error);
+            }
+            if uses_code {
+                let kind = if permanent {
+                    ShareCodeKind::Permanent
+                } else {
+                    ShareCodeKind::Temporary
+                };
+                println!("{}", active.share_code(kind).await?);
+            } else {
+                println!("{}", active.info().pairing);
+                for host in &active.info().predefined_hosts {
+                    println!("{host}");
+                }
+            }
             eprintln!(
                 "Sharing {} indexed file(s). Press Ctrl+C to stop.",
                 active.info().files
@@ -67,13 +128,39 @@ async fn main() -> Result<()> {
             signal?;
         }
         Command::Id => println!("{}", receiver.device_id()?),
-        Command::Sync { peer } => {
-            let count = receiver.sync(&peer).await?;
-            let (id, _) = peer
-                .trim()
-                .split_once('@')
-                .context("missing peer address")?;
-            println!("Indexed {count} file(s) from {id}");
+        Command::Serve { peer, bind } => {
+            let node = receiver.start_peer(bind).await?;
+            if let Some(peer) = peer {
+                receiver.sync(&peer).await?;
+            }
+            println!("{}", node.pairing());
+            let signal = tokio::signal::ctrl_c().await;
+            node.stop().await?;
+            signal?;
+        }
+        Command::Sync {
+            peer,
+            hosts,
+            clear_hosts,
+            all,
+        } => {
+            let override_hosts = clear_hosts || !hosts.is_empty();
+            if all {
+                let report = receiver
+                    .sync_all(&peer, override_hosts.then_some(&hosts))
+                    .await?;
+                println!(
+                    "Synced {} file(s), downloaded {} file bytes",
+                    report.files, report.downloaded_bytes
+                );
+            } else {
+                let count = if override_hosts {
+                    receiver.sync_with_hosts(&peer, &hosts).await?
+                } else {
+                    receiver.sync(&peer).await?
+                };
+                println!("Indexed {count} file(s)");
+            }
         }
         Command::List => {
             let index = receiver

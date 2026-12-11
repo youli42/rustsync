@@ -126,7 +126,7 @@ export function createNotices(dialog, toasts) {
 
   return {
     pending(feature) {
-      toasts?.info({ message: `「${feature}」正在实现中` });
+      toasts?.info({ message: `「${feature}」暂不可用` });
     },
     info(message, options) {
       toasts?.info({ message, ...options });

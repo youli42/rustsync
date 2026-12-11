@@ -9,6 +9,10 @@ const notices = createNotices(byId('notice'), toasts);
 // 原型脚本是经典脚本，通过 window 复用同一套 toast。
 window.toasts = toasts;
 const setup = byId('share-setup');
+const shareBrowse = byId('share-browse');
+const shareStart = byId('share-start');
+const listenAddressInput = byId('configuredListenAddress');
+const listenPortInput = byId('configuredListenPort');
 const ids = new Map();
 const previews = new Map();
 const pendingPreviews = new Map();
@@ -18,13 +22,39 @@ const identify = (repo, path) => {
   return ids.get(key);
 };
 
-let snapshot, publication, publicationName, shareDraft, settingsBackend;
+let folders = [[], []];
+let foldersSignature = '';
+let refreshing = false;
+let foldersRequest = 0;
+let foldersApplied = 0;
+let network = { bind: '', actual: null, hosts: [], name: '本机' };
+let sharingRepo;
+const syncing = new Set();
+const repoIds = new Map();
 let connecting = false;
 let starting = false;
 let previewEpoch = 0;
 let directPeers = new Set();
+let localDeviceId;
+let sharedConnections = new Map();
 
-function repository(id, name, records, { path = '', peers = [] } = {}) {
+function connectionState(shareId, peerId) {
+  const neighbors = sharedConnections.get(shareId)?.get(peerId);
+  const direct = shareId ? neighbors?.has(localDeviceId) === true : directPeers.has(peerId);
+  return { direct, online: direct || Boolean(neighbors?.size) ? true : null };
+}
+
+function shareMembers(shareId, known, origin) {
+  const ids = new Set([...known, ...(sharedConnections.get(shareId)?.keys() ?? [])]);
+  ids.delete(localDeviceId);
+  ids.delete(origin);
+  return [...ids].map(peerId => ({ peerId, name: `成员 ${peerId.slice(0, 8)}` }));
+}
+
+function repository(backendId, directory, records, { peers = [], shareId, received = false, pairing, backupDeleted, publisherName } = {}) {
+  if (!repoIds.has(backendId)) repoIds.set(backendId, 'repo-' + (repoIds.size + 1));
+  const id = repoIds.get(backendId);
+  const name = directory.replace(/^\\\\\?\\/, '').split(/[\\/]/).filter(Boolean).at(-1) ?? directory;
   const previous = state.repos.find((repo) => repo.id === id);
   const expanded = new Set();
   const rememberExpansion = (items) => {
@@ -35,29 +65,43 @@ function repository(id, name, records, { path = '', peers = [] } = {}) {
   };
   rememberExpansion(previous?.files ?? []);
   return {
-    id, name, backend: 'local', blockStorage: false, localPath: path, encrypted: true,
-    repoPassword: '', expandedInSidebar: previous?.expandedInSidebar ?? true,
+    id, backendId, name, pairing, received, backupDeleted,
+    backend: 'local', blockStorage: false, localPath: directory.replace(/^\\\\\?\\/, ''), encrypted: true,
+    repoPassword: '', shareId, expandedInSidebar: previous?.expandedInSidebar ?? true,
     devices: [
-      { name: '本机', online: true },
-      ...peers.map(({ peerId, name }) => ({ peerId, name, online: directPeers.has(peerId) ? true : null })),
+      { name: network.name, local: true, online: true },
+      ...peers.map(({ peerId, name }) => ({ peerId, name, ...connectionState(shareId, peerId) })),
     ],
-    files: indexTree(records, id, identify, expanded, id === 'local'),
+    files: indexTree(records, id, identify, expanded, !received, network.name, publisherName),
   };
 }
 
 function updateRepositories(preferred) {
+  const [published, received] = folders;
   state.repos = [
-    ...(snapshot ? [repository('incoming', '接收的同步文件夹', snapshot.files, {
-      peers: [{ peerId: snapshot.peer.split('@', 1)[0], name: '发布端' }],
-    })] : []),
-    ...(publication ? [repository('local', publicationName || publication.directory.split(/[\\/]/).filter(Boolean).at(-1), publication.entries, {
-      path: publication.directory,
-      peers: [...new Set(publication.allowed)].map((peerId) => ({ peerId, name: `接收端 ${peerId.slice(0, 8)}` })),
-    })] : []),
+    ...received.map(({ id, directory, index, backup_deleted }) => {
+      const origin = index.peer.split('@', 1)[0];
+      const publisherName = index.publisher_name || '发布端';
+      return repository(id, directory, index.files, {
+        received: true, backupDeleted: backup_deleted, pairing: index.peer, shareId: index.share_id,
+        publisherName, peers: [
+          { peerId: origin, name: publisherName },
+          ...shareMembers(index.share_id, index.peers ?? [], origin),
+        ],
+      });
+    }),
+    ...published.map(share => repository(share.share_id, share.directory, share.entries, {
+      shareId: share.share_id, pairing: share.pairing,
+      peers: shareMembers(share.share_id, share.allowed),
+    })),
   ];
-  if (preferred || !state.repos.some((repo) => repo.id === state.activeRepoId)) {
-    selectRepo(preferred ?? state.repos[0]?.id ?? null);
+  const preferredId = repoIds.get(preferred);
+  if (preferredId || !state.repos.some((repo) => repo.id === state.activeRepoId)) {
+    const nextRepoId = preferredId ?? state.repos[0]?.id ?? null;
+    if (state.settingsScope === 'repo' && nextRepoId !== state.activeRepoId) closeSettings();
+    selectRepo(nextRepoId);
   }
+  if (state.settingsScope === 'repo') renderRepoSettings();
   if (!findItemAcrossRepos(state.inspectedId)) state.inspectedId = null;
   for (const id of state.selectedIds) if (!findItemAcrossRepos(id)) state.selectedIds.delete(id);
   renderSidebar();
@@ -67,15 +111,28 @@ function updateRepositories(preferred) {
   updateFloatingBar();
 }
 
+function updateSharedConnections(edges) {
+  sharedConnections = new Map();
+  for (const { share, first, second } of edges) {
+    if (!sharedConnections.has(share)) sharedConnections.set(share, new Map());
+    const members = sharedConnections.get(share);
+    for (const [id, neighbor] of [[first, second], [second, first]]) {
+      if (!members.has(id)) members.set(id, new Set());
+      members.get(id).add(neighbor);
+    }
+  }
+  updateRepositories();
+}
+
 function updateDirectPeers(active) {
   directPeers = new Set(active);
   let changed = false;
   for (const repo of state.repos) {
     for (const device of repo.devices) {
       if (!device.peerId) continue;
-      const online = directPeers.has(device.peerId) ? true : null;
-      if (device.online === online) continue;
-      device.online = online;
+      const connection = connectionState(repo.shareId, device.peerId);
+      if (device.online === connection.online && device.direct === connection.direct) continue;
+      Object.assign(device, connection);
       changed = true;
     }
   }
@@ -94,13 +151,14 @@ function revokePreviews() {
 
 const drawInspector = window.renderInspector;
 window.renderInspector = function renderInspector() {
-  const item = findItemAcrossRepos(state.inspectedId)?.item;
+  const found = findItemAcrossRepos(state.inspectedId);
+  const item = found?.item;
   if (item?.hasPreview) item.previewImage = previews.get(item.id);
   drawInspector();
   if (!item?.hasPreview || previews.has(item.id) || pendingPreviews.has(item.id)) return;
   const epoch = previewEpoch;
   pendingPreviews.set(item.id, epoch);
-  void invoke('preview_file', { path: item.path }).then((bytes) => {
+  void invoke('preview_file', { id: found.repo.backendId, path: item.path }).then((bytes) => {
     if (epoch !== previewEpoch) return;
     previews.set(item.id, URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' })));
   }).catch(() => {
@@ -121,16 +179,14 @@ async function startDownload(id, event) {
   event?.stopPropagation();
   const found = findItemAcrossRepos(id);
   if (!found || found.item.type !== 'file' || state.activeDownloads[id]) return;
-  if (found.repo.id !== 'incoming' || found.item.availability === 'local') return openLocalFile(id);
-  const item = found.item;
+  if (found.item.availability === 'local') return openLocalFile(id);
+  const { repo, item } = found;
   state.activeDownloads[id] = { size: item.size, progress: 0, sources: [] };
   redraw();
   try {
-    await invoke('get_file', { path: item.path });
-    state.totalSyncedBytes += item.size;
-    snapshot = await invoke('list_files');
-    updateRepositories();
-    toasts.success(`已下载 ${item.name}`);
+    state.totalSyncedBytes += await invoke('download_file', { id: repo.backendId, path: item.path });
+    await loadFolders();
+    toasts.success('已下载 ' + item.name);
   } catch (error) {
     notices.error('下载失败', error, { blocking: true });
   } finally {
@@ -143,20 +199,28 @@ async function freeLocalSpace(id, event) {
   event?.stopPropagation();
   const found = findItemAcrossRepos(id);
   if (!found || found.item.type !== 'file') return;
-  if (found.repo.id !== 'incoming') return notices.pending('释放此文件的本地空间');
-  if (found.item.availability !== 'local') return;
+  if (!found.repo.received) return showPending('释放此文件的本地空间');
   try {
-    const freed = await invoke('release_file', { path: found.item.path });
-    snapshot = await invoke('list_files');
-    updateRepositories();
-    toasts.success(`已释放 ${formatBytes(freed)}`);
+    const freed = await invoke('release_file', { id: found.repo.backendId, path: found.item.path });
+    await loadFolders();
+    toasts.success('已释放 ' + formatBytes(freed));
   } catch (error) {
     notices.error('释放空间失败', error, { blocking: true });
   }
 }
 
-function openLocalFile() {
-  notices.pending('打开本地文件');
+async function openLocalFile(id) {
+  const found = findItemAcrossRepos(id);
+  if (!found || found.item.type !== 'file') return;
+  if (found.item.availability !== 'local') {
+    await startDownload(id);
+    if (findItemAcrossRepos(id)?.item.availability !== 'local') return;
+  }
+  try {
+    await invoke('open_file', { id: found.repo.backendId, path: found.item.path });
+  } catch (error) {
+    notices.error('打开文件失败', error, { blocking: true });
+  }
 }
 
 function setAlwaysOffline(id) {
@@ -165,7 +229,7 @@ function setAlwaysOffline(id) {
 }
 
 function renderTransferBar() {
-  const count = Object.keys(state.activeDownloads).length + Number(connecting);
+  const count = syncing.size + Number(connecting) + Object.keys(state.activeDownloads).length;
   byId('transferStatusIndicator').textContent = count ? `${count} 项同步中` : '传输空闲';
   byId('totalDownloadSpeed').textContent = count ? '—' : '0 B/s';
   byId('totalSyncedVolume').textContent = formatBytes(state.totalSyncedBytes);
@@ -174,154 +238,327 @@ function renderTransferBar() {
   drawer.className = 'h-full flex items-center justify-center text-xs text-slate-400';
   drawer.textContent = state.transferTab === 'overview'
     ? (count ? '正在传输' : '当前无活动传输')
-    : (count ? '正在从发布端同步' : '当前无活跃传输节点');
+    : (count ? '正在与共享节点同步' : '当前无活跃传输节点');
+}
+
+async function loadFolders(preferred) {
+  const request = ++foldersRequest;
+  const result = await invoke('list_folders');
+  if (request < foldersApplied) return;
+  foldersApplied = request;
+  const signature = JSON.stringify(result);
+  if (signature === foldersSignature && !preferred) return;
+  if (JSON.stringify(result[1].map(folder => folder.index.files)) !==
+      JSON.stringify(folders[1].map(folder => folder.index.files))) revokePreviews();
+  folders = result;
+  foldersSignature = signature;
+  updateRepositories(preferred);
 }
 
 async function submitIpConnect() {
   if (connecting) return;
-  const address = byId('ipAddressInput').value.trim();
-  if (!address) {
-    return notices.error('需要设备配对地址', '请输入设备 ID@IP:端口，或已配对设备的 IP:端口。');
+  const pairing = byId('ipAddressInput').value.trim();
+  if (!pairing) return notices.error('需要共享码或配对 ID', '请填写共享码或配对地址。');
+  const target = byId('receivePath');
+  if (!target.value.trim()) {
+    await browsePath(target, byId('receiveBrowse'), byId('connectSubmit'), true);
+    if (!target.value.trim()) return;
   }
-  const pairing = address.includes('@') ? address : snapshot?.peer.split('@')[1] === address ? snapshot.peer : null;
-  if (!pairing) return notices.error('需要设备配对地址', '请输入设备 ID@IP:端口，或已配对设备的 IP:端口。');
   connecting = true;
+  byId('connectSubmit').disabled = true;
+  byId('receiveBrowse').disabled = true;
   renderTransferBar();
   try {
-    await invoke('sync_index', { pairing });
-    revokePreviews();
-    snapshot = await invoke('list_files');
+    const partial = await invoke('join_share', { pairing, directory: target.value.trim() });
     closeIpConnectModal();
-    updateRepositories('incoming');
-    toasts.success('已同步文件索引');
+    await loadFolders();
+    if (partial) notices.error('已添加文件夹，部分文件待同步', partial, { blocking: true });
+    else toasts.success('已连接并同步文件夹');
   } catch (error) {
     notices.error('建立连接失败', error, { blocking: true });
   } finally {
     connecting = false;
+    byId('connectSubmit').disabled = false;
+    byId('receiveBrowse').disabled = false;
     renderTransferBar();
   }
 }
 
-function submitAddRepo() {
-  const draft = state.newRepoDraft;
-  if (draft.backend !== 'local') return notices.pending(draft.backend === 'smb' ? '添加 SMB 同步文件夹' : '添加 WebDAV 同步文件夹');
-  if (draft.blockStorage) return notices.pending('添加去重同步文件夹');
-  if (publication) return notices.pending('同时同步多个本地文件夹');
-  const directory = byId('newRepoPathInput').value.trim();
-  if (!directory) return notices.error('请选择本地文件夹', '请输入本地文件夹的完整路径。');
-  shareDraft = { directory, name: byId('newRepoNameInput').value.trim() };
+async function forceSync(id = state.activeRepoId) {
+  closeRepoMenus();
+  const repo = state.repos.find(item => item.id === id);
+  if (!repo || syncing.has(id)) return false;
+  syncing.add(id);
+  renderTransferBar();
+  try {
+    const report = await invoke('sync_folder', { id: repo.backendId });
+    await loadFolders();
+    if (report) {
+      state.totalSyncedBytes += report.downloaded_bytes;
+      toasts.success('强制同步完成，共 ' + report.files + ' 个文件');
+    } else {
+      toasts.success('已重新扫描本地文件夹');
+    }
+    return true;
+  } catch (error) {
+    notices.error('强制同步失败', error, { blocking: true });
+    return false;
+  } finally {
+    syncing.delete(id);
+    renderTransferBar();
+  }
+}
+
+function openAddRepoModal() {
+  closeRepoMenus();
+  byId('share-setup-form').reset();
   setup.showModal();
   toasts.attachToModal(setup);
 }
 
-function updateNetworkSettings() {
-  const row = byId('activePeerControls');
-  row.classList.toggle('hidden', !publication);
-  byId('activePeerAddress').value = publication?.pairing ?? '';
+function socketParts(socket) {
+  const separator = socket.lastIndexOf(':');
+  if (separator === -1) return { address: '', port: '' };
+  return {
+    address: socket.slice(0, separator).replace(/^\[|\]$/g, ''),
+    port: socket.slice(separator + 1),
+  };
 }
 
+function bindHost(value) {
+  const address = value.trim().replace(/^\[(.*)\]$/, '$1');
+  if (address.includes(':')) {
+    const ip = address.replace(/%\d+$/, '');
+    new URL(`http://[${ip}]/`);
+    return `[${address}]`;
+  } else if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(address)) {
+    if (new URL(`http://${address}/`).hostname === address) return address;
+  }
+  throw new Error('请输入有效的 IPv4 或 IPv6 地址。');
+}
+
+function validateListenAddress() {
+  try {
+    const host = bindHost(listenAddressInput.value);
+    listenAddressInput.setCustomValidity('');
+    return host;
+  } catch {
+    listenAddressInput.setCustomValidity('请输入有效的 IPv4 或 IPv6 监听地址。');
+    return null;
+  }
+}
+
+listenAddressInput.addEventListener('input', validateListenAddress);
+byId('listenSettingsForm').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const host = validateListenAddress();
+  if (!host) return listenAddressInput.reportValidity();
+  const save = event.submitter;
+  save.disabled = true;
+  try {
+    await invoke('configure_listener', { bind: host + ':' + listenPortInput.valueAsNumber });
+    toasts.success('监听配置已立即生效');
+  } catch (error) {
+    notices.error('启动监听失败', error);
+  } finally {
+    await loadNetwork().catch(error => notices.error('读取监听状态失败', error));
+    save.disabled = false;
+  }
+});
+
+async function loadNetwork() {
+  network = await invoke('network_settings');
+  const { address, port } = socketParts(network.actual ?? '');
+  byId('listenStatus').textContent = network.actual ? '监听中' : '未监听';
+  byId('listenAddress').textContent = address || '—';
+  byId('listenPort').textContent = port || '—';
+}
+
+function openAppSettings() {
+  const { address, port } = socketParts(network.bind);
+  listenAddressInput.value = address;
+  listenAddressInput.setCustomValidity('');
+  listenPortInput.value = port;
+  byId('predefinedHostsInput').value = network.hosts.join('\n');
+  byId('deviceNameInput').value = network.name;
+  showSettings('app');
+}
+
+byId('deviceSettingsForm').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const save = event.submitter;
+  save.disabled = true;
+  try {
+    const hosts = [...new Set(byId('predefinedHostsInput').value.split(/\r?\n/).map(line => line.trim()).filter(Boolean))];
+    await invoke('save_device', { name: byId('deviceNameInput').value, hosts });
+    await loadNetwork();
+    byId('predefinedHostsInput').value = network.hosts.join('\n');
+    byId('deviceNameInput').value = network.name;
+    updateRepositories();
+    toasts.success('已保存设备设置');
+  } catch (error) {
+    notices.error('保存设备设置失败', error);
+  } finally {
+    save.disabled = false;
+  }
+});
+
+function openRepoSettings(repoId) {
+  const repo = state.repos.find(item => item.id === repoId);
+  if (!repo) return;
+  closeRepoMenus();
+  selectRepo(repoId);
+  renderRepoSettings();
+  showSettings('repo');
+  for (const id of ['indexTotalSizeLabel', 'indexMetaSizeText', 'indexThumbSizeText']) byId(id).textContent = '—';
+  void invoke('index_sizes', { id: repo.backendId }).then(([metadata, thumbnails]) => {
+    if (state.activeRepoId !== repoId) return;
+    byId('indexTotalSizeLabel').textContent = formatBytes(metadata + thumbnails);
+    byId('indexMetaSizeText').textContent = formatBytes(metadata);
+    byId('indexThumbSizeText').textContent = formatBytes(thumbnails);
+  }).catch(error => notices.error('读取本地索引大小失败', error));
+}
+
+function renderRepoSettings() {
+  const repo = getActiveRepo();
+  if (!repo.id) return;
+  byId('settingsRepoName').textContent = repo.name;
+  byId('settingsRepoPath').textContent = repo.localPath;
+  document.querySelectorAll('[data-local-repo]').forEach(row => { row.hidden = repo.received; });
+  document.querySelectorAll('[data-received-repo]').forEach(row => { row.hidden = !repo.received; });
+  byId('repoNodeId').textContent = localDeviceId ?? '—';
+  byId('settingsPeerLabel').textContent = repo.received ? '发布端配对地址' : '文件夹配对地址';
+  byId('settingsPeerAddress').textContent = repo.pairing || '—';
+  const peers = folders[0].find(share => share.share_id === repo.backendId)?.allowed ?? [];
+  byId('settingsAuthorizedPeerList').replaceChildren(...peers.map(peer => {
+    const item = document.createElement('li');
+    item.textContent = peer;
+    return item;
+  }));
+  if (!byId('backupDeleted').disabled) byId('backupDeleted').checked = repo.backupDeleted ?? false;
+}
+
+byId('backupDeleted').addEventListener('change', async (event) => {
+  const input = event.target;
+  const repo = getActiveRepo();
+  input.disabled = true;
+  try {
+    await invoke('set_backup_deleted', { id: repo.backendId, enabled: input.checked });
+    await loadFolders();
+  } catch (error) {
+    notices.error('保存删除备份设置失败', error);
+  } finally {
+    input.disabled = false;
+    renderRepoSettings();
+  }
+});
+
+function showPending(feature) {
+  notices.dialog({ heading: feature, message: '此功能暂未实现。' });
+}
+
+function openShareDialog(id = state.activeRepoId) {
+  const repo = state.repos.find(item => item.id === id);
+  if (!repo || repo.received) return;
+  closeRepoMenus();
+  sharingRepo = repo.backendId;
+  const dialog = byId('share-options');
+  byId('share-options-name').textContent = repo.name;
+  dialog.showModal();
+  toasts.attachToModal(dialog);
+}
+
+for (const button of document.querySelectorAll('[data-share-code]')) {
+  button.addEventListener('click', async () => {
+    const kind = button.dataset.shareCode;
+    const dialog = byId('share-options');
+    const id = sharingRepo;
+    dialog.close();
+    try {
+      const code = await invoke('get_share_code', { id, kind });
+      const heading = kind === 'permanent' ? '永久共享码' : '临时共享码';
+      notices.dialog({ heading, message: code, tone: 'success', copy: code });
+    } catch (error) {
+      notices.error('生成共享码失败', error, { blocking: true });
+    }
+  });
+}
+
+async function browsePath(input, browse, submit, receiving) {
+  if (browse.disabled) return;
+  browse.disabled = true;
+  submit.disabled = true;
+  try {
+    const directory = await invoke('choose_folder', { receiving });
+    if (directory) input.value = directory;
+  } catch (error) {
+    notices.error('选择文件夹失败', error);
+  } finally {
+    browse.disabled = false;
+    submit.disabled = false;
+  }
+}
+
+byId('receiveBrowse').addEventListener('click', () => browsePath(
+  byId('receivePath'), byId('receiveBrowse'), byId('connectSubmit'), true));
 byId('share-back').addEventListener('click', () => setup.close());
-setup.addEventListener('cancel', (event) => { if (starting) event.preventDefault(); });
+setup.addEventListener('cancel', (event) => { if (starting || shareBrowse.disabled) event.preventDefault(); });
+shareBrowse.addEventListener('click', () => browsePath(byId('newRepoPathInput'), shareBrowse, shareStart, false));
 byId('share-setup-form').addEventListener('submit', async (event) => {
   event.preventDefault();
-  if (starting || !shareDraft) return;
+  if (starting || shareBrowse.disabled) return;
+  const directory = byId('newRepoPathInput').value.trim();
+  if (!directory) return notices.error('请选择本地文件夹', '请输入本地文件夹的完整路径。');
   starting = true;
-  byId('share-start').disabled = true;
+  shareBrowse.disabled = true;
+  shareStart.disabled = true;
   byId('share-back').disabled = true;
   try {
-    publication = await invoke('start_share', {
-      directory: shareDraft.directory, bind: byId('share-listen').value.trim(),
-      allowed: byId('share-allowed').value.split(/[\s,，]+/).filter(Boolean),
-    });
-    publicationName = shareDraft.name;
+    const id = await invoke('start_share', { directory });
     setup.close();
-    closeAddRepoModal();
-    if (state.settingsOpen) toggleSettingsView();
-    updateRepositories('local');
-    updateNetworkSettings();
-    notices.dialog({
-      heading: '同步文件夹已添加',
-      message: `配对地址：${publication.pairing}`,
-      tone: 'success',
-      copy: publication.pairing,
-    });
+    if (state.settingsScope) closeSettings();
+    await loadFolders(id);
+    toasts.success('已创建同步文件夹');
   } catch (error) {
     notices.error('创建同步文件夹失败', error, { blocking: true });
   } finally {
     starting = false;
-    byId('share-start').disabled = false;
+    shareBrowse.disabled = false;
+    shareStart.disabled = false;
     byId('share-back').disabled = false;
   }
 });
 
-byId('stopActivePeer').addEventListener('click', async () => {
+byId('stopActivePeer').addEventListener('click', async (event) => {
+  const repo = getActiveRepo();
+  if (!repo.id) return;
+  const button = event.currentTarget;
+  button.disabled = true;
   try {
-    await invoke('stop_share');
-    publication = null;
-    updateRepositories();
-    updateNetworkSettings();
+    await invoke('stop_share', { id: repo.backendId });
+    await loadFolders();
     toasts.success('已停止此同步文件夹');
   } catch (error) {
     notices.error('停止同步失败', error, { blocking: true });
+  } finally {
+    button.disabled = false;
   }
 });
 
-const drawSettings = window.loadRepoSettingsForm;
-window.loadRepoSettingsForm = function loadRepoSettingsForm(id) {
-  drawSettings(id);
-  settingsBackend = getActiveRepo().backend;
-  updateNetworkSettings();
-  void invoke('index_sizes').then(([metadata, thumbnails]) => {
-    state.indexStats.metaMb = metadata / 1048576;
-    state.indexStats.thumbMb = thumbnails / 1048576;
-    renderLocalIndexUI();
-  }).catch(() => {});
-};
-
-const drawBackend = window.selectBackendType;
-window.selectBackendType = function selectBackendType(backend) {
-  const repo = getActiveRepo();
-  const current = { backend: repo.backend, localPath: repo.localPath };
-  drawBackend(backend);
-  settingsBackend = backend;
-  Object.assign(repo, current);
-};
-
-const showOptions = (toggle, feature) => (enabled) => {
-  toggle(enabled);
-  if (enabled) notices.pending(feature);
-};
-
 const actions = {
-  startDownload, freeLocalSpace, submitIpConnect, submitAddRepo, renderTransferBar, openLocalFile, setAlwaysOffline,
+  startDownload, freeLocalSpace, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
+  openAddRepoModal, openAppSettings, openRepoSettings, openShareDialog, forceSync, showPending,
   cancelDownload: (_id, event) => { event?.stopPropagation(); notices.pending('停止下载'); },
-  saveBackendPath: () => notices.pending({ local: '更换同步目录', smb: '保存 SMB 仓库', webdav: '保存 WebDAV 仓库' }[settingsBackend]),
-  confirmStorageFormatChange: () => {
-    if (state.pendingStorageFormat === null) return;
-    closeStorageFormatModal();
-    notices.pending('切换存储形态并重建索引');
-  },
-  selectPerfPreset: (preset) => { updatePerfSegmentedUI(preset); if (preset === 'largefile') notices.pending('大文件优化预设'); },
-  toggleAutoEvict: showOptions(window.toggleAutoEvict, '自动释放闲置文件'),
-  toggleCfapiSubPanel: showOptions(window.toggleCfapiSubPanel, 'Windows 资源管理器云同步集成'),
-  toggleExtMeta: showOptions(window.toggleExtMeta, '扩展元数据与全文摘要索引'),
-  toggleOfflineThumb: showOptions(window.toggleOfflineThumb, '离线预览缓存设置'),
-  toggleRelay: () => notices.pending('本机充当中继与索引节点'),
-  cleanThumbCache: () => notices.pending('清理缩略图'),
-  compactLocalIndex: () => notices.pending('整理索引碎片'),
-  saveRepoPassword: () => notices.pending('仓库访问密码'),
-  clearRepoPassword: () => notices.pending('清除仓库访问密码'),
   batchPinSelected: () => notices.pending('批量设为始终可用'),
 };
 Object.assign(window, actions);
 
-const layoutActions = new Set(`batchDownloadSelected batchFreeSelected clearSearch clearSelection closeAddRepoModal
-  closeContextMenu closeFilterPopover closeIpConnectModal closeStorageFormatModal handleRowClick handleRowDblClick
-  handleSearchInput handleSettingsScroll openAddRepoModal openContextMenu openIpConnectModal requestStorageFormatChange
-  resetAllFilters scrollToSettingsSection selectBackendType selectEvictDays selectNewRepoBackend selectNewRepoFormat
-  selectRepo setDeviceFilter setReplicaOp setReplicaValue setSortBy setSortOrder setStatusFilter setTransferTab
+const layoutActions = new Set(`batchDownloadSelected batchFreeSelected browseRepo clearSearch clearSelection
+  closeContextMenu closeFilterPopover closeIpConnectModal closeSettings handleRowClick handleRowDblClick
+  handleSearchInput openContextMenu openIpConnectModal resetAllFilters
+  setDeviceFilter setReplicaOp setReplicaValue setSortBy setSortOrder setStatusFilter setTransferTab
   toggleAlwaysOffline toggleFilterPopover toggleFolderExpand toggleLeftSidebar toggleRepoDevices toggleRightSidebar
-  toggleSettingsView toggleTheme toggleTransferDrawer toggleUnavailableFilter`.split(/\s+/));
+  toggleTheme toggleTransferDrawer toggleUnavailableFilter`.split(/\s+/));
 
 function dispatch(event) {
   const attribute = `data-on-${event.type}`;
@@ -347,15 +584,23 @@ async function initialize() {
   try {
     const updates = new window.__TAURI__.core.Channel();
     updates.onmessage = updateDirectPeers;
-    const [id, index, active] = await Promise.all([
-      invoke('device_id'), invoke('list_files'), invoke('active_share'), invoke('watch_direct_peers', { updates }),
+    const topology = new window.__TAURI__.core.Channel();
+    topology.onmessage = updateSharedConnections;
+    const [id] = await Promise.all([
+      invoke('device_id'), loadNetwork(), invoke('watch_direct_peers', { updates }),
+      invoke('watch_shared_connections', { updates: topology }),
     ]);
+    localDeviceId = id;
     byId('localNodeId').textContent = id;
-    snapshot = index;
-    publication = active;
-    updateRepositories();
-    updateNetworkSettings();
+    await loadFolders();
+    setInterval(async () => {
+      if (refreshing) return;
+      refreshing = true;
+      try { await loadFolders(); } catch (error) { console.error(error); }
+      finally { refreshing = false; }
+    }, 1500);
   } catch (error) {
+    byId('listenStatus').textContent = '读取失败';
     notices.error('初始化失败', error, { blocking: true });
   }
 }

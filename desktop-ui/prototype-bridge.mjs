@@ -17,7 +17,7 @@ export function parseAttribute(source, event, element) {
   });
 }
 
-export function indexTree(records, repoId, identify, expanded, published = false) {
+export function indexTree(records, repoId, identify, expanded, published = false, deviceName = '本机', publisherName = '发布端') {
   const root = { children: [] };
   const folders = new Map();
   for (const record of records) {
@@ -40,7 +40,7 @@ export function indexTree(records, repoId, identify, expanded, published = false
       id: identify(repoId, `file:${record.path}`), name, path: record.path, type: 'file',
       ext: name.includes('.') ? name.split('.').at(-1).toLowerCase() : '',
       size: record.size, hasPreview: record.has_preview && !published, availability: local ? 'local' : 'cloud',
-      devices: published ? ['本机'] : local ? ['本机', '发布端'] : ['发布端'],
+      devices: published ? [deviceName] : local ? [deviceName, publisherName] : [publisherName],
     });
   }
   return root.children;

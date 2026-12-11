@@ -22,7 +22,7 @@
       sortOrder: 'asc',
       filterPopoverOpen: false,
       searchQuery: '',
-      settingsOpen: false,
+      settingsScope: null,
       leftCollapsed: false,
       rightCollapsed: false,
       transferDrawerOpen: false,
@@ -30,14 +30,6 @@
       totalSyncedBytes: 0,
       speedHistory: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
       activeDownloads: {},
-      pendingStorageFormat: null,
-      newRepoDraft: { backend: 'local', blockStorage: false },
-      indexStats: {
-        offlineThumb: true,
-        extMeta: false,
-        metaMb: 0,
-        thumbMb: 0
-      },
       repos: []
     };
 
@@ -125,8 +117,9 @@
     }
 
     function connectionLabel(device) {
-      if (device?.name === '本机') return '本机';
-      return device?.online ? 'P2P 直连' : '未连接';
+      if (device?.local) return '本机';
+      if (!device?.online) return '未连接';
+      return device.direct === false ? '共享内已连接' : 'P2P 直连';
     }
 
     function isFileUnavailable(item, repo) {
@@ -239,6 +232,7 @@
 
     function updateThemeIcon() {
       const isDark = document.documentElement.classList.contains('dark');
+      document.getElementById('settingsTheme').textContent = isDark ? '深色' : '浅色';
       const icon = document.getElementById('themeIcon');
       if (icon) {
         icon.setAttribute('data-lucide', isDark ? 'sun' : 'moon');
@@ -270,6 +264,7 @@
     function renderSidebar() {
       const container = document.getElementById('repoListContainer');
       if (!container) return;
+      const openMenu = container.querySelector('.repo-menu[open]')?.dataset.repoId;
 
       container.innerHTML = state.repos.map(repo => {
         const isActive = repo.id === state.activeRepoId;
@@ -292,20 +287,36 @@
 
         return `
           <div class="rounded-xl ${isActive ? 'bg-white dark:bg-slate-800/90 shadow-2xs' : 'hover:bg-white/60 dark:hover:bg-slate-800/40'} transition-colors">
-            <div data-on-click="selectRepo('${repo.id}')" class="px-2.5 py-2 flex items-center justify-between cursor-pointer">
-              <div class="flex items-center gap-1.5 min-w-0">
-                <button data-on-click="toggleRepoDevices('${repo.id}', event)" class="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-700 text-slate-400">
-                  <i data-lucide="${repo.expandedInSidebar ? 'chevron-down' : 'chevron-right'}" class="w-3 h-3"></i>
-                </button>
+            <div class="px-2.5 py-1.5 flex items-center gap-1.5">
+              <button type="button" data-on-click="toggleRepoDevices('${repo.id}', event)" aria-expanded="${repo.expandedInSidebar}" aria-label="设备列表" class="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-700 text-slate-400">
+                <i data-lucide="${repo.expandedInSidebar ? 'chevron-down' : 'chevron-right'}" class="w-3 h-3"></i>
+              </button>
+              <button type="button" data-on-click="browseRepo('${repo.id}')" class="flex flex-1 items-center gap-1.5 min-w-0 text-left py-0.5">
                 <i data-lucide="folder-sync" class="w-3.5 h-3.5 ${isActive ? 'text-rust-500' : 'text-slate-400'} shrink-0"></i>
                 <span class="text-xs font-medium truncate">${escapeText(repo.name)}</span>
-              </div>
+              </button>
               <div class="flex items-center gap-1.5 shrink-0">
                 ${repo.blockStorage && repo.repoPassword ? '<i data-lucide="key-round" class="w-3 h-3 text-amber-500/80" title="已设仓库密码"></i>' : ''}
-                ${remoteDevices.length ? `<span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="已直连 / 已知远端设备">
+                ${remoteDevices.length ? `<span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="已连接 / 已知远端设备">
                   ${directCount}/${remoteDevices.length}
                 </span>` : ''}
               </div>
+              <details class="repo-menu relative shrink-0" data-repo-id="${repo.id}" ${openMenu === repo.id ? 'open' : ''}>
+                <summary class="list-none cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-700" aria-label="${escapeText(repo.name)}的仓库菜单" title="仓库菜单">
+                  <i data-lucide="ellipsis" class="w-4 h-4"></i>
+                </summary>
+                <div class="absolute right-0 top-full z-20 mt-1 w-32 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1 shadow-lg">
+                  ${repo.received ? '' : `<button type="button" data-on-click="openShareDialog('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                    <i data-lucide="share-2" class="w-3.5 h-3.5"></i>分享
+                  </button>`}
+                  <button type="button" data-on-click="forceSync('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                    <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>强制同步
+                  </button>
+                  <button type="button" data-on-click="openRepoSettings('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                    <i data-lucide="settings" class="w-3.5 h-3.5"></i>仓库设置
+                  </button>
+                </div>
+              </details>
             </div>
             ${devicesHtml}
           </div>
@@ -313,6 +324,11 @@
       }).join('');
 
       lucide.createIcons();
+    }
+
+    function browseRepo(repoId) {
+      if (state.settingsScope) closeSettings();
+      selectRepo(repoId);
     }
 
     function selectRepo(repoId) {
@@ -323,13 +339,9 @@
       const repo = getActiveRepo();
       state.inspectedId = repo.files[0]?.id ?? null;
       renderSidebar();
-      if (state.settingsOpen) {
-        loadRepoSettingsForm(repoId);
-      } else {
-        renderFilterControls();
-        renderFileTable();
-        renderInspector();
-      }
+      renderFilterControls();
+      renderFileTable();
+      renderInspector();
     }
 
     function toggleRepoDevices(repoId, event) {
@@ -347,18 +359,20 @@
     function renderRepoHeader() {
       const repo = getActiveRepo();
       const titleEl = document.getElementById('currentRepoTitle');
-      const pillEl = document.getElementById('currentRepoBackendPill');
-      const lockEl = document.getElementById('currentRepoLockIcon');
-      const healthEl = document.getElementById('repoHealthPill');
 
       if (titleEl) {
         titleEl.textContent = state.searchQuery.trim() ? `跨设备搜索: "${state.searchQuery.trim()}"` : repo.name;
       }
+      document.getElementById('currentRepoDetails')?.classList.toggle('hidden', !repo.id);
+      if (!repo.id) return;
+
+      const pillEl = document.getElementById('currentRepoBackendPill');
+      const lockEl = document.getElementById('currentRepoLockIcon');
+      const healthEl = document.getElementById('repoHealthPill');
       if (pillEl) {
         pillEl.textContent = `${repo.backend.toUpperCase()} · ${repo.blockStorage ? '去重' : '文件'}`;
       }
       if (lockEl) {
-        lockEl.classList.remove('hidden');
         lockEl.title = repo.blockStorage && repo.repoPassword
           ? '端到端加密已开启 · 已配置仓库访问密码'
           : '端到端传输加密已默认开启';
@@ -369,7 +383,7 @@
         if (unavailableCount > 0) {
           healthEl.className = 'inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 transition-colors';
           healthEl.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span><span>${unavailableCount} 项无法使用</span>`;
-        } else if (repo.id === 'incoming') {
+        } else if (repo.received) {
           healthEl.className = 'inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400';
           healthEl.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span><span>已同步索引</span>';
         } else {
@@ -390,6 +404,9 @@
 
       if (rows.length === 0) {
         tbody.innerHTML = '';
+        document.getElementById('emptyStateMessage').textContent = repo.id
+          ? '未找到匹配的文件或目录'
+          : '尚未添加同步文件夹';
         emptyState.classList.remove('hidden');
         emptyState.classList.add('flex');
         lucide.createIcons();
@@ -960,7 +977,7 @@
     function handleSearchInput(val) {
       state.searchQuery = val;
       document.getElementById('clearSearchBtn').classList.toggle('hidden', !val.trim());
-      if (state.settingsOpen) toggleSettingsView();
+      if (state.settingsScope) closeSettings();
       renderFileTable();
     }
 
@@ -1004,8 +1021,8 @@
       renderFileTable();
     }
 
-    function setDeviceFilter(devName) {
-      state.deviceFilter = devName;
+    function setDeviceFilter(index) {
+      state.deviceFilter = getActiveRepo().devices[index - 1]?.name ?? 'all';
       renderFilterControls();
       renderFileTable();
     }
@@ -1111,12 +1128,12 @@
       const deviceGroup = document.getElementById('filterDeviceGroup');
       if (deviceGroup) {
         const devOptions = [{ name: 'all', label: '全部设备' }, ...(repo.devices || []).map(d => ({ name: d.name, label: d.name }))];
-        deviceGroup.innerHTML = devOptions.map(opt => {
+        deviceGroup.innerHTML = devOptions.map((opt, index) => {
           const active = state.deviceFilter === opt.name;
           const cls = active
             ? 'px-2 py-1 rounded-md text-[11px] font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900'
             : 'px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700';
-          return `<button type="button" data-on-click="setDeviceFilter('${opt.name}')" class="${cls}">${opt.label}</button>`;
+          return `<button type="button" data-on-click="setDeviceFilter(${index})" class="${cls}">${escapeText(opt.label)}</button>`;
         }).join('');
       }
     }
@@ -1128,273 +1145,35 @@
     // ==========================================
     // 独立设置视图控制
     // ==========================================
-    function toggleSettingsView() {
-      state.settingsOpen = !state.settingsOpen;
-      document.getElementById('browserView').classList.toggle('hidden', state.settingsOpen);
-      document.getElementById('settingsView').classList.toggle('hidden', !state.settingsOpen);
-      if (state.settingsOpen) {
-        loadRepoSettingsForm(state.activeRepoId);
-      } else {
-        renderFileTable();
-        renderInspector();
-      }
-      lucide.createIcons();
-    }
-
-    function loadRepoSettingsForm(repoId) {
-      state.activeRepoId = repoId;
-      const repo = getActiveRepo();
-      document.getElementById('settingsActiveRepoName').textContent = repo.name;
-      document.getElementById('settingsActiveRepoTag').textContent = repo.backend.toUpperCase();
-      document.getElementById('backendPathInput').value = repo.localPath;
-      updateBackendSegmentedUI(repo.backend);
-      updateStorageFormatUI(repo.blockStorage);
-      updatePerfSegmentedUI('balanced');
-      updateSecurityUI();
-      renderLocalIndexUI();
-    }
-
-    function selectBackendType(backend) {
-      const repo = getActiveRepo();
-      repo.backend = backend;
-      if (backend === 'smb' && !repo.localPath.startsWith('\\\\')) {
-        repo.localPath = '\\\\192.168.1.50\\ShareFolder';
-      } else if (backend === 'webdav' && !repo.localPath.startsWith('http')) {
-        repo.localPath = 'https://nas.local:5244/dav/SyncRepo';
-      } else if (backend === 'local' && (repo.localPath.startsWith('\\\\') || repo.localPath.startsWith('http'))) {
-        repo.localPath = `C:\\Users\\youli\\RustSync\\${escapeText(repo.name)}`;
-      }
-      document.getElementById('backendPathInput').value = repo.localPath;
-      document.getElementById('settingsActiveRepoTag').textContent = backend.toUpperCase();
-      updateBackendSegmentedUI(backend);
-      updateStorageFormatUI(repo.blockStorage);
-      renderSidebar();
-    }
-
-    function updateBackendSegmentedUI(backend) {
-      document.querySelectorAll('#backendSegmented .backend-btn').forEach(btn => {
-        const active = btn.dataset.backend === backend;
-        btn.className = active
-          ? 'backend-btn px-3 py-1 rounded-md text-xs font-medium bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs transition-all'
-          : 'backend-btn px-3 py-1 rounded-md text-xs font-medium text-slate-500 dark:text-slate-400 transition-all';
+    function showSettings(scope) {
+      state.settingsScope = scope;
+      document.getElementById('browserView').classList.add('hidden');
+      document.getElementById('rightSidebar').classList.add('hidden');
+      document.getElementById('settingsView').classList.remove('hidden');
+      document.getElementById('settingsTitle').textContent = scope === 'app' ? '软件设置' : '仓库设置';
+      document.querySelectorAll('[data-settings-scope]').forEach(panel => {
+        panel.hidden = panel.dataset.settingsScope !== scope;
       });
+      document.getElementById('settingsScrollContainer').scrollTop = 0;
     }
 
-    function requestStorageFormatChange(targetIsBlock) {
-      const repo = getActiveRepo();
-      if (repo.blockStorage === targetIsBlock) return;
-      state.pendingStorageFormat = targetIsBlock;
-
-      const blockCard = document.getElementById('compareCardBlock');
-      const plainCard = document.getElementById('compareCardPlain');
-      blockCard.className = targetIsBlock
-        ? 'rounded-xl border-2 border-indigo-500 bg-indigo-500/5 p-3.5 space-y-2'
-        : 'rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2 opacity-60';
-      plainCard.className = !targetIsBlock
-        ? 'rounded-xl border-2 border-rust-500 bg-rust-500/5 p-3.5 space-y-2'
-        : 'rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2 opacity-60';
-
-      document.getElementById('storageFormatModal').classList.remove('hidden');
-      lucide.createIcons();
+    function closeSettings() {
+      state.settingsScope = null;
+      document.getElementById('browserView').classList.remove('hidden');
+      document.getElementById('rightSidebar').classList.remove('hidden');
+      document.getElementById('settingsView').classList.add('hidden');
+      renderFileTable();
+      renderInspector();
     }
 
-    function closeStorageFormatModal() {
-      state.pendingStorageFormat = null;
-      document.getElementById('storageFormatModal').classList.add('hidden');
-    }
-
-    function updateStorageFormatUI(isBlockStorage) {
-      const repo = getActiveRepo();
-      document.querySelectorAll('#storageFormatSegmented .format-btn').forEach(btn => {
-        const active = (btn.dataset.format === 'block') === isBlockStorage;
-        btn.className = active
-          ? 'format-btn px-3 py-1 rounded-md text-xs font-medium bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs transition-all'
-          : 'format-btn px-3 py-1 rounded-md text-xs font-medium text-slate-500 dark:text-slate-400 transition-all';
+    function closeRepoMenus(except) {
+      document.querySelectorAll('.repo-menu[open]').forEach(menu => {
+        if (menu !== except) menu.open = false;
       });
-
-      const hint = document.getElementById('storageFormatHint');
-      if (hint) {
-        hint.textContent = isBlockStorage
-          ? '支持跨文件块级去重、秒传及仓库连接密码，通过云同步集成直接访问'
-          : '保留原始文件结构，可直接通过系统目录访问';
-      }
-
-      const cfapiCard = document.getElementById('cfapiIntegrationCard');
-      if (cfapiCard) {
-        const hideCfapi = repo.backend === 'local' && !isBlockStorage;
-        cfapiCard.classList.toggle('hidden', hideCfapi);
-      }
-      updateSecurityUI();
-      lucide.createIcons();
-    }
-
-    function updatePerfSegmentedUI(preset) {
-      document.querySelectorAll('#perfSegmented .perf-btn').forEach(btn => {
-        const active = btn.dataset.perf === preset;
-        btn.className = active
-          ? 'perf-btn px-3 py-1 rounded-md text-xs font-medium bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs transition-all'
-          : 'perf-btn px-3 py-1 rounded-md text-xs font-medium text-slate-500 dark:text-slate-400 transition-all';
-      });
-    }
-
-    function toggleAutoEvict(enabled) {
-      document.getElementById('autoEvictSubPanel')?.classList.toggle('hidden', !enabled);
-    }
-
-    function selectEvictDays(days) {
-      document.querySelectorAll('.evict-day-btn').forEach(btn => {
-        const active = Number(btn.dataset.days) === days;
-        btn.className = active
-          ? 'evict-day-btn px-2.5 py-1 rounded-md font-mono text-[11px] bg-white dark:bg-slate-900 shadow-2xs'
-          : 'evict-day-btn px-2.5 py-1 rounded-md font-mono text-[11px] text-slate-500';
-      });
-    }
-
-    function toggleCfapiSubPanel(enabled) {
-      document.getElementById('cfapiSubPanel')?.classList.toggle('hidden', !enabled);
-    }
-
-    // 本地索引设置
-    function toggleOfflineThumb(enabled) {
-      state.indexStats.offlineThumb = enabled;
-      document.getElementById('offlineThumbSubPanel')?.classList.toggle('hidden', !enabled);
-    }
-
-    function toggleExtMeta(enabled) {
-      state.indexStats.extMeta = enabled;
-    }
-
-    function renderLocalIndexUI() {
-      const { metaMb, thumbMb } = state.indexStats;
-      const total = metaMb + thumbMb;
-      const metaPct = total > 0 ? Math.round((metaMb / total) * 100) : 0;
-      document.getElementById('indexTotalSizeLabel').textContent = `${total.toFixed(1)} MB`;
-      document.getElementById('indexMetaSizeText').textContent = `${metaMb.toFixed(1)} MB`;
-      document.getElementById('indexThumbSizeText').textContent = `${thumbMb.toFixed(1)} MB`;
-      document.getElementById('indexMetaBar').style.width = `${metaPct}%`;
-      document.getElementById('indexThumbBar').style.width = `${100 - metaPct}%`;
-    }
-
-    // 安全板块（默认端到端加密 + 块级仓库密码）
-    function updateSecurityUI() {
-      const repo = getActiveRepo();
-      const pill = document.getElementById('repoPasswordStatusPill');
-      const blockBox = document.getElementById('blockPasswordConfigBox');
-      const plainBox = document.getElementById('plainPasswordNoticeBox');
-      const pwdInput = document.getElementById('repoPasswordInput');
-      const clearBtn = document.getElementById('clearRepoPasswordBtn');
-
-      if (!pill || !blockBox || !plainBox) return;
-
-      if (repo.blockStorage) {
-        blockBox.classList.remove('hidden');
-        plainBox.classList.add('hidden');
-        if (pwdInput) pwdInput.value = repo.repoPassword || '';
-        if (repo.repoPassword) {
-          pill.className = 'inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-600 dark:text-amber-400';
-          pill.innerHTML = `<i data-lucide="lock" class="w-3 h-3"></i> 已设连接密码`;
-          clearBtn?.classList.remove('hidden');
-        } else {
-          pill.className = 'inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400';
-          pill.textContent = '未设置密码';
-          clearBtn?.classList.add('hidden');
-        }
-      } else {
-        blockBox.classList.add('hidden');
-        plainBox.classList.remove('hidden');
-        pill.className = 'inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-400';
-        pill.textContent = '仅块级仓库可用';
-      }
-      lucide.createIcons();
-    }
-
-    function scrollToSettingsSection(secId) {
-      document.getElementById(`sec-${secId}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-
-    function handleSettingsScroll() {
-      const container = document.getElementById('settingsScrollContainer');
-      if (!container) return;
-      const sections = container.querySelectorAll('.settings-section');
-      let current = 'general';
-      sections.forEach(sec => {
-        if (sec.offsetTop - container.scrollTop <= 90) {
-          current = sec.dataset.sec;
-        }
-      });
-      document.querySelectorAll('.toc-btn').forEach(btn => {
-        const active = btn.dataset.toc === current;
-        btn.className = active
-          ? 'toc-btn w-full text-left px-2.5 py-1.5 rounded-lg font-medium bg-rust-500/10 text-rust-600 dark:text-rust-400 transition-colors'
-          : 'toc-btn w-full text-left px-2.5 py-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors';
-      });
-    }
-
-    // ==========================================
-    // 添加同步文件夹向导 & IP 直连
-    // ==========================================
-    function openAddRepoModal() {
-      state.newRepoDraft = { backend: 'local', blockStorage: false };
-      document.getElementById('newRepoNameInput').value = '';
-      document.getElementById('newRepoUserInput').value = '';
-      document.getElementById('newRepoPassInput').value = '';
-      const blockPwdInput = document.getElementById('newRepoBlockPwdInput');
-      if (blockPwdInput) blockPwdInput.value = '';
-      selectNewRepoBackend('local');
-      selectNewRepoFormat(false);
-      document.getElementById('addRepoModal').classList.remove('hidden');
-      document.getElementById('newRepoNameInput').focus();
-      lucide.createIcons();
-    }
-
-    function closeAddRepoModal() {
-      document.getElementById('addRepoModal').classList.add('hidden');
-    }
-
-    function selectNewRepoBackend(backend) {
-      state.newRepoDraft.backend = backend;
-      document.querySelectorAll('#newRepoBackendTabs .nbackend-btn').forEach(btn => {
-        const active = btn.dataset.nbackend === backend;
-        btn.className = active
-          ? 'nbackend-btn py-1.5 rounded-lg font-medium flex items-center justify-center gap-1.5 bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
-          : 'nbackend-btn py-1.5 rounded-lg font-medium flex items-center justify-center gap-1.5 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200';
-      });
-
-      const label = document.getElementById('newRepoPathLabel');
-      const input = document.getElementById('newRepoPathInput');
-      const authBox = document.getElementById('newRepoAuthFields');
-
-      if (backend === 'local') {
-        label.textContent = '本地文件夹路径';
-        input.value = 'C:\\Users\\youli\\RustSync\\NewSyncFolder';
-        authBox.classList.add('hidden');
-        authBox.classList.remove('grid');
-      } else if (backend === 'smb') {
-        label.textContent = 'SMB 共享目录地址';
-        input.value = '\\\\192.168.1.50\\SharedDocs';
-        authBox.classList.remove('hidden');
-        authBox.classList.add('grid');
-      } else {
-        label.textContent = 'WebDAV 服务地址';
-        input.value = 'https://nas.local:5244/dav/Workspace';
-        authBox.classList.remove('hidden');
-        authBox.classList.add('grid');
-      }
-    }
-
-    function selectNewRepoFormat(isBlock) {
-      state.newRepoDraft.blockStorage = isBlock;
-      document.querySelectorAll('#newRepoFormatSegmented .nformat-btn').forEach(btn => {
-        const active = (btn.dataset.nformat === 'block') === isBlock;
-        btn.className = active
-          ? 'nformat-btn px-2.5 py-1 rounded-md text-[11px] font-medium bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs transition-all'
-          : 'nformat-btn px-2.5 py-1 rounded-md text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-all';
-      });
-      document.getElementById('newRepoBlockPwdRow')?.classList.toggle('hidden', !isBlock);
-      lucide.createIcons();
     }
 
     function openIpConnectModal() {
+      closeRepoMenus();
       document.getElementById('ipConnectModal').classList.remove('hidden');
       document.getElementById('ipAddressInput').focus();
     }
@@ -1404,17 +1183,21 @@
     }
 
     // 全局键盘快捷键与点击空白关闭菜单
-    document.addEventListener('click', () => {
+    document.addEventListener('click', (event) => {
+      closeRepoMenus(event.target.closest('.repo-menu'));
       closeContextMenu();
       closeFilterPopover();
     });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
+        const menu = document.querySelector('.repo-menu[open]');
+        menu?.querySelector('summary').focus();
+        closeRepoMenus();
         closeContextMenu();
         closeFilterPopover();
         clearSelection();
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !state.settingsOpen && !document.querySelector('dialog[open]') && !document.activeElement.matches('input, textarea, select, [contenteditable]')) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !state.settingsScope && !document.querySelector('dialog[open]') && !document.activeElement.matches('input, textarea, select, [contenteditable]')) {
         e.preventDefault();
         getVisibleFiles().forEach(r => state.selectedIds.add(r.id));
         updateFloatingBar();

@@ -2,6 +2,46 @@
 @tailwind components;
 @tailwind utilities;
 
+.settings-heading {
+  @apply mb-2 flex items-center gap-2 text-sm font-semibold text-slate-700 dark:text-slate-200;
+}
+
+.settings-heading svg {
+  @apply text-slate-400;
+}
+
+.settings-card {
+  @apply rounded-xl border border-slate-200/80 bg-white dark:border-slate-800 dark:bg-slate-900;
+}
+
+.setting-row {
+  @apply flex items-center justify-between gap-4 px-4 py-3 text-xs text-slate-700 dark:text-slate-200;
+}
+
+.setting-row:not(:last-child) {
+  @apply border-b border-slate-100 dark:border-slate-800;
+}
+
+.setting-row[hidden] {
+  display: none;
+}
+
+.setting-row > dt {
+  @apply shrink-0;
+}
+
+.setting-unavailable {
+  @apply shrink-0 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300;
+}
+
+.settings-button {
+  @apply rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-medium hover:bg-slate-200 disabled:opacity-50 dark:bg-slate-800 dark:hover:bg-slate-700;
+}
+
+.repo-menu summary::-webkit-details-marker {
+  display: none;
+}
+
 @font-face { font-family: "Inter"; src: url("assets/inter-latin-400-normal.woff2") format("woff2"); font-style: normal; font-weight: 400; font-display: swap; }
 @font-face { font-family: "Inter"; src: url("assets/inter-latin-500-normal.woff2") format("woff2"); font-style: normal; font-weight: 500; font-display: swap; }
 @font-face { font-family: "Inter"; src: url("assets/inter-latin-600-normal.woff2") format("woff2"); font-style: normal; font-weight: 600; font-display: swap; }
@@ -14,3 +54,10 @@
     ::-webkit-scrollbar-track { background: transparent; }
     ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.3); border-radius: 9999px; }
     ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.5); }
+
+.field-input {
+  @apply w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs;
+}
+#settingsScrollContainer section {
+  scroll-margin-top: 1.5rem;
+}

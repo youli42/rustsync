@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Seek, Write},
     path::{Path, PathBuf},
     sync::{Mutex, RwLock},
     time::{Duration, Instant, SystemTime},
@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
-use iroh::SecretKey;
+use iroh::{EndpointId, SecretKey};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -17,6 +17,8 @@ use tempfile::NamedTempFile;
 use crate::{
     FileStatus, IndexSnapshot,
     network::{Peer, StaleFile},
+    peer::{self, Replica, Route, ShareId},
+    share_code::ShareCodeKind,
     thumbnail,
 };
 
@@ -44,6 +46,8 @@ impl FileEntry {
         ensure!(
             self.path.split('/').all(|part| {
                 !matches!(part, "" | "." | "..")
+                    && !part.eq_ignore_ascii_case(".RustSync")
+                    && !part.ends_with(['.', ' '])
                     && !part.contains(['\\', ':'])
                     && !part.chars().any(char::is_control)
             }),
@@ -117,18 +121,28 @@ impl Share {
     /// 扫描一次共享目录并替换索引快照；在 requested_at 之前已经完成的刷新会被复用。
     /// 扫描失败时保留上一版索引，避免发布端整体失效。
     pub fn refresh_since(&self, requested_at: Instant) -> Result<bool> {
+        self.refresh(requested_at, false)
+    }
+
+    pub fn refresh(&self, requested_at: Instant, force: bool) -> Result<bool> {
         let mut refreshed = self
             .refreshed_at
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if refreshed.is_some_and(|at| at >= requested_at) {
+        if !force && refreshed.is_some_and(|at| at >= requested_at) {
             return Ok(false);
         }
         let previous = self.read_index().entries.clone();
         let preview_directory = thumbnail::share_directory(&self.state);
-        let mut entries = scan_tree(&self.root, Some(&previous))?;
+        let mut entries = scan_tree(&self.root, Some(&previous), force)?;
         let mut preview_hashes = BTreeSet::new();
         for entry in entries.values_mut() {
+            if force
+                && let Some(old) = previous.get(&entry.path)
+                && old.hash == entry.hash
+            {
+                entry.preview_hash = old.preview_hash.clone();
+            }
             if entry.preview_hash.is_none()
                 && let Some(data) = thumbnail::generate(&self.root, entry)
             {
@@ -198,9 +212,10 @@ impl Share {
 fn scan_tree(
     root: &Dir,
     previous: Option<&BTreeMap<String, FileEntry>>,
+    force: bool,
 ) -> Result<BTreeMap<String, FileEntry>> {
     let mut entries = BTreeMap::new();
-    scan_dir(root, "", &mut entries, previous)?;
+    scan_dir(root, "", &mut entries, previous, force)?;
     Ok(entries)
 }
 
@@ -209,6 +224,7 @@ fn scan_dir(
     prefix: &str,
     entries: &mut BTreeMap<String, FileEntry>,
     previous: Option<&BTreeMap<String, FileEntry>>,
+    force: bool,
 ) -> Result<()> {
     for child in dir.entries()? {
         let child = child?;
@@ -217,6 +233,12 @@ fn scan_dir(
             eprintln!("skip non-UTF-8 file name under {prefix:?}");
             continue;
         };
+        if name
+            .trim_end_matches(['.', ' '])
+            .eq_ignore_ascii_case(".RustSync")
+        {
+            continue;
+        }
         let path = format!("{prefix}{name}");
         let Ok(kind) = child.file_type() else {
             keep_previous(entries, previous, &path, false);
@@ -224,7 +246,7 @@ fn scan_dir(
         };
         if kind.is_dir() {
             match dir.open_dir(&filename) {
-                Ok(child) => scan_dir(&child, &format!("{path}/"), entries, previous)?,
+                Ok(child) => scan_dir(&child, &format!("{path}/"), entries, previous, force)?,
                 Err(error) => {
                     eprintln!("keep {path:?}: {error}");
                     keep_previous(entries, previous, &format!("{path}/"), true);
@@ -244,7 +266,8 @@ fn scan_dir(
                         (Some(old), Some(new)) => old == new,
                         _ => true,
                     };
-                    old.mtime.is_some()
+                    !force
+                        && old.mtime.is_some()
                         && old.mtime == mtime
                         && same_created
                         && old.size == metadata.len()
@@ -304,15 +327,30 @@ fn keep_previous(
 pub(crate) struct Catalog(Connection, PathBuf);
 
 impl Catalog {
+    pub fn lock_replication(state: &Path) -> Result<File> {
+        Self::lock_file(state, "replication.lock")
+    }
+
     pub fn lock_sync(state: &Path) -> Result<File> {
+        Self::lock_file(state, "sync.lock")
+    }
+
+    pub fn lock_origin(state: &Path, share: ShareId) -> Result<File> {
+        Self::lock_file(
+            state,
+            &format!("origin-{}.lock", blake3::Hash::from_bytes(share).to_hex()),
+        )
+    }
+
+    fn lock_file(state: &Path, name: &str) -> Result<File> {
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(state.join("sync.lock"))
-            .context("open index sync lock")?;
-        file.lock().context("lock index sync")?;
+            .open(state.join(name))
+            .with_context(|| format!("open {name}"))?;
+        file.lock().with_context(|| format!("lock {name}"))?;
         Ok(file)
     }
 
@@ -323,6 +361,18 @@ impl Catalog {
             "CREATE TABLE IF NOT EXISTS device (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 key BLOB NOT NULL CHECK (length(key) = 32)
+            );
+            CREATE TABLE IF NOT EXISTS folder_preferences (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                backup_deleted INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS materialized_files (
+                path TEXT PRIMARY KEY,
+                hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS publisher_name (
+                peer TEXT PRIMARY KEY,
+                name TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS source (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -337,10 +387,50 @@ impl Catalog {
                 path TEXT PRIMARY KEY NOT NULL,
                 hash TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS replica (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS origin_revisions (
+                share BLOB PRIMARY KEY NOT NULL,
+                digest BLOB NOT NULL,
+                revision INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS peer_routes (
+                share BLOB NOT NULL,
+                member TEXT NOT NULL,
+                issued INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY (share, member)
+            );
+            CREATE TABLE IF NOT EXISTS delta_bases (
+                path TEXT PRIMARY KEY NOT NULL,
+                hash TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS released_files (
                 path TEXT NOT NULL,
                 hash TEXT NOT NULL,
                 PRIMARY KEY (path, hash)
+            );
+            CREATE TABLE IF NOT EXISTS predefined_hosts (
+                scope TEXT NOT NULL,
+                folder BLOB NOT NULL,
+                hosts TEXT NOT NULL,
+                PRIMARY KEY (scope, folder)
+            );
+            CREATE TABLE IF NOT EXISTS share_codes (
+                folder BLOB NOT NULL,
+                token BLOB NOT NULL CHECK (length(token) = 32),
+                expires_at INTEGER,
+                used_by TEXT,
+                PRIMARY KEY (folder, token)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS permanent_share_code ON share_codes(folder)
+                WHERE expires_at IS NULL;
+            CREATE TABLE IF NOT EXISTS share_members (
+                folder BLOB NOT NULL,
+                device TEXT NOT NULL,
+                PRIMARY KEY (folder, device)
             );",
         )?;
         Ok(Self(db, state.to_owned()))
@@ -394,14 +484,74 @@ impl Catalog {
         }
     }
 
-    pub fn save_index(&mut self, peer: Peer, entries: &[FileEntry]) -> Result<()> {
+    pub fn save_index(
+        &mut self,
+        peer: Peer,
+        entries: &[FileEntry],
+        predefined_hosts: Option<&[String]>,
+        replica: Option<&Replica>,
+    ) -> Result<()> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO source VALUES (1, ?1)",
-            [peer.to_string()],
+        let peer = peer.to_string();
+        let same_source: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM source WHERE peer = ?1)",
+            [&peer],
+            |row| row.get(0),
         )?;
+        let previous = read_replica(&tx)?;
+        let same_scope = match (previous.as_ref(), replica) {
+            (Some(previous), Some(next)) => previous.ticket.share == next.ticket.share,
+            (None, None) => same_source,
+            _ => false,
+        };
+        if let Some(replica) = replica {
+            if same_scope && let Some(previous) = previous {
+                ensure!(
+                    replica.stamp.revision > previous.stamp.revision
+                        || (replica.stamp.revision == previous.stamp.revision
+                            && replica.stamp.digest == previous.stamp.digest),
+                    "received an older or conflicting signed index"
+                );
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO replica VALUES (1, ?1)",
+                [serde_json::to_string(replica)?],
+            )?;
+        } else {
+            tx.execute("DELETE FROM replica", [])?;
+        }
+        if same_scope {
+            let mut previous = tx.prepare(
+                "SELECT hash, size FROM files WHERE path = ?1 AND hash <> ?2
+                 AND NOT EXISTS (SELECT 1 FROM released_files
+                    WHERE released_files.path = files.path AND released_files.hash = files.hash)",
+            )?;
+            let mut save = tx.prepare("INSERT OR REPLACE INTO delta_bases VALUES (?1, ?2)")?;
+            for entry in entries {
+                let basis = previous
+                    .query_row(params![entry.path, entry.hash], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+                    })
+                    .optional()?;
+                if let Some((hash, size)) = basis
+                    && size >= crate::delta::MIN_FILE_SIZE
+                    && validate_hash(&hash).is_ok()
+                    && fs::metadata(self.1.join("cache").join(&hash))
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == size)
+                {
+                    save.execute(params![entry.path, hash])?;
+                }
+            }
+        } else {
+            tx.execute("DELETE FROM delta_bases", [])?;
+            tx.execute("DELETE FROM released_files", [])?;
+        }
+        tx.execute("INSERT OR REPLACE INTO source VALUES (1, ?1)", [&peer])?;
+        if let Some(hosts) = predefined_hosts {
+            write_predefined_hosts(&tx, "received", peer.as_bytes(), hosts)?;
+        }
         tx.execute("DELETE FROM files", [])?;
         tx.execute("DELETE FROM file_previews", [])?;
         {
@@ -416,6 +566,12 @@ impl Catalog {
             }
         }
         tx.execute(
+            "DELETE FROM delta_bases WHERE NOT EXISTS (
+                SELECT 1 FROM files WHERE files.path = delta_bases.path AND files.hash <> delta_bases.hash
+            )",
+            [],
+        )?;
+        tx.execute(
             "DELETE FROM released_files WHERE NOT EXISTS (
                 SELECT 1 FROM files
                 WHERE files.path = released_files.path AND files.hash = released_files.hash
@@ -429,7 +585,7 @@ impl Catalog {
     pub fn index(&self, state: &Path) -> Result<Option<IndexSnapshot>> {
         let tx = self.0.unchecked_transaction()?;
         let peer = tx
-            .query_row("SELECT peer FROM source", [], |row| row.get(0))
+            .query_row("SELECT peer FROM source", [], |row| row.get::<_, String>(0))
             .optional()?;
         let Some(peer) = peer else { return Ok(None) };
         let mut query = tx.prepare(
@@ -444,23 +600,330 @@ impl Catalog {
         for row in rows {
             let (entry, released) = row?;
             entry.validate()?;
-            let cache = state.join("cache").join(entry.hash);
+            let cache = state.join("cache").join(&entry.hash);
             let local = !released
                 && fs::metadata(cache).is_ok_and(|info| info.is_file() && info.len() == entry.size);
             files.push(FileStatus {
                 path: entry.path,
+                content_hash: entry.hash,
                 size: entry.size,
                 local,
-                has_preview: entry.preview_hash.is_some(),
+                has_preview: entry.preview_hash.as_ref().is_some_and(|hash| {
+                    thumbnail::path(state, hash).is_ok_and(|path| path.is_file())
+                }),
             });
         }
         drop(query);
+        let predefined_hosts = read_predefined_hosts(&tx, "received", peer.as_bytes())?;
+        let mut peers = Vec::new();
+        let replica = read_replica(&tx)?;
+        let share_id = replica
+            .as_ref()
+            .map(|replica| crate::presence::share_label(replica.ticket.share));
+        if let Some(replica) = replica {
+            let origin: Peer = peer.parse()?;
+            for route in read_routes(&tx, replica.ticket.share)? {
+                if route.ticket.member != replica.ticket.member
+                    && route.ticket.member != origin.id
+                    && route.verify(origin.id, replica.ticket.share).is_ok()
+                {
+                    peers.push(route.ticket.member.to_string());
+                }
+            }
+        }
         tx.commit()?;
-        Ok(Some(IndexSnapshot { peer, files }))
+        Ok(Some(IndexSnapshot {
+            peer: peer.clone(),
+            files,
+            predefined_hosts,
+            peers,
+            share_id,
+            publisher_name: self
+                .0
+                .query_row(
+                    "SELECT name FROM publisher_name WHERE peer = ?1",
+                    [&peer],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        }))
+    }
+
+    pub fn set_publisher_name(&self, peer: Peer, name: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO publisher_name VALUES (?1, ?2)",
+            params![peer.to_string(), name],
+        )?;
+        Ok(())
+    }
+
+    pub fn predefined_hosts(&self, scope: &str, folder: &[u8]) -> Result<Vec<String>> {
+        read_predefined_hosts(&self.0, scope, folder)
+    }
+
+    pub fn set_predefined_hosts(&self, scope: &str, folder: &[u8], hosts: &[String]) -> Result<()> {
+        write_predefined_hosts(&self.0, scope, folder, hosts)
+    }
+
+    pub fn share_code(&mut self, folder: &[u8], kind: ShareCodeKind) -> Result<[u8; 32]> {
+        let token = SecretKey::generate().to_bytes();
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let token = match kind {
+            ShareCodeKind::Permanent => {
+                tx.execute(
+                    "INSERT INTO share_codes (folder, token) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                    params![folder, token.as_slice()],
+                )?;
+                let existing: Vec<u8> = tx.query_row(
+                    "SELECT token FROM share_codes WHERE folder = ?1 AND expires_at IS NULL",
+                    [folder],
+                    |row| row.get(0),
+                )?;
+                existing
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("stored share code is damaged"))?
+            }
+            ShareCodeKind::Temporary => {
+                tx.execute(
+                    "DELETE FROM share_codes WHERE folder = ?1 AND expires_at <= unixepoch()",
+                    [folder],
+                )?;
+                tx.execute(
+                    "INSERT INTO share_codes (folder, token, expires_at) VALUES (?1, ?2, unixepoch() + 900)",
+                    params![folder, token.as_slice()],
+                )?;
+                token
+            }
+        };
+        tx.commit()?;
+        Ok(token)
+    }
+
+    pub fn authorize_share_code(
+        &mut self,
+        folder: &[u8],
+        token: &[u8; 32],
+        device: &str,
+    ) -> Result<bool> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let allowed: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM share_codes WHERE folder = ?1 AND token = ?2
+                    AND (expires_at IS NULL OR expires_at > unixepoch())
+                    AND (used_by IS NULL OR used_by = ?3)
+            )",
+            params![folder, token.as_slice(), device],
+            |row| row.get(0),
+        )?;
+        if allowed {
+            tx.execute(
+                "INSERT OR IGNORE INTO share_members VALUES (?1, ?2)",
+                params![folder, device],
+            )?;
+            tx.execute(
+                "UPDATE share_codes SET used_by = ?3 WHERE folder = ?1 AND token = ?2 AND expires_at IS NOT NULL",
+                params![folder, token.as_slice(), device],
+            )?;
+        }
+        tx.commit()?;
+        Ok(allowed)
+    }
+
+    pub fn share_member(&self, folder: &[u8], device: &str) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM share_members WHERE folder = ?1 AND device = ?2)",
+            params![folder, device],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn share_members(&self, folder: &[u8]) -> Result<Vec<String>> {
+        let mut query = self
+            .0
+            .prepare("SELECT device FROM share_members WHERE folder = ?1 ORDER BY device")?;
+        Ok(query
+            .query_map([folder], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn lookup(&self, path: &str) -> Result<(Peer, FileEntry)> {
         lookup(&self.0, path)
+    }
+
+    pub fn replica(&self, origin: Peer) -> Result<Option<Replica>> {
+        let tx = self.0.unchecked_transaction()?;
+        let source = tx
+            .query_row("SELECT peer FROM source", [], |row| row.get::<_, String>(0))
+            .optional()?;
+        if source.as_deref() == Some(origin.to_string().as_str()) {
+            read_replica(&tx)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn replica_owner(&self) -> Result<Option<(Peer, Replica)>> {
+        let tx = self.0.unchecked_transaction()?;
+        read_replica_owner(&tx)
+    }
+
+    pub fn replica_index(&self, share: ShareId) -> Result<(Replica, Vec<FileEntry>)> {
+        let tx = self.0.unchecked_transaction()?;
+        let replica = require_replica(&tx, share)?;
+        let mut statement = tx.prepare(
+            "SELECT files.path, files.size, files.hash, file_previews.hash
+             FROM files LEFT JOIN file_previews ON file_previews.path = files.path ORDER BY files.path",
+        )?;
+        let entries = statement
+            .query_map([], read_entry)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((replica, entries))
+    }
+
+    pub fn replica_file(
+        &self,
+        share: ShareId,
+        path: &str,
+        hash: &str,
+    ) -> Result<(FileEntry, File)> {
+        let tx = self.0.unchecked_transaction()?;
+        require_replica(&tx, share)?;
+        let (_, entry) = lookup(&tx, path).map_err(|error| {
+            if error.downcast_ref::<rusqlite::Error>().is_some() {
+                error
+            } else {
+                StaleFile.into()
+            }
+        })?;
+        let released: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM released_files WHERE path = ?1 AND hash = ?2)",
+            params![entry.path, entry.hash],
+            |row| row.get(0),
+        )?;
+        if released || entry.hash != hash {
+            return Err(StaleFile.into());
+        }
+        let Some(file) = verified_body(&self.1.join("cache").join(hash), &entry)? else {
+            return Err(StaleFile.into());
+        };
+        Ok((entry, file))
+    }
+
+    pub fn replica_preview(&self, share: ShareId, hash: &str) -> Result<Vec<u8>> {
+        let tx = self.0.unchecked_transaction()?;
+        require_replica(&tx, share)?;
+        let indexed: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM file_previews WHERE hash = ?1)",
+            [hash],
+            |row| row.get(0),
+        )?;
+        ensure!(indexed, "thumbnail is not in the signed index");
+        thumbnail::read(&self.1, hash)
+    }
+
+    pub fn origin_revision(&self, share: ShareId, digest: [u8; 32]) -> Result<i64> {
+        Ok(self.0.query_row(
+            "INSERT INTO origin_revisions VALUES (?1, ?2, 1) ON CONFLICT(share) DO UPDATE SET
+               revision = revision + (origin_revisions.digest <> excluded.digest), digest = excluded.digest
+               RETURNING revision",
+            params![share, digest], |row| row.get(0),
+        )?)
+    }
+
+    pub fn remember_routes(
+        &mut self,
+        origin: EndpointId,
+        share: ShareId,
+        routes: &[Route],
+    ) -> Result<()> {
+        ensure!(routes.len() <= peer::MAX_ROUTES, "too many peer routes");
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut save = tx.prepare(
+                "INSERT INTO peer_routes VALUES (?1, ?2, ?3, ?4) ON CONFLICT(share, member)
+                 DO UPDATE SET issued = excluded.issued, payload = excluded.payload
+                 WHERE excluded.issued > peer_routes.issued",
+            )?;
+            for route in routes {
+                if route.verify(origin, share).is_ok() {
+                    save.execute(params![
+                        share,
+                        route.ticket.member.to_string(),
+                        route.announcement.issued,
+                        serde_json::to_string(route)?
+                    ])?;
+                }
+            }
+        }
+        tx.execute(
+            "DELETE FROM peer_routes WHERE share = ?1 AND rowid NOT IN (
+                SELECT rowid FROM peer_routes WHERE share = ?1 ORDER BY issued DESC, member LIMIT ?2
+             )",
+            params![share, peer::MAX_ROUTES as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn routes(&self, share: ShareId) -> Result<Vec<Route>> {
+        read_routes(&self.0, share)
+    }
+
+    pub fn check_index(&self, peer: Peer, expected: &[FileEntry]) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        let same_source: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM source WHERE peer = ?1)",
+            [peer.to_string()],
+            |row| row.get(0),
+        )?;
+        let mut statement = tx.prepare("SELECT path, size, hash FROM files ORDER BY path")?;
+        let mut rows = statement.query([])?;
+        let changed = || anyhow::anyhow!("the folder index changed during sync; retry folder sync");
+        ensure!(same_source, changed());
+        for entry in expected {
+            let row = rows.next()?.ok_or_else(changed)?;
+            ensure!(
+                row.get_ref(0)?.as_str()? == entry.path
+                    && row.get::<_, i64>(1)? as u64 == entry.size
+                    && row.get_ref(2)?.as_str()? == entry.hash,
+                changed()
+            );
+        }
+        ensure!(rows.next()?.is_none(), changed());
+        Ok(())
+    }
+
+    pub fn download_sources(
+        &self,
+        peer: Peer,
+        expected: &FileEntry,
+    ) -> Result<(Option<Replica>, Option<PathBuf>)> {
+        let tx = self.0.unchecked_transaction()?;
+        let (current, entry) = lookup(&tx, &expected.path)?;
+        ensure!(
+            current == peer,
+            "the selected publisher changed during download"
+        );
+        if entry.hash != expected.hash || entry.size != expected.size {
+            return Err(StaleFile.into());
+        }
+        let hash: Option<String> = tx
+            .query_row(
+                "SELECT hash FROM delta_bases WHERE path = ?1",
+                [&expected.path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let basis = hash
+            .filter(|hash| validate_hash(hash).is_ok())
+            .map(|hash| self.1.join("cache").join(hash));
+        Ok((read_replica(&tx)?, basis))
     }
 
     pub fn source(&self) -> Result<Option<Peer>> {
@@ -497,6 +960,7 @@ impl Catalog {
             None if !body_is_valid(&path, entry)? => return Ok(None),
             None => {}
         }
+        tx.execute("DELETE FROM delta_bases WHERE path = ?1", [&entry.path])?;
         tx.execute(
             "DELETE FROM released_files WHERE path = ?1 AND hash = ?2",
             params![entry.path, entry.hash],
@@ -505,34 +969,97 @@ impl Catalog {
         Ok(Some(path))
     }
 
+    pub fn backup_deleted(&self) -> Result<bool> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT backup_deleted FROM folder_preferences WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(true))
+    }
+
+    pub fn set_backup_deleted(&self, enabled: bool) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO folder_preferences VALUES (1, ?1)",
+            [enabled],
+        )?;
+        Ok(())
+    }
+
+    pub fn materialized_files(&self) -> Result<BTreeMap<String, String>> {
+        let mut query = self
+            .0
+            .prepare("SELECT path, hash FROM materialized_files")?;
+        Ok(query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mark_materialized(&self, entry: &FileEntry) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO materialized_files VALUES (?1, ?2)",
+            params![entry.path, entry.hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_materialized(&self, path: &str) -> Result<()> {
+        self.0
+            .execute("DELETE FROM materialized_files WHERE path = ?1", [path])?;
+        Ok(())
+    }
+
+    pub fn is_released(&self, entry: &FileEntry) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM released_files WHERE path = ?1 AND hash = ?2)",
+            params![entry.path, entry.hash],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn release(&mut self, path: &str, state: &Path) -> Result<u64> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (_, entry) = lookup(&tx, path)?;
+        let basis: Option<String> = tx
+            .query_row(
+                "DELETE FROM delta_bases WHERE path = ?1 RETURNING hash",
+                [path],
+                |row| row.get(0),
+            )
+            .optional()?;
         tx.execute(
             "INSERT OR IGNORE INTO released_files VALUES (?1, ?2)",
             params![entry.path, entry.hash],
         )?;
-        let retained: bool = tx.query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM files WHERE files.hash = ?1 AND NOT EXISTS (
-                    SELECT 1 FROM released_files WHERE released_files.path = files.path
-                    AND released_files.hash = files.hash
-                )
-            )",
-            [&entry.hash],
-            |row| row.get(0),
-        )?;
-        let freed = if retained {
-            0
-        } else {
-            match fs::remove_file(state.join("cache").join(&entry.hash)) {
-                Ok(()) => entry.size,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-                Err(error) => return Err(error).context("remove local file cache"),
+        let mut freed = 0;
+        for hash in std::iter::once(entry.hash).chain(basis) {
+            validate_hash(&hash)?;
+            let retained: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM delta_bases WHERE hash = ?1)
+                 OR EXISTS (
+                    SELECT 1 FROM files WHERE files.hash = ?1 AND NOT EXISTS (
+                        SELECT 1 FROM released_files WHERE released_files.path = files.path
+                        AND released_files.hash = files.hash
+                    )
+                 )",
+                [&hash],
+                |row| row.get(0),
+            )?;
+            if !retained {
+                let path = state.join("cache").join(hash);
+                let size = fs::metadata(&path).map_or(0, |metadata| metadata.len());
+                match fs::remove_file(path) {
+                    Ok(()) => freed += size,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("remove local file cache"),
+                }
             }
-        };
+        }
         tx.commit()?;
         Ok(freed)
     }
@@ -548,7 +1075,7 @@ impl Catalog {
             "SELECT DISTINCT files.hash FROM files WHERE NOT EXISTS (
                 SELECT 1 FROM released_files
                 WHERE released_files.path = files.path AND released_files.hash = files.hash
-            )",
+            ) UNION SELECT hash FROM delta_bases",
         )?;
         let previews = query_hashes(&tx, "SELECT DISTINCT hash FROM file_previews")?;
         let mut freed = sweep_hashed(&state.join("cache"), &bodies, None);
@@ -556,6 +1083,40 @@ impl Catalog {
         tx.commit()?;
         Ok(freed)
     }
+}
+
+fn read_predefined_hosts(db: &Connection, scope: &str, folder: &[u8]) -> Result<Vec<String>> {
+    let hosts = db
+        .query_row(
+            "SELECT hosts FROM predefined_hosts WHERE scope = ?1 AND folder = ?2",
+            params![scope, folder],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    match hosts {
+        Some(hosts) => Ok(serde_json::from_str(&hosts)?),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn write_predefined_hosts(
+    db: &Connection,
+    scope: &str,
+    folder: &[u8],
+    hosts: &[String],
+) -> Result<()> {
+    if hosts.is_empty() {
+        db.execute(
+            "DELETE FROM predefined_hosts WHERE scope = ?1 AND folder = ?2",
+            params![scope, folder],
+        )?;
+    } else {
+        db.execute(
+            "INSERT OR REPLACE INTO predefined_hosts (scope, folder, hosts) VALUES (?1, ?2, ?3)",
+            params![scope, folder, serde_json::to_string(hosts)?],
+        )?;
+    }
+    Ok(())
 }
 
 fn query_hashes(db: &Connection, sql: &str) -> Result<BTreeSet<String>> {
@@ -667,19 +1228,61 @@ fn lookup(db: &Connection, path: &str) -> Result<(Peer, FileEntry)> {
     Ok((peer.parse()?, entry))
 }
 
+fn read_replica(db: &Connection) -> Result<Option<Replica>> {
+    let data: Option<String> = db
+        .query_row("SELECT payload FROM replica", [], |row| row.get(0))
+        .optional()?;
+    data.map(|data| Ok(serde_json::from_str(&data)?))
+        .transpose()
+}
+
+fn read_routes(db: &Connection, share: ShareId) -> Result<Vec<Route>> {
+    let mut statement = db
+        .prepare("SELECT payload FROM peer_routes WHERE share = ?1 ORDER BY issued DESC, member")?;
+    let rows = statement.query_map([share], |row| row.get::<_, String>(0))?;
+    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+}
+
+fn read_replica_owner(db: &Connection) -> Result<Option<(Peer, Replica)>> {
+    let source: Option<String> = db
+        .query_row("SELECT peer FROM source", [], |row| row.get(0))
+        .optional()?;
+    match (source, read_replica(db)?) {
+        (Some(source), Some(replica)) => Ok(Some((source.parse()?, replica))),
+        _ => Ok(None),
+    }
+}
+
+fn require_replica(db: &Connection, share: ShareId) -> Result<Replica> {
+    let replica = read_replica(db)?.context("no active shared replica")?;
+    ensure!(
+        replica.ticket.share == share,
+        "this share is no longer active"
+    );
+    Ok(replica)
+}
+
 fn body_is_valid(path: &Path, entry: &FileEntry) -> Result<bool> {
-    let file = match File::open(path) {
+    Ok(verified_body(path, entry)?.is_some())
+}
+
+fn verified_body(path: &Path, entry: &FileEntry) -> Result<Option<File>> {
+    let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("open cached file"),
     };
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() != entry.size {
-        return Ok(false);
+        return Ok(None);
     }
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(file)?;
-    Ok(hasher.finalize().to_hex().as_str() == entry.hash)
+    hasher.update_reader(&mut file)?;
+    if hasher.finalize().to_hex().as_str() != entry.hash {
+        return Ok(None);
+    }
+    file.rewind()?;
+    Ok(Some(file))
 }
 
 fn read_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileEntry> {
