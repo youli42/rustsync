@@ -54,6 +54,14 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Serve this member's cached files, optionally joining a share first.
+    Serve {
+        /// Share code or pairing address. Omit to serve the current share.
+        peer: Option<String>,
+        /// Local address on which other members can reach this node.
+        #[arg(long, default_value = "0.0.0.0:48223")]
+        bind: SocketAddr,
+    },
     /// List the saved index and local cache status, including while offline.
     List,
     /// Fetch a file by its relative path in the saved index.
@@ -120,6 +128,16 @@ async fn main() -> Result<()> {
             signal?;
         }
         Command::Id => println!("{}", receiver.device_id()?),
+        Command::Serve { peer, bind } => {
+            let node = receiver.start_peer(bind).await?;
+            if let Some(peer) = peer {
+                receiver.sync(&peer).await?;
+            }
+            println!("{}", node.pairing());
+            let signal = tokio::signal::ctrl_c().await;
+            node.stop().await?;
+            signal?;
+        }
         Command::Sync {
             peer,
             hosts,

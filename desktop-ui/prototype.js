@@ -118,7 +118,8 @@
 
     function connectionLabel(device) {
       if (device?.name === '本机') return '本机';
-      return device?.online ? 'P2P 直连' : '未连接';
+      if (!device?.online) return '未连接';
+      return device.direct === false ? '共享内已连接' : 'P2P 直连';
     }
 
     function isFileUnavailable(item, repo) {
@@ -296,7 +297,7 @@
               </button>
               <div class="flex items-center gap-1.5 shrink-0">
                 ${repo.blockStorage && repo.repoPassword ? '<i data-lucide="key-round" class="w-3 h-3 text-amber-500/80" title="已设仓库密码"></i>' : ''}
-                ${remoteDevices.length ? `<span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="已直连 / 已知远端设备">
+                ${remoteDevices.length ? `<span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="已连接 / 已知远端设备">
                   ${directCount}/${remoteDevices.length}
                 </span>` : ''}
               </div>

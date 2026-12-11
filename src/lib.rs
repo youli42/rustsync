@@ -2,19 +2,24 @@ mod catalog;
 mod delta;
 mod hosts;
 mod network;
+mod peer;
+mod presence;
 mod share_code;
 mod thumbnail;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use catalog::{Catalog, Share};
 use iroh::EndpointId;
+pub use presence::{SharedConnection, SharedConnectionEvent};
 use serde::Serialize;
 pub use share_code::ShareCodeKind;
 
@@ -23,6 +28,44 @@ pub use share_code::ShareCodeKind;
 pub struct Receiver {
     state: PathBuf,
     direct_peers: network::DirectPeers,
+    listener: Arc<Mutex<Option<peer::Addresses>>>,
+}
+
+pub struct PeerNode {
+    running: Option<network::RunningShare>,
+    peer: network::Peer,
+    listener: Arc<Mutex<Option<peer::Addresses>>>,
+    announcements: tokio::task::JoinHandle<()>,
+    subscriptions: tokio::task::JoinHandle<()>,
+}
+
+impl PeerNode {
+    pub fn pairing(&self) -> String {
+        self.peer.to_string()
+    }
+
+    pub async fn stop(mut self) -> Result<()> {
+        self.announcements.abort();
+        self.subscriptions.abort();
+        self.running.take().expect("running peer node").stop().await
+    }
+}
+
+impl Drop for PeerNode {
+    fn drop(&mut self) {
+        self.announcements.abort();
+        self.subscriptions.abort();
+        let mut listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if listener
+            .as_ref()
+            .is_some_and(|listen| listen.address == self.peer.addr)
+        {
+            *listener = None;
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -30,6 +73,8 @@ pub struct IndexSnapshot {
     pub peer: String,
     pub files: Vec<FileStatus>,
     pub predefined_hosts: Vec<String>,
+    pub peers: Vec<String>,
+    pub share_id: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -61,6 +106,7 @@ pub struct ShareInfo {
     pub entries: Vec<FileStatus>,
     pub allowed: Vec<String>,
     pub predefined_hosts: Vec<String>,
+    pub share_id: String,
 }
 
 pub struct PublishedShare {
@@ -131,6 +177,7 @@ impl Receiver {
         Ok(Self {
             state,
             direct_peers: network::DirectPeers::default(),
+            listener: Arc::default(),
         })
     }
 
@@ -145,6 +192,185 @@ impl Receiver {
     /// Observe device IDs with active direct sessions on this instance.
     pub fn direct_peers(&self) -> tokio::sync::watch::Receiver<BTreeMap<String, usize>> {
         self.direct_peers.watch()
+    }
+
+    /// Observe the current connection edges reported by members of each share.
+    pub fn shared_connections(&self) -> tokio::sync::watch::Receiver<BTreeSet<SharedConnection>> {
+        self.direct_peers.presence.connections()
+    }
+
+    /// Receive connection and disconnection transitions for shared connection edges.
+    pub fn shared_connection_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<SharedConnectionEvent> {
+        self.direct_peers.presence.events()
+    }
+
+    /// Serve the active share's signed index and locally cached files to its members.
+    pub async fn start_peer(&self, bind: SocketAddr) -> Result<PeerNode> {
+        let identity = Catalog::open(&self.state)?.identity()?;
+        let running = network::start_replica(
+            identity,
+            bind,
+            self.state.clone(),
+            self.direct_peers.clone(),
+        )
+        .await?;
+        let peer = running.peer;
+        let mut listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        ensure!(listener.is_none(), "a peer listener is already running");
+        *listener = Some(peer::Addresses {
+            address: peer.addr,
+            alternatives: running.local_hosts.iter().take(16).cloned().collect(),
+        });
+        drop(listener);
+        let receiver = self.clone();
+        let subscriptions = tokio::spawn(receiver.clone().subscribe_presence());
+        let announcements = tokio::spawn(async move {
+            if let Err(error) = receiver.enroll_existing_share().await {
+                eprintln!("Could not enroll the saved share: {error:#}");
+            }
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut offset = 0;
+            loop {
+                interval.tick().await;
+                if let Err(error) = receiver.announce_peer(offset).await {
+                    eprintln!("Could not announce peer: {error:#}");
+                }
+                offset = (offset + 4) % peer::MAX_ROUTES;
+            }
+        });
+        Ok(PeerNode {
+            running: Some(running),
+            peer,
+            listener: self.listener.clone(),
+            announcements,
+            subscriptions,
+        })
+    }
+
+    async fn subscribe_presence(self) {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut links = tokio::task::JoinSet::new();
+        let mut active = BTreeSet::new();
+        let mut retry_at = BTreeMap::new();
+        let mut scope = None;
+        loop {
+            interval.tick().await;
+            self.direct_peers.presence.maintain();
+            while let Some(result) = links.try_join_next() {
+                if let Ok(id) = result {
+                    active.remove(&id);
+                    retry_at.insert(id, tokio::time::Instant::now() + Duration::from_secs(5));
+                }
+            }
+            let Ok(catalog) = Catalog::open(&self.state) else {
+                continue;
+            };
+            let Ok(current) = catalog.replica_owner() else {
+                continue;
+            };
+            let Some((origin, replica)) = current else {
+                if scope.take().is_some() {
+                    links.shutdown().await;
+                    active.clear();
+                    retry_at.clear();
+                }
+                continue;
+            };
+            let Ok(hosts) = catalog.predefined_hosts("received", origin.to_string().as_bytes())
+            else {
+                continue;
+            };
+            let Ok(client) = self.replica_client(&catalog, origin, replica) else {
+                continue;
+            };
+            let Ok(targets) = client.presence_targets(hosts) else {
+                continue;
+            };
+            let current = (client.replica.ticket.share, targets.clone());
+            if scope.as_ref() != Some(&current) {
+                links.shutdown().await;
+                active.clear();
+                retry_at.clear();
+                scope = Some(current);
+            }
+            let Ok(group) = client.group() else {
+                continue;
+            };
+            let mut member_links = active.iter().filter(|id| **id != origin.id).count();
+            for (peer, hosts) in targets {
+                let member = peer.id != origin.id;
+                if member && member_links >= 2 {
+                    continue;
+                }
+                if retry_at
+                    .get(&peer.id)
+                    .is_none_or(|retry| *retry <= tokio::time::Instant::now())
+                    && active.insert(peer.id)
+                {
+                    member_links += usize::from(member);
+                    let (identity, ticket, group) = (
+                        client.identity.clone(),
+                        client.replica.ticket.clone(),
+                        group.clone(),
+                    );
+                    links.spawn(async move {
+                        let _ =
+                            network::follow_presence(identity, peer, hosts, ticket, group).await;
+                        peer.id
+                    });
+                }
+            }
+        }
+    }
+
+    async fn enroll_existing_share(&self) -> Result<()> {
+        let catalog = Catalog::open(&self.state)?;
+        if let Some(origin) = catalog.source()?
+            && catalog.replica(origin)?.is_none()
+        {
+            self.refresh_index(origin, true, None, None).await?;
+        }
+        Ok(())
+    }
+
+    async fn announce_peer(&self, offset: usize) -> Result<()> {
+        let catalog = Catalog::open(&self.state)?;
+        if let Some((origin, replica)) = catalog.replica_owner()? {
+            let hosts = catalog.predefined_hosts("received", origin.to_string().as_bytes())?;
+            let client = self.replica_client(&catalog, origin, replica)?;
+            client.announce(&hosts, offset).await?;
+        }
+        Ok(())
+    }
+
+    fn listen_address(&self) -> Option<peer::Addresses> {
+        self.listener
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn replica_client<'a>(
+        &'a self,
+        catalog: &Catalog,
+        origin: network::Peer,
+        replica: peer::Replica,
+    ) -> Result<network::ReplicaClient<'a>> {
+        Ok(network::ReplicaClient {
+            identity: catalog.identity()?,
+            origin,
+            replica,
+            listen: self.listen_address(),
+            state: &self.state,
+            direct_peers: &self.direct_peers,
+        })
     }
 
     pub async fn sync(&self, connection: &str) -> Result<usize> {
@@ -242,20 +468,65 @@ impl Receiver {
                 &saved
             }
         };
-        let entries = network::fetch_index(
+        let previous = catalog.replica(peer)?;
+        let origin = network::fetch_index(
             catalog.identity()?,
             peer,
             predefined_hosts,
             token,
             &self.state,
             &self.direct_peers,
+            self.listen_address(),
         )
-        .await?;
-        catalog.save_index(peer, &entries, host_override)?;
+        .await;
+        let mut fetched = match (origin, previous.clone()) {
+            (Ok(fetched), _) => fetched,
+            (Err(error), None) => return Err(error),
+            (Err(error), Some(replica)) => {
+                let client = self.replica_client(&catalog, peer, replica)?;
+                let mut explored = BTreeSet::new();
+                let mut best: Option<network::FetchedIndex> = None;
+                while explored.len() < peer::MAX_ROUTES
+                    && let Some(candidate) = client
+                        .candidates()?
+                        .into_iter()
+                        .find(|candidate| !explored.contains(&candidate.id))
+                {
+                    explored.insert(candidate.id);
+                    if let Ok(index) = client.index(candidate).await
+                        && best
+                            .as_ref()
+                            .and_then(|index| index.replica.as_ref())
+                            .is_none_or(|best| {
+                                index.replica.as_ref().is_some_and(|replica| {
+                                    replica.stamp.revision > best.stamp.revision
+                                })
+                            })
+                    {
+                        best = Some(index);
+                    }
+                }
+                best.ok_or(error)?
+            }
+        };
+        if fetched.replica.is_none()
+            && let Some(previous) = previous
+        {
+            // Keep the exact signed copy even when an older origin omits peer enrollment.
+            if peer::digest(&fetched.entries)? == previous.stamp.digest {
+                fetched.replica = Some(previous);
+            }
+        }
+        catalog.save_index(
+            peer,
+            &fetched.entries,
+            host_override,
+            fetched.replica.as_ref(),
+        )?;
         if let Err(error) = catalog.collect_garbage(&self.state) {
             eprintln!("Cache cleanup skipped: {error:#}");
         }
-        Ok(entries)
+        Ok(fetched.entries)
     }
 
     /// 下载时发现发布端内容和索引不一致，就刷新索引再试一次。
@@ -291,16 +562,39 @@ impl Receiver {
             return Ok((path, 0));
         }
 
-        let (body, received) = network::fetch_file(
-            catalog.identity()?,
-            peer,
-            &catalog.predefined_hosts("received", peer.to_string().as_bytes())?,
-            entry,
-            &self.state,
-            &self.direct_peers,
-            catalog.delta_basis(peer, &entry.path)?,
-        )
-        .await?;
+        let (replica, basis) = catalog.download_sources(peer, entry)?;
+        let mut cached = None;
+        if let Some(replica) = replica {
+            let client = self.replica_client(catalog, peer, replica)?;
+            let mut explored = BTreeSet::new();
+            while explored.len() < peer::MAX_ROUTES
+                && let Some(candidate) = client
+                    .candidates()?
+                    .into_iter()
+                    .find(|candidate| !explored.contains(&candidate.id))
+            {
+                explored.insert(candidate.id);
+                if let Ok(body) = client.file(candidate, entry, basis.clone()).await {
+                    cached = Some(body);
+                    break;
+                }
+            }
+        }
+        let (body, received) = match cached {
+            Some(body) => body,
+            None => {
+                network::fetch_file(
+                    catalog.identity()?,
+                    peer,
+                    &catalog.predefined_hosts("received", peer.to_string().as_bytes())?,
+                    entry,
+                    &self.state,
+                    &self.direct_peers,
+                    basis,
+                )
+                .await?
+            }
+        };
         let path = catalog
             .materialize(peer, entry, &self.state, Some(body))?
             .context("downloaded file was not saved to the cache")?;
@@ -433,8 +727,19 @@ impl Receiver {
                 },
             ),
         };
-        let running =
-            network::start_share(identity, bind, access, share, self.direct_peers.clone()).await?;
+        let namespace =
+            *blake3::keyed_hash(&identity.to_bytes(), root.as_os_str().as_encoded_bytes())
+                .as_bytes();
+        let running = network::start_share(
+            identity,
+            bind,
+            access,
+            share,
+            self.direct_peers.clone(),
+            self.state.clone(),
+            namespace,
+        )
+        .await?;
         let info = ShareInfo {
             directory,
             pairing: running.peer.to_string(),
@@ -443,6 +748,7 @@ impl Receiver {
             entries,
             allowed: allowed_ids,
             predefined_hosts,
+            share_id: presence::share_label(namespace),
         };
         Ok(PublishedShare {
             info,

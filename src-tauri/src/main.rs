@@ -3,7 +3,8 @@
 use std::{path::PathBuf, sync::Mutex};
 
 use rustsync::{
-    FolderSyncReport, IndexSnapshot, PublishedShare, Receiver, ShareCodeKind, ShareInfo,
+    FolderSyncReport, IndexSnapshot, PeerNode, PublishedShare, Receiver, ShareCodeKind, ShareInfo,
+    SharedConnection,
 };
 use tauri::{
     Manager, State, WebviewWindow, async_runtime,
@@ -15,6 +16,25 @@ struct PublisherState(async_runtime::Mutex<Option<PublishedShare>>);
 
 #[derive(Default)]
 struct DirectFeed(Mutex<Option<async_runtime::JoinHandle<()>>>);
+
+#[derive(Default)]
+struct SharedFeed(Mutex<Option<async_runtime::JoinHandle<()>>>);
+
+#[derive(Default)]
+struct LocalPeer(async_runtime::Mutex<Option<PeerNode>>);
+
+async fn ensure_peer(receiver: &Receiver, local: &LocalPeer) -> Result<(), String> {
+    let mut node = local.0.lock().await;
+    if node.is_none() {
+        *node = Some(
+            receiver
+                .start_peer("0.0.0.0:0".parse().expect("valid peer address"))
+                .await
+                .map_err(|error| format!("{error:#}"))?,
+        );
+    }
+    Ok(())
+}
 
 #[tauri::command]
 fn watch_direct_peers(
@@ -31,6 +51,28 @@ fn watch_direct_peers(
         loop {
             let active = peers.borrow_and_update().keys().cloned().collect();
             if updates.send(active).is_err() || peers.changed().await.is_err() {
+                break;
+            }
+        }
+    }));
+    Ok(())
+}
+
+#[tauri::command]
+fn watch_shared_connections(
+    receiver: State<'_, Receiver>,
+    feed: State<'_, SharedFeed>,
+    updates: Channel<Vec<SharedConnection>>,
+) -> Result<(), String> {
+    let mut task = feed.0.lock().map_err(|error| error.to_string())?;
+    if let Some(previous) = task.take() {
+        previous.abort();
+    }
+    let mut connections = receiver.shared_connections();
+    *task = Some(async_runtime::spawn(async move {
+        loop {
+            let active = connections.borrow_and_update().iter().cloned().collect();
+            if updates.send(active).is_err() || connections.changed().await.is_err() {
                 break;
             }
         }
@@ -57,7 +99,12 @@ async fn list_files(receiver: State<'_, Receiver>) -> Result<Option<IndexSnapsho
 }
 
 #[tauri::command]
-async fn sync_index(receiver: State<'_, Receiver>, pairing: String) -> Result<usize, String> {
+async fn sync_index(
+    receiver: State<'_, Receiver>,
+    local: State<'_, LocalPeer>,
+    pairing: String,
+) -> Result<usize, String> {
+    ensure_peer(&receiver, &local).await?;
     receiver
         .sync(&pairing)
         .await
@@ -67,8 +114,10 @@ async fn sync_index(receiver: State<'_, Receiver>, pairing: String) -> Result<us
 #[tauri::command]
 async fn sync_all_files(
     receiver: State<'_, Receiver>,
+    local: State<'_, LocalPeer>,
     pairing: String,
 ) -> Result<FolderSyncReport, String> {
+    ensure_peer(&receiver, &local).await?;
     receiver
         .sync_all(&pairing, None)
         .await
@@ -240,17 +289,27 @@ fn main() {
     tauri::Builder::default()
         .manage(PublisherState::default())
         .manage(DirectFeed::default())
+        .manage(SharedFeed::default())
+        .manage(LocalPeer::default())
         .setup(|app| {
             let state = match std::env::var_os("RUSTSYNC_STATE_DIR") {
                 Some(path) => path.into(),
                 None => app.path().app_local_data_dir()?,
             };
-            app.manage(Receiver::open(&state)?);
+            let receiver = Receiver::open(&state)?;
+            app.manage(receiver.clone());
+            let handle = app.handle().clone();
+            async_runtime::spawn(async move {
+                if let Err(error) = ensure_peer(&receiver, &handle.state::<LocalPeer>()).await {
+                    eprintln!("Could not start the peer listener: {error}");
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             device_id,
             watch_direct_peers,
+            watch_shared_connections,
             list_files,
             sync_index,
             sync_all_files,

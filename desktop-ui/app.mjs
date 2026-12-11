@@ -29,8 +29,23 @@ let connecting = false;
 let starting = false;
 let previewEpoch = 0;
 let directPeers = new Set();
+let localDeviceId;
+let sharedConnections = new Map();
 
-function repository(id, name, records, { path = '', peers = [] } = {}) {
+function connectionState(shareId, peerId) {
+  const neighbors = sharedConnections.get(shareId)?.get(peerId);
+  const direct = shareId ? neighbors?.has(localDeviceId) === true : directPeers.has(peerId);
+  return { direct, online: direct || Boolean(neighbors?.size) ? true : null };
+}
+
+function shareMembers(shareId, known, origin) {
+  const ids = new Set([...known, ...(sharedConnections.get(shareId)?.keys() ?? [])]);
+  ids.delete(localDeviceId);
+  ids.delete(origin);
+  return [...ids].map(peerId => ({ peerId, name: `成员 ${peerId.slice(0, 8)}` }));
+}
+
+function repository(id, name, records, { path = '', peers = [], shareId } = {}) {
   const previous = state.repos.find((repo) => repo.id === id);
   const expanded = new Set();
   const rememberExpansion = (items) => {
@@ -42,10 +57,10 @@ function repository(id, name, records, { path = '', peers = [] } = {}) {
   rememberExpansion(previous?.files ?? []);
   return {
     id, name, backend: 'local', blockStorage: false, localPath: path, encrypted: true,
-    repoPassword: '', expandedInSidebar: previous?.expandedInSidebar ?? true,
+    repoPassword: '', shareId, expandedInSidebar: previous?.expandedInSidebar ?? true,
     devices: [
       { name: '本机', online: true },
-      ...peers.map(({ peerId, name }) => ({ peerId, name, online: directPeers.has(peerId) ? true : null })),
+      ...peers.map(({ peerId, name }) => ({ peerId, name, ...connectionState(shareId, peerId) })),
     ],
     files: indexTree(records, id, identify, expanded, id === 'local'),
   };
@@ -54,11 +69,16 @@ function repository(id, name, records, { path = '', peers = [] } = {}) {
 function updateRepositories(preferred) {
   state.repos = [
     ...(snapshot ? [repository('incoming', '接收的同步文件夹', snapshot.files, {
-      peers: [{ peerId: snapshot.peer.split('@', 1)[0], name: '发布端' }],
+      shareId: snapshot.share_id,
+      peers: [
+        { peerId: snapshot.peer.split('@', 1)[0], name: '目录维护节点' },
+        ...shareMembers(snapshot.share_id, snapshot.peers ?? [], snapshot.peer.split('@', 1)[0]),
+      ],
     })] : []),
     ...(publication ? [repository('local', publication.directory.split(/[\\/]/).filter(Boolean).at(-1), publication.entries, {
       path: publication.directory,
-      peers: [...new Set(publication.allowed)].map((peerId) => ({ peerId, name: `接收端 ${peerId.slice(0, 8)}` })),
+      shareId: publication.share_id,
+      peers: shareMembers(publication.share_id, publication.allowed),
     })] : []),
   ];
   if (preferred || !state.repos.some((repo) => repo.id === state.activeRepoId)) {
@@ -76,8 +96,30 @@ function updateRepositories(preferred) {
   updateFloatingBar();
 }
 
+function updateSharedConnections(edges) {
+  sharedConnections = new Map();
+  for (const { share, first, second } of edges) {
+    if (!sharedConnections.has(share)) sharedConnections.set(share, new Map());
+    const members = sharedConnections.get(share);
+    for (const [id, neighbor] of [[first, second], [second, first]]) {
+      if (!members.has(id)) members.set(id, new Set());
+      members.get(id).add(neighbor);
+    }
+  }
+  updateRepositories();
+}
+
 function updateDirectPeers(active) {
   directPeers = new Set(active);
+  if (snapshot && active.some(id => !snapshot.peers?.includes(id) && id !== snapshot.peer.split('@', 1)[0])) {
+    const current = snapshot;
+    void invoke('list_files').then(latest => {
+      if (snapshot === current && latest?.peer === current.peer) {
+        current.peers = latest.peers;
+        updateRepositories();
+      }
+    }).catch(error => notices.error('读取共享成员失败', error));
+  }
   if (publication && active.some(id => !publication.allowed.includes(id))) {
     const current = publication;
     void invoke('active_share').then(share => {
@@ -91,9 +133,9 @@ function updateDirectPeers(active) {
   for (const repo of state.repos) {
     for (const device of repo.devices) {
       if (!device.peerId) continue;
-      const online = directPeers.has(device.peerId) ? true : null;
-      if (device.online === online) continue;
-      device.online = online;
+      const connection = connectionState(repo.shareId, device.peerId);
+      if (device.online === connection.online && device.direct === connection.direct) continue;
+      Object.assign(device, connection);
       changed = true;
     }
   }
@@ -192,7 +234,7 @@ function renderTransferBar() {
   drawer.className = 'h-full flex items-center justify-center text-xs text-slate-400';
   drawer.textContent = state.transferTab === 'overview'
     ? (count ? '正在传输' : '当前无活动传输')
-    : (count ? '正在从发布端同步' : '当前无活跃传输节点');
+    : (count ? '正在与共享节点同步' : '当前无活跃传输节点');
 }
 
 async function syncIncoming(pairing, { fromDialog = false, allFiles = false } = {}) {
@@ -512,9 +554,13 @@ async function initialize() {
   try {
     const updates = new window.__TAURI__.core.Channel();
     updates.onmessage = updateDirectPeers;
+    const topology = new window.__TAURI__.core.Channel();
+    topology.onmessage = updateSharedConnections;
     const [id, index, active] = await Promise.all([
       invoke('device_id'), invoke('list_files'), invoke('active_share'), invoke('watch_direct_peers', { updates }),
+      invoke('watch_shared_connections', { updates: topology }),
     ]);
+    localDeviceId = id;
     byId('localNodeId').textContent = id;
     snapshot = index;
     publication = active;
