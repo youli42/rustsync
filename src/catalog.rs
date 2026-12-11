@@ -46,6 +46,8 @@ impl FileEntry {
         ensure!(
             self.path.split('/').all(|part| {
                 !matches!(part, "" | "." | "..")
+                    && !part.eq_ignore_ascii_case(".RustSync")
+                    && !part.ends_with(['.', ' '])
                     && !part.contains(['\\', ':'])
                     && !part.chars().any(char::is_control)
             }),
@@ -119,18 +121,28 @@ impl Share {
     /// 扫描一次共享目录并替换索引快照；在 requested_at 之前已经完成的刷新会被复用。
     /// 扫描失败时保留上一版索引，避免发布端整体失效。
     pub fn refresh_since(&self, requested_at: Instant) -> Result<bool> {
+        self.refresh(requested_at, false)
+    }
+
+    pub fn refresh(&self, requested_at: Instant, force: bool) -> Result<bool> {
         let mut refreshed = self
             .refreshed_at
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if refreshed.is_some_and(|at| at >= requested_at) {
+        if !force && refreshed.is_some_and(|at| at >= requested_at) {
             return Ok(false);
         }
         let previous = self.read_index().entries.clone();
         let preview_directory = thumbnail::share_directory(&self.state);
-        let mut entries = scan_tree(&self.root, Some(&previous))?;
+        let mut entries = scan_tree(&self.root, Some(&previous), force)?;
         let mut preview_hashes = BTreeSet::new();
         for entry in entries.values_mut() {
+            if force
+                && let Some(old) = previous.get(&entry.path)
+                && old.hash == entry.hash
+            {
+                entry.preview_hash = old.preview_hash.clone();
+            }
             if entry.preview_hash.is_none()
                 && let Some(data) = thumbnail::generate(&self.root, entry)
             {
@@ -200,9 +212,10 @@ impl Share {
 fn scan_tree(
     root: &Dir,
     previous: Option<&BTreeMap<String, FileEntry>>,
+    force: bool,
 ) -> Result<BTreeMap<String, FileEntry>> {
     let mut entries = BTreeMap::new();
-    scan_dir(root, "", &mut entries, previous)?;
+    scan_dir(root, "", &mut entries, previous, force)?;
     Ok(entries)
 }
 
@@ -211,6 +224,7 @@ fn scan_dir(
     prefix: &str,
     entries: &mut BTreeMap<String, FileEntry>,
     previous: Option<&BTreeMap<String, FileEntry>>,
+    force: bool,
 ) -> Result<()> {
     for child in dir.entries()? {
         let child = child?;
@@ -219,6 +233,12 @@ fn scan_dir(
             eprintln!("skip non-UTF-8 file name under {prefix:?}");
             continue;
         };
+        if name
+            .trim_end_matches(['.', ' '])
+            .eq_ignore_ascii_case(".RustSync")
+        {
+            continue;
+        }
         let path = format!("{prefix}{name}");
         let Ok(kind) = child.file_type() else {
             keep_previous(entries, previous, &path, false);
@@ -226,7 +246,7 @@ fn scan_dir(
         };
         if kind.is_dir() {
             match dir.open_dir(&filename) {
-                Ok(child) => scan_dir(&child, &format!("{path}/"), entries, previous)?,
+                Ok(child) => scan_dir(&child, &format!("{path}/"), entries, previous, force)?,
                 Err(error) => {
                     eprintln!("keep {path:?}: {error}");
                     keep_previous(entries, previous, &format!("{path}/"), true);
@@ -246,7 +266,8 @@ fn scan_dir(
                         (Some(old), Some(new)) => old == new,
                         _ => true,
                     };
-                    old.mtime.is_some()
+                    !force
+                        && old.mtime.is_some()
                         && old.mtime == mtime
                         && same_created
                         && old.size == metadata.len()
@@ -306,6 +327,10 @@ fn keep_previous(
 pub(crate) struct Catalog(Connection, PathBuf);
 
 impl Catalog {
+    pub fn lock_replication(state: &Path) -> Result<File> {
+        Self::lock_file(state, "replication.lock")
+    }
+
     pub fn lock_sync(state: &Path) -> Result<File> {
         Self::lock_file(state, "sync.lock")
     }
@@ -336,6 +361,18 @@ impl Catalog {
             "CREATE TABLE IF NOT EXISTS device (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 key BLOB NOT NULL CHECK (length(key) = 32)
+            );
+            CREATE TABLE IF NOT EXISTS folder_preferences (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                backup_deleted INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS materialized_files (
+                path TEXT PRIMARY KEY,
+                hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS publisher_name (
+                peer TEXT PRIMARY KEY,
+                name TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS source (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -563,11 +600,12 @@ impl Catalog {
         for row in rows {
             let (entry, released) = row?;
             entry.validate()?;
-            let cache = state.join("cache").join(entry.hash);
+            let cache = state.join("cache").join(&entry.hash);
             let local = !released
                 && fs::metadata(cache).is_ok_and(|info| info.is_file() && info.len() == entry.size);
             files.push(FileStatus {
                 path: entry.path,
+                content_hash: entry.hash,
                 size: entry.size,
                 local,
                 has_preview: entry.preview_hash.as_ref().is_some_and(|hash| {
@@ -595,12 +633,28 @@ impl Catalog {
         }
         tx.commit()?;
         Ok(Some(IndexSnapshot {
-            peer,
+            peer: peer.clone(),
             files,
             predefined_hosts,
             peers,
             share_id,
+            publisher_name: self
+                .0
+                .query_row(
+                    "SELECT name FROM publisher_name WHERE peer = ?1",
+                    [&peer],
+                    |row| row.get(0),
+                )
+                .optional()?,
         }))
+    }
+
+    pub fn set_publisher_name(&self, peer: Peer, name: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO publisher_name VALUES (?1, ?2)",
+            params![peer.to_string(), name],
+        )?;
+        Ok(())
     }
 
     pub fn predefined_hosts(&self, scope: &str, folder: &[u8]) -> Result<Vec<String>> {
@@ -913,6 +967,57 @@ impl Catalog {
         )?;
         tx.commit()?;
         Ok(Some(path))
+    }
+
+    pub fn backup_deleted(&self) -> Result<bool> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT backup_deleted FROM folder_preferences WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(true))
+    }
+
+    pub fn set_backup_deleted(&self, enabled: bool) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO folder_preferences VALUES (1, ?1)",
+            [enabled],
+        )?;
+        Ok(())
+    }
+
+    pub fn materialized_files(&self) -> Result<BTreeMap<String, String>> {
+        let mut query = self
+            .0
+            .prepare("SELECT path, hash FROM materialized_files")?;
+        Ok(query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mark_materialized(&self, entry: &FileEntry) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO materialized_files VALUES (?1, ?2)",
+            params![entry.path, entry.hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_materialized(&self, path: &str) -> Result<()> {
+        self.0
+            .execute("DELETE FROM materialized_files WHERE path = ?1", [path])?;
+        Ok(())
+    }
+
+    pub fn is_released(&self, entry: &FileEntry) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM released_files WHERE path = ?1 AND hash = ?2)",
+            params![entry.path, entry.hash],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn release(&mut self, path: &str, state: &Path) -> Result<u64> {

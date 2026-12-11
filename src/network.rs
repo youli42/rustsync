@@ -4,7 +4,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -96,11 +96,16 @@ impl Drop for DirectConnection {
 pub(crate) struct Peer {
     pub id: EndpointId,
     pub addr: SocketAddr,
+    pub share: Option<ShareId>,
 }
 
 impl fmt::Display for Peer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}@{}", self.id, self.addr)
+        write!(f, "{}@{}", self.id, self.addr)?;
+        if let Some(share) = self.share {
+            write!(f, "/{}", blake3::Hash::from_bytes(share))?;
+        }
+        Ok(())
     }
 }
 
@@ -109,6 +114,10 @@ impl FromStr for Peer {
 
     fn from_str(s: &str) -> Result<Self> {
         let (id, addr) = s.split_once('@').context("expected device-id@ip:port")?;
+        let (addr, share) = match addr.split_once('/') {
+            Some((addr, share)) => (addr, Some(*blake3::Hash::from_hex(share)?.as_bytes())),
+            None => (addr, None),
+        };
         let addr: SocketAddr = addr.parse().context("invalid peer socket address")?;
         ensure!(
             !addr.ip().is_unspecified() && addr.port() != 0,
@@ -117,6 +126,7 @@ impl FromStr for Peer {
         Ok(Self {
             id: id.parse().context("invalid device ID")?,
             addr,
+            share,
         })
     }
 }
@@ -135,10 +145,14 @@ impl std::error::Error for StaleFile {}
 
 #[derive(Serialize, Deserialize)]
 enum Request {
+    Select {
+        share: ShareId,
+    },
     Join {
         token: [u8; 32],
     },
     Index,
+    ForceIndex,
     Register {
         announcement: Option<Announcement>,
     },
@@ -160,6 +174,7 @@ enum Request {
 
 #[derive(Serialize, Deserialize)]
 enum Response {
+    Selected,
     Joined,
     /// 后面跟若干批文件和一条空帧作为结束标记。
     Index,
@@ -167,6 +182,8 @@ enum Response {
     Registered {
         replica: Replica,
         routes: Vec<Route>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
     },
     Members(Vec<Route>),
     PresenceReady,
@@ -299,33 +316,41 @@ pub(crate) async fn start_share(
     state: PathBuf,
     namespace: ShareId,
 ) -> Result<RunningShare> {
-    let owner = identity.public();
-    let ticket = Ticket::issue(&identity, namespace, owner)?;
-    let presence = direct_peers
-        .presence
-        .group(owner, identity.clone(), ticket)?;
-    let service = Service::Origin(Arc::new(Origin {
-        share,
+    let origin = Origin::new(
+        identity.clone(),
         access,
+        share,
+        &direct_peers,
         state,
         namespace,
-        identity: identity.clone(),
-        presence,
-    }));
-    start_listener(identity, bind, service, direct_peers).await
+    )?;
+    start_listener(
+        identity,
+        bind,
+        Service::Origin(Arc::new(origin)),
+        direct_peers,
+    )
+    .await
 }
 
 pub(crate) async fn start_replica(
     identity: SecretKey,
     bind: SocketAddr,
-    state: PathBuf,
+    router: Router,
     direct_peers: DirectPeers,
 ) -> Result<RunningShare> {
-    start_listener(identity, bind, Service::Replica(state), direct_peers).await
+    start_listener(identity, bind, Service::Router(router), direct_peers).await
 }
 
-struct Origin {
-    share: Share,
+#[derive(Clone, Default)]
+pub(crate) struct Router {
+    pub origins: Arc<RwLock<BTreeMap<ShareId, Arc<Origin>>>>,
+    pub replicas: Arc<RwLock<BTreeSet<PathBuf>>>,
+    pub device_name: Arc<RwLock<Option<String>>>,
+}
+
+pub(crate) struct Origin {
+    pub share: Share,
     access: ShareAccess,
     state: PathBuf,
     namespace: ShareId,
@@ -333,9 +358,112 @@ struct Origin {
     presence: Group,
 }
 
+impl Origin {
+    pub fn new(
+        identity: SecretKey,
+        access: ShareAccess,
+        share: Share,
+        direct_peers: &DirectPeers,
+        state: PathBuf,
+        namespace: ShareId,
+    ) -> Result<Self> {
+        let owner = identity.public();
+        let ticket = Ticket::issue(&identity, namespace, owner)?;
+        let presence = direct_peers
+            .presence
+            .group(owner, identity.clone(), ticket)?;
+        Ok(Self {
+            share,
+            access,
+            state,
+            namespace,
+            identity,
+            presence,
+        })
+    }
+}
+
 enum Service {
     Origin(Arc<Origin>),
-    Replica(PathBuf),
+    Router(Router),
+}
+
+async fn handle_routed(
+    conn: Connection,
+    router: &Router,
+    direct_peers: &DirectPeers,
+    identity: &SecretKey,
+) -> Result<()> {
+    let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.accept_bi()).await??;
+    let request = read_frame(&mut recv, REQUEST_LIMIT).await?;
+    if let Request::Select { share } = request {
+        let origin = router.origins.read().unwrap().get(&share).cloned();
+        let reply = if origin.is_some() {
+            Response::Selected
+        } else {
+            Response::Error("share is not published".into())
+        };
+        write_frame(&mut send, &encode(&reply, RESPONSE_LIMIT)?).await?;
+        send.finish()?;
+        if let Some(origin) = origin {
+            return handle_origin(conn, &origin, direct_peers, None, Some(&router.device_name))
+                .await;
+        }
+        return Ok(());
+    }
+    if !matches!(
+        request,
+        Request::PeerHello { .. } | Request::WatchPresence { .. }
+    ) {
+        let candidates: Vec<_> = router.origins.read().unwrap().values().cloned().collect();
+        let mut authorized = None;
+        for origin in candidates {
+            if origin.access.permits(conn.remote_id(), None).await? {
+                if authorized.is_some() {
+                    authorized = None;
+                    break;
+                }
+                authorized = Some(origin);
+            }
+        }
+        if let Some(origin) = authorized {
+            return handle_origin(
+                conn,
+                &origin,
+                direct_peers,
+                Some((send, recv, request)),
+                Some(&router.device_name),
+            )
+            .await;
+        }
+    }
+    let state = match &request {
+        Request::PeerHello { ticket, .. } | Request::WatchPresence { ticket } => {
+            let paths = router.replicas.read().unwrap().clone();
+            paths.into_iter().find(|state| {
+                Catalog::open(state)
+                    .and_then(|catalog| catalog.replica_owner())
+                    .is_ok_and(|current| {
+                        current.is_some_and(|(_, replica)| replica.ticket.share == ticket.share)
+                    })
+            })
+        }
+        _ => None,
+    };
+    if let Some(state) = state {
+        handle_replica(conn, &state, direct_peers, identity, (send, recv, request)).await
+    } else {
+        write_frame(
+            &mut send,
+            &encode(
+                &Response::Error("share membership required".into()),
+                RESPONSE_LIMIT,
+            )?,
+        )
+        .await?;
+        send.finish()?;
+        Ok(())
+    }
 }
 
 async fn start_listener(
@@ -344,7 +472,7 @@ async fn start_listener(
     service: Service,
     direct_peers: DirectPeers,
 ) -> Result<RunningShare> {
-    let endpoint = endpoint(identity, Some(bind)).await?;
+    let endpoint = endpoint(identity.clone(), Some(bind)).await?;
     let bound = endpoint
         .bound_sockets()
         .into_iter()
@@ -374,9 +502,16 @@ async fn start_listener(
     let peer = Peer {
         id: endpoint.id(),
         addr,
+        share: None,
     };
     let (shutdown, stop) = oneshot::channel();
-    let worker = tokio::spawn(accept_requests(endpoint, service, direct_peers, stop));
+    let worker = tokio::spawn(accept_requests(
+        endpoint,
+        service,
+        direct_peers,
+        identity,
+        stop,
+    ));
     Ok(RunningShare {
         peer,
         bound,
@@ -390,6 +525,7 @@ async fn accept_requests(
     endpoint: Endpoint,
     service: Service,
     direct_peers: DirectPeers,
+    identity: SecretKey,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let service = Arc::new(service);
@@ -408,12 +544,13 @@ async fn accept_requests(
                 }
                 let service = service.clone();
                 let direct_peers = direct_peers.clone();
+                let identity = identity.clone();
                 requests.spawn(async move {
                     let result = async {
                         let conn = timeout(IO_TIMEOUT, incoming).await.context("handshake timed out")??;
                         match service.as_ref() {
-                            Service::Origin(origin) => handle_origin(conn, origin, &direct_peers).await,
-                            Service::Replica(state) => handle_replica(conn, state, &direct_peers).await,
+                            Service::Origin(origin) => handle_origin(conn, origin, &direct_peers, None, None).await,
+                            Service::Router(router) => handle_routed(conn, router, &direct_peers, &identity).await,
                         }
                     }.await;
                     if let Err(error) = result {
@@ -428,10 +565,10 @@ async fn accept_requests(
 }
 
 /// Serialize scans and revision assignment, including separate processes sharing the same state.
-async fn signed_index(origin: Arc<Origin>) -> Result<(Vec<FileEntry>, Stamp)> {
+async fn signed_index(origin: Arc<Origin>, force: bool) -> Result<(Vec<FileEntry>, Stamp)> {
     tokio::task::spawn_blocking(move || {
         let _guard = Catalog::lock_origin(&origin.state, origin.namespace)?;
-        origin.share.refresh_since(std::time::Instant::now())?;
+        origin.share.refresh(std::time::Instant::now(), force)?;
         let entries = origin.share.snapshot();
         let digest = peer::digest(&entries)?;
         let revision = Catalog::open(&origin.state)?.origin_revision(origin.namespace, digest)?;
@@ -446,13 +583,24 @@ async fn handle_origin(
     conn: Connection,
     origin: &Arc<Origin>,
     direct_peers: &DirectPeers,
+    mut first: Option<(SendStream, RecvStream, Request)>,
+    device_name: Option<&RwLock<Option<String>>>,
 ) -> Result<()> {
     let device = conn.remote_id();
     let mut authorized = origin.access.permits(device, None).await?;
     let mut tracked = None;
     let mut last_stamp = None;
-    while let Ok(Ok((mut send, mut recv))) = timeout(IO_TIMEOUT, conn.accept_bi()).await {
-        let request = read_frame(&mut recv, REQUEST_LIMIT).await?;
+    loop {
+        let (mut send, mut recv, request) = match first.take() {
+            Some(stream) => stream,
+            None => {
+                let Ok(Ok((send, mut recv))) = timeout(IO_TIMEOUT, conn.accept_bi()).await else {
+                    break;
+                };
+                let request = read_frame(&mut recv, REQUEST_LIMIT).await?;
+                (send, recv, request)
+            }
+        };
         let response = match request {
             Request::Join { token } => {
                 if origin.access.permits(device, Some(token)).await? {
@@ -466,11 +614,12 @@ async fn handle_origin(
                 ticket.verify(origin.identity.public(), origin.namespace, device)?;
                 return serve_presence(send, recv, &origin.presence).await;
             }
-            Request::Index if authorized => {
+            Request::Index | Request::ForceIndex if authorized => {
                 tracked.get_or_insert_with(|| {
                     (direct_peers.track(device), origin.presence.track(device))
                 });
-                let (entries, stamp) = signed_index(origin.clone()).await?;
+                let (entries, stamp) =
+                    signed_index(origin.clone(), matches!(request, Request::ForceIndex)).await?;
                 send_index(send, &entries, None).await?;
                 last_stamp = Some(stamp);
                 continue;
@@ -480,7 +629,13 @@ async fn handle_origin(
                     .as_ref()
                     .context("fetch an index before enrolling")?
                     .clone();
-                register(origin, device, stamp, announcement)?
+                register(
+                    origin,
+                    device,
+                    stamp,
+                    announcement,
+                    device_name.and_then(|name| name.read().unwrap().clone()),
+                )?
             }
             Request::PeerHello {
                 ticket,
@@ -514,6 +669,7 @@ fn register(
     device: EndpointId,
     stamp: Stamp,
     announcement: Option<Announcement>,
+    device_name: Option<String>,
 ) -> Result<Response> {
     let ticket = Ticket::issue(&origin.identity, origin.namespace, device)?;
     let routes = remember_announcement(
@@ -525,6 +681,7 @@ fn register(
     Ok(Response::Registered {
         replica: Replica { ticket, stamp },
         routes,
+        device_name,
     })
 }
 
@@ -549,9 +706,13 @@ fn remember_announcement(
     catalog.routes(share)
 }
 
-async fn handle_replica(conn: Connection, state: &Path, direct_peers: &DirectPeers) -> Result<()> {
-    let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.accept_bi()).await??;
-    let request = read_frame(&mut recv, REQUEST_LIMIT).await?;
+async fn handle_replica(
+    conn: Connection,
+    state: &Path,
+    direct_peers: &DirectPeers,
+    identity: &SecretKey,
+    (mut send, recv, request): (SendStream, RecvStream, Request),
+) -> Result<()> {
     let device = conn.remote_id();
     let enrolled = (|| -> Result<(EndpointId, ShareId, Group)> {
         let ticket = match &request {
@@ -566,7 +727,7 @@ async fn handle_replica(conn: Connection, state: &Path, direct_peers: &DirectPee
         ticket.verify(origin.id, share, device)?;
         let group = direct_peers
             .presence
-            .group(origin.id, catalog.identity()?, replica.ticket)?;
+            .group(origin.id, identity.clone(), replica.ticket)?;
         Ok((origin.id, share, group))
     })();
     let (origin, share, group) = match enrolled {
@@ -872,10 +1033,18 @@ async fn dial(endpoint: &Endpoint, peer: Peer, predefined_hosts: &[String]) -> R
     for resolved in hosts::resolve(predefined_hosts, peer.addr.port()).await {
         addr = addr.with_ip_addr(resolved);
     }
-    timeout(IO_TIMEOUT, endpoint.connect(addr, PROTOCOL))
+    let conn = timeout(IO_TIMEOUT, endpoint.connect(addr, PROTOCOL))
         .await
         .context("connection timed out")?
-        .with_context(|| format!("connect to {peer}"))
+        .with_context(|| format!("connect to {peer}"))?;
+    if let Some(share) = peer.share {
+        match request(&conn, Request::Select { share }).await?.1 {
+            Response::Selected => {}
+            Response::Error(message) => bail!("{message}"),
+            _ => bail!("publisher did not select the shared folder"),
+        }
+    }
+    Ok(conn)
 }
 
 pub(crate) async fn follow_presence(
@@ -930,11 +1099,16 @@ pub(crate) struct FetchedIndex {
     pub replica: Option<Replica>,
 }
 
+pub(crate) struct IndexOptions {
+    pub token: Option<[u8; 32]>,
+    pub force: bool,
+}
+
 pub(crate) async fn fetch_index(
     identity: SecretKey,
     peer: Peer,
     predefined_hosts: &[String],
-    token: Option<[u8; 32]>,
+    options: IndexOptions,
     state: &Path,
     direct_peers: &DirectPeers,
     listen: Option<Addresses>,
@@ -942,14 +1116,19 @@ pub(crate) async fn fetch_index(
     let endpoint = endpoint(identity.clone(), None).await?;
     let result = async {
         let (conn, _tracked) = connect(&endpoint, peer, predefined_hosts, direct_peers).await?;
-        if let Some(token) = token {
+        if let Some(token) = options.token {
             match request(&conn, Request::Join { token }).await?.1 {
                 Response::Joined => {}
                 Response::Error(message) => bail!("{message}"),
                 _ => bail!("publisher does not support share codes"),
             }
         }
-        let (recv, response) = request_within(&conn, Request::Index, INDEX_TIMEOUT).await?;
+        let index = if options.force && peer.share.is_some() {
+            Request::ForceIndex
+        } else {
+            Request::Index
+        };
+        let (recv, response) = request_within(&conn, index, INDEX_TIMEOUT).await?;
         match response {
             Response::Index => {}
             Response::Error(message) => bail!("publisher: {message}"),
@@ -961,11 +1140,24 @@ pub(crate) async fn fetch_index(
             .map(|addr| Announcement::new(&identity, peer.id, addr))
             .transpose()?;
         let replica = match request(&conn, Request::Register { announcement }).await {
-            Ok((_, Response::Registered { replica, routes })) => {
+            Ok((
+                _,
+                Response::Registered {
+                    replica,
+                    routes,
+                    device_name,
+                },
+            )) => {
                 let share = replica.ticket.share;
                 replica.ticket.verify(peer.id, share, identity.public())?;
                 replica.stamp.verify(peer.id, share, &entries)?;
-                Catalog::open(state)?.remember_routes(peer.id, share, &routes)?;
+                let mut catalog = Catalog::open(state)?;
+                catalog.remember_routes(peer.id, share, &routes)?;
+                if let Some(name) = device_name.filter(|name| {
+                    name.chars().count() <= 80 && !name.chars().any(char::is_control)
+                }) {
+                    catalog.set_publisher_name(peer, &name)?;
+                }
                 Some(replica)
             }
             Ok((_, Response::Error(message))) => bail!("publisher: {message}"),
@@ -1068,6 +1260,7 @@ impl ReplicaClient<'_> {
             .map(|route| Peer {
                 id: route.ticket.member,
                 addr: route.announcement.addresses.address,
+                share: None,
             })
             .collect())
     }
@@ -1435,6 +1628,7 @@ mod tests {
         let original = Peer {
             id: server.id(),
             addr: server.bound_sockets()[0],
+            share: None,
         };
         let entry = sample_entry(0, 3);
         crate::Catalog::open(&state)
@@ -1628,6 +1822,7 @@ mod tests {
         let peer = Peer {
             id: server.id(),
             addr: server.bound_sockets()[0],
+            share: None,
         };
         let expected = contents.clone();
         let expected_entry = entry.clone();

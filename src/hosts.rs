@@ -78,7 +78,11 @@ pub(crate) async fn resolve(hosts: &[String], port: u16) -> BTreeSet<SocketAddr>
     let mut addresses = BTreeSet::new();
     let mut lookups = JoinSet::new();
     for host in hosts {
-        if let Some(address) = ip_address(host, port) {
+        if let Some(address) = host
+            .parse::<SocketAddr>()
+            .ok()
+            .or_else(|| ip_address(host, port))
+        {
             if usable(address) {
                 addresses.insert(address);
             }
