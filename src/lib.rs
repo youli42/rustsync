@@ -214,6 +214,7 @@ impl Drop for ReplicaRegistration {
 }
 
 pub struct HostedShare {
+    downloads: transfer::Downloads,
     directory: PathBuf,
     state: PathBuf,
     namespace: peer::ShareId,
@@ -504,6 +505,10 @@ impl HostedShare {
         Ok(entry.size)
     }
 
+    pub fn cancel_download(&self, path: &str, queued: bool) -> bool {
+        self.downloads.cancel(path, queued)
+    }
+
     pub async fn download(&self, path: &str) -> Result<u64> {
         use cap_std::{ambient_authority, fs::Dir};
         let catalog = Catalog::open(&self.state)?;
@@ -512,8 +517,14 @@ impl HostedShare {
             return Ok(0);
         };
         let client = self.host_client()?;
-        let (cached, bytes) = client.restore_from_members(holder, &entry).await?;
-        let _guard = self.origin.lock().await?;
+        let job = self.downloads.begin(path, true).context("此文件正在下载")?;
+        let ((cached, bytes), _guard) = job
+            .fetch(async {
+                let body = client.restore_from_members(holder, &entry).await?;
+                Ok((body, self.origin.lock().await?))
+            })
+            .await?
+            .context("下载已停止")?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         ensure!(
             root.symlink_metadata(path)
@@ -755,6 +766,7 @@ impl Receiver {
         );
         origins.insert(namespace, origin.clone());
         Ok(HostedShare {
+            downloads: Default::default(),
             directory,
             state,
             namespace,

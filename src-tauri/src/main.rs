@@ -466,23 +466,49 @@ async fn preview_file(
 }
 
 #[tauri::command]
+async fn cancel_download(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    queued: bool,
+) -> Result<bool, String> {
+    if let Some(share) = desktop.published.lock().await.get(&id) {
+        return Ok(share.cancel_download(&path, queued));
+    }
+    Ok(desktop
+        .incoming(&id)
+        .await?
+        .folder
+        .cancel_download(&path, queued))
+}
+
+#[tauri::command]
 async fn download_file(
     desktop: State<'_, Desktop>,
     id: String,
     path: String,
+    pinned: Option<bool>,
+    inherit: Option<bool>,
 ) -> Result<u64, String> {
+    let policy = if pinned.unwrap_or(false) {
+        Availability::Pinned
+    } else {
+        Availability::Offline
+    };
     let hosted = desktop.published.lock().await.get(&id).cloned();
     if let Some(share) = hosted {
-        share
-            .set_policy(&path, Availability::Offline)
-            .map_err(message)?;
-        return share.download(&path).await.map_err(message);
+        let bytes = share.download(&path).await.map_err(message)?;
+        if !inherit.unwrap_or(false) {
+            share.set_policy(&path, policy).map_err(message)?;
+        }
+        return Ok(bytes);
     }
     let repo = desktop.incoming(&id).await?;
-    repo.folder
-        .set_policy(&path, Availability::Offline)
-        .map_err(message)?;
-    repo.folder.download(&path).await.map_err(message)
+    let bytes = repo.folder.download(&path).await.map_err(message)?;
+    if !inherit.unwrap_or(false) {
+        repo.folder.set_policy(&path, policy).map_err(message)?;
+    }
+    Ok(bytes)
 }
 
 #[tauri::command]
@@ -491,6 +517,7 @@ async fn set_availability(
     id: String,
     path: String,
     availability: Availability,
+    defer_downloads: Option<bool>,
 ) -> Result<(), String> {
     let hosted = desktop.published.lock().await.get(&id).cloned();
     let incoming = if hosted.is_none() {
@@ -532,6 +559,12 @@ async fn set_availability(
                 if let Err(failure) = result {
                     error = Some(message(failure));
                 }
+            }
+            continue;
+        }
+        if defer_downloads.unwrap_or(false) && availability != Availability::Online {
+            if let Some(repo) = &incoming {
+                repo.folder.defer_download(&file.path);
             }
             continue;
         }
@@ -937,6 +970,7 @@ fn main() {
             preview_file,
             card_thumbnail,
             download_file,
+            cancel_download,
             set_availability,
             storage_options,
             save_storage_options,

@@ -548,3 +548,57 @@ async fn publisher_restores_from_another_member_when_reserved_body_is_unavailabl
     share.download("data").await.unwrap();
     assert_eq!(fs::read(source.join("data")).unwrap(), b"verified");
 }
+
+#[tokio::test]
+async fn stopping_a_live_download_skips_periodic_retry_until_manual_restart() {
+    use std::time::Duration;
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let data = vec![37; 8 * 1024 * 1024];
+    fs::write(source.join("large.bin"), &data).unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let member = Receiver::open(&temp.path().join("member")).unwrap();
+    let _node = owner
+        .start_peer("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let share = owner.host_folder(&source).await.unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let folder = FolderReplica::open(&member, &target).unwrap();
+    folder.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
+    folder.sync(&code, true, true).await.unwrap();
+    let index = folder.index().unwrap().unwrap();
+    assert!(!index.files[0].local);
+    let path = "large.bin";
+    let mut job = std::pin::pin!(folder.download(path));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::select! {
+                result = &mut job => panic!("download finished before cancellation: {result:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            if member
+                .transfer_status()
+                .active
+                .iter()
+                .any(|t| t.path == path && !t.upload && t.processed > 0)
+            {
+                assert!(folder.cancel_download(path, false));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(job.await.unwrap_err().to_string(), "下载已停止");
+    assert!(member.transfer_status().active.is_empty());
+    assert!(!target.join(path).exists());
+    folder.set_sync_mode(rustsync::SyncMode::Full).unwrap();
+    folder.sync(&index.peer, true, false).await.unwrap();
+    assert!(!target.join(path).exists());
+    folder.download(path).await.unwrap();
+    assert_eq!(fs::read(target.join(path)).unwrap(), data);
+}

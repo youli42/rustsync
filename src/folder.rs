@@ -74,6 +74,7 @@ pub enum SyncMode {
 pub struct FolderReplica {
     pub directory: PathBuf,
     receiver: Receiver,
+    downloads: crate::transfer::Downloads,
     local_index: Mutex<BTreeMap<String, FileEntry>>,
 }
 
@@ -84,6 +85,7 @@ impl FolderReplica {
         Ok(Self {
             directory,
             receiver,
+            downloads: Default::default(),
             local_index: Mutex::default(),
         })
     }
@@ -295,9 +297,23 @@ impl FolderReplica {
         Ok(cached.saturating_add(file.map_or(0, |_| entry.size)))
     }
 
+    pub fn defer_download(&self, path: &str) {
+        self.downloads.defer(path);
+    }
+
+    pub fn cancel_download(&self, path: &str, queued: bool) -> bool {
+        self.downloads.cancel(path, queued)
+    }
+
     pub async fn download(&self, path: &str) -> Result<u64> {
-        let (cached, received) = self.receiver.get_with_stats(path).await?;
-        let _guard = self.lock().await?;
+        let job = self.downloads.begin(path, true).context("此文件正在下载")?;
+        let ((cached, received), _guard) = job
+            .fetch(async {
+                let body = self.receiver.get_with_stats(path).await?;
+                Ok((body, self.lock().await?))
+            })
+            .await?
+            .context("下载已停止")?;
         let catalog = Catalog::open(&self.receiver.state)?;
         let (_, entry) = catalog.lookup(path)?;
         ensure!(
@@ -530,9 +546,19 @@ impl FolderReplica {
                 if mode == SyncMode::Selective && availability.is_none() {
                     continue;
                 }
-                let (cached, received) = self.receiver.get_once(&mut catalog, peer, entry).await?;
+                let Some(job) = self.downloads.begin(&entry.path, false) else {
+                    continue;
+                };
+                let Some(((cached, received), _guard)) = job
+                    .fetch(async {
+                        let body = self.receiver.get_once(&mut catalog, peer, entry).await?;
+                        Ok((body, self.lock().await?))
+                    })
+                    .await?
+                else {
+                    continue;
+                };
                 downloaded_bytes = downloaded_bytes.saturating_add(received);
-                let _guard = self.lock().await?;
                 if Storage::load(&self.receiver.state)?.policy(&entry.path)
                     == Some(Availability::Online)
                 {
