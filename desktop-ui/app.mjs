@@ -1020,8 +1020,8 @@ byId('deviceSettingsForm').addEventListener('submit', async (event) => {
     await loadNetwork();
     byId('predefinedHostsInput').value = network.hosts.join('\n');
     byId('deviceNameInput').value = network.name;
-  byId('relayEnabled').checked = network.relay !== false;
-  byId('relayLimit').value = network.relay_kib ?? 0;
+    byId('relayEnabled').checked = network.relay !== false;
+    byId('relayLimit').value = network.relay_kib ?? 0;
     updateRepositories();
     toasts.success('已保存设备设置');
   } catch (error) {
