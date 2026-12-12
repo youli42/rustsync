@@ -902,35 +902,77 @@ byId('deviceSettingsForm').addEventListener('submit', async (event) => {
   }
 });
 
-function openRepoSettings(repoId) {
+const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers'].map(byId);
+let storageView;
+
+function displayStorageOptions(options) {
+  byId('autoRelease').checked = options.idle_days > 0;
+  byId('idleDaysRow').hidden = !byId('autoRelease').checked;
+  byId('idleDays').value = options.idle_days || 30;
+  byId('storeThumbnails').checked = options.thumbnails;
+  byId('storeMetadata').checked = options.metadata;
+  byId('generateForPeers').checked = options.generate_for_peers ?? false;
+}
+
+function setStorageBusy(busy) {
+  for (const field of storageFields) field.disabled = busy;
+  byId('refreshIndex').disabled = busy;
+}
+
+async function readIndexSizes(view) {
+  const request = ++view.sizesRequest;
+  try {
+    const [metadata, thumbnails] = await invoke('index_sizes', { id: view.id });
+    if (storageView !== view || request !== view.sizesRequest) return;
+    byId('indexTotalSizeLabel').textContent = formatBytes(metadata + thumbnails);
+    byId('indexMetaSizeText').textContent = formatBytes(metadata);
+    byId('indexThumbSizeText').textContent = formatBytes(thumbnails);
+  } catch (error) {
+    if (storageView === view && request === view.sizesRequest) notices.error('读取本地索引大小失败', error);
+  }
+}
+
+async function openRepoSettings(repoId) {
   const repo = state.repos.find(item => item.id === repoId);
   if (!repo) return;
   closeRepoMenus();
   selectRepo(repoId);
+  const view = storageView = { id: repo.backendId, sizesRequest: 0 };
   renderRepoSettings();
   showSettings('repo');
   for (const id of ['indexTotalSizeLabel', 'indexMetaSizeText', 'indexThumbSizeText']) byId(id).textContent = '—';
-  const settings = ['idleDays', 'storeThumbnails', 'storeMetadata'].map(byId);
-  settings.forEach(field => { field.disabled = true; });
-  void invoke('storage_options', { id: repo.backendId }).then(options => {
-    if (state.activeRepoId !== repoId) return;
-    byId('idleDays').value = options.idle_days;
-    byId('storeThumbnails').checked = options.thumbnails;
-    byId('storeMetadata').checked = options.metadata;
-    settings.forEach(field => { field.disabled = false; });
-  }).catch(error => notices.error('读取储存设置失败', error));
-  void invoke('index_sizes', { id: repo.backendId }).then(([metadata, thumbnails]) => {
-    if (state.activeRepoId !== repoId) return;
-    byId('indexTotalSizeLabel').textContent = formatBytes(metadata + thumbnails);
-    byId('indexMetaSizeText').textContent = formatBytes(metadata);
-    byId('indexThumbSizeText').textContent = formatBytes(thumbnails);
-  }).catch(error => notices.error('读取本地索引大小失败', error));
+  setStorageBusy(true);
+  byId('refreshIndex').textContent = '更新索引';
+  displayStorageOptions({ idle_days: 0, thumbnails: false, metadata: false });
+  byId('storageSaveStatus').textContent = '正在读取设置…';
+  try {
+    const [options] = await Promise.all([invoke('storage_options', { id: view.id }), readIndexSizes(view)]);
+    if (storageView !== view) return;
+    view.options = options;
+    displayStorageOptions(options);
+    setStorageBusy(false);
+    byId('storageSaveStatus').textContent = '';
+  } catch (error) {
+    if (storageView !== view) return;
+    byId('storageSaveStatus').textContent = '无法读取设置，请重新打开文件夹设置。';
+    notices.error('读取存储设置失败', error);
+  }
 }
 
 function renderRepoSettings() {
   const repo = getActiveRepo();
   if (!repo.id) return;
   byId('settingsRepoName').textContent = repo.name;
+  const images = collectAllFiles(repo.files).filter(item => ['jpg', 'jpeg', 'png'].includes(item.ext));
+  const previews = images.filter(item => item.hasPreview).length;
+  const sizes = images.filter(item => item.meta['图片分辨率']).length;
+  const coverageText = `共 ${images.length} 张 JPEG / PNG 图片，已缓存 ${previews} 张缩略图、${sizes} 条尺寸记录。`;
+  if (byId('indexCoverage').textContent !== coverageText) {
+    byId('indexCoverage').textContent = coverageText;
+    if (storageView?.id === repo.backendId && storageView.options && !byId('refreshIndex').disabled) {
+      void readIndexSizes(storageView);
+    }
+  }
   byId('settingsRepoPath').textContent = repo.localPath;
   document.querySelectorAll('[data-local-repo]').forEach(row => { row.hidden = repo.received; });
   document.querySelectorAll('[data-received-repo]').forEach(row => { row.hidden = !repo.received; });
@@ -1001,26 +1043,67 @@ async function readInvitationMode() {
 byId('receiveMode').addEventListener('change', () => { receiveModeEdited = true; });
 byId('ipAddressInput').addEventListener('input', readInvitationMode);
 
-for (const field of ['idleDays', 'storeThumbnails', 'storeMetadata'].map(byId)) {
-  field.addEventListener('change', async () => {
-    const repo = getActiveRepo();
-    if (!repo.id || !byId('idleDays').reportValidity()) return;
-    try {
-      await invoke('save_storage_options', { id: repo.backendId, options: {
-        idle_days: byId('idleDays').valueAsNumber,
-        thumbnails: byId('storeThumbnails').checked,
-        metadata: byId('storeMetadata').checked,
-      } });
-      await loadFolders();
-      toasts.success('已保存文件夹设置');
-    } catch (error) {
-      notices.error('保存文件夹设置失败', error);
+async function refreshIndex() {
+  const view = storageView;
+  if (!view?.options || byId('refreshIndex').disabled) return;
+  setStorageBusy(true);
+  byId('refreshIndex').textContent = '更新中…';
+  byId('storageSaveStatus').textContent = '正在更新索引，无需下载原文件。';
+  try {
+    await invoke('refresh_index_only', { id: view.id });
+    await Promise.all([loadFolders(), readIndexSizes(view)]);
+    if (storageView === view) byId('storageSaveStatus').textContent = '已更新可用索引。';
+  } catch (error) {
+    if (storageView !== view) return;
+    byId('storageSaveStatus').textContent = '更新失败，请检查设备连接后重试。';
+    notices.error('更新索引失败', error);
+  } finally {
+    if (storageView === view) {
+      byId('refreshIndex').textContent = '更新索引';
+      setStorageBusy(false);
     }
-  });
+  }
 }
 
-function showPending(feature) {
-  notices.dialog({ heading: feature, message: '此功能暂未实现。' });
+byId('refreshIndex').addEventListener('click', refreshIndex);
+
+for (const field of storageFields) {
+  field.addEventListener('change', async () => {
+    const view = storageView;
+    if (!view?.options || field.disabled) return;
+    const days = byId('idleDays');
+    const autoRelease = byId('autoRelease').checked;
+    byId('idleDaysRow').hidden = !autoRelease;
+    if (autoRelease && !days.reportValidity()) {
+      displayStorageOptions(view.options);
+      return;
+    }
+    const options = {
+      idle_days: autoRelease ? Number(days.value) : 0,
+      thumbnails: byId('storeThumbnails').checked,
+      metadata: byId('storeMetadata').checked,
+      generate_for_peers: byId('generateForPeers').checked,
+    };
+    const enabledIndex = (options.thumbnails && !view.options.thumbnails)
+      || (options.metadata && !view.options.metadata);
+    setStorageBusy(true);
+    try {
+      await invoke('save_storage_options', { id: view.id, options });
+    } catch (error) {
+      if (storageView !== view) return;
+      displayStorageOptions(view.options);
+      byId('storageSaveStatus').textContent = '未能保存，已恢复原设置。';
+      notices.error('保存文件夹设置失败', error);
+      return;
+    } finally {
+      if (storageView === view) setStorageBusy(false);
+    }
+    if (storageView !== view) return;
+    view.options = options;
+    byId('storageSaveStatus').textContent = '已保存设置。';
+    if (enabledIndex) return refreshIndex();
+    await Promise.all([loadFolders().catch(error => notices.error('刷新文件列表失败', error)), readIndexSizes(view)]);
+  });
 }
 
 function openShareDialog(id = state.activeRepoId) {
@@ -1113,7 +1196,7 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 
 const actions = {
   startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
-  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, showPending,
+  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync,
   cancelDownload, stopFolderDownloads,
   batchPinSelected: () => notices.pending('批量设为始终可用'),
 };

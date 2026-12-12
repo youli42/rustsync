@@ -22,6 +22,7 @@
   @apply border-b border-slate-100 dark:border-slate-800;
 }
 
+[data-settings-scope][hidden],
 .setting-row[hidden] {
   display: none;
 }
@@ -287,3 +288,36 @@ th[aria-sort]:not([aria-sort="none"]) .sort-heading { @apply text-rust-600 dark:
 .node-rate > span:first-child { @apply truncate font-medium; }
 .node-rate small { @apply ml-1 text-slate-400; }
 .node-rate > span:not(:first-child) { @apply text-right whitespace-nowrap; }
+
+/* Native checkboxes retain keyboard, focus and label behavior. */
+.setting-toggle:not([hidden]) {
+  @apply flex cursor-pointer items-center justify-between gap-5 rounded-xl px-4 py-3 text-xs font-medium text-slate-800 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800/60;
+}
+.setting-toggle[hidden] { display: none; }
+.setting-toggle:not(:last-child) { @apply border-b border-slate-100 dark:border-slate-800; }
+.setting-toggle small { @apply mt-1 block text-[11px] font-normal leading-relaxed text-slate-500 dark:text-slate-400; }
+.setting-toggle:has(:disabled) { @apply cursor-wait opacity-60; }
+.switch {
+  @apply relative h-5 w-9 shrink-0 cursor-pointer appearance-none rounded-full bg-slate-300 shadow-inner outline-none transition-colors checked:bg-rust-500 focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 disabled:cursor-wait dark:bg-slate-600 dark:checked:bg-rust-500 dark:focus-visible:ring-offset-slate-900;
+}
+.switch::after {
+  content: "";
+  @apply absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform;
+}
+.switch:checked::after { transform: translateX(1rem); }
+@media (prefers-reduced-motion: reduce) {
+  .switch, .switch::after { transition: none; }
+}
+@media (forced-colors: active) {
+  .switch { appearance: auto; }
+  .switch::after { display: none; }
+}
+.settings-info { @apply bg-slate-50/80 dark:bg-slate-900/60; }
+.settings-info dt { @apply text-slate-500 dark:text-slate-400; }
+.settings-caption { @apply mb-2 text-xs font-medium text-slate-600 dark:text-slate-300; }
+.settings-help, .index-summary { @apply text-[11px] leading-relaxed text-slate-500 dark:text-slate-400; }
+.settings-help { @apply mt-2 px-1; }
+.index-summary { @apply border-t border-slate-200/70 px-4 py-2.5 dark:border-slate-800; }
+.index-metrics { @apply grid grid-cols-3 gap-2 px-4 py-4 text-[11px]; }
+.index-metrics dd { @apply mt-1 font-mono text-sm font-semibold text-slate-800 dark:text-slate-100; }
+.index-metrics div:first-child dd { @apply text-rust-600 dark:text-orange-400; }

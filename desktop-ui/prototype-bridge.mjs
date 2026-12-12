@@ -61,6 +61,7 @@ export function indexTree(records, repoId, identify, expanded, { localId, publis
       id: identify(repoId, `file:${record.path}`), name, path: record.path, type: 'file',
       ext, size: record.size, contentHash: record.content_hash, modified,
       meta: { ...(created ? { '创建时间': created } : {}), ...(record.dimensions ? { '图片分辨率': record.dimensions.join(' × ') } : {}) },
+      hasPreview: Boolean(record.has_preview),
       previewType: local && record.size <= 64 * 1024 * 1024 ? previewType : record.has_preview ? 'image/jpeg' : undefined,
       previewAfterDownload: !local && !record.has_preview && Boolean(previewType),
       availability: local ? 'local' : 'cloud', alwaysOffline: record.pinned, expiresMs: record.expires_ms,

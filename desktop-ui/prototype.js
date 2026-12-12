@@ -261,7 +261,7 @@
 
     function updateThemeIcon() {
       const isDark = document.documentElement.classList.contains('dark');
-      document.getElementById('settingsTheme').textContent = isDark ? '深色' : '浅色';
+      document.getElementById('settingsTheme').checked = isDark;
       const icon = document.getElementById('themeIcon');
       if (icon) {
         icon.setAttribute('data-lucide', isDark ? 'sun' : 'moon');

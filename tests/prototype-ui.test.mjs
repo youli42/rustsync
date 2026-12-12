@@ -136,7 +136,8 @@ function desktop(published, received = []) {
     return {
       showModal() { this.open = true; }, close() { this.open = false; },
       dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {} },
-      addEventListener() {}, setCustomValidity() {}, querySelector() {}, querySelectorAll: () => [],
+      listeners: {}, addEventListener(type, handler) { this.listeners[type] = handler; },
+      reportValidity() { return true; }, setCustomValidity() {}, querySelector() {}, querySelectorAll: () => [],
       append(child) { (this.children ??= []).push(child); },
       replaceChildren(...children) { this.children = children; },
     };
@@ -168,7 +169,7 @@ function desktop(published, received = []) {
     localDeviceId = 'local';
     folders = __TAURI__.folders;
     updateRepositories();
-    return { updateSharedConnections, sampleTransfers };
+    return { updateSharedConnections, sampleTransfers, loadFolders };
   })()`, window);
   return { ...window, ...api, state, byId, calls, messages, core,
     visible: () => Array.from(window.getVisibleFiles(), row => row.path) };
@@ -611,4 +612,72 @@ test('细节视图按设备合并跨仓库的上行和下行，已结束的小�
   now = 2000;
   await ui.sampleTransfers();
   assert.match(drawer.children[1].innerHTML, /上传 0 B\/s/);
+});
+
+test('索引开关保存完整配置，仅刷新索引，失败后恢复开关', async () => {
+  const ui = desktop([share('A', [{path:'远端.png', dimensions:[2,3], has_preview:true}])]);
+  const el = ui.byId;
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (command, args) => {
+    if (command === 'storage_options') return {idle_days:0, thumbnails:false, metadata:true, generate_for_peers:true};
+    if (command === 'index_sizes') return [1024, 512];
+    return invoke(command, args);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  assert.match(el('indexCoverage').textContent, /已缓存 1 张缩略图、1 条尺寸/);
+  assert.equal(el('idleDaysRow').hidden, true);
+  assert.equal(el('generateForPeers').checked, true);
+  el('storeThumbnails').checked = true;
+  await el('storeThumbnails').listeners.change();
+  const save = ui.calls.find(call => call.command === 'save_storage_options');
+  assert.deepEqual({...save.options}, {idle_days:0, thumbnails:true, metadata:true, generate_for_peers:true});
+  assert.equal(ui.calls.filter(call => call.command === 'refresh_index_only').length, 1);
+  el('autoRelease').checked = true;
+  await el('autoRelease').listeners.change();
+  assert.equal(el('idleDaysRow').hidden, false);
+  assert.equal(ui.calls.filter(call => call.command === 'save_storage_options').at(-1).options.idle_days, 30);
+  await el('refreshIndex').listeners.click();
+  assert.equal(ui.calls.filter(call => call.command === 'refresh_index_only').length, 2);
+  assert.equal(ui.calls.some(call => call.command === 'download_file'), false);
+  ui.core.invoke = async () => { throw Error('read-only'); };
+  el('generateForPeers').checked = false;
+  await el('generateForPeers').listeners.change();
+  assert.equal(el('generateForPeers').checked, true);
+  assert.equal(el('generateForPeers').disabled, false);
+  assert.match(el('storageSaveStatus').textContent, /已恢复/);
+});
+
+test('切换文件夹后忽略前一个文件夹迟到的索引设置', async () => {
+  const ui = desktop([share('A', []), share('B', [])]);
+  let finish;
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd === 'index_sizes') return [0,0];
+    if (args.id === 'A') return new Promise(resolve => { finish = resolve; });
+    return {idle_days:7, thumbnails:true, metadata:false, generate_for_peers:false};
+  };
+  const pending = ui.openRepoSettings(ui.state.repos[0].id);
+  await ui.openRepoSettings(ui.state.repos[1].id);
+  finish({idle_days:0, thumbnails:false, metadata:true, generate_for_peers:true});
+  await pending;
+  assert.equal(ui.byId('idleDays').value, 7);
+  assert.equal(ui.byId('storeThumbnails').checked, true);
+  assert.equal(ui.byId('generateForPeers').checked, false);
+});
+
+test('设置页打开期间后台索引发生变化时同时更新缩略图数量和大小', async () => {
+  const repo = share('A', [{path:'a.jpg', has_preview:false}]);
+  const ui = desktop([repo]);
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd === 'storage_options') return {idle_days:0, thumbnails:true, metadata:false};
+    if (cmd === 'index_sizes') return [1024, repo.entries[0].has_preview ? 500 : 0];
+    return invoke(cmd, args);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  assert.equal(ui.byId('indexThumbSizeText').textContent, '0 B');
+  repo.entries[0].has_preview = true;
+  await ui.loadFolders();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(ui.byId('indexCoverage').textContent, /已缓存 1 张/);
+  assert.equal(ui.byId('indexThumbSizeText').textContent, '500 B');
 });

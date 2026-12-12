@@ -316,23 +316,7 @@
           <div data-settings-scope="app" hidden class="max-w-3xl mx-auto space-y-6">
             <section aria-labelledby="networkSettingsHeading">
               <h2 id="networkSettingsHeading" class="settings-heading"><i data-lucide="radio" class="w-4 h-4"></i>网络与节点</h2>
-              <div class="settings-card">
-                <form id="listenSettingsForm" class="space-y-3 border-b border-slate-100 dark:border-slate-800 px-4 py-3" aria-describedby="listenSettingsHint">
-                  <div class="grid grid-cols-2 gap-3">
-                    <label class="space-y-1 text-xs">
-                      <span class="block">监听地址</span>
-                      <input id="configuredListenAddress" type="text" required spellcheck="false" class="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono" />
-                    </label>
-                    <label class="space-y-1 text-xs">
-                      <span class="block">监听端口</span>
-                      <input id="configuredListenPort" type="number" required min="0" max="65535" step="1" class="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono" />
-                    </label>
-                  </div>
-                  <div class="flex items-center justify-between gap-3">
-                    <p id="listenSettingsHint" class="text-[11px] text-slate-500 dark:text-slate-400">保存后立即启用。0.0.0.0 监听所有 IPv4 接口，端口填 0 由系统分配。</p>
-                    <button type="submit" class="settings-button shrink-0">保存</button>
-                  </div>
-                </form>
+              <div class="settings-card settings-info mb-4">
                 <dl>
                   <div class="setting-row">
                     <dt>统一监听状态</dt>
@@ -352,6 +336,28 @@
                   </div>
                   <div class="setting-row"><dt>传输端到端加密</dt><dd>默认开启</dd></div>
                 </dl>
+              </div>
+              <h3 class="settings-caption">监听配置</h3>
+              <div class="settings-card">
+                <form id="listenSettingsForm" class="space-y-3 border-b border-slate-100 dark:border-slate-800 px-4 py-3" aria-describedby="listenSettingsHint">
+                  <div class="grid grid-cols-2 gap-3">
+                    <label class="space-y-1 text-xs">
+                      <span class="block">监听地址</span>
+                      <input id="configuredListenAddress" type="text" required spellcheck="false" class="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono" />
+                    </label>
+                    <label class="space-y-1 text-xs">
+                      <span class="block">监听端口</span>
+                      <input id="configuredListenPort" type="number" required min="0" max="65535" step="1" class="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono" />
+                    </label>
+                  </div>
+                  <div class="flex items-center justify-between gap-3">
+                    <p id="listenSettingsHint" class="text-[11px] text-slate-500 dark:text-slate-400">保存后立即启用。0.0.0.0 监听所有 IPv4 接口，端口填 0 由系统分配。</p>
+                    <button type="submit" class="settings-button shrink-0">保存</button>
+                  </div>
+                </form>
+              </div>
+              <h3 class="settings-caption mt-4">设备与连接</h3>
+              <div class="settings-card">
                 <form id="deviceSettingsForm" class="space-y-3 border-t border-slate-100 dark:border-slate-800 px-4 py-3 text-xs">
                   <label for="deviceNameInput" class="block font-medium">设备名称</label>
                   <input id="deviceNameInput" maxlength="80" placeholder="默认使用系统设备名称" class="field-input" />
@@ -366,10 +372,10 @@
             <section aria-labelledby="appearanceSettingsHeading">
               <h2 id="appearanceSettingsHeading" class="settings-heading"><i data-lucide="palette" class="w-4 h-4"></i>外观</h2>
               <div class="settings-card">
-                <div class="setting-row">
-                  <div class="flex items-center gap-2">主题 <span id="settingsTheme" class="text-slate-500 dark:text-slate-400">—</span></div>
-                  <button type="button" data-on-click="toggleTheme()" class="settings-button">切换主题</button>
-                </div>
+                <label class="setting-toggle">
+                    <span>深色模式<small>同时应用到文件列表、预览和设置页面。</small></span>
+                    <input id="settingsTheme" class="switch" type="checkbox" role="switch" data-on-change="toggleTheme()"/>
+                  </label>
               </div>
             </section>
 
@@ -379,74 +385,92 @@
             <div class="flex-1 min-w-0 space-y-6">
               <section id="repoGeneral" aria-labelledby="storageSettingsHeading">
                 <h2 id="storageSettingsHeading" class="settings-heading"><i data-lucide="hard-drive" class="w-4 h-4"></i>常规与存储</h2>
-                <div class="settings-card">
+                <div class="settings-card settings-info">
                   <dl>
-                    <div class="setting-row"><dt>存储后端</dt><dd><button type="button" data-on-click="showPending('存储后端')" class="settings-button">本地目录</button></dd></div>
                     <div class="setting-row"><dt>保存路径</dt><dd id="settingsRepoPath" class="font-mono break-all text-right select-all"></dd></div>
-                    <div class="setting-row"><dt>存储形态</dt><dd><button type="button" data-on-click="showPending('更改存储形态')" class="settings-button">文件</button></dd></div>
-                    <div class="setting-row"><dt>同步性能预设</dt><dd><button type="button" data-on-click="showPending('同步性能预设')" class="settings-button">设置</button></dd></div>
-                    <div class="setting-row"><dt><label for="idleDays">自动释放闲置本地文件</label></dt><dd class="flex items-center gap-2"><input id="idleDays" type="number" min="0" max="3650" required title="0 表示不自动释放" class="field-input w-20" /> 天（0 为关闭）</dd></div>
-                    <div class="setting-row"><dt>Windows 资源管理器云同步集成</dt><dd><button type="button" data-on-click="showPending('Windows 资源管理器云同步集成')" class="settings-button">设置</button></dd></div>
-                    <div class="setting-row">
-                      <dt><label id="repoSyncModeLabel" for="repoSyncMode">同步类型</label></dt>
-                      <dd>
-                        <select id="repoSyncMode" class="field-input">
-                          <option value="full">始终同步全部文件</option>
-                          <option value="selective">选择性同步（手动下载）</option>
-                        </select>
-                      </dd>
-                    </div>
-                    <div data-received-repo hidden class="setting-row"><dt><label for="backupDeleted">备份远端删除的文件</label></dt><dd><input id="backupDeleted" type="checkbox" /></dd></div>
+                    <div class="setting-row"><dt>存储方式</dt><dd>本地目录 · 按原始文件存储</dd></div>
                   </dl>
                 </div>
+                <h3 class="settings-caption mt-4">同步与空间管理</h3>
+                <div class="settings-card">
+                  <div class="setting-row">
+                    <label id="repoSyncModeLabel" for="repoSyncMode">同步类型</label>
+                    <select id="repoSyncMode" class="field-input" style="width:auto">
+                      <option value="full">始终同步全部文件</option>
+                      <option value="selective">选择性同步（手动下载）</option>
+                    </select>
+                  </div>
+                  <label class="setting-toggle" data-received-repo hidden>
+                    <span>备份远端删除的文件<small>保留删除前的副本，存放在 .RustSync/deleted。</small></span>
+                    <input id="backupDeleted" class="switch" type="checkbox" role="switch" />
+                  </label>
+                  <label class="setting-toggle">
+                    <span>自动释放闲置文件<small>首次开启默认 30 天。始终离线的文件不会被自动释放。</small></span>
+                    <input id="autoRelease" class="switch" type="checkbox" role="switch" />
+                  </label>
+                  <div id="idleDaysRow" class="setting-row" hidden>
+                    <label for="idleDays">闲置期限</label>
+                    <div class="flex items-center gap-2"><input id="idleDays" type="number" min="1" max="3650" required class="field-input" style="width:6rem" /> 天</div>
+                  </div>
+                </div>
               </section>
+
               <section id="repoIndex" aria-labelledby="indexSettingsHeading">
-                <h2 id="indexSettingsHeading" class="settings-heading"><i data-lucide="database" class="w-4 h-4"></i>本地索引</h2>
-                <div class="settings-card">
-                  <dl>
-                    <div class="setting-row"><dt><label for="storeThumbnails">保存缩略图供离线预览</label></dt><dd><input id="storeThumbnails" type="checkbox" /></dd></div>
-                    <div class="setting-row"><dt><label for="storeMetadata">保存扩展文件元数据</label></dt><dd><input id="storeMetadata" type="checkbox" /></dd></div>
-                    <div class="setting-row"><dt>本地索引总占用</dt><dd id="indexTotalSizeLabel" class="font-mono">—</dd></div>
-                    <div class="setting-row"><dt>元数据</dt><dd id="indexMetaSizeText" class="font-mono">—</dd></div>
-                    <div class="setting-row"><dt>缩略图</dt><dd id="indexThumbSizeText" class="font-mono">—</dd></div>
-                    <div class="setting-row"><dt>维护</dt><dd class="flex gap-2">
-                      <button type="button" data-on-click="showPending('清理缩略图')" class="settings-button">清理缩略图</button>
-                      <button type="button" data-on-click="showPending('整理碎片')" class="settings-button">整理碎片</button>
-                    </dd></div>
-                  </dl>
+                <div class="settings-heading">
+                  <i data-lucide="database" class="w-4 h-4"></i><h2 id="indexSettingsHeading">本地索引</h2>
+                  <button type="button" id="refreshIndex" class="settings-button ml-auto" title="只更新索引，不下载文件正文">更新索引</button>
                 </div>
-              </section>
-              <section id="repoSecurity" aria-labelledby="securitySettingsHeading">
-                <h2 id="securitySettingsHeading" class="settings-heading"><i data-lucide="shield" class="w-4 h-4"></i>安全</h2>
+                <div class="settings-card settings-info">
+                  <dl class="index-metrics">
+                    <div><dt>索引总占用</dt><dd id="indexTotalSizeLabel">—</dd></div>
+                    <div><dt>索引数据库</dt><dd id="indexMetaSizeText">—</dd></div>
+                    <div><dt>缩略图</dt><dd id="indexThumbSizeText">—</dd></div>
+                  </dl>
+                  <p id="indexCoverage" class="index-summary"></p>
+                </div>
+                <h3 class="settings-caption mt-4">本机保存</h3>
                 <div class="settings-card">
+                  <label class="setting-toggle">
+                    <span>离线缩略图<small>无需下载原图即可预览。关闭后清除本机的缩略图缓存。</small></span>
+                    <input id="storeThumbnails" class="switch" type="checkbox" role="switch" />
+                  </label>
+                  <label class="setting-toggle">
+                    <span>图片尺寸<small>在文件属性中查看宽度和高度。关闭后清除本机的尺寸记录。</small></span>
+                    <input id="storeMetadata" class="switch" type="checkbox" role="switch" />
+                  </label>
+                </div>
+                <p class="settings-help">文件名、大小和版本信息始终保留。JPEG、PNG 的额外索引优先从对端获取，缺失时由允许生成的设备提供。</p>
+                <h3 class="settings-caption mt-4">对其他设备提供索引</h3>
+                <div class="settings-card">
+                  <label class="setting-toggle">
+                    <span>允许按需生成索引<small>本机没有现成索引时，允许为已授权设备读取原图并生成缩略图或尺寸。关闭后仍可提供已有索引。</small></span>
+                    <input id="generateForPeers" class="switch" type="checkbox" role="switch" />
+                  </label>
+                </div>
+                <p id="storageSaveStatus" role="status" class="settings-help"></p>
+              </section>
+
+              <section id="repoNetwork" aria-labelledby="sharingSettingsHeading">
+                <h2 id="sharingSettingsHeading" class="settings-heading"><i data-lucide="link" class="w-4 h-4"></i>网络与安全</h2>
+                <div class="settings-card settings-info">
                   <dl>
                     <div class="setting-row"><dt>传输端到端加密</dt><dd>默认开启</dd></div>
-                    <div class="setting-row"><dt>仓库访问密码</dt><dd><button type="button" data-on-click="showPending('仓库访问密码')" class="settings-button">设置</button></dd></div>
-                  </dl>
-                </div>
-              </section>
-              <section id="repoNetwork" aria-labelledby="sharingSettingsHeading">
-                <h2 id="sharingSettingsHeading" class="settings-heading"><i data-lucide="link" class="w-4 h-4"></i>网络与节点</h2>
-                <div class="settings-card">
-                  <dl>
-                    <div class="setting-row"><dt>本机充当中继与索引节点</dt><dd><button type="button" data-on-click="showPending('本机充当中继与索引节点')" class="settings-button">设置</button></dd></div>
                     <div class="setting-row"><dt>本机节点 ID</dt><dd id="repoNodeId" class="font-mono break-all text-right select-all"></dd></div>
                     <div class="setting-row"><dt id="settingsPeerLabel">同步配对地址</dt><dd id="settingsPeerAddress" class="font-mono break-all text-right select-all">—</dd></div>
                     <div data-local-repo hidden class="setting-row"><dt>已授权的接收端</dt><dd><ul id="settingsAuthorizedPeerList" class="font-mono space-y-1 break-all text-right select-all"></ul></dd></div>
                   </dl>
-                  <div class="border-t border-slate-100 dark:border-slate-800 px-4 py-3 flex justify-end gap-2">
-                    <button type="button" data-on-click="forceSync()" class="settings-button">强制同步</button>
-                    <button type="button" data-on-click="openShareDialog()" class="settings-button">分享</button>
-                    <button id="stopActivePeer" type="button" class="settings-button text-rose-700 dark:text-rose-300">停止同步</button>
-                  </div>
+                </div>
+                <div class="mt-3 flex flex-wrap justify-end gap-2">
+                  <button type="button" data-on-click="forceSync()" class="settings-button">强制同步</button>
+                  <button type="button" data-on-click="openShareDialog()" class="settings-button">分享</button>
+                  <button id="stopActivePeer" type="button" class="settings-button text-rose-700 dark:text-rose-300">停止同步</button>
                 </div>
               </section>
             </div>
             <nav aria-label="文件夹设置导航" class="sticky top-0 w-28 shrink-0 hidden md:grid gap-1 text-xs">
               <a href="#repoGeneral" class="settings-button">常规与存储</a>
               <a href="#repoIndex" class="settings-button">本地索引</a>
-              <a href="#repoSecurity" class="settings-button">安全</a>
-              <a href="#repoNetwork" class="settings-button">网络与节点</a>
+              <a href="#repoNetwork" class="settings-button">网络与安全</a>
             </nav>
           </div>
         </div>
