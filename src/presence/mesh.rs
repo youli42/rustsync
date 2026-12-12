@@ -27,6 +27,10 @@ const QUEUE: usize = 128;
 type Id = [u8; 32];
 type Tx = mpsc::Sender<Vec<u8>>;
 
+fn header_size(hops: usize) -> usize {
+    1 + 32 * (1 + hops)
+}
+
 fn addr(id: &Id) -> CustomAddr {
     CustomAddr::from_parts(KIND, id)
 }
@@ -41,9 +45,47 @@ struct Plane {
 }
 
 impl Plane {
-    fn sender(&self, dest: &Id) -> Option<Tx> {
-        let next = self.routes.get(dest)?.first()?;
+    fn direct(&self, next: &EndpointId) -> Option<Tx> {
         self.links.get(next)?.values().next().map(|v| v.0.clone())
+    }
+    // A frame contains the hop count, source, ordered next hops and one
+    // opaque QUIC datagram. Pin the path for one packet only: a retransmit
+    // can already take a new route. No address supplied here triggers a dial.
+    fn dispatch(&mut self, packet: &[u8], local: &Id, previous: &Id) -> Option<(Tx, bool)> {
+        let count = usize::from(*packet.first()?);
+        if !(1..=MAX_HOPS).contains(&count) {
+            return None;
+        }
+        let header = header_size(count);
+        if packet.len() <= header {
+            return None;
+        }
+        let (path, _) = packet[1..header].as_chunks::<32>();
+        let at = path.iter().position(|id| id == local)?;
+        if at == 0
+            || &path[at - 1] != previous
+            || path
+                .iter()
+                .enumerate()
+                .any(|(i, id)| path[..i].contains(id))
+        {
+            return None;
+        }
+        if path
+            .iter()
+            .any(|id| id != local && !self.routes.contains_key(id))
+        {
+            return None;
+        }
+        let sender = if let Some(next) = path.get(at + 1) {
+            let [neighbor] = self.routes.get(next)?.as_slice() else {
+                return None;
+            };
+            (self.direct(neighbor)?, true)
+        } else {
+            (self.inbound.clone()?, false)
+        };
+        self.unique(&packet[header..]).then_some(sender)
     }
     fn unique(&mut self, packet: &[u8]) -> bool {
         let key = blake3::hash(packet);
@@ -100,7 +142,7 @@ impl CustomEndpoint for Socket {
             let Poll::Ready(Some(packet)) = self.input.poll_recv(cx) else {
                 break;
             };
-            let body = &packet[65..];
+            let body = &packet[header_size(packet[0] as usize)..];
             if body.len() > bufs[n].len() {
                 continue;
             }
@@ -134,18 +176,24 @@ impl CustomSender for Port {
         let Ok(id) = <&Id>::try_from(dst.data()) else {
             return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
         };
-        if let Some(sender) = self.data.lock().unwrap().sender(id) {
+        let plane = self.data.lock().unwrap();
+        if let Some(path) = plane.routes.get(id)
+            && let Some(sender) = path.first().and_then(|next| plane.direct(next))
+        {
+            let header = header_size(path.len());
             for body in tx
                 .contents
                 .chunks(tx.segment_size.unwrap_or(tx.contents.len()).max(1))
             {
-                if body.len() + 65 > MAX_FRAME {
+                if body.len() + header > MAX_FRAME {
                     continue;
                 }
-                let mut packet = Vec::with_capacity(body.len() + 65);
-                packet.push(MAX_HOPS as u8);
+                let mut packet = Vec::with_capacity(body.len() + header);
+                packet.push(path.len() as u8);
                 packet.extend(self.local);
-                packet.extend(id);
+                for hop in path {
+                    packet.extend(hop.as_bytes());
+                }
                 packet.extend(body);
                 // As with UDP, signal congestion by loss, never grow an unbounded backlog.
                 let _ = sender.try_send(packet);
@@ -484,17 +532,19 @@ impl Group {
         let (local, data) = {
             let mut groups = self.hub.groups.lock().unwrap();
             let s = groups.get_mut(&self.share).unwrap();
-            s.mesh
-                .data
-                .lock()
-                .unwrap()
-                .links
-                .entry(remote)
-                .or_default()
-                .insert(
+            {
+                let mut plane = s.mesh.data.lock().unwrap();
+                ensure!(
+                    plane.links.contains_key(&remote) || plane.links.len() < MAX_ROUTES,
+                    "mesh link limit"
+                );
+                let channels = plane.links.entry(remote).or_default();
+                ensure!(channels.len() < 4, "too many parallel neighbor connections");
+                channels.insert(
                     conn.stable_id(),
                     (tx, conn.clone(), std::time::Instant::now()),
                 );
+            }
             s.publish(now());
             let pair = (*s.ticket.member.as_bytes(), s.mesh.data.clone());
             self.hub.update_view(&groups);
@@ -504,8 +554,12 @@ impl Group {
         let write = async {
             let mut out = conn.open_uni().await?;
             while let Some(pkt) = rx.recv().await {
-                out.write_u16(pkt.len() as u16).await?;
-                out.write_all(&pkt).await?;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    out.write_u16(pkt.len() as u16).await?;
+                    out.write_all(&pkt).await?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
             }
             Ok::<_, anyhow::Error>(())
         };
@@ -517,30 +571,14 @@ impl Group {
                 let mut packet = vec![0; size];
                 tokio::time::timeout(Duration::from_secs(10), input.read_exact(&mut packet))
                     .await??;
-                let src: Id = packet[1..33].try_into().unwrap();
-                let dst: Id = packet[33..65].try_into().unwrap();
-                let sender = {
-                    let mut p = data.lock().unwrap();
-                    if src == local
-                        || src == dst
-                        || !p.routes.contains_key(&src)
-                        || !p.unique(&packet[1..])
-                    {
-                        continue;
-                    }
-                    if dst == local {
-                        p.inbound.clone()
-                    } else {
-                        if !(2..=MAX_HOPS as u8).contains(&packet[0])
-                            || p.routes.get(&dst).and_then(|v| v.first()) == Some(&remote)
-                        {
-                            continue;
-                        }
-                        packet[0] -= 1;
-                        p.sender(&dst)
-                    }
+                let Some((sender, transit)) =
+                    data.lock()
+                        .unwrap()
+                        .dispatch(&packet, &local, remote.as_bytes())
+                else {
+                    continue;
                 };
-                if dst != local && sender.is_some() {
+                if transit {
                     let Some(at) = self.hub.policy.lock().unwrap().reserve(size) else {
                         continue;
                     };
@@ -551,10 +589,7 @@ impl Group {
                         continue;
                     }
                 }
-                if let Some(sender) = sender
-                    && sender.send(packet).await.is_ok()
-                    && dst != local
-                {
+                if sender.send(packet).await.is_ok() && transit {
                     data.lock().unwrap().forwarded += size as u64;
                 }
             }
@@ -567,6 +602,23 @@ impl Group {
 mod tests {
     use super::*;
     use tokio::task::JoinSet;
+    #[test]
+    fn reject_loops_replayed_frames_and_wrong_ingress() {
+        let [src, via, dst] = [[1; 32], [2; 32], [3; 32]];
+        let mut plane = Plane {
+            inbound: Some(mpsc::channel(1).0),
+            ..Default::default()
+        };
+        plane.routes.insert(src, vec![]);
+        plane.routes.insert(via, vec![]);
+        let packet = [&[2u8][..], &src, &via, &dst, b"opaque"].concat();
+        assert!(plane.dispatch(&packet, &dst, &src).is_none());
+        let cyclic = [&[3u8][..], &src, &via, &src, &dst, b"loop"].concat();
+        assert!(plane.dispatch(&cyclic, &dst, &src).is_none());
+        assert!(plane.dispatch(&[8; 66], &dst, &via).is_none());
+        assert!(plane.dispatch(&packet, &dst, &via).is_some());
+        assert!(plane.dispatch(&packet, &dst, &via).is_none());
+    }
     struct Node {
         key: SecretKey,
         group: Group,
