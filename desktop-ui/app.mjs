@@ -654,11 +654,56 @@ function renderDownloadChart(drawer) {
     <div class="speed-time"><span>60 秒前</span><span>30 秒前</span><span>现在</span></div>`;
 }
 
+const indexUpdates = new Map();
+
+function indexTasks() {
+  const jobs = (transfers.index_tasks ?? []).map(job => {
+    const path = job.directory.replace(/^\\\\\?\\/, '');
+    const repo = state.repos.find(repo => repo.localPath === path);
+    return {...job, id: repo?.backendId, name: repo?.name ?? path.split(/[\\/]/).pop()};
+  });
+  for (const [id, update] of indexUpdates) {
+    if (!jobs.some(job => job.id === id)) jobs.push({id, name:update.name, phase:'等待更新索引'});
+  }
+  return jobs;
+}
+
+function indexTaskRow(job) {
+  const line = document.createElement('div');
+  line.className = 'py-1 text-xs text-slate-600 dark:text-slate-300';
+  const fraction = job.total ? ` · 本批 ${job.done} / ${job.total}（${Math.floor(job.done * 100 / job.total)}%）` : '';
+  line.textContent = `${job.name} · ${job.phase}${fraction}`;
+  const bar = document.createElement('progress');
+  bar.className = 'block mt-1 h-1.5 w-full accent-orange-500';
+  bar.setAttribute('aria-label', line.textContent);
+  if (job.total) {
+    bar.max = job.total;
+    bar.value = job.done;
+  }
+  line.append(bar);
+  return line;
+}
+
+function renderIndexProgress(tasks = indexTasks()) {
+  if (state.settingsScope !== 'repo' || !storageView) return;
+  const rows = tasks.filter(job => job.id === storageView.id).map(indexTaskRow);
+  byId('indexProgress').hidden = !rows.length;
+  if (rows.length && byId('storageSaveStatus').textContent === '已更新可用索引。') {
+    byId('storageSaveStatus').textContent = '';
+  }
+  byId('indexProgress').replaceChildren(...rows);
+  const pending = indexUpdates.has(storageView.id);
+  byId('refreshIndex').textContent = pending ? '后台更新中…' : '更新索引';
+  byId('refreshIndex').disabled = pending || !storageView.options || storageView.saving;
+}
+
 function renderTransferBar() {
   const count = transfers.active.length;
   const pending = [...downloads.values()].filter(job => ['waiting', 'queued'].includes(job.phase));
   const waiting = pending.filter(job => job.phase === 'waiting').length;
-  const labels = [count && count + ' 项传输中', waiting && waiting + ' 项等待上线',
+  const tasks = indexTasks();
+  renderIndexProgress(tasks);
+  const labels = [tasks.length && tasks.length + ' 项后台索引', count && count + ' 项传输中', waiting && waiting + ' 项等待上线',
     pending.length > waiting && (pending.length - waiting) + ' 项排队中'].filter(Boolean);
   byId('transferStatusIndicator').textContent = labels.length ? labels.join(' · ') :
     (connecting || syncing.size ? '检查同步' : '传输空闲');
@@ -726,7 +771,7 @@ function renderTransferBar() {
       <span>↓ 下载 ${formatBytes(speed?.down)}/s</span><span>↑ 上传 ${formatBytes(speed?.up)}/s</span>`;
     rates.push(line);
   }
-  rows.splice(1, 0, ...rates);
+  rows.splice(1, 0, ...tasks.map(indexTaskRow), ...rates);
   drawer.replaceChildren(...rows);
 }
 
@@ -957,7 +1002,7 @@ byId('deviceSettingsForm').addEventListener('submit', async (event) => {
   }
 });
 
-const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers'].map(byId);
+const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers', 'indexQuality'].map(byId);
 let storageView;
 
 function displayStorageOptions(options) {
@@ -965,13 +1010,15 @@ function displayStorageOptions(options) {
   byId('idleDaysRow').hidden = !byId('autoRelease').checked;
   byId('idleDays').value = options.idle_days || 30;
   byId('storeThumbnails').checked = options.thumbnails;
+  byId('indexQuality').value = options.quality ?? 'standard';
   byId('storeMetadata').checked = options.metadata;
   byId('generateForPeers').checked = options.generate_for_peers ?? false;
 }
 
 function setStorageBusy(busy) {
   for (const field of storageFields) field.disabled = busy;
-  byId('refreshIndex').disabled = busy;
+  storageView.saving = busy;
+  renderIndexProgress();
 }
 
 async function readIndexSizes(view) {
@@ -997,7 +1044,6 @@ async function openRepoSettings(repoId) {
   showSettings('repo');
   for (const id of ['indexTotalSizeLabel', 'indexMetaSizeText', 'indexThumbSizeText']) byId(id).textContent = '—';
   setStorageBusy(true);
-  byId('refreshIndex').textContent = '更新索引';
   displayStorageOptions({ idle_days: 0, thumbnails: false, metadata: false });
   byId('storageSaveStatus').textContent = '正在读取设置…';
   try {
@@ -1024,7 +1070,7 @@ function renderRepoSettings() {
   const coverageText = `共 ${images.length} 张 JPEG / PNG 图片，已缓存 ${previews} 张缩略图、${sizes} 条尺寸记录。`;
   if (byId('indexCoverage').textContent !== coverageText) {
     byId('indexCoverage').textContent = coverageText;
-    if (storageView?.id === repo.backendId && storageView.options && !byId('refreshIndex').disabled) {
+    if (storageView?.id === repo.backendId && storageView.options && !storageView.saving) {
       void readIndexSizes(storageView);
     }
   }
@@ -1098,29 +1144,45 @@ async function readInvitationMode() {
 byId('receiveMode').addEventListener('change', () => { receiveModeEdited = true; });
 byId('ipAddressInput').addEventListener('input', readInvitationMode);
 
-async function refreshIndex() {
-  const view = storageView;
-  if (!view?.options || byId('refreshIndex').disabled) return;
-  setStorageBusy(true);
-  byId('refreshIndex').textContent = '更新中…';
-  byId('storageSaveStatus').textContent = '正在更新索引，无需下载原文件。';
-  try {
-    await invoke('refresh_index_only', { id: view.id });
-    await Promise.all([loadFolders(), readIndexSizes(view)]);
-    if (storageView === view) byId('storageSaveStatus').textContent = '已更新可用索引。';
-  } catch (error) {
-    if (storageView !== view) return;
-    byId('storageSaveStatus').textContent = '更新失败，请检查设备连接后重试。';
-    notices.error('更新索引失败', error);
-  } finally {
-    if (storageView === view) {
-      byId('refreshIndex').textContent = '更新索引';
-      setStorageBusy(false);
+async function refreshIndex(view = storageView) {
+  if (!view?.options) return;
+  const id = view.id;
+  const existing = indexUpdates.get(id);
+  if (existing) {
+    existing.repeat = true;
+    return;
+  }
+  const job = {name: state.repos.find(r => r.backendId === id)?.name, repeat: false};
+  indexUpdates.set(id, job);
+  if (storageView?.id === id) byId('storageSaveStatus').textContent = '已在后台更新索引，可继续使用其他功能。';
+  renderTransferBar();
+  const finished = new window.__TAURI__.core.Channel();
+  const complete = async error => {
+    if (indexUpdates.get(id) !== job) return;
+    indexUpdates.delete(id);
+    if (job.repeat) return refreshIndex(view);
+    renderTransferBar();
+    if (storageView?.id === id) {
+      byId('storageSaveStatus').textContent = error ? '索引更新失败，请检查连接后重试。' : '已更新可用索引。';
+      void readIndexSizes(storageView);
     }
+    if (error) notices.error(`${job.name} 更新索引失败`, error);
+    else {
+      revokePreviews();
+      for (const url of cardCache.values()) URL.revokeObjectURL(url);
+      cardCache.clear();
+    }
+    await loadFolders().catch(console.error);
+  };
+  finished.onmessage = complete;
+  try {
+    await invoke('refresh_index_only', { id, finished });
+  } catch (error) {
+    await complete(error);
   }
 }
 
-byId('refreshIndex').addEventListener('click', refreshIndex);
+byId('refreshIndex').addEventListener('click', () => refreshIndex());
 
 for (const field of storageFields) {
   field.addEventListener('change', async () => {
@@ -1134,12 +1196,13 @@ for (const field of storageFields) {
       return;
     }
     const options = {
+      quality: byId('indexQuality').value,
       idle_days: autoRelease ? Number(days.value) : 0,
       thumbnails: byId('storeThumbnails').checked,
       metadata: byId('storeMetadata').checked,
       generate_for_peers: byId('generateForPeers').checked,
     };
-    const enabledIndex = (options.thumbnails && !view.options.thumbnails)
+    const enabledIndex = (options.thumbnails && (!view.options.thumbnails || options.quality !== (view.options.quality ?? 'standard')))
       || (options.metadata && !view.options.metadata);
     setStorageBusy(true);
     try {
@@ -1156,7 +1219,7 @@ for (const field of storageFields) {
     if (storageView !== view) return;
     view.options = options;
     byId('storageSaveStatus').textContent = '已保存设置。';
-    if (enabledIndex) return refreshIndex();
+    if (enabledIndex) return refreshIndex(view);
     await Promise.all([loadFolders().catch(error => notices.error('刷新文件列表失败', error)), readIndexSizes(view)]);
   });
 }

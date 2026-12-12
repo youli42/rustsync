@@ -136,7 +136,7 @@ function desktop(published, received = []) {
     return {
       showModal() { this.open = true; }, close() { this.open = false; },
       dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {} },
-      listeners: {}, addEventListener(type, handler) { this.listeners[type] = handler; },
+      setAttribute(key,value) { this[key] = value; }, listeners: {}, addEventListener(type, handler) { this.listeners[type] = handler; },
       reportValidity() { return true; }, setCustomValidity() {}, querySelector() {}, querySelectorAll: () => [],
       append(child) { (this.children ??= []).push(child); },
       replaceChildren(...children) { this.children = children; },
@@ -149,8 +149,10 @@ function desktop(published, received = []) {
   const document = { ...element(), body: element(), getElementById: byId, createElement: element };
   const notify = message => messages.push(message);
   const core = {
+    Channel: class {},
     async invoke(command, args) {
       calls.push({ command, ...args });
+      if (command === 'refresh_index_only') await args.finished.onmessage(null);
       if (command === 'list_folders') return [published, received];
     },
   };
@@ -630,7 +632,7 @@ test('索引开关保存完整配置，仅刷新索引，失败后恢复开关',
   el('storeThumbnails').checked = true;
   await el('storeThumbnails').listeners.change();
   const save = ui.calls.find(call => call.command === 'save_storage_options');
-  assert.deepEqual({...save.options}, {idle_days:0, thumbnails:true, metadata:true, generate_for_peers:true});
+  assert.deepEqual({...save.options}, {quality:'standard', idle_days:0, thumbnails:true, metadata:true, generate_for_peers:true});
   assert.equal(ui.calls.filter(call => call.command === 'refresh_index_only').length, 1);
   el('autoRelease').checked = true;
   await el('autoRelease').listeners.change();
@@ -736,4 +738,33 @@ test('全设备删除必须确认，确认时使用弹窗打开时的目录和�
   const call = ui.calls.find(c => c.command === 'delete_everywhere');
   assert.equal(call.path,'docs');
   assert.deepEqual({...call.expected},{'docs/a':'v1','docs/sub/b':'v2'});
+});
+
+test('后台索引可查看进度，运行中修改质量会在本次结束后合并刷新', async () => {
+  const ui = desktop([share('A',[])]);
+  const pending = [];
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd === 'storage_options') return {idle_days:0,thumbnails:true,metadata:false,quality:'compact'};
+    if (cmd === 'refresh_index_only') { pending.push(args.finished); return; }
+    if (cmd === 'index_sizes') return [0,0];
+    if (cmd === 'transfer_status') return {active:[],index_tasks:[{directory:'A',phase:'生成图片索引',done:3,total:8}]};
+    return invoke(cmd,args);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  const quality = ui.byId('indexQuality');
+  assert.equal(quality.value,'compact');
+  await ui.byId('refreshIndex').listeners.click();
+  assert.equal(quality.disabled,false);
+  assert.equal(ui.byId('refreshIndex').disabled,true);
+  await ui.sampleTransfers();
+  assert.match(ui.byId('indexProgress').children[0].textContent,/3 \/ 8（37%）/);
+  quality.value = 'high';
+  await quality.listeners.change();
+  assert.equal(ui.calls.find(c => c.command === 'save_storage_options').options.quality,'high');
+  assert.equal(pending.length,1);
+  await pending[0].onmessage(null);
+  assert.equal(pending.length,2);
+  await pending[1].onmessage(null);
+  assert.equal(ui.byId('refreshIndex').disabled,false);
 });

@@ -8,7 +8,9 @@ mod presence;
 mod share_code;
 mod storage;
 mod thumbnail;
-pub use storage::{Availability, StorageOptions};
+pub use storage::{Availability, IndexQuality, StorageOptions};
+mod index_task;
+pub use index_task::IndexProgress;
 pub use thumbnail::browser_thumbnail;
 mod transfer;
 pub use transfer::TransferSnapshot;
@@ -215,6 +217,7 @@ impl Drop for ReplicaRegistration {
 }
 
 pub struct HostedShare {
+    indexing: tokio::sync::Mutex<()>,
     downloads: transfer::Downloads,
     directory: PathBuf,
     state: PathBuf,
@@ -255,10 +258,29 @@ impl HostedShare {
     }
 
     pub async fn refresh(&self, force: bool) -> Result<()> {
+        self.scan_directory(force).await?;
+        self.update_images(true).await
+    }
+
+    pub async fn scan_directory(&self, force: bool) -> Result<()> {
         let origin = self.origin.clone();
         tokio::task::spawn_blocking(move || origin.share.refresh(std::time::Instant::now(), force))
             .await??;
         Ok(())
+    }
+
+    /// Periodic scans can continue while a previous batch is processing images.
+    pub async fn update_images(&self, wait: bool) -> Result<()> {
+        let _guard = if wait {
+            self.indexing.lock().await
+        } else if let Ok(guard) = self.indexing.try_lock() {
+            guard
+        } else {
+            return Ok(());
+        };
+        let origin = self.origin.clone();
+        tokio::task::spawn_blocking(move || origin.share.generate_images(origin.share.snapshot()))
+            .await?
     }
 
     pub async fn info(&self) -> Result<ShareInfo> {
@@ -507,6 +529,18 @@ impl HostedShare {
             folder::hash_file(&root, path)? == local,
             "file changed while checking other copies"
         );
+        // The background worker may still be indexing this newly added or renamed image.
+        let entry = if thumbnail::supported(path) && entry.preview_hash.is_none() {
+            let origin = self.origin.clone();
+            let copy = entry.clone();
+            tokio::task::spawn_blocking(move || origin.share.generate_images(vec![copy])).await??;
+            self.origin
+                .share
+                .entry(path, &entry.hash)
+                .context("文件已变更")?
+        } else {
+            entry
+        };
         let catalog = Catalog::open(&self.state)?;
         catalog.set_evicted(&entry, holder)?;
         if let Err(error) = root.remove_file(path) {
@@ -778,6 +812,7 @@ impl Receiver {
         );
         origins.insert(namespace, origin.clone());
         Ok(HostedShare {
+            indexing: Default::default(),
             downloads: Default::default(),
             directory,
             state,

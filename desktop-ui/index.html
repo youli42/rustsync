@@ -427,6 +427,7 @@
                     <div><dt>缩略图</dt><dd id="indexThumbSizeText">—</dd></div>
                   </dl>
                   <p id="indexCoverage" class="index-summary"></p>
+                  <div id="indexProgress" class="index-summary" hidden></div>
                 </div>
                 <h3 class="settings-caption mt-4">本机保存</h3>
                 <div class="settings-card">
@@ -434,6 +435,14 @@
                     <span>离线缩略图<small>无需下载原图即可预览。关闭后清除本机的缩略图缓存。</small></span>
                     <input id="storeThumbnails" class="switch" type="checkbox" role="switch" />
                   </label>
+                  <div class="setting-row">
+                    <label for="indexQuality">缩略图质量<small class="block mt-1 text-slate-500 dark:text-slate-400">适用于本机生成和请求按需生成的缩略图。对端已有的缩略图保留原质量。</small></label>
+                    <select id="indexQuality" class="field-input" style="width:auto">
+                      <option value="compact">省空间 · 128 px</option>
+                      <option value="standard">标准 · 256 px</option>
+                      <option value="high">高清 · 512 px</option>
+                    </select>
+                  </div>
                   <label class="setting-toggle">
                     <span>图片尺寸<small>在文件属性中查看宽度和高度。关闭后清除本机的尺寸记录。</small></span>
                     <input id="storeMetadata" class="switch" type="checkbox" role="switch" />

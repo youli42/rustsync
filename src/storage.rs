@@ -18,9 +18,19 @@ pub enum Availability {
     Pinned,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexQuality {
+    Compact,
+    #[default]
+    Standard,
+    High,
+}
+
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageOptions {
+    pub quality: IndexQuality,
     pub idle_days: u32,
     pub thumbnails: bool,
     pub metadata: bool,
@@ -100,29 +110,36 @@ pub(crate) fn set_options(state: &Path, options: StorageOptions) -> Result<()> {
         options.idle_days <= 3650,
         "retention must be within 3650 days"
     );
+    let previous = Storage::load(state)?.options;
     Storage::update(state, |storage| storage.options = options)?;
     if !options.metadata {
         Catalog::open(state)?.clear_image_metadata()?;
     }
-    if !options.thumbnails {
-        for name in ["offline-previews", "previews", "share-previews"] {
-            let directory = state.join(name);
-            let Ok(files) = std::fs::read_dir(&directory) else {
-                continue;
-            };
-            if directory.canonicalize().ok().as_deref() != Some(directory.as_path()) {
-                continue;
-            }
-            for entry in files.filter_map(Result::ok) {
-                let filename = entry.file_name();
-                if entry.file_type().is_ok_and(|kind| kind.is_file())
-                    && filename
-                        .to_str()
-                        .and_then(|name| name.strip_suffix(".jpg"))
-                        .is_some_and(|hash| crate::catalog::validate_hash(hash).is_ok())
-                {
-                    let _ = std::fs::remove_file(entry.path());
-                }
+    let caches: &[&str] = if !options.thumbnails {
+        &["offline-previews", "previews", "share-previews"]
+    } else if previous.quality != options.quality {
+        // Publisher-signed previews keep their original bytes.
+        &["offline-previews"]
+    } else {
+        &[]
+    };
+    for name in caches {
+        let directory = state.join(name);
+        let Ok(files) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        if directory.canonicalize().ok().as_deref() != Some(directory.as_path()) {
+            continue;
+        }
+        for entry in files.filter_map(Result::ok) {
+            let filename = entry.file_name();
+            if entry.file_type().is_ok_and(|kind| kind.is_file())
+                && filename
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".jpg"))
+                    .is_some_and(|hash| crate::catalog::validate_hash(hash).is_ok())
+            {
+                let _ = std::fs::remove_file(entry.path());
             }
         }
     }

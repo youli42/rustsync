@@ -352,6 +352,8 @@ async fn member_changes_are_published_and_the_source_can_offload_and_restore_a_v
         fs::read(source.join("Pictures/photo.png")).unwrap(),
         contents
     );
+    // Image details are produced after the directory has been published.
+    share.refresh(false).await.unwrap();
     let info = share.info().await.unwrap();
     assert_eq!(info.entries[0].dimensions, Some([8, 4]));
     assert_eq!(info.entries[0].holders, [member.device_id().unwrap()]);
@@ -806,4 +808,58 @@ async fn delete_checks_versions_and_archives_per_device_even_after_reconnect() {
     assert_eq!(archived(&source, path), ["version one"]);
     assert_eq!(archived(&target, path).len(), 2);
     node.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn image_index_reports_progress_and_renders_the_selected_quality() {
+    use rustsync::{IndexQuality, StorageOptions};
+    use std::time::Duration;
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("photos");
+    fs::create_dir(&source).unwrap();
+    let image = image::RgbImage::from_pixel(600, 300, image::Rgb([150, 35, 10]));
+    image.save(source.join("test.png")).unwrap();
+    fs::copy(source.join("test.png"), source.join("another.png")).unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let share = owner.host_folder(&source).await.unwrap();
+    let directory = source.canonicalize().unwrap();
+    let options: StorageOptions = serde_json::from_str(r#"{"thumbnails":true}"#).unwrap();
+    assert_eq!(options.quality, IndexQuality::Standard);
+    for (quality, edge) in [
+        (IndexQuality::Compact, 128),
+        (IndexQuality::Standard, 256),
+        (IndexQuality::High, 512),
+    ] {
+        share
+            .set_storage_options(StorageOptions { quality, ..options })
+            .unwrap();
+        let progress = || {
+            owner
+                .transfer_status()
+                .index_tasks
+                .into_iter()
+                .find(|t| t.directory == directory && t.phase == "生成图片索引")
+        };
+        let mut seen = false;
+        let refresh = share.refresh(false);
+        tokio::pin!(refresh);
+        loop {
+            tokio::select! {
+                result = &mut refresh => {result.unwrap(); break;}
+                _ = tokio::time::sleep(Duration::from_millis(2)) => {
+                    if let Some(task) = progress() {
+                        seen = true;
+                        assert_eq!(task.total,2);
+                        assert!(task.done <= task.total);
+                        assert_eq!(share.info().await.unwrap().files, 2);
+                    }
+                }
+            }
+        }
+        assert!(seen);
+        assert!(progress().is_none());
+        let jpeg = share.offline_preview("test.png").unwrap();
+        assert_eq!(image::load_from_memory(&jpeg).unwrap().width(), edge);
+        assert_eq!(share.storage_options().unwrap().quality, quality);
+    }
 }

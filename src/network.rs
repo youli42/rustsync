@@ -807,7 +807,7 @@ async fn signed_index(origin: Arc<Origin>, force: bool) -> Result<(Vec<FileEntry
 }
 
 async fn store_upload(
-    origin: &Origin,
+    origin: &Arc<Origin>,
     peers: &DirectPeers,
     device: EndpointId,
     recv: &mut RecvStream,
@@ -851,7 +851,17 @@ async fn store_upload(
         .context("missing staged file name")?;
     root.rename(Path::new(".RustSync").join(name), &root, target)?;
     origin.share.refresh_since(std::time::Instant::now())?;
+    drop(_guard);
     transfer.complete();
+    if thumbnail::supported(&entry.path) {
+        let origin = origin.clone();
+        let file = entry.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = origin.share.generate_images(vec![file]) {
+                eprintln!("Index uploaded image: {err:#}");
+            }
+        });
+    }
     Ok(true)
 }
 
@@ -1831,6 +1841,7 @@ async fn cache_previews(conn: &Connection, entries: &[FileEntry], state: &Path) 
             let _ = fs::remove_file(path);
         }
     }
+    let progress = crate::index_task::Task::new(state, "同步缩略图", missing.len());
     for batch in missing.chunks(PREVIEW_BATCH) {
         // 缩略图是可再生的附属数据，缺失或损坏不应该连累索引落库。
         match fetch_previews(conn, batch, state).await {
@@ -1848,6 +1859,7 @@ async fn cache_previews(conn: &Connection, entries: &[FileEntry], state: &Path) 
             Err(error) => eprintln!("Skipped {} thumbnail(s): {error:#}", batch.len()),
             Ok(_) => {}
         }
+        progress.advance(batch.len());
     }
 }
 

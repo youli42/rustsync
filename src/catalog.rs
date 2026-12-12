@@ -127,6 +127,7 @@ pub(crate) struct Share {
 }
 
 struct IndexState {
+    quality: crate::IndexQuality,
     entries: BTreeMap<String, FileEntry>,
     preview_hashes: BTreeSet<String>,
 }
@@ -139,6 +140,7 @@ impl Share {
             root,
             state: state.to_owned(),
             index: RwLock::new(IndexState {
+                quality: Default::default(),
                 entries: BTreeMap::new(),
                 preview_hashes: BTreeSet::new(),
             }),
@@ -174,31 +176,32 @@ impl Share {
         if !force && refreshed.is_some_and(|at| at >= requested_at) {
             return Ok(false);
         }
+        let _scan = crate::index_task::Task::new(&self.state, "扫描文件目录", 0);
         let previous = self.read_index().entries.clone();
         let preview_directory = thumbnail::share_directory(&self.state);
         let mut entries = scan_tree(&self.root, Some(&previous), force)?;
-        let policy = if self
+        let desktop = self
             .state
             .file_name()
-            .is_some_and(|name| name == ".RustSync")
-        {
+            .is_some_and(|name| name == ".RustSync");
+        let options = if desktop {
             let catalog = Catalog::open(&self.state)?;
             for (path, (entry, _)) in catalog.evicted()? {
                 entries.entry(path).or_insert(entry);
             }
-            let options = catalog.load_storage()?.options;
-            if options.metadata {
-                for file in entries.values() {
-                    catalog.index_image(&self.root, file)?;
-                }
-            }
-            options.thumbnails
+            catalog.load_storage()?.options
         } else {
-            true // Existing CLI preview behavior.
+            crate::StorageOptions {
+                thumbnails: true,
+                ..Default::default()
+            }
         };
+        let quality_changed = self.read_index().quality != options.quality;
         let mut preview_hashes = BTreeSet::new();
         for entry in entries.values_mut() {
-            if !policy {
+            if !options.thumbnails
+                || (quality_changed && self.root.symlink_metadata(&entry.path).is_ok())
+            {
                 entry.preview_hash = None;
                 continue;
             }
@@ -215,8 +218,9 @@ impl Share {
             {
                 entry.preview_hash = None;
             }
-            if entry.preview_hash.is_none()
-                && let Some(data) = thumbnail::generate(&self.root, entry)
+            if !desktop
+                && entry.preview_hash.is_none()
+                && let Some(data) = thumbnail::generate(&self.root, entry, options.quality)
             {
                 let hash = blake3::hash(&data).to_hex().to_string();
                 if preview_hashes.insert(hash.clone()) {
@@ -234,12 +238,69 @@ impl Share {
                 .index
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
+            index.quality = options.quality;
             index.entries = entries;
             index.preview_hashes = preview_hashes;
         }
         *refreshed = Some(Instant::now());
         sweep_hashed(&preview_directory, &live, Some(".jpg"));
         Ok(true)
+    }
+
+    /// Decode off the scan lock. The directory remains readable and new revisions
+    /// can be signed while a large photo collection is being processed.
+    pub fn generate_images(&self, files: Vec<FileEntry>) -> Result<()> {
+        let catalog = Catalog::open(&self.state)?;
+        let options = catalog.load_storage()?.options;
+        if !options.thumbnails && !options.metadata {
+            return Ok(());
+        }
+        let mut pending = Vec::new();
+        for file in files {
+            if thumbnail::supported(&file.path)
+                && self.root.symlink_metadata(&file.path).is_ok()
+                && ((options.thumbnails && file.preview_hash.is_none())
+                    || (options.metadata && catalog.dimensions(&file.hash)?.is_none()))
+            {
+                pending.push(file);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let progress = crate::index_task::Task::new(&self.state, "生成图片索引", pending.len());
+        let directory = thumbnail::share_directory(&self.state);
+        for file in pending {
+            let current = catalog.load_storage()?.options;
+            if current.quality != options.quality || (!current.thumbnails && !current.metadata) {
+                break;
+            }
+            if current.metadata {
+                catalog.index_image(&self.root, &file)?;
+            }
+            if current.thumbnails
+                && file.preview_hash.is_none()
+                && let Some(data) = thumbnail::generate(&self.root, &file, current.quality)
+            {
+                let hash = blake3::hash(&data).to_hex().to_string();
+                let latest = catalog.load_storage()?.options;
+                if !latest.thumbnails || latest.quality != current.quality {
+                    break;
+                }
+                thumbnail::store_in(&directory, &hash, &data)?;
+                let _scan = self.refreshed_at.lock().unwrap_or_else(|e| e.into_inner());
+                let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
+                if index.quality == current.quality
+                    && let Some(entry) = index.entries.get_mut(&file.path)
+                    && entry.hash == file.hash
+                {
+                    entry.preview_hash = Some(hash.clone());
+                    index.preview_hashes.insert(hash);
+                }
+            }
+            progress.advance(1);
+        }
+        Ok(())
     }
 
     pub fn preview(&self, hash: &str) -> Result<Vec<u8>> {

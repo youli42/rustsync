@@ -7,6 +7,8 @@ pub(super) struct Query {
     hash: String,
     dimensions: bool,
     preview: bool,
+    #[serde(default)]
+    quality: crate::IndexQuality,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -96,8 +98,11 @@ impl Source {
         let options = catalog.load_storage()?.options;
         let mut results = Vec::new();
         let mut previews = Vec::new();
+        let progress =
+            crate::index_task::Task::new(self.state(), "为其他设备提供索引", queries.len());
         for query in queries {
             let Some(entry) = self.entry(&catalog, &query) else {
+                progress.advance(1);
                 results.push(Details::default());
                 continue;
             };
@@ -115,7 +120,16 @@ impl Source {
             if options.generate_for_peers
                 && (need_preview || (query.dimensions && dimensions.is_none()))
                 && let Some(file) = self.body(&catalog, &entry)
-                && let Some((size, data)) = thumbnail::derive(file, &entry, need_preview)
+                && let Some((size, data)) = thumbnail::derive(
+                    file,
+                    &entry,
+                    need_preview,
+                    if entry.preview_hash.is_some() {
+                        options.quality
+                    } else {
+                        query.quality
+                    },
+                )
             {
                 if query.dimensions {
                     dimensions = Some(size);
@@ -129,6 +143,7 @@ impl Source {
                 previews.push(bytes);
                 hash
             });
+            progress.advance(1);
             results.push(Details {
                 dimensions,
                 jpeg_hash,
@@ -189,6 +204,7 @@ async fn fetch(conn: &Connection, state: &Path, entries: &[FileEntry]) -> Result
         }
     }
     // Keep both the request and response bounded even for long UTF-8 paths.
+    let progress = crate::index_task::Task::new(state, "同步图片索引", pending.len());
     let mut offset = 0;
     while offset < pending.len() {
         let mut count = PREVIEW_BATCH.min(pending.len() - offset);
@@ -201,6 +217,7 @@ async fn fetch(conn: &Connection, state: &Path, entries: &[FileEntry]) -> Result
                         hash: entry.hash.clone(),
                         dimensions: *dimensions,
                         preview: *preview,
+                        quality: options.quality,
                     })
                     .collect(),
             );
@@ -239,6 +256,7 @@ async fn fetch(conn: &Connection, state: &Path, entries: &[FileEntry]) -> Result
                 catalog.save_dimensions(&entry.hash, size)?;
             }
             if current.thumbnails
+                && current.quality == options.quality
                 && let Some(bytes) = bytes
             {
                 if let Some(hash) = &entry.preview_hash {
@@ -247,6 +265,7 @@ async fn fetch(conn: &Connection, state: &Path, entries: &[FileEntry]) -> Result
                     thumbnail::store_offline(state, entry, &bytes)?;
                 }
             }
+            progress.advance(1);
         }
     }
     Ok(())

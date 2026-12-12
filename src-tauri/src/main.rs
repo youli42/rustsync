@@ -292,25 +292,29 @@ struct ReceivedInfo {
 async fn list_folders(
     desktop: State<'_, Desktop>,
 ) -> Result<(Vec<ShareInfo>, Vec<ReceivedInfo>), String> {
-    let published = desktop.published.lock().await;
+    let published: Vec<_> = desktop.published.lock().await.values().cloned().collect();
     let mut local = Vec::with_capacity(published.len());
-    for share in published.values() {
+    for share in published {
         local.push(share.info().await.map_err(message)?);
     }
-    drop(published);
-    let received = desktop.received.lock().await;
-    let mut remote = Vec::with_capacity(received.len());
-    for (id, repo) in received.iter() {
-        if let Some(index) = repo.folder.index().map_err(message)? {
-            remote.push(ReceivedInfo {
-                id: id.clone(),
-                directory: repo.config.directory.clone(),
-                backup_deleted: repo.folder.backup_deleted().map_err(message)?,
-                sync_mode: repo.folder.sync_mode().map_err(message)?,
-                index,
-            });
+    let received = desktop.received.lock().await.clone();
+    let remote = async_runtime::spawn_blocking(move || -> Result<_, String> {
+        let mut remote = Vec::with_capacity(received.len());
+        for (id, repo) in received {
+            if let Some(index) = repo.folder.index().map_err(message)? {
+                remote.push(ReceivedInfo {
+                    id,
+                    directory: repo.config.directory.clone(),
+                    backup_deleted: repo.folder.backup_deleted().map_err(message)?,
+                    sync_mode: repo.folder.sync_mode().map_err(message)?,
+                    index,
+                });
+            }
         }
-    }
+        Ok(remote)
+    })
+    .await
+    .map_err(message)??;
     Ok((local, remote))
 }
 
@@ -319,12 +323,10 @@ async fn sync_folder(
     desktop: State<'_, Desktop>,
     id: String,
 ) -> Result<Option<FolderSyncReport>, String> {
-    {
-        let published = desktop.published.lock().await;
-        if let Some(share) = published.get(&id) {
-            share.refresh(true).await.map_err(message)?;
-            return Ok(None);
-        }
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    if let Some(share) = hosted {
+        share.refresh(true).await.map_err(message)?;
+        return Ok(None);
     }
     desktop.incoming(&id).await?.sync(true).await.map(Some)
 }
@@ -591,17 +593,26 @@ async fn set_availability(
 }
 
 #[tauri::command]
-async fn refresh_index_only(desktop: State<'_, Desktop>, id: String) -> Result<(), String> {
+async fn refresh_index_only(
+    desktop: State<'_, Desktop>,
+    id: String,
+    finished: Channel<Option<String>>,
+) -> Result<(), String> {
     let hosted = desktop.published.lock().await.get(&id).cloned();
     if let Some(share) = hosted {
-        return share.refresh(true).await.map_err(message);
+        async_runtime::spawn(async move {
+            let result = share.refresh(false).await;
+            let _ = finished.send(result.err().map(message));
+        });
+    } else {
+        let repo = desktop.incoming(&id).await?;
+        async_runtime::spawn(async move {
+            let _guard = repo.sync.lock().await;
+            let result = repo.folder.sync_index_only(&repo.config.pairing).await;
+            let _ = finished.send(result.err().map(message));
+        });
     }
-    let repo = desktop.incoming(&id).await?;
-    let _guard = repo.sync.lock().await;
-    repo.folder
-        .sync_index_only(&repo.config.pairing)
-        .await
-        .map_err(message)
+    Ok(())
 }
 
 #[tauri::command]
@@ -629,13 +640,15 @@ async fn save_storage_options(
 ) -> Result<(), String> {
     let hosted = desktop.published.lock().await.get(&id).cloned();
     if let Some(share) = hosted {
-        return share.set_storage_options(options).map_err(message);
+        return async_runtime::spawn_blocking(move || share.set_storage_options(options))
+            .await
+            .map_err(message)?
+            .map_err(message);
     }
-    desktop
-        .incoming(&id)
-        .await?
-        .folder
-        .set_storage_options(options)
+    let repo = desktop.incoming(&id).await?;
+    async_runtime::spawn_blocking(move || repo.folder.set_storage_options(options))
+        .await
+        .map_err(message)?
         .map_err(message)
 }
 
@@ -919,16 +932,29 @@ async fn run_scheduler(handle: tauri::AppHandle) {
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tasks = tokio::task::JoinSet::new();
+    let mut scans = BTreeMap::new();
     loop {
         interval.tick().await;
         let shares: Vec<_> = desktop.published.lock().await.values().cloned().collect();
         for share in shares {
-            if let Err(error) = share.refresh(false).await {
-                eprintln!("Scan {}: {error:#}", share.directory().display());
-            }
-            if let Err(error) = share.expire().await {
-                eprintln!("Expire {}: {error:#}", share.directory().display());
-            }
+            let guard = scans
+                .entry(share.id())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
+            let Ok(guard) = guard.clone().try_lock_owned() else {
+                continue;
+            };
+            tasks.spawn(async move {
+                if let Err(error) = share.scan_directory(false).await {
+                    eprintln!("Scan {}: {error:#}", share.directory().display());
+                }
+                if let Err(error) = share.expire().await {
+                    eprintln!("Expire {}: {error:#}", share.directory().display());
+                }
+                drop(guard);
+                if let Err(error) = share.update_images(false).await {
+                    eprintln!("Index images {}: {error:#}", share.directory().display());
+                }
+            });
         }
         while tasks.try_join_next().is_some() {}
         for incoming in desktop.received.lock().await.values().cloned() {

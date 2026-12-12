@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, FileTimes},
     io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -75,7 +75,7 @@ pub struct FolderReplica {
     pub directory: PathBuf,
     receiver: Receiver,
     downloads: crate::transfer::Downloads,
-    local_index: Mutex<BTreeMap<String, FileEntry>>,
+    local_index: Arc<Mutex<BTreeMap<String, FileEntry>>>,
 }
 
 impl FolderReplica {
@@ -86,7 +86,7 @@ impl FolderReplica {
             directory,
             receiver,
             downloads: Default::default(),
-            local_index: Mutex::default(),
+            local_index: Default::default(),
         })
     }
 
@@ -167,24 +167,56 @@ impl FolderReplica {
         }
     }
 
-    fn remember_index(&self, root: &Dir, entry: &FileEntry) -> Result<()> {
-        let path = crate::thumbnail::offline_path(&self.receiver.state, entry);
+    async fn index_local(&self, entries: &[FileEntry]) -> Result<()> {
         let options = self.storage_options()?;
-        if options.metadata {
-            Catalog::open(&self.receiver.state)?.index_image(root, entry)?;
-        }
-        if !options.thumbnails
-            || path.is_file()
-            || entry.preview_hash.as_ref().is_some_and(|hash| {
-                crate::thumbnail::path(&self.receiver.state, hash).is_ok_and(|p| p.is_file())
-            })
-        {
+        if !options.metadata && !options.thumbnails {
             return Ok(());
         }
-        if let Some(bytes) = crate::thumbnail::generate(root, entry) {
-            crate::thumbnail::store_offline(&self.receiver.state, entry, &bytes)?;
+        let files: Vec<_> = entries
+            .iter()
+            .filter(|entry| crate::thumbnail::supported(&entry.path))
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let state = self.receiver.state.clone();
+        let directory = self.directory.clone();
+        tokio::task::spawn_blocking(move || {
+            let root = Dir::open_ambient_dir(&directory, ambient_authority())?;
+            let catalog = Catalog::open(&state)?;
+            let local = catalog.materialized_files()?;
+            let files: Vec<_> = files
+                .into_iter()
+                .filter(|entry| local.get(&entry.path) == Some(&entry.hash))
+                .collect();
+            let progress = crate::index_task::Task::new(&state, "补充本地图片索引", files.len());
+            for entry in files {
+                let current = catalog.load_storage()?.options;
+                if current.quality != options.quality || (!current.thumbnails && !current.metadata)
+                {
+                    break;
+                }
+                if current.metadata {
+                    catalog.index_image(&root, &entry)?;
+                }
+                if current.thumbnails
+                    && !crate::thumbnail::offline_path(&state, &entry).is_file()
+                    && !entry.preview_hash.as_ref().is_some_and(|hash| {
+                        crate::thumbnail::path(&state, hash).is_ok_and(|p| p.is_file())
+                    })
+                    && let Some(bytes) = crate::thumbnail::generate(&root, &entry, current.quality)
+                {
+                    let latest = catalog.load_storage()?.options;
+                    if latest.thumbnails && latest.quality == current.quality {
+                        crate::thumbnail::store_offline(&state, &entry, &bytes)?;
+                    }
+                }
+                progress.advance(1);
+            }
+            Ok(())
+        })
+        .await?
     }
 
     async fn report_inventory(
@@ -290,7 +322,7 @@ impl FolderReplica {
             "the local copy has changes that are not on the publisher"
         );
         if file.is_some() {
-            self.remember_index(&root, &entry)?;
+            self.index_local(std::slice::from_ref(&entry)).await?;
             root.remove_file(path)?;
         }
         let cached = catalog.release(path, &self.receiver.state)?;
@@ -329,7 +361,7 @@ impl FolderReplica {
             apply_existing_times(&root, &entry)?;
         }
         catalog.mark_materialized(&entry)?;
-        self.remember_index(&root, &entry)?;
+        self.index_local(std::slice::from_ref(&entry)).await?;
         self.touch(path)?;
         Ok(received)
     }
@@ -359,10 +391,17 @@ impl FolderReplica {
         Ok(())
     }
 
-    fn scan_local(&self, root: &Dir, force: bool) -> Result<Vec<FileEntry>> {
-        let mut indexed = self.local_index.lock().unwrap();
-        *indexed = crate::catalog::scan_tree(root, Some(&indexed), force)?;
-        Ok(indexed.values().cloned().collect())
+    async fn scan_local(&self, root: &Dir, force: bool) -> Result<Vec<FileEntry>> {
+        let cache = self.local_index.clone();
+        let root = root.try_clone()?;
+        let state = self.receiver.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _scan = crate::index_task::Task::new(&state, "检查本地文件", 0);
+            let mut indexed = cache.lock().unwrap();
+            *indexed = crate::catalog::scan_tree(&root, Some(&indexed), force)?;
+            Ok(indexed.values().cloned().collect())
+        })
+        .await?
     }
 
     async fn upload_changes(
@@ -387,7 +426,7 @@ impl FolderReplica {
         let manifest = catalog.materialized_files()?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let state = self.receiver.state.clone();
-        let local = self.scan_local(&root, force)?;
+        let local = self.scan_local(&root, force).await?;
         let mut uploaded = false;
         for entry in local {
             let current = versions.get(entry.path.as_str()).copied();
@@ -507,8 +546,8 @@ impl FolderReplica {
 
     /// Refresh the signed file list and enabled image details without materializing files.
     pub async fn sync_index_only(&self, pairing: &str) -> Result<()> {
-        self.receiver.sync_connection(pairing, None, true).await?;
-        Ok(())
+        let (_, entries) = self.receiver.sync_connection(pairing, None, false).await?;
+        self.index_local(&entries).await
     }
 
     pub async fn sync(
@@ -583,7 +622,6 @@ impl FolderReplica {
                 && meta.is_file()
             {
                 // A timestamp-only refresh must preserve locally edited bodies.
-                self.remember_index(&root, entry)?;
                 if times_need_update(&meta, entry)
                     && hash_file(&root, &entry.path)?.as_ref() == Some(&entry.hash)
                 {
@@ -619,11 +657,11 @@ impl FolderReplica {
             } else {
                 apply_existing_times(&root, entry)?;
             }
-            self.remember_index(&root, entry)?;
             if previous != Some(&entry.hash) {
                 catalog.mark_materialized(entry)?;
             }
         }
+        self.index_local(&entries).await?;
         if let Err(error) = self.report_inventory(peer, &entries).await {
             eprintln!("inventory refresh failed, keeping previous reports: {error:#}");
         }

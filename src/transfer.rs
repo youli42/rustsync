@@ -28,6 +28,7 @@ pub struct PeerBytes {
 
 #[derive(Serialize)]
 pub struct TransferSnapshot {
+    pub index_tasks: Vec<crate::IndexProgress>,
     pub synced_bytes: u64,
     pub received_bytes: u64,
     pub sent_bytes: u64,
@@ -52,6 +53,7 @@ impl Transfers {
     pub fn snapshot(&self) -> TransferSnapshot {
         let state = self.0.lock().unwrap();
         TransferSnapshot {
+            index_tasks: crate::index_task::snapshot(),
             synced_bytes: state.synced_bytes,
             received_bytes: state.received_bytes,
             sent_bytes: state.sent_bytes,
