@@ -34,6 +34,8 @@ use crate::{
 use tokio_stream::StreamExt;
 
 mod image_index;
+#[cfg(test)]
+mod mesh_tests;
 
 const PROTOCOL: &[u8] = b"rustsync/2";
 const REQUEST_LIMIT: usize = 16 * 1024;
@@ -60,6 +62,8 @@ pub(crate) struct DirectPeers {
     pub device_name: Arc<RwLock<Option<String>>>,
     pub persistent_tracking: Arc<std::sync::atomic::AtomicBool>,
     reverse: Arc<ReverseLinks>,
+    #[cfg(test)]
+    allowed: Arc<RwLock<Option<BTreeSet<EndpointId>>>>,
 }
 
 type ReverseKey = (ShareId, EndpointId);
@@ -625,9 +629,17 @@ async fn handle_routed(
     router: &Router,
     direct_peers: &DirectPeers,
     identity: &SecretKey,
+    scope: Option<ShareId>,
 ) -> Result<()> {
     let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.accept_bi()).await??;
     let request = read_frame(&mut recv, REQUEST_LIMIT).await?;
+    if let Some(scope) = scope {
+        match &request {
+            Request::Select { share } if *share == scope => {}
+            Request::PeerHello { ticket, .. } if ticket.share == scope => {}
+            _ => bail!("invalid mesh namespace"),
+        }
+    }
     if let Request::Select { share } = request {
         let origin = router.origins.read().unwrap().get(&share).cloned();
         let reply = if origin.is_some() {
@@ -642,10 +654,12 @@ async fn handle_routed(
         }
         return Ok(());
     }
-    if !matches!(
-        request,
-        Request::PeerHello { .. } | Request::WatchPresence { .. }
-    ) {
+    if scope.is_none()
+        && !matches!(
+            request,
+            Request::PeerHello { .. } | Request::WatchPresence { .. }
+        )
+    {
         let candidates: Vec<_> = router.origins.read().unwrap().values().cloned().collect();
         let mut authorized = None;
         for origin in candidates {
@@ -745,6 +759,34 @@ async fn start_listener(
     })
 }
 
+async fn mesh_service(
+    ep: Endpoint,
+    scope: ShareId,
+    service: Arc<Service>,
+    peers: DirectPeers,
+    key: SecretKey,
+) {
+    let mut work = JoinSet::new();
+    loop {
+        tokio::select! {
+            _=work.join_next(),if !work.is_empty()=>{}
+            incoming=ep.accept()=>{
+                let Some(incoming)=incoming else{break};
+                if work.len()>=64 {incoming.refuse();continue}
+                let (service,peers,key)=(service.clone(),peers.clone(),key.clone());
+                work.spawn(async move{
+                    let Ok(Ok(conn))=timeout(IO_TIMEOUT,incoming).await else{return};
+                    match service.as_ref(){
+                        Service::Origin(origin) if origin.namespace==scope=>{let _=handle_origin(conn,origin,&peers,None).await;}
+                        Service::Router(router)=>{let _=handle_routed(conn,router,&peers,&key,Some(scope)).await;}
+                        _=>{}
+                    }
+                });
+            }
+        }
+    }
+}
+
 async fn accept_requests(
     endpoint: Endpoint,
     service: Service,
@@ -754,11 +796,18 @@ async fn accept_requests(
 ) {
     let service = Arc::new(service);
     let mut requests = JoinSet::new();
-    let mut cleanup = tokio::time::interval(Duration::from_secs(3));
+    let mut mesh = JoinSet::new();
+    let mut cleanup = tokio::time::interval(Duration::from_millis(300));
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
-            _ = cleanup.tick() => direct_peers.presence.maintain(),
+            _ = cleanup.tick() => {
+                direct_peers.presence.maintain();
+                match direct_peers.presence.bind_mesh().await{
+                    Ok(ready)=>for (share,ep) in ready{mesh.spawn(mesh_service(ep,share,service.clone(),direct_peers.clone(),identity.clone()));},
+                    Err(err)=>eprintln!("mesh endpoint: {err:#}"),
+                }
+            },
             _ = requests.join_next(), if !requests.is_empty() => {}
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
@@ -774,7 +823,7 @@ async fn accept_requests(
                         let conn = timeout(IO_TIMEOUT, incoming).await.context("handshake timed out")??;
                         match service.as_ref() {
                             Service::Origin(origin) => handle_origin(conn, origin, &direct_peers, None).await,
-                            Service::Router(router) => handle_routed(conn, router, &direct_peers, &identity).await,
+                            Service::Router(router) => handle_routed(conn, router, &direct_peers, &identity,None).await,
                         }
                     }.await;
                     if let Err(error) = result {
@@ -784,6 +833,8 @@ async fn accept_requests(
             }
         }
     }
+    mesh.shutdown().await;
+    direct_peers.presence.unbind_mesh();
     endpoint.close().await;
     requests.shutdown().await;
 }
@@ -1016,7 +1067,7 @@ async fn handle_origin(
                 reverse,
                 mesh,
                 fast_heartbeat,
-            } if authorized => {
+            } if authorized && conn.alpn() != presence::mesh::ALPN => {
                 ticket.verify(origin.identity.public(), origin.namespace, device)?;
                 let _link = reverse.then(|| direct_peers.offer_reverse(origin.namespace, &conn));
                 let result = serve_presence(
@@ -1034,9 +1085,11 @@ async fn handle_origin(
                 return result;
             }
             Request::Index | Request::ForceIndex if authorized => {
-                tracked.get_or_insert_with(|| {
-                    (direct_peers.track(device), origin.presence.track(device))
-                });
+                if conn.alpn() != presence::mesh::ALPN {
+                    tracked.get_or_insert_with(|| {
+                        (direct_peers.track(device), origin.presence.track(device))
+                    });
+                }
                 match signed_index(origin.clone(), matches!(request, Request::ForceIndex)).await {
                     Ok((entries, stamp)) => {
                         send_index(send, &entries, None).await?;
@@ -1084,9 +1137,11 @@ async fn handle_origin(
                 continue;
             }
             request @ (Request::File { .. } | Request::Previews(_)) if authorized => {
-                tracked.get_or_insert_with(|| {
-                    (direct_peers.track(device), origin.presence.track(device))
-                });
+                if conn.alpn() != presence::mesh::ALPN {
+                    tracked.get_or_insert_with(|| {
+                        (direct_peers.track(device), origin.presence.track(device))
+                    });
+                }
                 handle_content(
                     send,
                     &mut recv,
@@ -1267,7 +1322,10 @@ async fn handle_replica(
                 respond_hold(send, state, share, path, hash, hold).await?;
             }
             Request::Index => {
-                tracked.get_or_insert_with(|| (direct_peers.track(device), group.track(device)));
+                if conn.alpn() != presence::mesh::ALPN {
+                    tracked
+                        .get_or_insert_with(|| (direct_peers.track(device), group.track(device)));
+                }
                 let state = state.to_owned();
                 let (replica, entries) = tokio::task::spawn_blocking(move || {
                     Catalog::open(&state)?.replica_index(share)
@@ -1284,7 +1342,10 @@ async fn handle_replica(
                 .await?;
             }
             request @ (Request::File { .. } | Request::Previews(_)) => {
-                tracked.get_or_insert_with(|| (direct_peers.track(device), group.track(device)));
+                if conn.alpn() != presence::mesh::ALPN {
+                    tracked
+                        .get_or_insert_with(|| (direct_peers.track(device), group.track(device)));
+                }
                 handle_content(
                     send,
                     &mut recv,
@@ -1644,13 +1705,47 @@ async fn connect(
     peer: Peer,
     predefined_hosts: &[String],
     direct_peers: &DirectPeers,
-) -> Result<(Connection, DirectConnection)> {
-    let conn = dial(endpoint, peer, predefined_hosts).await?;
-    let tracked = direct_peers.track(conn.remote_id());
+    scope: Option<ShareId>,
+) -> Result<(Connection, Option<DirectConnection>)> {
+    let conn = routed_dial(endpoint, peer, predefined_hosts, direct_peers, scope).await?;
+    let tracked =
+        (conn.alpn() != presence::mesh::ALPN).then(|| direct_peers.track(conn.remote_id()));
     Ok((conn, tracked))
 }
 
-async fn dial(endpoint: &Endpoint, peer: Peer, predefined_hosts: &[String]) -> Result<Connection> {
+async fn routed_dial(
+    endpoint: &Endpoint,
+    peer: Peer,
+    hosts: &[String],
+    peers: &DirectPeers,
+    scope: Option<ShareId>,
+) -> Result<Connection> {
+    if let Some((mesh, addr)) = scope
+        .or(peer.share)
+        .and_then(|share| peers.presence.target(share, peer.id))
+    {
+        let conn = timeout(IO_TIMEOUT, mesh.connect(addr, presence::mesh::ALPN)).await??;
+        return select_share(conn, peer).await;
+    }
+    dial(endpoint, peer, hosts, peers).await
+}
+
+async fn dial(
+    endpoint: &Endpoint,
+    peer: Peer,
+    predefined_hosts: &[String],
+    _peers: &DirectPeers,
+) -> Result<Connection> {
+    #[cfg(test)]
+    ensure!(
+        _peers
+            .allowed
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&peer.id)),
+        "blocked physical edge"
+    );
     let mut addr = EndpointAddr::new(peer.id).with_ip_addr(peer.addr);
     for resolved in hosts::resolve(predefined_hosts, peer.addr.port()).await {
         addr = addr.with_ip_addr(resolved);
@@ -1659,6 +1754,9 @@ async fn dial(endpoint: &Endpoint, peer: Peer, predefined_hosts: &[String]) -> R
         .await
         .context("connection timed out")?
         .with_context(|| format!("connect to {peer}"))?;
+    select_share(conn, peer).await
+}
+async fn select_share(conn: Connection, peer: Peer) -> Result<Connection> {
     if let Some(share) = peer.share {
         match request(&conn, Request::Select { share }).await?.1 {
             Response::Selected => {}
@@ -1680,7 +1778,7 @@ pub(crate) async fn follow_presence(
 ) -> Result<()> {
     let endpoint = endpoint(identity, None).await?;
     let result = async {
-        let conn = dial(&endpoint, peer, &hosts).await?;
+        let conn = dial(&endpoint, peer, &hosts,&direct_peers).await?;
         let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
         let share = ticket.share;
         let request = Request::WatchPresence {
@@ -1769,7 +1867,14 @@ pub(crate) async fn fetch_index(
 ) -> Result<FetchedIndex> {
     let endpoint = endpoint(identity.clone(), None).await?;
     let result = async {
-        let (conn, _tracked) = connect(&endpoint, peer, predefined_hosts, direct_peers).await?;
+        let (conn, _tracked) = connect(
+            &endpoint,
+            peer,
+            predefined_hosts,
+            direct_peers,
+            Catalog::open(state)?.replica(peer)?.map(|r| r.ticket.share),
+        )
+        .await?;
         if let Some(token) = options.token {
             match request(&conn, Request::Join { token }).await?.1 {
                 Response::Joined => {}
@@ -1976,9 +2081,18 @@ impl ReplicaClient<'_> {
         } else {
             self.alternatives(peer)?
         };
-        let conn = timeout(Duration::from_secs(2), dial(endpoint, peer, &alternatives))
-            .await
-            .context("peer connection timed out")??;
+        let conn = timeout(
+            Duration::from_secs(2),
+            routed_dial(
+                endpoint,
+                peer,
+                &alternatives,
+                self.direct_peers,
+                Some(self.replica.ticket.share),
+            ),
+        )
+        .await
+        .context("peer connection timed out")??;
         let announcement = self
             .listen
             .clone()
@@ -2009,7 +2123,14 @@ impl ReplicaClient<'_> {
     pub async fn inventory(&self, hosts: &[String], files: &[FileEntry]) -> Result<Reports> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
         let result = async {
-            let conn = dial(&endpoint, self.origin, hosts).await?;
+            let conn = routed_dial(
+                &endpoint,
+                self.origin,
+                hosts,
+                self.direct_peers,
+                Some(self.replica.ticket.share),
+            )
+            .await?;
             let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
             write_frame(&mut send, &encode(&Request::Inventory, REQUEST_LIMIT)?).await?;
             for frame in index_frames(files)?.into_iter().skip(1) {
@@ -2164,7 +2285,14 @@ impl ReplicaClient<'_> {
     ) -> Result<bool> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
         let result = async {
-            let conn = dial(&endpoint, self.origin, hosts).await?;
+            let conn = routed_dial(
+                &endpoint,
+                self.origin,
+                hosts,
+                self.direct_peers,
+                Some(self.replica.ticket.share),
+            )
+            .await?;
             let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
             let transfer = self.direct_peers.transfers.start(
                 &self.origin.folder_id(),
@@ -2225,7 +2353,14 @@ impl ReplicaClient<'_> {
     async fn change_directory(&self, hosts: &[String], change: Request) -> Result<()> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
         let result = async {
-            let conn = dial(&endpoint, self.origin, hosts).await?;
+            let conn = routed_dial(
+                &endpoint,
+                self.origin,
+                hosts,
+                self.direct_peers,
+                Some(self.replica.ticket.share),
+            )
+            .await?;
             match request(&conn, change).await?.1 {
                 Response::Stored => Ok(()),
                 Response::Error(message) => bail!("{message}"),
@@ -2244,7 +2379,14 @@ impl ReplicaClient<'_> {
     ) -> Result<([u8; 32], SyncMode)> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
         let result = async {
-            let conn = dial(&endpoint, self.origin, hosts).await?;
+            let conn = routed_dial(
+                &endpoint,
+                self.origin,
+                hosts,
+                self.direct_peers,
+                Some(self.replica.ticket.share),
+            )
+            .await?;
             match request(
                 &conn,
                 Request::Invite {
@@ -2288,10 +2430,9 @@ impl ReplicaClient<'_> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
         let result = async {
             let conn = self.connect(&endpoint, peer, &[]).await?;
-            let _tracked = (
-                self.direct_peers.track(peer.id),
-                self.group()?.track(peer.id),
-            );
+            let group = self.group()?;
+            let _tracked = (conn.alpn() != presence::mesh::ALPN)
+                .then(|| (self.direct_peers.track(peer.id), group.track(peer.id)));
             let (recv, response) = request_within(&conn, Request::Index, INDEX_TIMEOUT).await?;
             let Response::PeerIndex(stamp) = response else {
                 bail!("peer did not provide a signed index")
@@ -2332,7 +2473,8 @@ impl ReplicaClient<'_> {
         let result = async {
             let conn = self.connect(&endpoint, peer, &[]).await?;
             let group = self.group()?;
-            let _tracked = (self.direct_peers.track(peer.id), group.track(peer.id));
+            let _tracked = (conn.alpn() != presence::mesh::ALPN)
+                .then(|| (self.direct_peers.track(peer.id), group.track(peer.id)));
             if let Some(file) = transfer_file(
                 &conn,
                 &self.origin.folder_id(),
@@ -2401,7 +2543,14 @@ pub(crate) async fn fetch_file(
     let endpoint = endpoint(identity, None).await?;
     let mut downloaded = 0;
     let result = async {
-        let (conn, _tracked) = connect(&endpoint, peer, predefined_hosts, direct_peers).await?;
+        let (conn, _tracked) = connect(
+            &endpoint,
+            peer,
+            predefined_hosts,
+            direct_peers,
+            Catalog::open(state)?.replica(peer)?.map(|r| r.ticket.share),
+        )
+        .await?;
         match transfer_file(
             &conn,
             &peer.folder_id(),
@@ -2416,8 +2565,14 @@ pub(crate) async fn fetch_file(
             Some(file) => Ok(file),
             None => {
                 conn.close(0u32.into(), b"retrying whole file");
-                let (conn, _tracked) =
-                    connect(&endpoint, peer, predefined_hosts, direct_peers).await?;
+                let (conn, _tracked) = connect(
+                    &endpoint,
+                    peer,
+                    predefined_hosts,
+                    direct_peers,
+                    Catalog::open(state)?.replica(peer)?.map(|r| r.ticket.share),
+                )
+                .await?;
                 transfer_file(
                     &conn,
                     &peer.folder_id(),
@@ -2767,7 +2922,7 @@ mod tests {
 
         let client = endpoint(identity, None).await.unwrap();
         let peers = DirectPeers::default();
-        let (conn, _tracked) = connect(&client, peer, &[], &peers).await.unwrap();
+        let (conn, _tracked) = connect(&client, peer, &[], &peers, None).await.unwrap();
         let (mut recv, response) = request(&conn, Request::Index).await.unwrap();
         assert!(matches!(response, Response::Index));
         let payload = read_payload(&mut recv, RESPONSE_LIMIT).await.unwrap();

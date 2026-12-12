@@ -941,7 +941,7 @@ impl Receiver {
             let Ok(targets) = client.presence_targets(hosts) else {
                 continue;
             };
-            let current = (client.replica.ticket.share, targets.clone());
+            let current = (client.replica.ticket.share, origin);
             if scope.as_ref() != Some(&current) {
                 links.shutdown().await;
                 active.clear();
@@ -954,7 +954,7 @@ impl Receiver {
             let mut member_links = active.iter().filter(|id| **id != origin.id).count();
             for (peer, hosts) in targets {
                 let member = peer.id != origin.id;
-                if member && member_links >= 2 {
+                if member && member_links >= peer::MAX_ROUTES {
                     continue;
                 }
                 if retry_at
