@@ -684,3 +684,43 @@ async fn selective_sync_fetches_existing_image_index_and_respects_remote_generat
     }
     node.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn additions_under_online_only_folders_survive_sync_and_restart() {
+    use rustsync::{Availability, SyncMode};
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir_all(target.join("sub")).unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let client = Receiver::open(&temp.path().join("client")).unwrap();
+    let node = owner
+        .start_peer("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let share = owner.host_folder(&source).await.unwrap();
+    share.set_policy("", Availability::Online).unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let folder = FolderReplica::open(&client, &target).unwrap();
+    folder.set_sync_mode(SyncMode::Selective).unwrap();
+    folder.set_policy("sub", Availability::Online).unwrap();
+    folder.sync(&code, true, false).await.unwrap();
+    fs::write(target.join("sub/new"), b"keep me").unwrap();
+    assert_eq!(
+        folder
+            .sync(&code, true, false)
+            .await
+            .unwrap()
+            .downloaded_bytes,
+        0
+    );
+    assert!(folder.index().unwrap().unwrap().files[0].local);
+    drop(folder);
+    let folder = FolderReplica::open(&client, &target).unwrap();
+    folder.sync(&code, true, true).await.unwrap();
+    share.expire().await.unwrap();
+    assert_eq!(fs::read(target.join("sub/new")).unwrap(), b"keep me");
+    assert_eq!(fs::read(source.join("sub/new")).unwrap(), b"keep me");
+    node.stop().await.unwrap();
+}

@@ -1439,6 +1439,23 @@ impl Catalog {
         read_materialized(&self.0)
     }
 
+    /// A file contributed here has the same retention policy as a manual download.
+    pub fn accept_local_copy(&self, entry: &FileEntry) -> Result<()> {
+        use crate::storage::{Availability, Storage};
+        Storage::update(&self.1, |saved| {
+            if saved.policy(&entry.path) != Some(Availability::Pinned) {
+                saved.set_policy(&entry.path, Availability::Offline);
+            } else {
+                saved
+                    .accessed
+                    .insert(entry.path.clone(), crate::storage::now());
+            }
+        })?;
+        self.0
+            .execute("DELETE FROM released_files WHERE path=?1", [&entry.path])?;
+        self.mark_materialized(entry)
+    }
+
     pub fn mark_materialized(&self, entry: &FileEntry) -> Result<()> {
         self.0.execute(
             "INSERT OR REPLACE INTO materialized_files VALUES (?1, ?2)",

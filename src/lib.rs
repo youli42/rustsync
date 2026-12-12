@@ -395,12 +395,9 @@ impl HostedShare {
     pub async fn expire(&self) -> Result<()> {
         self.retry_unholds().await?;
         let storage = storage::Storage::load(&self.state)?;
-        if storage.options.idle_days == 0
-            && !storage
-                .policies
-                .values()
-                .any(|mode| *mode == Availability::Online)
-        {
+        // Online-only releases are applied explicitly to existing files. A future
+        // local addition must not be evicted just because its parent was released.
+        if storage.options.idle_days == 0 {
             return Ok(());
         }
         let files = self.origin.share.snapshot();
@@ -424,10 +421,9 @@ impl HostedShare {
         let copies = self.origin.copies();
         let offloaded = Catalog::open(&self.state)?.evicted()?;
         for file in files {
-            let should_release = storage.policy(&file.path) == Some(Availability::Online)
-                || storage
-                    .expires(&file.path)
-                    .is_some_and(|at| at <= storage::now());
+            let should_release = storage
+                .expires(&file.path)
+                .is_some_and(|at| at <= storage::now());
             if should_release
                 && !offloaded.contains_key(&file.path)
                 && copies

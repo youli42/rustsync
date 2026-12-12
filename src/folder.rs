@@ -392,6 +392,11 @@ impl FolderReplica {
         for entry in local {
             let current = versions.get(entry.path.as_str()).copied();
             let baseline = manifest.get(&entry.path).map(String::as_str);
+            if current == Some(&entry.hash) && baseline.is_none() {
+                // A local addition can already exist remotely after a lost upload reply.
+                catalog.accept_local_copy(&entry)?;
+                continue;
+            }
             if current == Some(&entry.hash) || current != baseline {
                 continue;
             }
@@ -409,7 +414,7 @@ impl FolderReplica {
             {
                 Ok(true) => {
                     staged.persist(cache.join(&entry.hash))?;
-                    catalog.mark_materialized(&entry)?;
+                    catalog.accept_local_copy(&entry)?;
                     uploaded = true;
                 }
                 Ok(false) => {}
