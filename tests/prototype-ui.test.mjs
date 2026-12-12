@@ -158,7 +158,7 @@ function desktop(published, received = []) {
     document, performance: { now: () => performance.now() }, localStorage: { setItem() {} },
     indexTree, parseAttribute, __TAURI__: { core, folders: [published, received] },
     lucide: { createIcons() {} }, IntersectionObserver: class { disconnect() {} },
-    createToasts: () => ({ info: notify, success: notify, warn: notify }),
+    createToasts: () => ({ attachToModal() {}, info: notify, success: notify, warn: notify }),
     createNotices: () => ({ error: notify }),
   };
   window.window = window;
@@ -721,4 +721,19 @@ test('接收成员上传时先展示新文件和下载进度，落盘后保留�
   assert.equal(files[0].id, row.id);
   assert.equal(files[0].availability, 'local');
   assert.equal(ui.state.activeDownloads[row.id], undefined);
+});
+
+test('全设备删除必须确认，确认时使用弹窗打开时的目录和版本', async () => {
+  const repo = share('A', [{path:'docs/a',content_hash:'v1'}, {path:'docs/sub/b',content_hash:'v2'}, {path:'other',content_hash:'v3'}]);
+  repo.backup_deleted = true;
+  const ui = desktop([repo]);
+  ui.openDelete(ui.getActiveRepo().files.find(file => file.path === 'docs').id);
+  assert.equal(ui.byId('deleteEverywhere').open,true);
+  assert.match(ui.byId('deleteBackup').textContent,/RustSync\/backup/);
+  assert.equal(ui.calls.length,0);
+  repo.entries[0].content_hash = 'v4';
+  await ui.byId('deleteForm').listeners.submit({preventDefault(){}});
+  const call = ui.calls.find(c => c.command === 'delete_everywhere');
+  assert.equal(call.path,'docs');
+  assert.deepEqual({...call.expected},{'docs/a':'v1','docs/sub/b':'v2'});
 });

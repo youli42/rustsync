@@ -131,7 +131,7 @@ function updateRepositories(preferred) {
       });
     }),
     ...published.map(share => repository(share.share_id, share.directory, share.entries, {
-      shareId: share.share_id, pairing: share.pairing, syncMode: share.sync_mode, directories: share.directories,
+      shareId: share.share_id, pairing: share.pairing, backupDeleted: share.backup_deleted, syncMode: share.sync_mode, directories: share.directories,
       inventoryTimes: share.inventory_times, peers: shareMembers(share.share_id, share.allowed, share.member_names),
     })),
   ];
@@ -534,6 +534,46 @@ function revealEntry(id) {
   if (found) void invoke('reveal_entry', { id: found.repo.backendId, path: found.item.path, folder: found.item.type === 'folder' })
     .catch(error => notices.error('打开资源管理器失败', error));
 }
+
+let deleting;
+const deleteDialog = byId('deleteEverywhere');
+
+function openDelete(id) {
+  const found = findItemAcrossRepos(id);
+  if (!found || deleting) return;
+  const {item, repo} = found;
+  const files = collectAllFiles([item]).filter(file => file.type === 'file');
+  if (!files.length || files.some(file => !file.contentHash || file.receiving || state.activeDownloads[file.id])) {
+    toasts.warn('请等待传输完成或停止下载后再删除');
+    return;
+  }
+  deleting = { id: repo.backendId, path: item.path,
+    expected: Object.fromEntries(files.map(file => [file.path, file.contentHash])) };
+  byId('deleteTarget').textContent = `${repo.name} / ${item.path}（${files.length} 个文件）`;
+  byId('deleteBackup').textContent = repo.backupDeleted
+    ? '本机已开启备份，文件保留在 .RustSync/backup。' : '本机未开启备份，删除后无法从本机备份恢复。';
+  deleteDialog.showModal();
+  toasts.attachToModal(deleteDialog);
+}
+
+byId('deleteCancel').addEventListener('click', () => deleteDialog.close());
+deleteDialog.addEventListener('close', () => { deleting = null; });
+byId('deleteForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!deleting || byId('deleteConfirm').disabled) return;
+  const request = deleting;
+  byId('deleteConfirm').disabled = true;
+  deleteDialog.close();
+  try {
+    await invoke('delete_everywhere', request);
+    toasts.success('已从共享目录删除，其他设备将在同步时处理');
+  } catch (error) {
+    notices.error('未能完成全部删除，请刷新后核对', error, {blocking:true});
+  } finally {
+    byId('deleteConfirm').disabled = false;
+    await loadFolders().catch(console.error);
+  }
+});
 
 function openRename(id) {
   const found = findItemAcrossRepos(id);
@@ -1210,7 +1250,7 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 });
 
 const actions = {
-  startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
+  startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
   openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync,
   cancelDownload, stopFolderDownloads,
   batchPinSelected: () => notices.pending('批量设为始终可用'),

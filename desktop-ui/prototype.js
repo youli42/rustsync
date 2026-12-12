@@ -1100,10 +1100,12 @@
         action('离线', 'download', `setEntryAvailability('${item.id}', 'offline')`),
         action('始终离线', 'pin', `setEntryAvailability('${item.id}', 'pinned')`),
         action('属性', 'info', `showEntryProperties('${item.id}')`),
+        !item.receiving && (item.type === 'file' || item.filesCount) ?
+          action('在所有设备中删除', 'trash-2', `openDelete('${item.id}')`) : '',
       ].join('');
-      menu.style.left = `${Math.min(event.clientX, window.innerWidth - 220)}px`;
-      menu.style.top = `${Math.min(event.clientY, window.innerHeight - 220)}px`;
       menu.classList.remove('hidden');
+      menu.style.left = `${Math.min(event.clientX, window.innerWidth - 220)}px`;
+      menu.style.top = `${Math.min(event.clientY, window.innerHeight - menu.offsetHeight - 8)}px`;
       lucide.createIcons();
     }
 

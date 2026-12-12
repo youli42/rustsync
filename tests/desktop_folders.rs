@@ -3,6 +3,24 @@ use std::{fs, net::SocketAddr, path::Path};
 use rustsync::{FolderReplica, Receiver, ShareCodeKind};
 use tempfile::tempdir;
 
+fn archived(root: &Path, relative: &str) -> Vec<String> {
+    let path = Path::new(relative);
+    let dir = root.join(".RustSync/backup").join(path.parent().unwrap());
+    let stem = path.file_stem().unwrap().to_string_lossy();
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|item| {
+            item.file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{stem}-"))
+                && item.path().extension() == path.extension()
+        })
+        .map(|item| fs::read_to_string(item.path()).unwrap())
+        .collect()
+}
+
 fn backup(root: &Path, kind: &str, name: &str) -> String {
     fs::read_dir(root.join(".RustSync").join(kind))
         .unwrap()
@@ -91,10 +109,7 @@ async fn one_listener_serves_multiple_folders_and_replicates_later_changes_on_di
     fs::remove_file(source.join("first.txt")).unwrap();
     replica.sync(&pairing, true, false).await.unwrap();
     assert!(!target.join("first.txt").exists());
-    assert_eq!(
-        backup(&target, "deleted", "first.txt"),
-        "updated by publisher"
-    );
+    assert_eq!(archived(&target, "first.txt"), ["updated by publisher"]);
     fs::remove_file(source.join("nested").join("second.txt")).unwrap();
     replica.sync(&pairing, false, false).await.unwrap();
     assert!(!target.join("nested").join("second.txt").exists());
@@ -722,5 +737,73 @@ async fn additions_under_online_only_folders_survive_sync_and_restart() {
     share.expire().await.unwrap();
     assert_eq!(fs::read(target.join("sub/new")).unwrap(), b"keep me");
     assert_eq!(fs::read(source.join("sub/new")).unwrap(), b"keep me");
+    node.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn delete_checks_versions_and_archives_per_device_even_after_reconnect() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    let other = temp.path().join("other");
+    fs::create_dir_all(source.join("docs/sub")).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::create_dir(&other).unwrap();
+    let path = "docs/sub/report.txt";
+    fs::write(source.join(path), "version one").unwrap();
+    fs::write(source.join("docs/other.txt"), "second").unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let node = owner
+        .start_peer("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let share = owner.host_folder(&source).await.unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let client = Receiver::open(&temp.path().join("client")).unwrap();
+    let folder = FolderReplica::open(&client, &target).unwrap();
+    let third = Receiver::open(&temp.path().join("third")).unwrap();
+    let offline = FolderReplica::open(&third, &other).unwrap();
+    folder.sync(&code, true, false).await.unwrap();
+    offline.sync(&code, true, false).await.unwrap();
+    let expected = folder
+        .index()
+        .unwrap()
+        .unwrap()
+        .files
+        .into_iter()
+        .map(|e| (e.path, e.content_hash))
+        .collect();
+    fs::write(source.join(path), "new changes").unwrap();
+    assert!(folder.delete_everywhere("docs", &expected).await.is_err());
+    assert_eq!(
+        fs::read_to_string(source.join(path)).unwrap(),
+        "new changes"
+    );
+    assert!(source.join("docs/other.txt").exists());
+    fs::write(source.join(path), "version one").unwrap();
+    folder.delete_everywhere("docs", &expected).await.unwrap();
+    assert_eq!(archived(&source, path), ["version one"]);
+    assert_eq!(archived(&target, path), ["version one"]);
+    assert!(!source.join(path).exists() && !target.join(path).exists());
+    assert!(other.join(path).exists());
+    offline.sync(&code, false, false).await.unwrap();
+    assert!(!other.join(path).exists());
+    assert!(archived(&other, path).is_empty());
+    fs::create_dir_all(source.join("docs/sub")).unwrap();
+    fs::write(source.join(path), "version two").unwrap();
+    folder.sync(&code, true, false).await.unwrap();
+    let expected = folder
+        .index()
+        .unwrap()
+        .unwrap()
+        .files
+        .into_iter()
+        .map(|e| (e.path, e.content_hash))
+        .collect();
+    share.set_backup_deleted(false).unwrap();
+    share.delete_everywhere(path, &expected).await.unwrap();
+    folder.sync(&code, true, false).await.unwrap();
+    assert_eq!(archived(&source, path), ["version one"]);
+    assert_eq!(archived(&target, path).len(), 2);
     node.stop().await.unwrap();
 }

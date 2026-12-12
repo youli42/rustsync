@@ -424,6 +424,56 @@ impl FolderReplica {
         Ok(uploaded)
     }
 
+    pub async fn delete_everywhere(
+        &self,
+        path: &str,
+        expected: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let digest = deletion_digest(path, expected)?;
+        let catalog = Catalog::open(&self.receiver.state)?;
+        let (peer, replica) = catalog.replica_owner()?.context("没有可用的发布端")?;
+        let hosts = self.receiver.received_hosts(&catalog, peer)?;
+        self.receiver
+            .replica_client(peer, replica)?
+            .delete(&hosts, path, digest)
+            .await?;
+        // Only apply removals after verifying the publisher's new signed directory.
+        self.join_directory(&peer.to_string())
+            .await
+            .context("删除请求已提交，等待下次同步更新本机")?;
+        let index = self.index()?.context("没有可用的索引")?;
+        let remaining: BTreeSet<_> = index.files.iter().map(|f| f.path.as_str()).collect();
+        let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        let _guard = self.lock().await?;
+        for (file, previous) in catalog.materialized_files()? {
+            if expected.contains_key(&file) && !remaining.contains(file.as_str()) {
+                self.remove_deleted(&root, &catalog, &file, &previous, self.backup_deleted()?)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_deleted(
+        &self,
+        root: &Dir,
+        catalog: &Catalog,
+        path: &str,
+        previous: &str,
+        backup: bool,
+    ) -> Result<()> {
+        crate::catalog::validate_path(path)?;
+        if let Some(local) = hash_file(root, path)? {
+            if local != previous {
+                archive(root, &self.directory, path, "conflicts")?;
+            } else {
+                remove_copy(root, path, backup)?;
+            }
+        }
+        catalog.set_hold(path, previous, false)?;
+        catalog.forget_materialized(path)?;
+        Ok(())
+    }
+
     pub async fn rename(&self, path: &str, destination: &str) -> Result<()> {
         let mut catalog = Catalog::open(&self.receiver.state)?;
         let (peer, replica) = catalog
@@ -485,26 +535,7 @@ impl FolderReplica {
             if relative_paths.contains(path.as_str()) {
                 continue;
             }
-            let old = FileEntry {
-                path: path.clone(),
-                size: 0,
-                hash: previous.clone(),
-                preview_hash: None,
-                times: None,
-                mtime: None,
-                created: None,
-            };
-            old.validate()?;
-            if let Some(local) = hash_file(&root, path)? {
-                if local != *previous {
-                    archive(&root, &self.directory, path, "conflicts")?;
-                } else if backup_deleted {
-                    archive(&root, &self.directory, path, "deleted")?;
-                } else {
-                    root.remove_file(path)?;
-                }
-            }
-            catalog.forget_materialized(path)?;
+            self.remove_deleted(&root, &catalog, path, previous, backup_deleted)?;
         }
         drop(guard);
         let policy = catalog.load_storage()?;
@@ -729,5 +760,74 @@ fn archive(root: &Dir, root_path: &Path, path: &str, category: &str) -> Result<(
     let original = Path::new(path).file_name().context("invalid backup name")?;
     root.rename(path, root, folder.join(original))?;
     drop(temp);
+    Ok(())
+}
+
+/// Bind a destructive request to the complete set of paths and versions the user saw.
+pub(crate) fn deletion_digest(path: &str, files: &BTreeMap<String, String>) -> Result<String> {
+    crate::catalog::validate_path(path)?;
+    let prefix = format!("{path}/");
+    ensure!(!files.is_empty(), "没有可删除的索引文件");
+    for (file, hash) in files {
+        crate::catalog::validate_path(file)?;
+        crate::catalog::validate_hash(hash)?;
+        ensure!(
+            file == path || file.starts_with(&prefix),
+            "文件超出所选范围"
+        );
+    }
+    Ok(blake3::hash(&serde_json::to_vec(files)?)
+        .to_hex()
+        .to_string())
+}
+
+/// Only remove verified regular files. Never recurse into unindexed directories.
+pub(crate) fn remove_copy(root: &Dir, path: &str, backup: bool) -> Result<()> {
+    let file = Path::new(path);
+    if backup {
+        let mut folder = PathBuf::new();
+        let parent = Path::new(METADATA)
+            .join("backup")
+            .join(file.parent().unwrap_or(Path::new("")));
+        for component in parent.components() {
+            folder.push(component);
+            match root.create_dir(&folder) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err.into()),
+            }
+            ensure!(
+                root.symlink_metadata(&folder)?.is_dir() && root.canonicalize(&folder)? == folder,
+                "备份目录无效，已保留原文件"
+            );
+        }
+        let stamp = storage::now();
+        let stem = file.file_stem().context("文件名无效")?.to_string_lossy();
+        let ext = file
+            .extension()
+            .map_or(String::new(), |ext| format!(".{}", ext.to_string_lossy()));
+        for number in 0.. {
+            let extra = if number == 0 {
+                String::new()
+            } else {
+                format!("-{number}")
+            };
+            let dest = folder.join(format!("{stem}-{stamp}{extra}{ext}"));
+            match root.symlink_metadata(&dest) {
+                Ok(_) => continue,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+            root.rename(path, root, dest)?;
+            break;
+        }
+    } else {
+        root.remove_file(path)?;
+    }
+    for parent in file.ancestors().skip(1) {
+        if parent.as_os_str().is_empty() || root.remove_dir(parent).is_err() {
+            break;
+        }
+    }
     Ok(())
 }

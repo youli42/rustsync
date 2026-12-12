@@ -233,6 +233,10 @@ enum Request {
         entry: FileEntry,
         expected: Option<String>,
     },
+    Delete {
+        path: String,
+        digest: String,
+    },
     Rename {
         path: String,
         destination: String,
@@ -498,6 +502,57 @@ impl Origin {
         let state = self.state.clone();
         let namespace = self.namespace;
         tokio::task::spawn_blocking(move || Catalog::lock_origin(&state, namespace)).await?
+    }
+
+    pub async fn delete(&self, path: &str, digest: &str) -> Result<()> {
+        crate::catalog::validate_path(path)?;
+        let folder = self.writable_directory()?;
+        let _guard = self.lock().await?;
+        let root = cap_std::fs::Dir::open_ambient_dir(folder, cap_std::ambient_authority())?;
+        let catalog = Catalog::open(&self.state)?;
+        let offloaded = catalog.evicted()?;
+        let prefix = format!("{path}/");
+        let files: BTreeMap<_, _> = self
+            .share
+            .snapshot()
+            .into_iter()
+            .filter(|entry| entry.path == path || entry.path.starts_with(&prefix))
+            .map(|entry| (entry.path, entry.hash))
+            .collect();
+        ensure!(
+            crate::folder::deletion_digest(path, &files)? == digest,
+            "文件列表已变更，请刷新后重新确认"
+        );
+        for (key, hash) in &files {
+            let current = crate::folder::hash_file(&root, key)?;
+            ensure!(
+                current.as_ref() == Some(hash)
+                    || (current.is_none()
+                        && offloaded
+                            .get(key)
+                            .is_some_and(|(entry, _)| &entry.hash == hash)),
+                "文件已变更，请刷新后重新确认"
+            );
+        }
+        let backup = catalog.backup_deleted()?;
+        for (key, hash) in files {
+            if let Some((entry, holder)) = offloaded.get(&key) {
+                catalog.finish_restore(entry, *holder)?;
+                if root
+                    .symlink_metadata(&key)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+            }
+            ensure!(
+                crate::folder::hash_file(&root, &key)?.as_ref() == Some(&hash),
+                "文件已变更"
+            );
+            crate::folder::remove_copy(&root, &key, backup)?;
+        }
+        self.share.refresh_since(std::time::Instant::now())?;
+        Ok(())
     }
 
     pub async fn rename(&self, path: &str, destination: &str) -> Result<()> {
@@ -909,6 +964,12 @@ async fn handle_origin(
                 {
                     Ok(true) => Response::Stored,
                     Ok(false) => Response::Conflict,
+                    Err(error) => Response::Error(format!("{error:#}")),
+                }
+            }
+            Request::Delete { path, digest } if authorized => {
+                match origin.delete(&path, &digest).await {
+                    Ok(()) => Response::Stored,
                     Err(error) => Response::Error(format!("{error:#}")),
                 }
             }
@@ -2086,23 +2147,36 @@ impl ReplicaClient<'_> {
         result
     }
 
+    pub async fn delete(&self, hosts: &[String], path: &str, digest: String) -> Result<()> {
+        self.change_directory(
+            hosts,
+            Request::Delete {
+                path: path.into(),
+                digest,
+            },
+        )
+        .await
+    }
+
     pub async fn rename(&self, hosts: &[String], path: &str, destination: &str) -> Result<()> {
+        self.change_directory(
+            hosts,
+            Request::Rename {
+                path: path.into(),
+                destination: destination.into(),
+            },
+        )
+        .await
+    }
+
+    async fn change_directory(&self, hosts: &[String], change: Request) -> Result<()> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
         let result = async {
             let conn = dial(&endpoint, self.origin, hosts).await?;
-            match request(
-                &conn,
-                Request::Rename {
-                    path: path.into(),
-                    destination: destination.into(),
-                },
-            )
-            .await?
-            .1
-            {
+            match request(&conn, change).await?.1 {
                 Response::Stored => Ok(()),
                 Response::Error(message) => bail!("{message}"),
-                _ => bail!("this peer does not accept renames"),
+                _ => bail!("发布端不支持此操作"),
             }
         }
         .await;

@@ -376,6 +376,9 @@ async fn set_backup_deleted(
     id: String,
     enabled: bool,
 ) -> Result<(), String> {
+    if let Some(share) = desktop.published.lock().await.get(&id) {
+        return share.set_backup_deleted(enabled).map_err(message);
+    }
     let incoming = desktop.incoming(&id).await?;
     incoming.folder.set_backup_deleted(enabled).map_err(message)
 }
@@ -633,6 +636,28 @@ async fn save_storage_options(
         .await?
         .folder
         .set_storage_options(options)
+        .map_err(message)
+}
+
+#[tauri::command]
+async fn delete_everywhere(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    expected: BTreeMap<String, String>,
+) -> Result<(), String> {
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    if let Some(share) = hosted {
+        return share
+            .delete_everywhere(&path, &expected)
+            .await
+            .map_err(message);
+    }
+    let repo = desktop.incoming(&id).await?;
+    let _guard = repo.sync.lock().await;
+    repo.folder
+        .delete_everywhere(&path, &expected)
+        .await
         .map_err(message)
 }
 
@@ -987,6 +1012,7 @@ fn main() {
             refresh_index_only,
             storage_options,
             save_storage_options,
+            delete_everywhere,
             rename_entry,
             reveal_entry,
             open_file,

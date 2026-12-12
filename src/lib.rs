@@ -124,6 +124,7 @@ pub struct FolderSyncReport {
 
 #[derive(Clone, Serialize)]
 pub struct ShareInfo {
+    pub backup_deleted: bool,
     pub directory: PathBuf,
     pub pairing: String,
     pub listen_addr: SocketAddr,
@@ -332,6 +333,7 @@ impl HostedShare {
                 cap_std::fs::Dir::open_ambient_dir(&directory, cap_std::ambient_authority())?;
             let directories = folder::directories(&root)?;
             Ok(ShareInfo {
+                backup_deleted: catalog.backup_deleted()?,
                 directory,
                 share_id,
                 pairing,
@@ -446,6 +448,20 @@ impl HostedShare {
 
     pub fn set_policy(&self, path: &str, policy: Availability) -> Result<()> {
         storage::set_policy(&self.state, path, policy)
+    }
+
+    pub fn set_backup_deleted(&self, enabled: bool) -> Result<()> {
+        Catalog::open(&self.state)?.set_backup_deleted(enabled)
+    }
+
+    pub async fn delete_everywhere(
+        &self,
+        path: &str,
+        expected: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.origin
+            .delete(path, &folder::deletion_digest(path, expected)?)
+            .await
     }
 
     pub async fn rename(&self, path: &str, destination: &str) -> Result<()> {
@@ -1407,6 +1423,7 @@ impl Receiver {
         )
         .await?;
         let info = ShareInfo {
+            backup_deleted: true,
             directory,
             pairing: running.peer.to_string(),
             listen_addr: running.bound,
