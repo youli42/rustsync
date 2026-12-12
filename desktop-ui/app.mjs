@@ -420,7 +420,7 @@ function batchDownloadSelected() {
   return enqueueDownloads(files);
 }
 
-async function cancelDownload(id, event) {
+async function cancelDownload(id, event, grouped = false) {
   event?.stopPropagation();
   const found = findItemAcrossRepos(id);
   const job = downloads.get(id);
@@ -434,7 +434,7 @@ async function cancelDownload(id, event) {
     job.phase = 'stopping';
   }
   active.phase = 'stopping';
-  redraw();
+  if (!grouped) redraw();
   try {
     const stopped = await invoke('cancel_download', {
       id: found.repo.backendId, path: found.item.path, queued,
@@ -442,7 +442,7 @@ async function cancelDownload(id, event) {
     if (stopped || queued) {
       if (job) removeJob(job);
       else if (state.activeDownloads[id] === active) delete state.activeDownloads[id];
-      toasts.info('已停止下载 ' + found.item.name);
+      if (!grouped) toasts.info('已停止下载 ' + found.item.name);
     } else {
       toasts.info('下载已结束或正在保存文件');
     }
@@ -454,8 +454,18 @@ async function cancelDownload(id, event) {
     } else delete active.phase;
     notices.error('停止下载失败', error);
   } finally {
-    redraw();
+    if (!grouped) redraw();
   }
+}
+
+async function stopFolderDownloads(id, event) {
+  event?.stopPropagation();
+  const folder = findItemAcrossRepos(id)?.item;
+  if (!folder?.children) return;
+  const active = collectAllFiles(folder.children).filter(file => state.activeDownloads[file.id]);
+  await Promise.all(active.map(file => cancelDownload(file.id, null, true)));
+  redraw();
+  toasts.info('已处理文件夹中的停止请求');
 }
 
 function freeLocalSpace(id, event) {
@@ -1077,7 +1087,7 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 const actions = {
   startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
   openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, showPending,
-  cancelDownload,
+  cancelDownload, stopFolderDownloads,
   batchPinSelected: () => notices.pending('批量设为始终可用'),
 };
 Object.assign(window, actions);
@@ -1085,7 +1095,7 @@ Object.assign(window, actions);
 const layoutActions = new Set(`batchFreeSelected browseRepo clearSearch clearSelection
   closeContextMenu closeFilterPopover closeIpConnectModal closeSettings handleRowClick handleRowDblClick
   handleSearchInput openCardDirectory openContextMenu openIpConnectModal resetAllFilters
-  setDeviceFilter setReplicaOp setReplicaValue setSortBy setSortOrder setStatusFilter setTransferTab
+  sortColumn setDeviceFilter setReplicaOp setReplicaValue setSortBy setSortOrder setStatusFilter setTransferTab
   toggleAlwaysOffline toggleFilterPopover toggleFolderExpand toggleLeftSidebar toggleRepoDevices toggleRightSidebar
   openCoverage refreshCoverage inspectCoverage changeCopyGoal coveragePage locateCopy
   toggleTheme toggleTransferDrawer toggleUnavailableFilter setFileView`.split(/\s+/));

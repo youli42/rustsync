@@ -567,3 +567,29 @@ test('三个下载槽占满时持有设备上线，空出槽位后仍能自动�
   await running;
   assert.deepEqual(starts, ['a', 'b', 'c', 'wait']);
 });
+
+test('表头切换同层排序，文件夹保留操作，副本数量只算持有全部子文件的设备', () => {
+  const ui = desktop([share('A', [
+    {path:'dir/b', holders:['nas','pc'], size:3, local:true},
+    {path:'dir/a', holders:['nas'], size:2},
+    {path:'z', holders:['nas','pc'], size:1},
+  ])]);
+  const dir = ui.getActiveRepo().files[0];
+  assert.deepEqual(dir.devices, ['nas']);
+  assert.match(ui.byId('repoListContainer').innerHTML, /在线 1\/3/);
+  ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+  assert.match(ui.byId('repoListContainer').innerHTML, /在线 2\/3/);
+  const table = ui.byId('fileTableBody');
+  assert.match(table.innerHTML, /下载文件夹/);
+  assert.match(table.innerHTML, /释放文件夹空间/);
+  assert.doesNotMatch(table.innerHTML, /P2P 直连/);
+  ui.toggleFolderExpand(dir.id);
+  ui.sortColumn('size');
+  assert.deepEqual(ui.visible(), ['z','dir','dir/a','dir/b']);
+  ui.sortColumn('size');
+  assert.deepEqual(ui.visible(), ['dir','dir/b','dir/a','z']);
+  ui.sortColumn('replicas');
+  assert.deepEqual(ui.visible(), ['dir','dir/a','dir/b','z']);
+  ui.sortColumn('name');
+  assert.deepEqual(ui.visible(), ['dir','dir/a','dir/b','z']);
+});

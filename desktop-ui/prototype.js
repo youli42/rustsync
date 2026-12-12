@@ -71,13 +71,27 @@
       return `${hrs}h ${mins % 60}m`;
     }
 
+    function sortColumn(key) {
+      state.sortOrder = state.sortBy === key && state.sortOrder === 'asc' ? 'desc' : 'asc';
+      setSortBy(key);
+    }
+
+    function orderedItems(items) {
+      const sign = state.sortOrder === 'desc' ? -1 : 1;
+      if (state.sortBy === 'default') return sign < 0 ? [...items].reverse() : items;
+      return [...items].sort((a, b) => {
+        let diff = 0;
+        if (state.sortBy === 'replicas') diff = a.devices.length - b.devices.length;
+        if (state.sortBy === 'size') diff = (a.totalSize ?? a.size ?? 0) - (b.totalSize ?? b.size ?? 0);
+        return sign * (diff || a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+      });
+    }
+
     function flattenFiles(items, searchRepo = null) {
       const rows = [];
       const query = searchRepo && state.searchQuery.trim().toLowerCase();
       function visit(children, depth, showChildren) {
-        const siblings = state.sortBy === 'default' && state.sortOrder === 'desc'
-          ? [...children].reverse() : children;
-        for (const item of siblings) {
+        for (const item of orderedItems(children)) {
           const visible = showChildren || item.name.toLowerCase().includes(query);
           const expanded = searchRepo ? state.fileView === 'list' && state.searchExpanded.has(item.id) : item.expanded;
           if (visible) rows.push({ ...item, expanded, _depth: depth, _repo: searchRepo });
@@ -186,7 +200,7 @@
       } else if (cards && !hasFilter) {
         rows = [...entries];
         if (state.sortBy === 'default' && state.sortOrder === 'desc') rows.reverse();
-      } else if (hasFilter || state.sortBy !== 'default') {
+      } else if (hasFilter) {
         rows = collectAllFiles(entries)
           .filter(item => item.type === 'file')
           .map(item => ({ ...item, _depth: 0 }));
@@ -223,22 +237,7 @@
         rows = rows.filter(item => (item.devices || []).includes(state.deviceFilter));
       }
 
-      if (state.sortBy !== 'default') {
-        const dir = state.sortOrder === 'desc' ? -1 : 1;
-        rows = [...rows].sort((a, b) => {
-          if (state.sortBy === 'replicas') {
-            const diff = (a.devices || []).length - (b.devices || []).length;
-            return diff !== 0 ? diff * dir : ((a.size || 0) - (b.size || 0)) * dir;
-          }
-          if (state.sortBy === 'size') {
-            return ((a.totalSize ?? a.size ?? 0) - (b.totalSize ?? b.size ?? 0)) * dir;
-          }
-          if (state.sortBy === 'name') {
-            return a.name.localeCompare(b.name, 'zh-CN') * dir;
-          }
-          return 0;
-        });
-      }
+      if (!q && (cards || hasFilter) && state.sortBy !== 'default') rows = orderedItems(rows);
 
       return rows;
     }
@@ -298,8 +297,7 @@
 
       container.innerHTML = state.repos.map(repo => {
         const isActive = repo.id === state.activeRepoId;
-        const remoteDevices = repo.devices.filter(device => device.peerId);
-        const directCount = remoteDevices.filter(device => device.online).length;
+        const onlineCount = repo.devices.filter(device => device.online).length;
 
         const devicesHtml = repo.expandedInSidebar ? `
           <div class="pl-6 pr-2 py-1 space-y-1">
@@ -327,9 +325,7 @@
               </button>
               <div class="flex items-center gap-1.5 shrink-0">
                 ${repo.blockStorage && repo.repoPassword ? '<i data-lucide="key-round" class="w-3 h-3 text-amber-500/80" title="已设仓库密码"></i>' : ''}
-                ${remoteDevices.length ? `<span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="已连接 / 已知远端设备">
-                  ${directCount}/${remoteDevices.length}
-                </span>` : ''}
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="在线设备 / 全部设备（含本机）">在线 ${onlineCount}/${repo.devices.length}</span>
               </div>
               <details class="repo-menu relative shrink-0" data-repo-id="${repo.id}" ${openMenu === repo.id ? 'open' : ''}>
                 <summary class="list-none cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-700" aria-label="${escapeText(repo.name)}的仓库菜单" title="仓库菜单">
@@ -539,6 +535,19 @@
       }).join('');
     }
 
+    function folderActions(item, busy) {
+      if (!item.filesCount) return '';
+      function button(icon, label, action) {
+        return `<button type="button" class="folder-action" title="${label}" aria-label="${label}" data-on-click="${action}('${item.id}', event)"><i data-lucide="${icon}" class="w-3.5 h-3.5"></i></button>`;
+      }
+      if (busy) return button('square', '停止文件夹下载', 'stopFolderDownloads');
+      return [
+        item.localCount < item.filesCount ? button('download', '下载文件夹', 'startDownload') : '',
+        button(item.alwaysOffline ? 'pin-off' : 'pin', item.alwaysOffline ? '取消始终离线' : '始终离线', 'toggleAlwaysOffline'),
+        item.localCount && !item.alwaysOffline ? button('cloud-off', '释放文件夹空间', 'freeLocalSpace') : '',
+      ].join('');
+    }
+
     function renderFileTable() {
       renderRepoHeader();
       const tbody = document.getElementById('fileTableBody');
@@ -584,6 +593,18 @@
         window.observeCardThumbnails?.(cards);
       }
 
+      const busyFolders = new Set();
+      function markDownloads(items) {
+        let busy = false;
+        for (const item of items) {
+          if (item.children && markDownloads(item.children)) busyFolders.add(item.id);
+          if (state.activeDownloads[item.id] || busyFolders.has(item.id)) busy = true;
+        }
+        return busy;
+      }
+      if (Object.keys(state.activeDownloads).length) {
+        for (const home of state.searchQuery.trim() ? state.repos : [repo]) markDownloads(home.files);
+      }
       tbody.innerHTML = rows.map(item => {
         const targetRepo = item._repo || repo;
         const dl = state.activeDownloads[item.id];
@@ -617,16 +638,9 @@
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-sky-500 shrink-0" title="持有设备已直连，可下载"><i data-lucide="cloud" class="w-3.5 h-3.5"></i></span>`;
         }
 
-        const dotsHtml = (item.devices || []).map(id => {
-          const device = deviceInRepo(id, targetRepo);
-          const devName = deviceLabel(device, targetRepo.devices);
-          const online = device?.online;
-          const colorCls = online ? (DEVICE_COLORS[devName] || 'bg-sky-500') : 'bg-slate-300 dark:bg-slate-700 opacity-50';
-          return `<span class="w-2 h-2 rounded-full ${colorCls}" title="${escapeText(devName)} (${connectionLabel(device)})"></span>`;
-        }).join('');
         const replicaCount = (item.devices || []).length;
 
-        const quickBtns = folder ? '' : dl ? `
+        const quickBtns = folder ? folderActions(item, busyFolders.has(item.id)) : dl ? `
           <button data-on-click="cancelDownload('${item.id}', event)" class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white transition-colors" title="停止下载">
             <i data-lucide="square" class="w-3 h-3 fill-current"></i>
             <span>停止下载</span>
@@ -683,16 +697,12 @@
               ` : ''}
             </td>
             <td class="py-2.5 px-3 w-24 text-right font-mono text-[11px] text-slate-500 dark:text-slate-400">
-              ${folder ? '' : formatBytes(item.size)}
+              ${formatBytes(item.totalSize ?? item.size)}
             </td>
-            <td class="py-2.5 px-3 w-36">
-              ${folder ? '' : `<div class="flex items-center gap-2">
-                <span class="text-[10px] font-mono px-1.5 py-0.2 rounded ${replicaCount <= 1 ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400' : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'}">${replicaCount} 副本</span>
-                <div class="flex items-center gap-1">${dotsHtml}</div>
-              </div>`}
-            </td>
+            <td class="py-2.5 px-3 w-24 text-right text-[11px] font-mono ${replicaCount < 2 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'}"
+                title="${folder ? '持有全部子文件的设备数量' : '持有此文件的设备数量'}">${folder && !item.filesCount ? '—' : replicaCount}</td>
             <td class="py-2.5 pl-3 pr-6 w-28 text-right" data-on-click="event.stopPropagation()">
-              <div class="inline-flex items-center gap-0.5 ${dl ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'} transition-opacity">
+              <div class="inline-flex items-center gap-0.5 ${dl || folder ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'} transition-opacity">
                 ${quickBtns}
               </div>
             </td>
@@ -1223,6 +1233,10 @@
         }
       }
 
+      document.querySelectorAll('th[data-column]').forEach(th => {
+        th.setAttribute('aria-sort', th.dataset.column !== state.sortBy ? 'none' :
+          state.sortOrder === 'asc' ? 'ascending' : 'descending');
+      });
       document.querySelectorAll('#sortOptionGroup .sort-btn').forEach(btn => {
         const active = btn.dataset.sort === state.sortBy;
         btn.className = active

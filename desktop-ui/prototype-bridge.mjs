@@ -74,6 +74,9 @@ export function indexTree(records, repoId, identify, expanded, { localId, publis
     folder.filesCount = folder.children.reduce((sum, item) => sum + (item.filesCount ?? 1), 0);
     folder.totalSize = folder.children.reduce((sum, item) => sum + (item.totalSize ?? item.size ?? 0), 0);
     folder.localCount = folder.children.reduce((sum, item) => sum + (item.localCount ?? Number(item.availability === 'local')), 0);
+    // Only count devices that hold every file under the folder.
+    const populated = folder.children.filter(item => item.filesCount !== 0);
+    folder.devices = (populated[0]?.devices ?? []).filter(id => populated.every(item => item.devices.includes(id)));
     folder.alwaysOffline = folder.children.length > 0 && folder.children.every(item => item.alwaysOffline);
     const deadlines = folder.children.map(item => item.expiresMs).filter(Number.isFinite);
     folder.expiresMs = deadlines.length ? Math.min(...deadlines) : undefined;
