@@ -229,6 +229,7 @@ enum Request {
     Index,
     ForceIndex,
     Inventory,
+    LocalCopies,
     Hold {
         path: String,
         hash: String,
@@ -1339,6 +1340,33 @@ async fn handle_replica(
     let mut tracked = None;
     while let Ok(Ok((send, mut recv))) = timeout(IO_TIMEOUT, conn.accept_bi()).await {
         match read_frame(&mut recv, REQUEST_LIMIT).await? {
+            Request::LocalCopies => {
+                let state = state.to_owned();
+                let member = identity.public().to_string();
+                let reports = tokio::task::spawn_blocking(move || -> Result<Reports> {
+                    let catalog = Catalog::open(&state)?;
+                    let (_, entries) = catalog.replica_index(share)?;
+                    let mut files = BTreeMap::new();
+                    for entry in entries {
+                        if !catalog.is_released(&entry)?
+                            && state
+                                .join("cache")
+                                .join(&entry.hash)
+                                .metadata()
+                                .is_ok_and(|m| m.is_file() && m.len() == entry.size)
+                        {
+                            files.insert(entry.path, entry.hash);
+                        }
+                    }
+                    Ok(Reports {
+                        copies: BTreeMap::from([(member, files)]),
+                        times: BTreeMap::new(),
+                    })
+                })
+                .await??;
+                let mut send = send;
+                send_reports(&mut send, reports).await?;
+            }
             Request::Hold { path, hash, hold } if device == origin => {
                 respond_hold(send, state, share, path, hash, hold).await?;
             }
@@ -2211,6 +2239,46 @@ impl ReplicaClient<'_> {
             read_reports(&mut recv).await
         }
         .await;
+        let result = match result {
+            Ok(reports) => Ok(reports),
+            Err(err) => {
+                // Collect only each authenticated peer's own inventory. A member
+                // cannot overwrite another device's record, including the origin's.
+                let mut reports = Reports::default();
+                let active = self.group()?.connected();
+                for peer in self
+                    .candidates()?
+                    .into_iter()
+                    .filter(|p| active.contains(&p.id))
+                {
+                    let Ok(conn) = self.connect(&endpoint, peer, &[]).await else {
+                        continue;
+                    };
+                    let Ok((mut send, mut recv)) = conn.open_bi().await else {
+                        continue;
+                    };
+                    if write_frame(&mut send, &encode(&Request::LocalCopies, REQUEST_LIMIT)?)
+                        .await
+                        .is_err()
+                        || send.finish().is_err()
+                    {
+                        continue;
+                    }
+                    let id = peer.id.to_string();
+                    if let Ok(mut own) = read_reports(&mut recv).await
+                        && let Some(files) = own.copies.remove(&id)
+                    {
+                        reports.copies.insert(id.clone(), files);
+                        reports.times.insert(id, crate::storage::now());
+                    }
+                }
+                if reports.copies.is_empty() {
+                    Err(err)
+                } else {
+                    Ok(reports)
+                }
+            }
+        };
         endpoint.close().await;
         result
     }

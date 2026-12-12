@@ -52,6 +52,36 @@ async fn offline_creator_chain() {
     wait_route(&a, share, &d).await;
     assert!(a.direct_peers.presence.target([77; 32], id(&d)).is_none());
     assert_eq!(a.sync(&pairing).await.unwrap(), 2);
+    let (peer, replica) = Catalog::open(&a.state)
+        .unwrap()
+        .replica_owner()
+        .unwrap()
+        .unwrap();
+    let copies = a
+        .replica_client(peer, replica)
+        .unwrap()
+        .inventory(&[], &[])
+        .await
+        .unwrap();
+    assert!(copies.copies[&d.device_id().unwrap()].contains_key("body"));
+    assert!(copies.copies[&b.device_id().unwrap()].is_empty());
+    assert!(copies.copies[&c.device_id().unwrap()].is_empty());
+    // Try to select another share over an otherwise working authorized circuit.
+    let (mesh, addr) = a.direct_peers.presence.target(share, id(&d)).unwrap();
+    let conn = mesh.connect(addr, presence::mesh::ALPN).await.unwrap();
+    assert!(
+        request(&conn, Request::Select { share: [77; 32] })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        path(&a, &d),
+        vec![
+            b.device_id().unwrap(),
+            c.device_id().unwrap(),
+            d.device_id().unwrap()
+        ]
+    );
     assert_eq!(fs::read(a.get("body").await.unwrap()).unwrap(), bytes);
     for node in [&b, &c] {
         assert!(
