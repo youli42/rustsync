@@ -13,7 +13,7 @@ use tempfile::NamedTempFile;
 
 use crate::{
     Availability, FolderSyncReport, IndexSnapshot, Receiver, ReplicaRegistration, StorageOptions,
-    catalog::{Catalog, FileEntry},
+    catalog::{Catalog, CatalogLock, FileEntry},
     storage::{self, Storage},
 };
 
@@ -302,7 +302,7 @@ impl FolderReplica {
         Ok(self.directory.join(relative))
     }
 
-    async fn lock(&self) -> Result<File> {
+    async fn lock(&self) -> Result<CatalogLock> {
         let state = self.receiver.state.clone();
         tokio::task::spawn_blocking(move || Catalog::lock_replication(&state)).await?
     }

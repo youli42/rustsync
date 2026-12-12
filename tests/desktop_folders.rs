@@ -30,6 +30,40 @@ fn backup(root: &Path, kind: &str, name: &str) -> String {
 }
 
 #[tokio::test]
+async fn index_failure_is_reported_to_the_receiver_and_retry_works() {
+    let temp = tempdir().unwrap();
+    let publisher = Receiver::open(&temp.path().join("publisher")).unwrap();
+    let client = Receiver::open(&temp.path().join("client")).unwrap();
+    let _listener = publisher
+        .start_peer("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("hello.txt"), "hello").unwrap();
+    let share = publisher.host_folder(&source).await.unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let replica = FolderReplica::open(&client, &target).unwrap();
+    let db = rusqlite::Connection::open(source.join(".RustSync/index.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_revision BEFORE INSERT ON origin_revisions
+         BEGIN SELECT RAISE(FAIL, 'private database detail'); END;",
+    )
+    .unwrap();
+
+    let error = format!("{:#}", replica.join_directory(&code).await.unwrap_err());
+    assert!(error.contains("发布端生成文件索引失败"), "{error}");
+    assert!(!error.contains("private database detail"));
+    assert!(replica.index().unwrap().is_none());
+
+    db.execute_batch("DROP TRIGGER fail_revision").unwrap();
+    replica.join_directory(&code).await.unwrap();
+    assert_eq!(replica.index().unwrap().unwrap().files.len(), 1);
+}
+
+#[tokio::test]
 async fn one_listener_serves_multiple_folders_and_replicates_later_changes_on_disk() {
     let temp = tempdir().unwrap();
     let publisher = Receiver::open(&temp.path().join("publisher")).unwrap();
