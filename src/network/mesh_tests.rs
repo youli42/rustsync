@@ -69,3 +69,89 @@ async fn offline_creator_chain() {
         node.stop().await.unwrap();
     }
 }
+
+async fn until(mut condition: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(24), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+fn path(src: &Receiver, dest: &Receiver) -> Vec<String> {
+    src.network_status()
+        .routes
+        .into_iter()
+        .find(|r| r.peer == dest.device_id().unwrap())
+        .map(|r| r.path)
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failover_partition_resume_and_upgrade() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let folder = root.join("files");
+    fs::create_dir(&folder).unwrap();
+    let bytes = vec![91; 2 * 1024 * 1024];
+    fs::write(folder.join("payload"), &bytes).unwrap();
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|s| Receiver::open(&root.join(s)).unwrap());
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let origin = d.create_share(&folder, bind).await.unwrap();
+    let code = origin.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let bn = b.start_peer(bind).await.unwrap();
+    let cn = c.start_peer(bind).await.unwrap();
+    for n in [&b, &c] {
+        n.configure_relay(true, 256);
+        restrict(n, &[&d, &a]);
+        n.sync(&code).await.unwrap();
+    }
+    c.configure_relay(false, 256);
+    a.sync(&code).await.unwrap();
+    restrict(&a, &[&b, &c]);
+    let an = a.start_peer(bind).await.unwrap();
+    until(|| path(&a, &d).len() == 2 && path(&a, &c).len() == 1 && path(&d, &a).len() == 2).await;
+    assert_eq!(path(&a, &d)[0], b.device_id().unwrap());
+    let download = |a: &Receiver| {
+        let client = a.clone();
+        tokio::spawn(async move { client.get_with_stats("payload").await })
+    };
+    let job = download(&a);
+    until(|| a.transfer_status().received_bytes > 65536).await;
+    c.configure_relay(true, 256);
+    bn.stop().await.unwrap();
+    until(|| {
+        path(&a, &d).first() == Some(&c.device_id().unwrap())
+            && c.network_status().forwarded > 65536
+    })
+    .await;
+    assert!(b.network_status().forwarded > 65536);
+    c.configure_relay(false, 0);
+    until(|| path(&a, &d).is_empty()).await;
+    assert!(
+        timeout(Duration::from_secs(24), job)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    let partial = a.transfer_status().received_bytes;
+    assert!(partial > 0 && partial < bytes.len() as u64);
+    c.configure_relay(true, 128);
+    until(|| path(&a, &d).len() == 2 && path(&d, &a).len() == 2).await;
+    let job = download(&a);
+    until(|| a.transfer_status().received_bytes > partial + 16384).await;
+    restrict(&a, &[&c, &d]);
+    until(|| path(&a, &d).len() == 1 && path(&d, &a).len() == 1).await;
+    let (file, received) = timeout(Duration::from_secs(20), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(received + partial, bytes.len() as u64);
+    assert_eq!(fs::read(file).unwrap(), bytes);
+    an.stop().await.unwrap();
+    cn.stop().await.unwrap();
+    origin.stop().await.unwrap();
+}

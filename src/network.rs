@@ -271,6 +271,8 @@ enum Request {
         hash: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         delta: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
     },
     Previews(Vec<String>),
     ImageIndex(Vec<image_index::Query>),
@@ -302,6 +304,7 @@ enum Response {
     FastPresenceReady,
     MeshReady,
     File,
+    Range(u64),
     Delta,
     Previews,
     ImageIndex(Vec<image_index::Details>),
@@ -886,7 +889,16 @@ async fn store_upload(
         false,
     );
     let mut downloaded = 0;
-    let staged = receive_file(recv, entry, &origin.state, None, &mut downloaded, &transfer).await?;
+    let staged = receive_file(
+        recv,
+        entry,
+        &origin.state,
+        None,
+        &mut downloaded,
+        &transfer,
+        None,
+    )
+    .await?;
     crate::folder::apply_times(staged.as_file(), entry)?;
     staged.as_file().sync_all()?;
     let _guard = origin.lock().await?;
@@ -1655,7 +1667,12 @@ async fn handle_content(
                 }
             }
         }
-        Request::File { path, hash, delta } => {
+        Request::File {
+            path,
+            hash,
+            delta,
+            offset,
+        } => {
             let namespace = match content {
                 Content::Origin(_, id) | Content::Replica(_, id) => id,
             };
@@ -1676,14 +1693,30 @@ async fn handle_content(
                 Ok((entry, file)) => {
                     let transfer =
                         transfers.start(&presence::share_label(namespace), device, &entry, true);
-                    let file = tokio::fs::File::from_std(file).take(entry.size);
+                    let mut file = tokio::fs::File::from_std(file);
+                    let start = offset.unwrap_or_default();
+                    ensure!(
+                        start <= entry.size && (start == 0 || !delta),
+                        "invalid file range"
+                    );
+                    if start > 0 {
+                        tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(start))
+                            .await?;
+                        transfer.progress(start as usize, 0);
+                    }
+                    let file = file.take(entry.size - start);
                     if delta && entry.size >= delta::MIN_FILE_SIZE {
                         write_frame(&mut send, &encode(&Response::Delta, RESPONSE_LIMIT)?).await?;
                         send_delta(file, entry.size, &mut send, recv, &transfer).await?;
                     } else {
-                        write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT)?).await?;
+                        let response = if start > 0 {
+                            Response::Range(start)
+                        } else {
+                            Response::File
+                        };
+                        write_frame(&mut send, &encode(&response, RESPONSE_LIMIT)?).await?;
                         let copied = copy_file(file, &mut send, &transfer).await?;
-                        if copied != entry.size {
+                        if copied != entry.size - start {
                             // Close cleanly so the receiver can refresh the stale index.
                             let _ = send.finish();
                             bail!("indexed file was truncated during transfer");
@@ -2650,7 +2683,13 @@ async fn transfer_file(
     downloaded: &mut u64,
     transfers: &Transfers,
 ) -> Result<Option<NamedTempFile>> {
+    let key = cache.join(&entry.hash);
+    let offset = transfers.offset(&key);
+    if offset > 0 {
+        basis = None;
+    }
     let request_file = Request::File {
+        offset: (offset > 0).then_some(offset),
         path: entry.path.clone(),
         hash: entry.hash.clone(),
         delta: basis.is_some(),
@@ -2661,9 +2700,32 @@ async fn transfer_file(
         send.finish()?;
     }
     match read_frame(&mut recv, RESPONSE_LIMIT).await? {
-        Response::File => {
+        response @ (Response::File | Response::Range(_)) => {
+            let partial = match response {
+                Response::Range(start) => {
+                    ensure!(
+                        start > 0 && start == offset && start < entry.size,
+                        "unexpected file range"
+                    );
+                    let temp = transfers
+                        .take_partial(&key)
+                        .context("interrupted file is in use")?;
+                    ensure!(
+                        temp.as_file().metadata()?.len() == start,
+                        "partial file changed"
+                    );
+                    Some(temp)
+                }
+                _ => {
+                    transfers.take_partial(&key);
+                    None
+                }
+            };
             let transfer = transfers.start(folder_id, conn.remote_id(), entry, false);
-            let file = receive_file(&mut recv, entry, cache, None, downloaded, &transfer).await?;
+            let file = receive_file(
+                &mut recv, entry, cache, None, downloaded, &transfer, partial,
+            )
+            .await?;
             transfer.complete();
             Ok(Some(file))
         }
@@ -2675,7 +2737,16 @@ async fn transfer_file(
             let result = async {
                 write_frame(&mut send, basis.signature()).await?;
                 send.finish()?;
-                receive_file(&mut recv, entry, cache, Some(basis), downloaded, &transfer).await
+                receive_file(
+                    &mut recv,
+                    entry,
+                    cache,
+                    Some(basis),
+                    downloaded,
+                    &transfer,
+                    None,
+                )
+                .await
             }
             .await;
             match result {
@@ -2705,11 +2776,28 @@ async fn receive_file(
     mut basis: Option<&mut delta::Basis>,
     downloaded: &mut u64,
     transfer: &Transfer,
+    partial: Option<NamedTempFile>,
 ) -> Result<NamedTempFile> {
-    let temporary = NamedTempFile::new_in(cache)?;
-    let mut output = tokio::fs::File::from_std(temporary.as_file().try_clone()?);
+    let temporary = match partial {
+        Some(f) => f,
+        None => NamedTempFile::new_in(cache)?,
+    };
+    let mut output = tokio::fs::File::from_std(temporary.reopen()?);
     let mut hasher = blake3::Hasher::new();
-    let mut reconstructed = 0;
+    let mut reconstructed = 0u64;
+    // Re-read the saved prefix from disk. Never trust a checkpoint as verified data.
+    if output.metadata().await?.len() > 0 {
+        let mut prefix = vec![0; TRANSFER_CHUNK];
+        loop {
+            let len = output.read(&mut prefix).await?;
+            if len == 0 {
+                break;
+            }
+            hasher.update(&prefix[..len]);
+            reconstructed += len as u64;
+        }
+        transfer.progress(reconstructed as usize, 0);
+    }
     let mut buffer = vec![
         0;
         basis
@@ -2721,9 +2809,17 @@ async fn receive_file(
         let count = if let Some(basis) = &mut basis {
             read_delta_block(recv, basis, &mut buffer, downloaded).await?
         } else {
-            let count = timeout(IO_TIMEOUT, recv.read(&mut buffer))
-                .await
-                .context("file transfer stalled")??;
+            let count = match timeout(IO_TIMEOUT, recv.read(&mut buffer)).await {
+                Ok(Ok(count)) => count,
+                result => {
+                    if reconstructed > 0 && reconstructed < entry.size {
+                        output.flush().await?;
+                        drop(output);
+                        transfer.checkpoint(cache.join(&entry.hash), temporary);
+                    }
+                    bail!("file transfer interrupted: {result:?}")
+                }
+            };
             *downloaded = downloaded.saturating_add(count.unwrap_or(0) as u64);
             count
         };
@@ -2805,7 +2901,7 @@ mod tests {
         let first = transfers.start(&peer.folder_id(), peer.id, &entry, false);
         peer.share = Some([2; 32]);
         let _second = transfers.start(&peer.folder_id(), peer.id, &entry, false);
-        let active = transfers.snapshot().active;
+        let active = transfers.snapshot(Default::default()).active;
         assert_eq!(active[0].folder_id, presence::share_label([1; 32]));
         assert_eq!(active[1].folder_id, presence::share_label([2; 32]));
         first.progress(1, 7);
@@ -2813,10 +2909,13 @@ mod tests {
         let upload = transfers.start(&peer.folder_id(), peer.id, &entry, true);
         upload.progress(1, 11);
         upload.complete();
-        let totals = serde_json::to_value(transfers.snapshot()).unwrap();
+        let totals = serde_json::to_value(transfers.snapshot(Default::default())).unwrap();
         assert_eq!(totals["peers"][peer.id.to_string()]["sent"], 11);
         assert_eq!(totals["peers"][peer.id.to_string()]["received"], 7);
-        assert_eq!(transfers.snapshot().active[0].folder_id, peer.folder_id());
+        assert_eq!(
+            transfers.snapshot(Default::default()).active[0].folder_id,
+            peer.folder_id()
+        );
     }
 
     #[tokio::test]
@@ -2974,6 +3073,7 @@ mod tests {
                 path: entry.path.clone(),
                 hash: entry.hash.clone(),
                 delta: false,
+                offset: None,
             },
         )
         .await

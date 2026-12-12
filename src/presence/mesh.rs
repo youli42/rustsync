@@ -195,7 +195,7 @@ pub struct NetworkRoute {
     pub path: Vec<String>,
     pub latency_ms: u32,
 }
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct NetworkStatus {
     pub routes: Vec<NetworkRoute>,
     pub forwarded: u64,
