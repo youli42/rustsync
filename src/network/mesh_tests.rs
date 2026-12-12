@@ -140,6 +140,7 @@ async fn failover_partition_resume_and_upgrade() {
     c.configure_relay(false, 256);
     a.sync(&code).await.unwrap();
     restrict(&a, &[&b, &c]);
+    restrict(&d, &[&b, &c]);
     let an = a.start_peer(bind).await.unwrap();
     until(|| path(&a, &d).len() == 2 && path(&a, &c).len() == 1 && path(&d, &a).len() == 2).await;
     assert_eq!(path(&a, &d)[0], b.device_id().unwrap());
@@ -173,6 +174,7 @@ async fn failover_partition_resume_and_upgrade() {
     let job = download(&a);
     until(|| a.transfer_status().received_bytes > partial + 16384).await;
     restrict(&a, &[&c, &d]);
+    restrict(&d, &[&a, &c]);
     until(|| path(&a, &d).len() == 1 && path(&d, &a).len() == 1).await;
     let (file, received) = timeout(Duration::from_secs(20), job)
         .await

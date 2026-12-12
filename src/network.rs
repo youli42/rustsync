@@ -799,6 +799,68 @@ async fn mesh_service(
     }
 }
 
+// Publishers do not run subscribe_presence. Probe from the same UDP socket as
+// the listener so that both ends of a relayed path can open NAT mappings.
+async fn probe_members(service: Arc<Service>, peers: DirectPeers) {
+    let mut pending = JoinSet::new();
+    let mut active = BTreeSet::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(4));
+    loop {
+        tick.tick().await;
+        while let Some(result) = pending.try_join_next() {
+            if let Ok(key) = result {
+                active.remove(&key);
+            }
+        }
+        let origins = match service.as_ref() {
+            Service::Origin(origin) => vec![origin.clone()],
+            Service::Router(router) => router.origins.read().unwrap().values().cloned().collect(),
+        };
+        for origin in origins {
+            let indirect = origin.presence.indirect();
+            if indirect.is_empty() {
+                continue;
+            }
+            for (id, addrs) in origin.presence.candidates() {
+                let key = (origin.namespace, id);
+                if !indirect.contains(&id)
+                    || active.contains(&key)
+                    || active.len() >= peer::MAX_ROUTES
+                {
+                    continue;
+                }
+                let Ok(ticket) =
+                    Ticket::issue(&origin.identity, origin.namespace, origin.identity.public())
+                else {
+                    continue;
+                };
+                let (origin, peers) = (origin.clone(), peers.clone());
+                active.insert(key);
+                pending.spawn(async move {
+                    if origin.access.permits(id, None).await.unwrap_or(false) {
+                        let peer = Peer {
+                            id,
+                            addr: *addrs.first().unwrap(),
+                            share: None,
+                        };
+                        let hosts = addrs.iter().skip(1).map(ToString::to_string).collect();
+                        let _ = follow_presence(
+                            origin.identity.clone(),
+                            peer,
+                            hosts,
+                            ticket,
+                            origin.presence.clone(),
+                            peers,
+                            None,
+                        )
+                        .await;
+                    }
+                    key
+                });
+            }
+        }
+    }
+}
 async fn accept_requests(
     endpoint: Endpoint,
     service: Service,
@@ -809,6 +871,7 @@ async fn accept_requests(
     let service = Arc::new(service);
     let mut requests = JoinSet::new();
     let mut mesh = JoinSet::new();
+    mesh.spawn(probe_members(service.clone(), direct_peers.clone()));
     let mut cleanup = tokio::time::interval(Duration::from_millis(300));
     loop {
         tokio::select! {

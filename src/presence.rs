@@ -185,21 +185,23 @@ impl Hub {
     pub fn group(&self, origin: EndpointId, identity: SecretKey, ticket: Ticket) -> Result<Group> {
         let share = ticket.share;
         ticket.verify(origin, share, identity.public())?;
-        self.groups
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .entry(share)
-            .or_insert_with(|| Shared {
-                origin,
-                identity,
-                ticket,
-                mesh: Default::default(),
-                policy: self.policy.clone(),
-                last_version: 0,
-                local: BTreeMap::new(),
-                reports: BTreeMap::new(),
-                outgoing: broadcast::channel(256).0,
-            });
+        let member = identity.public();
+        let mut groups = self.groups.lock().unwrap_or_else(|err| err.into_inner());
+        let group = groups.entry(share).or_insert_with(|| Shared {
+            origin,
+            identity,
+            ticket,
+            mesh: Default::default(),
+            policy: self.policy.clone(),
+            last_version: 0,
+            local: BTreeMap::new(),
+            reports: BTreeMap::new(),
+            outgoing: broadcast::channel(256).0,
+        });
+        ensure!(
+            group.origin == origin && group.ticket.member == member,
+            "share identity mismatch"
+        );
         Ok(Group {
             hub: self.clone(),
             share,

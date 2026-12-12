@@ -272,11 +272,7 @@ impl Shared {
             if path.len() >= MAX_HOPS || !ad.stats.relay {
                 continue;
             }
-            let bandwidth = if ad.stats.kib == 0 {
-                0
-            } else {
-                16384 / ad.stats.kib
-            };
+            let bandwidth = 16384u32.checked_div(ad.stats.kib).unwrap_or_default();
             for (&next, link) in &ad.stats.links {
                 if next == self.ticket.member
                     || plane.links.contains_key(&next)
@@ -430,6 +426,16 @@ impl Drop for Link {
     }
 }
 impl Group {
+    pub fn indirect(&self) -> BTreeSet<EndpointId> {
+        let groups = self.hub.groups.lock().unwrap();
+        let plane = groups[&self.share].mesh.data.lock().unwrap();
+        plane
+            .routes
+            .values()
+            .filter(|p| p.len() > 1)
+            .filter_map(|p| p.last().copied())
+            .collect()
+    }
     pub fn candidates(&self) -> BTreeMap<EndpointId, BTreeSet<std::net::SocketAddr>> {
         let groups = self.hub.groups.lock().unwrap();
         let s = &groups[&self.share];
@@ -438,6 +444,9 @@ impl Group {
             let addresses: BTreeSet<_> = s
                 .reports
                 .values()
+                .filter(|r| {
+                    r.ticket.member == s.ticket.member || s.metric(dest, r.ticket.member).is_some()
+                })
                 .filter_map(|r| r.mesh.as_ref()?.stats.links.get(&dest)?.observed)
                 .filter(|addr| {
                     addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
