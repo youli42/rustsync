@@ -6,7 +6,12 @@ mod network;
 mod peer;
 mod presence;
 mod share_code;
+mod storage;
 mod thumbnail;
+pub use storage::{Availability, StorageOptions};
+pub use thumbnail::browser_thumbnail;
+mod transfer;
+pub use transfer::TransferSnapshot;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,7 +24,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use catalog::{Catalog, Share};
-pub use folder::FolderReplica;
+pub use folder::{FolderReplica, SyncMode};
 use iroh::EndpointId;
 pub use presence::{SharedConnection, SharedConnectionEvent};
 use serde::Serialize;
@@ -81,8 +86,10 @@ impl Drop for PeerNode {
 pub struct IndexSnapshot {
     pub peer: String,
     pub files: Vec<FileStatus>,
+    pub directories: Vec<String>,
     pub predefined_hosts: Vec<String>,
     pub peers: Vec<String>,
+    pub member_names: BTreeMap<String, String>,
     pub share_id: Option<String>,
     pub publisher_name: Option<String>,
 }
@@ -92,8 +99,14 @@ pub struct FileStatus {
     pub path: String,
     pub content_hash: String,
     pub size: u64,
+    pub modified_ms: Option<u64>,
+    pub created_ms: Option<u64>,
     pub local: bool,
     pub has_preview: bool,
+    pub dimensions: Option<[u32; 2]>,
+    pub pinned: bool,
+    pub expires_ms: Option<u64>,
+    pub holders: Vec<String>,
 }
 
 pub struct Preview {
@@ -115,9 +128,12 @@ pub struct ShareInfo {
     pub listen_addr: SocketAddr,
     pub files: usize,
     pub entries: Vec<FileStatus>,
+    pub directories: Vec<String>,
     pub allowed: Vec<String>,
+    pub member_names: BTreeMap<String, String>,
     pub predefined_hosts: Vec<String>,
     pub share_id: String,
+    pub sync_mode: SyncMode,
 }
 
 pub struct PublishedShare {
@@ -239,25 +255,61 @@ impl HostedShare {
             self.directory.clone(),
             self.id(),
         );
+        let identity: EndpointId = self.receiver.device_id()?.parse()?;
+        let namespace = self.namespace;
         tokio::task::spawn_blocking(move || {
+            let catalog = Catalog::open(&state)?;
+            let offline = catalog.evicted()?;
+            let policy = catalog.load_storage()?;
+            let copies = origin.copies();
             let entries: Vec<_> = origin
                 .share
                 .snapshot()
                 .into_iter()
-                .map(|entry| FileStatus {
-                    path: entry.path,
-                    content_hash: entry.hash,
-                    size: entry.size,
-                    local: true,
-                    has_preview: false,
+                .map(|entry| -> Result<FileStatus> {
+                    let dimensions = if policy.options.metadata {
+                        catalog.dimensions(&entry.hash)?
+                    } else {
+                        None
+                    };
+                    let local =
+                        !offline.contains_key(&entry.path) || origin.share.open(&entry).is_ok();
+                    let holds = copies
+                        .iter()
+                        .filter(|(_, files)| files.get(&entry.path) == Some(&entry.hash))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    Ok(FileStatus {
+                        dimensions,
+                        pinned: policy.policy(&entry.path) == Some(Availability::Pinned),
+                        expires_ms: local.then(|| policy.expires(&entry.path)).flatten(),
+                        path: entry.path,
+                        content_hash: entry.hash,
+                        size: entry.size,
+                        modified_ms: entry
+                            .times
+                            .as_ref()
+                            .and_then(|times| times.modified?.unix_millis()),
+                        created_ms: entry
+                            .times
+                            .as_ref()
+                            .and_then(|times| times.created?.unix_millis()),
+                        local,
+                        has_preview: policy.options.thumbnails && entry.preview_hash.is_some(),
+                        holders: holds,
+                    })
                 })
-                .collect();
-            let allowed =
-                Catalog::open(&state)?.share_members(directory.as_os_str().as_encoded_bytes())?;
+                .collect::<Result<Vec<_>>>()?;
+
+            let allowed = catalog.share_members(directory.as_os_str().as_encoded_bytes())?;
+            let member_names = catalog.member_names(identity, namespace)?;
             let (pairing, listen_addr) = pairing.map_or_else(
                 |_| (String::new(), SocketAddr::from(([0, 0, 0, 0], 0))),
                 |pairing| (pairing.to_string(), pairing.addr),
             );
+            let root =
+                cap_std::fs::Dir::open_ambient_dir(&directory, cap_std::ambient_authority())?;
+            let directories = folder::directories(&root)?;
             Ok(ShareInfo {
                 directory,
                 share_id,
@@ -265,11 +317,189 @@ impl HostedShare {
                 listen_addr,
                 files: entries.len(),
                 entries,
+                directories,
                 allowed,
+                member_names,
+                sync_mode: catalog.sync_mode()?,
                 predefined_hosts: Vec::new(),
             })
         })
         .await?
+    }
+
+    pub fn offline_preview(&self, path: &str) -> Result<Vec<u8>> {
+        ensure!(self.storage_options()?.thumbnails, "未开启缩略图缓存。");
+        let file = self
+            .origin
+            .share
+            .snapshot()
+            .into_iter()
+            .find(|entry| entry.path == path)
+            .context("file is not in the shared index")?;
+        self.origin
+            .share
+            .preview(&file.preview_hash.context("没有已缓存的缩略图。")?)
+    }
+
+    pub fn touch(&self, path: &str) -> Result<()> {
+        storage::Storage::touch(&self.state, path)
+    }
+
+    pub async fn expire(&self) -> Result<()> {
+        let storage = storage::Storage::load(&self.state)?;
+        if storage.options.idle_days == 0
+            && !storage
+                .policies
+                .values()
+                .any(|mode| *mode == Availability::Online)
+        {
+            return Ok(());
+        }
+        let files = self.origin.share.snapshot();
+        if storage.options.idle_days > 0
+            && files
+                .iter()
+                .any(|file| !storage.accessed.contains_key(&file.path))
+        {
+            storage::Storage::update(&self.state, |saved| {
+                for file in &files {
+                    saved
+                        .accessed
+                        .entry(file.path.clone())
+                        .or_insert_with(storage::now);
+                }
+            })?;
+        }
+        let copies = self.origin.copies();
+        let offloaded = Catalog::open(&self.state)?.evicted()?;
+        for file in files {
+            let should_release = storage.policy(&file.path) == Some(Availability::Online)
+                || storage
+                    .expires(&file.path)
+                    .is_some_and(|at| at <= storage::now());
+            if should_release
+                && !offloaded.contains_key(&file.path)
+                && copies
+                    .values()
+                    .any(|peer| peer.get(&file.path) == Some(&file.hash))
+            {
+                let _ = self.release(&file.path).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn storage_options(&self) -> Result<StorageOptions> {
+        Ok(storage::Storage::load(&self.state)?.options)
+    }
+
+    pub fn set_storage_options(&self, options: StorageOptions) -> Result<()> {
+        storage::set_options(&self.state, options)
+    }
+
+    pub fn set_policy(&self, path: &str, policy: Availability) -> Result<()> {
+        storage::set_policy(&self.state, path, policy)
+    }
+
+    pub async fn rename(&self, path: &str, destination: &str) -> Result<()> {
+        self.origin.rename(path, destination).await
+    }
+
+    pub async fn release(&self, path: &str) -> Result<u64> {
+        use cap_std::{ambient_authority, fs::Dir};
+        let _guard = self.origin.lock().await?;
+        let entry = self
+            .origin
+            .share
+            .snapshot()
+            .into_iter()
+            .find(|entry| entry.path == path)
+            .context("file is not in the shared index")?;
+        let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        let local = folder::hash_file(&root, path)?;
+        if local.is_none() {
+            return Ok(0);
+        }
+        ensure!(
+            local == Some(entry.hash.clone()),
+            "file has changed since the last synchronization"
+        );
+        let client = self.host_client()?;
+        let mut holder = None;
+        let preferred = self
+            .origin
+            .copies()
+            .into_iter()
+            .filter(|(_, files)| files.get(path) == Some(&entry.hash))
+            .filter_map(|(member, _)| member.parse().ok());
+        for peer in client.hold_candidates(preferred)? {
+            if client.hold(peer, &entry, true).await.unwrap_or(false) {
+                holder = Some(peer);
+                break;
+            }
+        }
+        let holder = holder.context("没有已连接且持有完整文件的设备，暂时保留本地文件。")?;
+        ensure!(
+            folder::hash_file(&root, path)? == local,
+            "file changed while checking other copies"
+        );
+        let catalog = Catalog::open(&self.state)?;
+        catalog.set_evicted(&entry, holder)?;
+        if let Err(error) = root.remove_file(path) {
+            catalog.clear_evicted(path)?;
+            let _ = client.hold(holder, &entry, false).await;
+            return Err(error.into());
+        }
+        Ok(entry.size)
+    }
+
+    pub async fn download(&self, path: &str) -> Result<u64> {
+        use cap_std::{ambient_authority, fs::Dir};
+        let catalog = Catalog::open(&self.state)?;
+        let Some((entry, holder)) = catalog.evicted()?.remove(path) else {
+            storage::Storage::touch(&self.state, path)?;
+            return Ok(0);
+        };
+        let client = self.host_client()?;
+        let (cached, bytes) = client.restore_held(holder, &entry).await?;
+        let _guard = self.origin.lock().await?;
+        let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        ensure!(
+            root.symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "本地已存在同名文件，请先处理后恢复共享文件。"
+        );
+        network::prepare_target(&root, Path::new(path))?;
+        let (mut tmp, slot) = folder::temporary_slot(&root, &self.directory, "staging")?;
+        std::io::copy(&mut cached.reopen()?, tmp.as_file_mut())?;
+        folder::apply_times(tmp.as_file(), &entry)?;
+        tmp.as_file().sync_all()?;
+        root.rename(slot, &root, path)?;
+        catalog.clear_evicted(path)?;
+        storage::Storage::touch(&self.state, path)?;
+        let _ = client.hold(holder, &entry, false).await;
+        self.origin.share.refresh_since(std::time::Instant::now())?;
+        Ok(bytes)
+    }
+
+    fn host_client(&self) -> Result<network::ReplicaClient<'_>> {
+        let identity = Catalog::open(&self.receiver.identity_state)?.identity()?;
+        let origin = self.pairing()?;
+        let ticket = peer::Ticket::issue(&identity, self.namespace, identity.public())?;
+        let stamp = peer::Stamp::issue(&identity, self.namespace, 1, [0; 32])?;
+        Ok(network::ReplicaClient {
+            identity,
+            origin,
+            replica: peer::Replica { ticket, stamp },
+            listen: self.receiver.listen_address(),
+            state: &self.state,
+            direct_peers: &self.receiver.direct_peers,
+            fetch_previews: false,
+        })
+    }
+
+    pub fn set_sync_mode(&self, mode: SyncMode) -> Result<()> {
+        Catalog::open(&self.state)?.set_sync_mode(mode)
     }
 
     pub async fn share_code(&self, kind: ShareCodeKind) -> Result<String> {
@@ -280,11 +510,13 @@ impl HostedShare {
             .context("device listener is offline")?
             .alternatives;
         let (state, directory) = (self.state.clone(), self.directory.clone());
-        let token = tokio::task::spawn_blocking(move || {
-            Catalog::open(&state)?.share_code(directory.as_os_str().as_encoded_bytes(), kind)
+        let (token, mode) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut catalog = Catalog::open(&state)?;
+            let token = catalog.share_code(directory.as_os_str().as_encoded_bytes(), kind)?;
+            Ok((token, catalog.sync_mode()?))
         })
         .await??;
-        share_code::encode(pairing, alternatives, token)
+        share_code::encode_with_mode(pairing, alternatives, token, Some(mode))
     }
 }
 
@@ -343,7 +575,27 @@ impl Receiver {
     }
 
     pub fn set_device_name(&self, name: String) {
-        *self.router.device_name.write().unwrap() = Some(name);
+        *self.direct_peers.device_name.write().unwrap() = Some(name);
+        self.direct_peers
+            .persistent_tracking
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn invitation_mode(connection: &str) -> Result<Option<SyncMode>> {
+        Ok(share_code::decode(connection.trim())?.and_then(|code| code.mode))
+    }
+
+    async fn member_share_code(&self, kind: ShareCodeKind) -> Result<String> {
+        let catalog = Catalog::open(&self.state)?;
+        let (origin, replica) = catalog
+            .replica_owner()?
+            .context("share membership is required")?;
+        let saved = catalog.predefined_hosts("received", origin.to_string().as_bytes())?;
+        let (token, mode) = self
+            .replica_client(origin, replica)?
+            .invite(&self.with_direct_hosts(saved.clone()), kind)
+            .await?;
+        share_code::encode_with_mode(origin, saved, token, Some(mode))
     }
 
     pub fn folder_id(&self, connection: &str) -> Result<String> {
@@ -467,6 +719,11 @@ impl Receiver {
 
     pub fn index(&self) -> Result<Option<IndexSnapshot>> {
         Catalog::open(&self.state)?.index(&self.state)
+    }
+
+    /// Read active transfers and this instance's cumulative file and wire bytes.
+    pub fn transfer_status(&self) -> TransferSnapshot {
+        self.direct_peers.transfers.snapshot()
     }
 
     /// Observe device IDs with active direct sessions on this instance.
@@ -599,9 +856,20 @@ impl Receiver {
                         client.replica.ticket.clone(),
                         group.clone(),
                     );
+                    let direct_peers = self.direct_peers.clone();
+                    let reverse_state =
+                        (!member && self.state != self.identity_state).then(|| self.state.clone());
                     links.spawn(async move {
-                        let _ =
-                            network::follow_presence(identity, peer, hosts, ticket, group).await;
+                        let _ = network::follow_presence(
+                            identity,
+                            peer,
+                            hosts,
+                            ticket,
+                            group,
+                            direct_peers,
+                            reverse_state,
+                        )
+                        .await;
                         peer.id
                     });
                 }
@@ -648,6 +916,8 @@ impl Receiver {
             listen: self.listen_address(),
             state: &self.state,
             direct_peers: &self.direct_peers,
+            fetch_previews: self.state == self.identity_state
+                || storage::Storage::load(&self.state)?.options.thumbnails,
         })
     }
 
@@ -759,7 +1029,12 @@ impl Receiver {
             Catalog::open(&self.identity_state)?.identity()?,
             peer,
             &predefined_hosts,
-            network::IndexOptions { token, force },
+            network::IndexOptions {
+                token,
+                force,
+                fetch_previews: self.state == self.identity_state
+                    || storage::Storage::load(&self.state)?.options.thumbnails,
+            },
             &self.state,
             &self.direct_peers,
             self.listen_address(),
@@ -800,8 +1075,22 @@ impl Receiver {
         {
             // Keep the exact signed copy even when an older origin omits peer enrollment.
             if peer::digest(&fetched.entries)? == previous.stamp.digest {
+                if previous.stamp.times_signature.is_some() {
+                    fetched.entries = catalog.replica_index(previous.ticket.share)?.1;
+                }
                 fetched.replica = Some(previous);
             }
+        }
+        if let Some(next) = fetched.replica.as_ref()
+            && next.stamp.times_signature.is_none()
+            && let Some(old) = catalog.replica(peer)?
+            && old.ticket.share == next.ticket.share
+            && old.stamp.times_signature.is_some()
+            && old.stamp.revision == next.stamp.revision
+            && old.stamp.digest == next.stamp.digest
+        {
+            fetched.entries = catalog.replica_index(old.ticket.share)?.1;
+            fetched.replica = Some(old);
         }
         catalog.save_index(
             peer,
@@ -997,8 +1286,20 @@ impl Receiver {
                 path: entry.path,
                 content_hash: entry.hash,
                 size: entry.size,
+                modified_ms: entry
+                    .times
+                    .as_ref()
+                    .and_then(|times| times.modified?.unix_millis()),
+                created_ms: entry
+                    .times
+                    .as_ref()
+                    .and_then(|times| times.created?.unix_millis()),
                 local: true,
                 has_preview: false,
+                dimensions: None,
+                pinned: false,
+                expires_ms: None,
+                holders: Vec::new(),
             })
             .collect();
         let uses_codes = allowed.is_none();
@@ -1035,6 +1336,9 @@ impl Receiver {
             files,
             entries,
             allowed: allowed_ids,
+            directories: Vec::new(),
+            sync_mode: SyncMode::Full,
+            member_names: BTreeMap::new(),
             predefined_hosts,
             share_id: presence::share_label(namespace),
         };

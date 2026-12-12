@@ -4,7 +4,7 @@ use std::{
     io::{self, Seek, Write},
     path::{Path, PathBuf},
     sync::{Mutex, RwLock},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
-    FileStatus, IndexSnapshot,
+    FileStatus, IndexSnapshot, SyncMode,
     network::{Peer, StaleFile},
     peer::{self, Replica, Route, ShareId},
     share_code::ShareCodeKind,
@@ -33,7 +33,9 @@ pub(crate) struct FileEntry {
     pub hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_hash: Option<String>,
-    /// 发布端用来判断文件是否被改过，只留在本机，不进索引也不落库。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times: Option<FileTimestamps>,
+    /// Local scan timestamps, also retained at full precision for change detection.
     #[serde(skip)]
     pub mtime: Option<SystemTime>,
     /// 创建时间也参与"是否复用旧哈希"的判断，换文件但保留 mtime 时能识别出来。
@@ -41,19 +43,44 @@ pub(crate) struct FileEntry {
     pub created: Option<SystemTime>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct FileTimestamps {
+    pub modified: Option<FileTimestamp>,
+    pub created: Option<FileTimestamp>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct FileTimestamp {
+    pub seconds: u64,
+    pub nanos: u32,
+}
+
+impl FileTimestamp {
+    fn from_system(time: SystemTime) -> Option<Self> {
+        let duration = time.duration_since(UNIX_EPOCH).ok()?;
+        Some(Self {
+            seconds: duration.as_secs(),
+            nanos: duration.subsec_nanos(),
+        })
+    }
+
+    pub fn system_time(self) -> Option<SystemTime> {
+        if self.nanos >= 1_000_000_000 {
+            return None;
+        }
+        UNIX_EPOCH.checked_add(Duration::new(self.seconds, self.nanos))
+    }
+
+    pub fn unix_millis(self) -> Option<u64> {
+        self.seconds
+            .checked_mul(1000)?
+            .checked_add(u64::from(self.nanos / 1_000_000))
+    }
+}
+
 impl FileEntry {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.path.split('/').all(|part| {
-                !matches!(part, "" | "." | "..")
-                    && !part.eq_ignore_ascii_case(".RustSync")
-                    && !part.ends_with(['.', ' '])
-                    && !part.contains(['\\', ':'])
-                    && !part.chars().any(char::is_control)
-            }),
-            "invalid relative file path: {:?}",
-            self.path
-        );
+        validate_path(&self.path)?;
         validate_hash(&self.hash)?;
         if let Some(hash) = &self.preview_hash {
             validate_hash(hash)?;
@@ -64,6 +91,21 @@ impl FileEntry {
         );
         Ok(())
     }
+}
+
+pub(crate) fn validate_path(path: &str) -> Result<()> {
+    ensure!(
+        path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && !part.eq_ignore_ascii_case(".RustSync")
+                && !part.ends_with(['.', ' '])
+                && !part.contains(['\\', ':'])
+                && !part.chars().any(char::is_control)
+        }),
+        "invalid relative file path: {:?}",
+        path
+    );
+    Ok(())
 }
 
 pub(crate) fn validate_hash(hash: &str) -> Result<()> {
@@ -135,8 +177,31 @@ impl Share {
         let previous = self.read_index().entries.clone();
         let preview_directory = thumbnail::share_directory(&self.state);
         let mut entries = scan_tree(&self.root, Some(&previous), force)?;
+        let policy = if self
+            .state
+            .file_name()
+            .is_some_and(|name| name == ".RustSync")
+        {
+            let catalog = Catalog::open(&self.state)?;
+            for (path, (entry, _)) in catalog.evicted()? {
+                entries.entry(path).or_insert(entry);
+            }
+            let options = catalog.load_storage()?.options;
+            if options.metadata {
+                for file in entries.values() {
+                    catalog.index_image(&self.root, file)?;
+                }
+            }
+            options.thumbnails
+        } else {
+            true // Existing CLI preview behavior.
+        };
         let mut preview_hashes = BTreeSet::new();
         for entry in entries.values_mut() {
+            if !policy {
+                entry.preview_hash = None;
+                continue;
+            }
             if force
                 && let Some(old) = previous.get(&entry.path)
                 && old.hash == entry.hash
@@ -209,7 +274,7 @@ impl Share {
     }
 }
 
-fn scan_tree(
+pub(crate) fn scan_tree(
     root: &Dir,
     previous: Option<&BTreeMap<String, FileEntry>>,
     force: bool,
@@ -286,11 +351,19 @@ fn scan_dir(
                         keep_previous(entries, previous, &path, false);
                         continue;
                     };
+                    let modified = mtime.and_then(FileTimestamp::from_system);
+                    let created_at = created.and_then(FileTimestamp::from_system);
+                    let times =
+                        (modified.is_some() || created_at.is_some()).then_some(FileTimestamps {
+                            modified,
+                            created: created_at,
+                        });
                     let entry = FileEntry {
                         path: path.clone(),
                         size,
                         hash: hasher.finalize().to_hex().to_string(),
                         preview_hash: None,
+                        times,
                         mtime,
                         created,
                     };
@@ -362,6 +435,29 @@ impl Catalog {
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 key BLOB NOT NULL CHECK (length(key) = 32)
             );
+            CREATE TABLE IF NOT EXISTS image_metadata (
+                hash TEXT PRIMARY KEY,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS storage_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS origin_evicted (
+                path TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                holder TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS replica_holds (
+                hash TEXT NOT NULL,
+                path TEXT NOT NULL,
+                PRIMARY KEY (hash, path)
+            );
+            CREATE TABLE IF NOT EXISTS sync_preferences (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                mode TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS folder_preferences (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 backup_deleted INTEGER NOT NULL
@@ -369,6 +465,10 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS materialized_files (
                 path TEXT PRIMARY KEY,
                 hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS file_times (
+                path TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS publisher_name (
                 peer TEXT PRIMARY KEY,
@@ -554,14 +654,19 @@ impl Catalog {
         }
         tx.execute("DELETE FROM files", [])?;
         tx.execute("DELETE FROM file_previews", [])?;
+        tx.execute("DELETE FROM file_times", [])?;
         {
             let mut insert = tx.prepare("INSERT INTO files VALUES (?1, ?2, ?3)")?;
             let mut insert_preview = tx.prepare("INSERT INTO file_previews VALUES (?1, ?2)")?;
+            let mut insert_times = tx.prepare("INSERT INTO file_times VALUES (?1, ?2)")?;
             for entry in entries {
                 entry.validate()?;
                 insert.execute(params![entry.path, i64::try_from(entry.size)?, entry.hash])?;
                 if let Some(hash) = &entry.preview_hash {
                     insert_preview.execute(params![entry.path, hash])?;
+                }
+                if let Some(times) = &entry.times {
+                    insert_times.execute(params![entry.path, serde_json::to_string(times)?])?;
                 }
             }
         }
@@ -589,13 +694,14 @@ impl Catalog {
             .optional()?;
         let Some(peer) = peer else { return Ok(None) };
         let mut query = tx.prepare(
-            "SELECT files.path, files.size, files.hash, file_previews.hash,
+            "SELECT files.path, files.size, files.hash, file_previews.hash, file_times.payload,
                     released_files.path IS NOT NULL
              FROM files LEFT JOIN file_previews ON file_previews.path = files.path
+             LEFT JOIN file_times ON file_times.path = files.path
              LEFT JOIN released_files ON released_files.path = files.path AND released_files.hash = files.hash
              ORDER BY files.path",
         )?;
-        let rows = query.query_map([], |row| Ok((read_entry(row)?, row.get::<_, bool>(4)?)))?;
+        let rows = query.query_map([], |row| Ok((read_entry(row)?, row.get::<_, bool>(5)?)))?;
         let mut files = Vec::new();
         for row in rows {
             let (entry, released) = row?;
@@ -607,7 +713,19 @@ impl Catalog {
                 path: entry.path,
                 content_hash: entry.hash,
                 size: entry.size,
+                modified_ms: entry
+                    .times
+                    .as_ref()
+                    .and_then(|times| times.modified?.unix_millis()),
+                created_ms: entry
+                    .times
+                    .as_ref()
+                    .and_then(|times| times.created?.unix_millis()),
                 local,
+                dimensions: None,
+                pinned: false,
+                expires_ms: None,
+                holders: Vec::new(),
                 has_preview: entry.preview_hash.as_ref().is_some_and(|hash| {
                     thumbnail::path(state, hash).is_ok_and(|path| path.is_file())
                 }),
@@ -616,12 +734,14 @@ impl Catalog {
         drop(query);
         let predefined_hosts = read_predefined_hosts(&tx, "received", peer.as_bytes())?;
         let mut peers = Vec::new();
+        let mut names = BTreeMap::new();
         let replica = read_replica(&tx)?;
         let share_id = replica
             .as_ref()
             .map(|replica| crate::presence::share_label(replica.ticket.share));
         if let Some(replica) = replica {
             let origin: Peer = peer.parse()?;
+            names = member_names(&tx, origin.id, replica.ticket.share)?;
             for route in read_routes(&tx, replica.ticket.share)? {
                 if route.ticket.member != replica.ticket.member
                     && route.ticket.member != origin.id
@@ -635,8 +755,10 @@ impl Catalog {
         Ok(Some(IndexSnapshot {
             peer: peer.clone(),
             files,
+            directories: Vec::new(),
             predefined_hosts,
             peers,
+            member_names: names,
             share_id,
             publisher_name: self
                 .0
@@ -775,8 +897,9 @@ impl Catalog {
         let tx = self.0.unchecked_transaction()?;
         let replica = require_replica(&tx, share)?;
         let mut statement = tx.prepare(
-            "SELECT files.path, files.size, files.hash, file_previews.hash
-             FROM files LEFT JOIN file_previews ON file_previews.path = files.path ORDER BY files.path",
+            "SELECT files.path, files.size, files.hash, file_previews.hash, file_times.payload
+             FROM files LEFT JOIN file_previews ON file_previews.path = files.path
+             LEFT JOIN file_times ON file_times.path = files.path ORDER BY files.path",
         )?;
         let entries = statement
             .query_map([], read_entry)?
@@ -811,6 +934,47 @@ impl Catalog {
             return Err(StaleFile.into());
         };
         Ok((entry, file))
+    }
+
+    pub fn reserve_replica(&self, share: ShareId, path: &str, hash: &str) -> Result<()> {
+        require_replica(&self.0, share)?;
+        let (_, entry) = self.lookup(path)?;
+        ensure!(
+            entry.hash == hash && !self.is_released(&entry)?,
+            "the requested version is unavailable"
+        );
+        let cache = self.1.join("cache");
+        let body = cache.join(hash);
+        if verified_body(&body, &entry)?.is_none() {
+            ensure!(
+                self.1.file_name().is_some_and(|name| name == ".RustSync"),
+                "the cached copy is missing"
+            );
+            let root = Dir::open_ambient_dir(
+                self.1.parent().context("missing folder root")?,
+                ambient_authority(),
+            )?;
+            ensure!(
+                root.canonicalize(path)? == Path::new(path),
+                "invalid local replica path"
+            );
+            fs::create_dir_all(&cache)?;
+            let mut staged = NamedTempFile::new_in(&cache)?;
+            let file = root.open(path)?;
+            ensure!(
+                file.metadata()?.is_file(),
+                "the complete replica is not a file"
+            );
+            use std::io::Read;
+            io::copy(&mut file.take(entry.size + 1), staged.as_file_mut())?;
+            ensure!(
+                verified_body(staged.path(), &entry)?.is_some(),
+                "the replica differs from the requested version"
+            );
+            staged.as_file().sync_all()?;
+            staged.persist(&body)?;
+        }
+        self.set_hold(path, hash, true)
     }
 
     pub fn replica_preview(&self, share: ShareId, hash: &str) -> Result<Vec<u8>> {
@@ -869,6 +1033,14 @@ impl Catalog {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn member_names(
+        &self,
+        origin: EndpointId,
+        share: ShareId,
+    ) -> Result<BTreeMap<String, String>> {
+        member_names(&self.0, origin, share)
     }
 
     pub fn routes(&self, share: ShareId) -> Result<Vec<Route>> {
@@ -969,6 +1141,158 @@ impl Catalog {
         Ok(Some(path))
     }
 
+    pub fn dimensions(&self, hash: &str) -> Result<Option<[u32; 2]>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT width, height FROM image_metadata WHERE hash = ?1",
+                [hash],
+                |row| Ok([row.get(0)?, row.get(1)?]),
+            )
+            .optional()?)
+    }
+
+    pub fn index_image(&self, root: &Dir, file: &FileEntry) -> Result<()> {
+        if self.dimensions(&file.hash)?.is_none()
+            && let Some((width, height)) = thumbnail::dimensions(root, file)
+        {
+            self.0.execute(
+                "INSERT OR IGNORE INTO image_metadata VALUES (?1, ?2, ?3)",
+                params![file.hash, width, height],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_image_metadata(&self) -> Result<()> {
+        self.0.execute("DELETE FROM image_metadata", [])?;
+        Ok(())
+    }
+
+    pub fn rename_materialized(&mut self, source: &str, destination: &str) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (path, hash) in read_materialized(&tx)? {
+            if path == source || path.starts_with(&format!("{source}/")) {
+                let new_path = format!("{destination}{}", &path[source.len()..]);
+                tx.execute("DELETE FROM materialized_files WHERE path = ?1", [&path])?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO materialized_files VALUES (?1, ?2)",
+                    params![new_path, hash],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_storage(&self) -> Result<crate::storage::Storage> {
+        read_storage(&self.0)
+    }
+
+    pub fn update_storage(
+        &mut self,
+        update: impl FnOnce(&mut crate::storage::Storage),
+    ) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut storage = read_storage(&tx)?;
+        update(&mut storage);
+        tx.execute(
+            "INSERT OR REPLACE INTO storage_settings VALUES (1, ?1)",
+            [serde_json::to_string(&storage)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn evicted(&self) -> Result<BTreeMap<String, (FileEntry, EndpointId)>> {
+        let mut query = self
+            .0
+            .prepare("SELECT path, payload, holder FROM origin_evicted")?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.map(|item| {
+            let (path, data, holder) = item?;
+            let entry: FileEntry = serde_json::from_str(&data)?;
+            entry.validate()?;
+            ensure!(path == entry.path, "invalid released path");
+            Ok((path, (entry, holder.parse()?)))
+        })
+        .collect()
+    }
+
+    pub fn set_evicted(&self, entry: &FileEntry, holder: EndpointId) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO origin_evicted VALUES (?1, ?2, ?3)",
+            params![
+                entry.path,
+                serde_json::to_string(entry)?,
+                holder.to_string()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_evicted(&self, path: &str) -> Result<()> {
+        self.0
+            .execute("DELETE FROM origin_evicted WHERE path = ?1", [path])?;
+        Ok(())
+    }
+
+    pub fn set_hold(&self, path: &str, hash: &str, hold: bool) -> Result<()> {
+        if hold {
+            self.0.execute(
+                "INSERT OR IGNORE INTO replica_holds VALUES (?1, ?2)",
+                params![hash, path],
+            )?;
+        } else {
+            self.0.execute(
+                "DELETE FROM replica_holds WHERE hash = ?1 AND path = ?2",
+                params![hash, path],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn is_held(&self, hash: &str) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM replica_holds WHERE hash = ?1)",
+            [hash],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn sync_mode(&self) -> Result<SyncMode> {
+        let stored: Option<String> = self
+            .0
+            .query_row(
+                "SELECT mode FROM sync_preferences WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(stored
+            .map(|mode| serde_json::from_str(&mode))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_sync_mode(&self, mode: SyncMode) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO sync_preferences VALUES (1, ?1)",
+            [serde_json::to_string(&mode)?],
+        )?;
+        Ok(())
+    }
+
     pub fn backup_deleted(&self) -> Result<bool> {
         Ok(self
             .0
@@ -990,12 +1314,7 @@ impl Catalog {
     }
 
     pub fn materialized_files(&self) -> Result<BTreeMap<String, String>> {
-        let mut query = self
-            .0
-            .prepare("SELECT path, hash FROM materialized_files")?;
-        Ok(query
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?)
+        read_materialized(&self.0)
     }
 
     pub fn mark_materialized(&self, entry: &FileEntry) -> Result<()> {
@@ -1041,6 +1360,7 @@ impl Catalog {
             validate_hash(&hash)?;
             let retained: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM delta_bases WHERE hash = ?1)
+                 OR EXISTS (SELECT 1 FROM replica_holds WHERE hash = ?1)
                  OR EXISTS (
                     SELECT 1 FROM files WHERE files.hash = ?1 AND NOT EXISTS (
                         SELECT 1 FROM released_files WHERE released_files.path = files.path
@@ -1075,7 +1395,7 @@ impl Catalog {
             "SELECT DISTINCT files.hash FROM files WHERE NOT EXISTS (
                 SELECT 1 FROM released_files
                 WHERE released_files.path = files.path AND released_files.hash = files.hash
-            ) UNION SELECT hash FROM delta_bases",
+            ) UNION SELECT hash FROM delta_bases UNION SELECT hash FROM replica_holds",
         )?;
         let previews = query_hashes(&tx, "SELECT DISTINCT hash FROM file_previews")?;
         let mut freed = sweep_hashed(&state.join("cache"), &bodies, None);
@@ -1216,16 +1536,37 @@ fn lookup(db: &Connection, path: &str) -> Result<(Peer, FileEntry)> {
     let path = path.replace('\\', "/");
     let (peer, entry) = db
         .query_row(
-            "SELECT files.path, files.size, files.hash, file_previews.hash, source.peer
+            "SELECT files.path, files.size, files.hash, file_previews.hash, file_times.payload, source.peer
              FROM files CROSS JOIN source LEFT JOIN file_previews ON file_previews.path = files.path
-             WHERE files.path = ?1",
+             LEFT JOIN file_times ON file_times.path = files.path WHERE files.path = ?1",
             [&path],
-            |row| Ok((row.get::<_, String>(4)?, read_entry(row)?)),
+            |row| Ok((row.get::<_, String>(5)?, read_entry(row)?)),
         )
         .optional()?
         .with_context(|| format!("file not found in the local index: {path:?}"))?;
     entry.validate()?;
     Ok((peer.parse()?, entry))
+}
+
+fn read_materialized(db: &Connection) -> Result<BTreeMap<String, String>> {
+    let mut query = db.prepare("SELECT path, hash FROM materialized_files")?;
+    Ok(query
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn read_storage(db: &Connection) -> Result<crate::storage::Storage> {
+    let data: Option<String> = db
+        .query_row(
+            "SELECT payload FROM storage_settings WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(data
+        .map(|data| serde_json::from_str(&data))
+        .transpose()?
+        .unwrap_or_default())
 }
 
 fn read_replica(db: &Connection) -> Result<Option<Replica>> {
@@ -1234,6 +1575,21 @@ fn read_replica(db: &Connection) -> Result<Option<Replica>> {
         .optional()?;
     data.map(|data| Ok(serde_json::from_str(&data)?))
         .transpose()
+}
+
+fn member_names(
+    db: &Connection,
+    origin: EndpointId,
+    share: ShareId,
+) -> Result<BTreeMap<String, String>> {
+    Ok(read_routes(db, share)?
+        .into_iter()
+        .filter_map(|route| {
+            route.verify(origin, share).ok()?;
+            let member = route.ticket.member;
+            Some((member.to_string(), route.announcement.name(origin, member)?))
+        })
+        .collect())
 }
 
 fn read_routes(db: &Connection, share: ShareId) -> Result<Vec<Route>> {
@@ -1292,6 +1648,18 @@ fn read_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileEntry> {
         size: u64::try_from(size).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, size))?,
         hash: row.get(2)?,
         preview_hash: row.get(3)?,
+        times: row
+            .get::<_, Option<String>>(4)?
+            .map(|payload| {
+                serde_json::from_str(&payload).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .transpose()?,
         mtime: None,
         created: None,
     })

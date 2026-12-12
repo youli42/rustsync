@@ -16,6 +16,17 @@ const MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 8192;
 const PREVIEW_DIMENSION: u32 = 256;
 
+pub(crate) fn dimensions(root: &Dir, entry: &FileEntry) -> Option<(u32, u32)> {
+    let format = ImageFormat::from_path(&entry.path).ok()?;
+    if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
+        return None;
+    }
+    let file = root.open(&entry.path).ok()?;
+    ImageReader::with_format(std::io::BufReader::new(file), format)
+        .into_dimensions()
+        .ok()
+}
+
 pub(crate) fn generate(root: &Dir, entry: &FileEntry) -> Option<Vec<u8>> {
     let format = ImageFormat::from_path(&entry.path).ok()?;
     if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png) || entry.size > MAX_INPUT_BYTES {
@@ -28,6 +39,28 @@ pub(crate) fn generate(root: &Dir, entry: &FileEntry) -> Option<Vec<u8>> {
     if input.len() as u64 != entry.size || blake3::hash(&input).to_hex().as_str() != entry.hash {
         return None;
     }
+    encode(&input, format)
+}
+
+pub fn browser_thumbnail(path: &Path) -> Option<Vec<u8>> {
+    let format = ImageFormat::from_path(path).ok()?;
+    if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_INPUT_BYTES {
+        return None;
+    }
+    let mut input = Vec::new();
+    file.take(MAX_INPUT_BYTES + 1)
+        .read_to_end(&mut input)
+        .ok()?;
+    (input.len() as u64 <= MAX_INPUT_BYTES)
+        .then(|| encode(&input, format))
+        .flatten()
+}
+
+fn encode(input: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
     let mut reader = ImageReader::with_format(Cursor::new(input), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIMENSION);

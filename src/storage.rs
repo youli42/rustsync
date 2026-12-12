@@ -1,0 +1,129 @@
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::{Catalog, validate_path};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    Online,
+    #[default]
+    Offline,
+    Pinned,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageOptions {
+    pub idle_days: u32,
+    pub thumbnails: bool,
+    pub metadata: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Storage {
+    pub options: StorageOptions,
+    pub policies: BTreeMap<String, Availability>,
+    pub accessed: BTreeMap<String, u64>,
+}
+
+impl Storage {
+    pub fn load(state: &Path) -> Result<Self> {
+        Catalog::open(state)?.load_storage()
+    }
+
+    pub fn update(state: &Path, update: impl FnOnce(&mut Self)) -> Result<()> {
+        Catalog::open(state)?.update_storage(update)
+    }
+
+    pub fn policy(&self, mut path: &str) -> Option<Availability> {
+        loop {
+            if let Some(value) = self.policies.get(path) {
+                return Some(*value);
+            }
+            if path.is_empty() {
+                return None;
+            }
+            path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
+    }
+
+    pub fn set_policy(&mut self, path: &str, policy: Availability) {
+        let prefix = format!("{path}/");
+        self.policies
+            .retain(|key, _| !path.is_empty() && !key.starts_with(&prefix));
+        self.policies.insert(path.to_owned(), policy);
+        self.accessed.insert(path.to_owned(), now());
+    }
+
+    pub fn expires(&self, path: &str) -> Option<u64> {
+        let (parent, _) = path.rsplit_once('/').unwrap_or(("", ""));
+        let first = self
+            .accessed
+            .get(path)
+            .or_else(|| self.accessed.get(parent))
+            .copied()?;
+        (self.options.idle_days > 0 && self.policy(path) != Some(Availability::Pinned))
+            .then(|| first.saturating_add(u64::from(self.options.idle_days) * 86_400_000))
+    }
+
+    pub fn touch(state: &Path, path: &str) -> Result<()> {
+        Self::update(state, |storage| {
+            storage.accessed.insert(path.to_owned(), now());
+        })
+    }
+}
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as u64)
+}
+
+pub(crate) fn set_policy(state: &Path, path: &str, policy: Availability) -> Result<()> {
+    if !path.is_empty() {
+        validate_path(path)?;
+    }
+    Storage::update(state, |storage| storage.set_policy(path, policy))
+}
+
+pub(crate) fn set_options(state: &Path, options: StorageOptions) -> Result<()> {
+    ensure!(
+        options.idle_days <= 3650,
+        "retention must be within 3650 days"
+    );
+    Storage::update(state, |storage| storage.options = options)?;
+    if !options.metadata {
+        Catalog::open(state)?.clear_image_metadata()?;
+    }
+    if !options.thumbnails {
+        for name in ["offline-previews", "previews", "share-previews"] {
+            let directory = state.join(name);
+            let Ok(files) = std::fs::read_dir(&directory) else {
+                continue;
+            };
+            if directory.canonicalize().ok().as_deref() != Some(directory.as_path()) {
+                continue;
+            }
+            for entry in files.filter_map(Result::ok) {
+                let filename = entry.file_name();
+                if entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && filename
+                        .to_str()
+                        .and_then(|name| name.strip_suffix(".jpg"))
+                        .is_some_and(|hash| crate::catalog::validate_hash(hash).is_ok())
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Result, ensure};
 use iroh::{EndpointId, SecretKey, Signature};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 
 use crate::catalog::FileEntry;
 
@@ -49,14 +49,27 @@ pub(crate) struct Addresses {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+struct SignedName {
+    value: String,
+    signature: Signature,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Announcement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<SignedName>,
     pub addresses: Addresses,
     pub issued: i64,
     signature: Signature,
 }
 
 impl Announcement {
-    pub fn new(key: &SecretKey, origin: EndpointId, addresses: Addresses) -> Result<Self> {
+    pub fn new(
+        key: &SecretKey,
+        origin: EndpointId,
+        addresses: Addresses,
+        name: Option<&str>,
+    ) -> Result<Self> {
         let issued = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let signature = key.sign(&serde_json::to_vec(&(
             "rustsync/route/1",
@@ -64,11 +77,31 @@ impl Announcement {
             &addresses,
             issued,
         ))?);
+        let name = name
+            .filter(|name| valid_name(name))
+            .map(|value| -> Result<SignedName> {
+                Ok(SignedName {
+                    value: value.to_owned(),
+                    signature: key.sign(&name_payload(origin, issued, value)?),
+                })
+            })
+            .transpose()?;
         Ok(Self {
+            name,
             addresses,
             issued,
             signature,
         })
+    }
+
+    pub fn name(&self, origin: EndpointId, member: EndpointId) -> Option<String> {
+        let profile = self.name.as_ref()?;
+        if !valid_name(&profile.value) {
+            return None;
+        }
+        let payload = name_payload(origin, self.issued, &profile.value).ok()?;
+        member.verify(&payload, &profile.signature).ok()?;
+        Some(profile.value.clone())
     }
 
     fn verify(&self, origin: EndpointId, member: EndpointId) -> Result<()> {
@@ -93,6 +126,19 @@ impl Announcement {
     }
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control)
+}
+
+fn name_payload(origin: EndpointId, issued: i64, name: &str) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        "rustsync/device-name/1",
+        origin,
+        issued,
+        name,
+    ))?)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Route {
     pub ticket: Ticket,
@@ -106,14 +152,43 @@ impl Route {
     }
 }
 
+// Keep the content signature readable by peers that predate file timestamps.
 pub(crate) fn digest(entries: &[FileEntry]) -> Result<[u8; 32]> {
+    #[derive(Serialize)]
+    struct SignedEntry<'a> {
+        path: &'a str,
+        size: u64,
+        hash: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview_hash: Option<&'a str>,
+    }
+    hash_sequence(entries.iter().map(|entry| SignedEntry {
+        path: &entry.path,
+        size: entry.size,
+        hash: &entry.hash,
+        preview_hash: entry.preview_hash.as_deref(),
+    }))
+}
+
+pub(crate) fn times_digest(entries: &[FileEntry]) -> Result<[u8; 32]> {
+    hash_sequence(entries.iter().map(|entry| &entry.times))
+}
+
+fn hash_sequence(items: impl ExactSizeIterator<Item = impl Serialize>) -> Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
-    serde_json::to_writer(&mut hasher, entries)?;
+    let mut serializer = serde_json::Serializer::new(&mut hasher);
+    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+    for item in items {
+        seq.serialize_element(&item)?;
+    }
+    seq.end()?;
     Ok(*hasher.finalize().as_bytes())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Stamp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times_signature: Option<Signature>,
     pub revision: i64,
     pub digest: [u8; 32],
     signature: Signature,
@@ -128,10 +203,26 @@ impl Stamp {
             digest,
         ))?);
         Ok(Self {
+            times_signature: None,
             revision,
             digest,
             signature,
         })
+    }
+
+    pub fn sign_times(&mut self, key: &SecretKey, share: ShareId, times: [u8; 32]) -> Result<()> {
+        self.times_signature = Some(key.sign(&self.times_payload(share, times)?));
+        Ok(())
+    }
+
+    fn times_payload(&self, share: ShareId, times: [u8; 32]) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            "rustsync/file-times/1",
+            share,
+            self.revision,
+            self.digest,
+            times,
+        ))?)
     }
 
     pub fn verify(&self, origin: EndpointId, share: ShareId, entries: &[FileEntry]) -> Result<()> {
@@ -143,6 +234,17 @@ impl Stamp {
             &serde_json::to_vec(&("rustsync/index/1", share, self.revision, self.digest))?,
             &self.signature,
         )?;
+        if let Some(signature) = &self.times_signature {
+            origin.verify(
+                &self.times_payload(share, times_digest(entries)?)?,
+                signature,
+            )?;
+        } else {
+            ensure!(
+                entries.iter().all(|entry| entry.times.is_none()),
+                "unsigned file timestamps"
+            );
+        }
         Ok(())
     }
 }
@@ -187,6 +289,7 @@ mod tests {
                 address: "127.0.0.1:1234".parse().unwrap(),
                 alternatives: vec![],
             },
+            None,
         )
         .unwrap();
         let mut route = Route {

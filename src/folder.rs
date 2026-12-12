@@ -1,17 +1,20 @@
 use std::{
-    collections::BTreeSet,
-    fs::{self, File},
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, FileTimes},
     io,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use anyhow::{Context, Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
+use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
-    FolderSyncReport, IndexSnapshot, Receiver, ReplicaRegistration,
+    Availability, FolderSyncReport, IndexSnapshot, Receiver, ReplicaRegistration, StorageOptions,
     catalog::{Catalog, FileEntry},
+    storage::{self, Storage},
 };
 
 const METADATA: &str = ".RustSync";
@@ -32,9 +35,47 @@ pub(crate) fn metadata_directory(directory: &Path) -> Result<PathBuf> {
     Ok(state)
 }
 
+pub(crate) fn directories(root: &Dir) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut unvisited = vec![(root.try_clone()?, String::new())];
+    while let Some((directory, prefix)) = unvisited.pop() {
+        for entry in directory.entries()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if crate::catalog::validate_path(name).is_err()
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                continue;
+            }
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if let Ok(child) = directory.open_dir(name) {
+                found.push(path.clone());
+                unvisited.push((child, path));
+            }
+        }
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    #[default]
+    Full,
+    Selective,
+}
+
 pub struct FolderReplica {
     pub directory: PathBuf,
     receiver: Receiver,
+    local_index: Mutex<BTreeMap<String, FileEntry>>,
+    copies: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 impl FolderReplica {
@@ -44,6 +85,8 @@ impl FolderReplica {
         Ok(Self {
             directory,
             receiver,
+            local_index: Mutex::default(),
+            copies: Mutex::default(),
         })
     }
 
@@ -51,16 +94,148 @@ impl FolderReplica {
         let Some(mut index) = self.receiver.index()? else {
             return Ok(None);
         };
+        let catalog = Catalog::open(&self.receiver.state)?;
+        let materialized = catalog.materialized_files()?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        let storage = catalog.load_storage()?;
+        index.directories = directories(&root)?;
+        let copies = self.copies.lock().unwrap();
         for entry in &mut index.files {
-            entry.local = root
-                .symlink_metadata(&entry.path)
-                .is_ok_and(|meta| meta.is_file())
+            entry.local = materialized.get(&entry.path) == Some(&entry.content_hash)
+                && root
+                    .symlink_metadata(&entry.path)
+                    .is_ok_and(|meta| meta.is_file())
                 && root
                     .canonicalize(&entry.path)
                     .is_ok_and(|relative| relative == Path::new(&entry.path));
+            entry.pinned = storage.policy(&entry.path) == Some(Availability::Pinned);
+            entry.expires_ms = entry.local.then(|| storage.expires(&entry.path)).flatten();
+            entry.dimensions = if storage.options.metadata {
+                catalog.dimensions(&entry.content_hash)?
+            } else {
+                None
+            };
+            entry.has_preview = storage.options.thumbnails
+                && (entry.has_preview
+                    || self
+                        .receiver
+                        .state
+                        .join("offline-previews")
+                        .join(format!("{}.jpg", entry.content_hash))
+                        .is_file());
+            entry.holders = copies
+                .iter()
+                .filter(|(_, files)| files.get(&entry.path) == Some(&entry.content_hash))
+                .map(|(peer, _)| peer.clone())
+                .collect();
+            if copies.is_empty() {
+                entry
+                    .holders
+                    .extend(index.peer.split_once('@').map(|(peer, _)| peer.to_owned()));
+            }
         }
         Ok(Some(index))
+    }
+
+    pub fn storage_options(&self) -> Result<StorageOptions> {
+        Ok(Storage::load(&self.receiver.state)?.options)
+    }
+
+    pub fn set_storage_options(&self, options: StorageOptions) -> Result<()> {
+        storage::set_options(&self.receiver.state, options)
+    }
+
+    pub fn set_policy(&self, path: &str, policy: Availability) -> Result<()> {
+        storage::set_policy(&self.receiver.state, path, policy)
+    }
+
+    pub fn touch(&self, path: &str) -> Result<()> {
+        Storage::touch(&self.receiver.state, path)
+    }
+
+    pub fn offline_preview(&self, path: &str) -> Result<Vec<u8>> {
+        ensure!(self.storage_options()?.thumbnails, "未开启缩略图缓存。");
+        let (_, file) = Catalog::open(&self.receiver.state)?.lookup(path)?;
+        let cached = self
+            .receiver
+            .state
+            .join("offline-previews")
+            .join(format!("{}.jpg", file.hash));
+        match fs::read(&cached) {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => Ok(self.receiver.preview(path)?.jpeg),
+        }
+    }
+
+    fn remember_index(&self, root: &Dir, entry: &FileEntry) -> Result<()> {
+        let directory = self.receiver.state.join("offline-previews");
+        let path = directory.join(format!("{}.jpg", entry.hash));
+        let options = self.storage_options()?;
+        if options.metadata {
+            Catalog::open(&self.receiver.state)?.index_image(root, entry)?;
+        }
+        if !options.thumbnails || path.is_file() {
+            return Ok(());
+        }
+        if let Some(bytes) = crate::thumbnail::generate(root, entry) {
+            fs::create_dir_all(&directory)?;
+            let mut temp = NamedTempFile::new_in(&directory)?;
+            use std::io::Write;
+            temp.write_all(&bytes)?;
+            temp.persist(path)?;
+        }
+        Ok(())
+    }
+
+    async fn report_inventory(
+        &self,
+        peer: crate::network::Peer,
+        entries: &[FileEntry],
+    ) -> Result<()> {
+        if peer.share.is_none() {
+            return Ok(());
+        }
+        let catalog = Catalog::open(&self.receiver.state)?;
+        let Some(replica) = catalog.replica(peer)? else {
+            return Ok(());
+        };
+        let materialized = catalog.materialized_files()?;
+        let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        let mut available = Vec::new();
+        for entry in entries {
+            let cached = self.receiver.state.join("cache").join(&entry.hash);
+            if !catalog.is_released(entry)?
+                && (cached
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == entry.size)
+                    || (materialized.get(&entry.path) == Some(&entry.hash)
+                        && root
+                            .symlink_metadata(&entry.path)
+                            .is_ok_and(|meta| meta.is_file() && meta.len() == entry.size)))
+            {
+                available.push(entry.clone());
+            }
+        }
+        let hosts = self.receiver.received_hosts(&catalog, peer)?;
+        let copies = self
+            .receiver
+            .replica_client(peer, replica)?
+            .inventory(&hosts, &available)
+            .await?;
+        *self.copies.lock().unwrap() = copies;
+        Ok(())
+    }
+
+    pub fn sync_mode(&self) -> Result<SyncMode> {
+        Catalog::open(&self.receiver.state)?.sync_mode()
+    }
+
+    pub fn set_sync_mode(&self, mode: SyncMode) -> Result<()> {
+        Catalog::open(&self.receiver.state)?.set_sync_mode(mode)
+    }
+
+    pub async fn share_code(&self, kind: crate::ShareCodeKind) -> Result<String> {
+        self.receiver.member_share_code(kind).await
     }
 
     pub fn backup_deleted(&self) -> Result<bool> {
@@ -80,7 +255,12 @@ impl FolderReplica {
     }
 
     pub fn local_path(&self, path: &str) -> Result<PathBuf> {
-        let (_, entry) = Catalog::open(&self.receiver.state)?.lookup(path)?;
+        let catalog = Catalog::open(&self.receiver.state)?;
+        let (_, entry) = catalog.lookup(path)?;
+        ensure!(
+            catalog.materialized_files()?.get(path) == Some(&entry.hash),
+            "the local file is not up to date"
+        );
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let relative = root.canonicalize(&entry.path)?;
         ensure!(
@@ -100,12 +280,17 @@ impl FolderReplica {
         let mut catalog = Catalog::open(&self.receiver.state)?;
         let (_, entry) = catalog.lookup(path)?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        ensure!(
+            !catalog.is_held(&entry.hash)? || catalog.is_released(&entry)?,
+            "这是另一台设备保留的可恢复副本，请先在那台设备下载原文件。"
+        );
         let file = hash_file(&root, path)?;
         ensure!(
             file.as_ref().is_none_or(|hash| hash == &entry.hash),
             "the local copy has changes that are not on the publisher"
         );
         if file.is_some() {
+            self.remember_index(&root, &entry)?;
             root.remove_file(path)?;
         }
         let cached = catalog.release(path, &self.receiver.state)?;
@@ -113,9 +298,9 @@ impl FolderReplica {
     }
 
     pub async fn download(&self, path: &str) -> Result<u64> {
+        let (cached, received) = self.receiver.get_with_stats(path).await?;
         let _guard = self.lock().await?;
         let catalog = Catalog::open(&self.receiver.state)?;
-        let (cached, received) = self.receiver.get_with_stats(path).await?;
         let (_, entry) = catalog.lookup(path)?;
         ensure!(
             cached.file_name().and_then(|name| name.to_str()) == Some(entry.hash.as_str()),
@@ -125,25 +310,31 @@ impl FolderReplica {
         let manifest = catalog.materialized_files()?;
         let previous = manifest.get(path);
         if hash_file(&root, path)?.as_ref() != Some(&entry.hash) {
-            self.install_file(&root, path, &cached, previous)?;
+            self.install_file(&root, &entry, &cached, previous)?;
+        } else {
+            apply_existing_times(&root, &entry)?;
         }
         catalog.mark_materialized(&entry)?;
+        self.remember_index(&root, &entry)?;
+        self.touch(path)?;
         Ok(received)
     }
 
     fn install_file(
         &self,
         root: &Dir,
-        path: &str,
+        entry: &FileEntry,
         cached: &Path,
         previous: Option<&String>,
     ) -> Result<()> {
+        let path = entry.path.as_str();
         let target = Path::new(path);
         if let Some(parent) = target.parent().filter(|path| !path.as_os_str().is_empty()) {
             ensure_parents(root, &self.directory, parent)?;
         }
         let (mut temp, slot) = temporary_slot(root, &self.directory, "staging")?;
         io::copy(&mut File::open(cached)?, temp.as_file_mut())?;
+        apply_times(temp.as_file(), entry)?;
         temp.as_file_mut().sync_all()?;
         if let Ok(meta) = root.symlink_metadata(target)
             && (!meta.is_file() || hash_file(root, path)?.as_ref() != previous)
@@ -154,18 +345,109 @@ impl FolderReplica {
         Ok(())
     }
 
+    fn scan_local(&self, root: &Dir, force: bool) -> Result<Vec<FileEntry>> {
+        let mut indexed = self.local_index.lock().unwrap();
+        *indexed = crate::catalog::scan_tree(root, Some(&indexed), force)?;
+        Ok(indexed.values().cloned().collect())
+    }
+
+    async fn upload_changes(
+        &self,
+        peer: crate::network::Peer,
+        entries: &[FileEntry],
+        force: bool,
+    ) -> Result<bool> {
+        if peer.share.is_none() {
+            return Ok(false);
+        }
+        let catalog = Catalog::open(&self.receiver.state)?;
+        let Some(replica) = catalog.replica(peer)? else {
+            return Ok(false);
+        };
+        let client = self.receiver.replica_client(peer, replica)?;
+        let hosts = self.receiver.received_hosts(&catalog, peer)?;
+        let versions: BTreeMap<_, _> = entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.hash.as_str()))
+            .collect();
+        let manifest = catalog.materialized_files()?;
+        let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        let state = self.receiver.state.clone();
+        let local = self.scan_local(&root, force)?;
+        let mut uploaded = false;
+        for entry in local {
+            let current = versions.get(entry.path.as_str()).copied();
+            let baseline = manifest.get(&entry.path).map(String::as_str);
+            if current == Some(&entry.hash) || current != baseline {
+                continue;
+            }
+            let mut file = root.open(&entry.path)?.into_std();
+            // Capture the submitted version so the node can serve it as a replica immediately.
+            let cache = state.join("cache");
+            fs::create_dir_all(&cache)?;
+            let mut staged = NamedTempFile::new_in(&cache)?;
+            io::copy(&mut file, staged.as_file_mut())?;
+            use std::io::Seek;
+            staged.as_file_mut().rewind()?;
+            match client
+                .upload(&hosts, &entry, baseline, staged.reopen()?)
+                .await
+            {
+                Ok(true) => {
+                    staged.persist(cache.join(&entry.hash))?;
+                    catalog.mark_materialized(&entry)?;
+                    uploaded = true;
+                }
+                Ok(false) => {}
+                Err(error) => eprintln!("Upload {}: {error:#}", entry.path),
+            }
+        }
+        Ok(uploaded)
+    }
+
+    pub async fn rename(&self, path: &str, destination: &str) -> Result<()> {
+        let mut catalog = Catalog::open(&self.receiver.state)?;
+        let (peer, replica) = catalog
+            .replica_owner()?
+            .context("no active shared folder")?;
+        let hosts = self.receiver.received_hosts(&catalog, peer)?;
+        self.receiver
+            .replica_client(peer, replica)?
+            .rename(&hosts, path, destination)
+            .await?;
+        let _guard = self.lock().await?;
+        let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        if root.symlink_metadata(path).is_ok()
+            && root
+                .symlink_metadata(destination)
+                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        {
+            root.rename(path, &root, destination)?;
+            catalog.rename_materialized(path, destination)?;
+        }
+        Ok(())
+    }
+
     pub async fn sync(
         &self,
         pairing: &str,
         backup_deleted: bool,
         force: bool,
     ) -> Result<FolderSyncReport> {
-        let _guard = self.lock().await?;
-        let (peer, entries) = self.receiver.sync_connection(pairing, None, force).await?;
+        let mode = self.sync_mode()?;
+        let (peer, mut entries) = self.receiver.sync_connection(pairing, None, force).await?;
+        if self.upload_changes(peer, &entries, force).await? {
+            entries = self
+                .receiver
+                .sync_connection(&peer.to_string(), None, false)
+                .await?
+                .1;
+        }
         let relative_paths: BTreeSet<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
         let mut catalog = Catalog::open(&self.receiver.state)?;
         let manifest = catalog.materialized_files()?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        let guard = self.lock().await?;
         for (path, previous) in &manifest {
             if relative_paths.contains(path.as_str()) {
                 continue;
@@ -175,6 +457,7 @@ impl FolderReplica {
                 size: 0,
                 hash: previous.clone(),
                 preview_hash: None,
+                times: None,
                 mtime: None,
                 created: None,
             };
@@ -190,30 +473,84 @@ impl FolderReplica {
             }
             catalog.forget_materialized(path)?;
         }
+        drop(guard);
+        let policy = catalog.load_storage()?;
+        if policy.options.idle_days != 0 {
+            Storage::update(&self.receiver.state, |saved| {
+                for entry in &entries {
+                    if manifest.contains_key(&entry.path) {
+                        saved
+                            .accessed
+                            .entry(entry.path.clone())
+                            .or_insert_with(storage::now);
+                    }
+                }
+            })?;
+        }
         let mut downloaded_bytes = 0_u64;
         for entry in &entries {
-            if !force && catalog.is_released(entry)? {
+            let availability = policy.policy(&entry.path);
+            if availability == Some(Availability::Online)
+                || policy
+                    .expires(&entry.path)
+                    .is_some_and(|deadline| deadline <= storage::now())
+            {
+                if root
+                    .symlink_metadata(&entry.path)
+                    .is_ok_and(|meta| meta.is_file())
+                {
+                    let _ = self.release(&entry.path).await;
+                }
+                continue;
+            }
+            if !force && availability != Some(Availability::Pinned) && catalog.is_released(entry)? {
                 continue;
             }
             let previous = manifest.get(&entry.path);
+            if mode == SyncMode::Selective
+                && availability.is_none()
+                && previous != Some(&entry.hash)
+            {
+                continue;
+            }
             if !force
                 && previous == Some(&entry.hash)
-                && root
-                    .symlink_metadata(&entry.path)
-                    .is_ok_and(|meta| meta.is_file())
+                && let Ok(meta) = root.symlink_metadata(&entry.path)
+                && meta.is_file()
             {
+                // A timestamp-only refresh must preserve locally edited bodies.
+                self.remember_index(&root, entry)?;
+                if times_need_update(&meta, entry)
+                    && hash_file(&root, &entry.path)?.as_ref() == Some(&entry.hash)
+                {
+                    apply_existing_times(&root, entry)?;
+                }
                 continue;
             }
             let local = hash_file(&root, &entry.path)?;
             if local.as_ref() != Some(&entry.hash) {
+                if mode == SyncMode::Selective && availability.is_none() {
+                    continue;
+                }
                 let (cached, received) = self.receiver.get_once(&mut catalog, peer, entry).await?;
                 downloaded_bytes = downloaded_bytes.saturating_add(received);
-                self.install_file(&root, &entry.path, &cached, previous)?;
+                let _guard = self.lock().await?;
+                if Storage::load(&self.receiver.state)?.policy(&entry.path)
+                    == Some(Availability::Online)
+                {
+                    continue;
+                }
+                self.install_file(&root, entry, &cached, previous)?;
+                self.touch(&entry.path)?;
+            } else {
+                apply_existing_times(&root, entry)?;
             }
+            self.remember_index(&root, entry)?;
             if previous != Some(&entry.hash) {
                 catalog.mark_materialized(entry)?;
             }
         }
+        let _ = self.report_inventory(peer, &entries).await;
         Ok(FolderSyncReport {
             files: entries.len(),
             downloaded_bytes,
@@ -221,7 +558,54 @@ impl FolderReplica {
     }
 }
 
-fn hash_file(root: &Dir, path: &str) -> Result<Option<String>> {
+fn times_need_update(metadata: &cap_std::fs::Metadata, entry: &FileEntry) -> bool {
+    let Some(times) = &entry.times else {
+        return false;
+    };
+    let different = |current: io::Result<cap_std::time::SystemTime>,
+                     wanted: Option<crate::catalog::FileTimestamp>| {
+        wanted
+            .and_then(|time| time.system_time())
+            .is_some_and(|wanted| {
+                current.ok().is_none_or(|current| {
+                    let current = current.into_std();
+                    current
+                        .duration_since(wanted)
+                        .or_else(|_| wanted.duration_since(current))
+                        .is_ok_and(|delta| delta.as_nanos() >= 100)
+                })
+            })
+    };
+    different(metadata.modified(), times.modified)
+        || (cfg!(windows) && different(metadata.created(), times.created))
+}
+
+fn apply_existing_times(root: &Dir, entry: &FileEntry) -> Result<()> {
+    if times_need_update(&root.symlink_metadata(&entry.path)?, entry) {
+        let file = root.open_with(&entry.path, cap_std::fs::OpenOptions::new().write(true))?;
+        apply_times(&file.into_std(), entry)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_times(file: &File, entry: &FileEntry) -> Result<()> {
+    let Some(times) = &entry.times else {
+        return Ok(());
+    };
+    let mut values = FileTimes::new();
+    if let Some(time) = times.modified.and_then(|time| time.system_time()) {
+        values = values.set_modified(time);
+    }
+    #[cfg(windows)]
+    if let Some(time) = times.created.and_then(|time| time.system_time()) {
+        use std::os::windows::fs::FileTimesExt;
+        values = values.set_created(time);
+    }
+    file.set_times(values)
+        .with_context(|| format!("preserve timestamps for {}", entry.path))
+}
+
+pub(crate) fn hash_file(root: &Dir, path: &str) -> Result<Option<String>> {
     match root.symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return Ok(None),
@@ -269,7 +653,7 @@ fn ensure_parents(root: &Dir, root_path: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn temporary_slot(
+pub(crate) fn temporary_slot(
     root: &Dir,
     root_path: &Path,
     category: &str,

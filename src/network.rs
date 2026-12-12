@@ -23,11 +23,13 @@ use tokio::{
 };
 
 use crate::{
+    ShareCodeKind, SyncMode,
     catalog::{Catalog, FileEntry, Share},
     delta, hosts,
     peer::{self, Addresses, Announcement, Replica, Route, ShareId, Stamp, Ticket},
     presence::{self, Group, Report},
     thumbnail,
+    transfer::{Transfer, Transfers},
 };
 use tokio_stream::StreamExt;
 
@@ -52,11 +54,70 @@ static TEST_TRANSFER_IDLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub(crate) struct DirectPeers {
     direct: watch::Sender<BTreeMap<String, usize>>,
     pub presence: presence::Hub,
+    pub transfers: Transfers,
+    pub device_name: Arc<RwLock<Option<String>>>,
+    pub persistent_tracking: Arc<std::sync::atomic::AtomicBool>,
+    reverse: Arc<ReverseLinks>,
+}
+
+type ReverseKey = (ShareId, EndpointId);
+type ReverseLinks = std::sync::Mutex<BTreeMap<ReverseKey, Connection>>;
+
+struct ReverseLink {
+    peers: DirectPeers,
+    key: ReverseKey,
+    id: usize,
+}
+
+impl Drop for ReverseLink {
+    fn drop(&mut self) {
+        let mut links = self.peers.reverse.lock().unwrap();
+        if links
+            .get(&self.key)
+            .is_some_and(|conn| conn.stable_id() == self.id)
+        {
+            links.remove(&self.key);
+        }
+    }
 }
 
 impl DirectPeers {
     pub(crate) fn watch(&self) -> watch::Receiver<BTreeMap<String, usize>> {
         self.direct.subscribe()
+    }
+
+    fn offer_reverse(&self, share: ShareId, conn: &Connection) -> ReverseLink {
+        let key = (share, conn.remote_id());
+        self.reverse.lock().unwrap().insert(key, conn.clone());
+        ReverseLink {
+            peers: self.clone(),
+            key,
+            id: conn.stable_id(),
+        }
+    }
+
+    fn reverse_connection(&self, share: ShareId, member: EndpointId) -> Option<Connection> {
+        self.reverse.lock().unwrap().get(&(share, member)).cloned()
+    }
+
+    fn track_presence(
+        &self,
+        group: &Group,
+        id: EndpointId,
+    ) -> Option<(DirectConnection, presence::Tracking)> {
+        self.persistent_tracking
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| (self.track(id), group.track(id)))
+    }
+
+    fn announcement(
+        &self,
+        identity: &SecretKey,
+        origin: EndpointId,
+        addr: Addresses,
+    ) -> Result<Announcement> {
+        let name = self.device_name.read().unwrap();
+        Announcement::new(identity, origin, addr, name.as_deref())
     }
 
     fn track(&self, id: EndpointId) -> DirectConnection {
@@ -153,6 +214,20 @@ enum Request {
     },
     Index,
     ForceIndex,
+    Inventory,
+    Hold {
+        path: String,
+        hash: String,
+        hold: bool,
+    },
+    Upload {
+        entry: FileEntry,
+        expected: Option<String>,
+    },
+    Rename {
+        path: String,
+        destination: String,
+    },
     Register {
         announcement: Option<Announcement>,
     },
@@ -162,6 +237,12 @@ enum Request {
     },
     WatchPresence {
         ticket: Ticket,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reverse: bool,
+    },
+    Invite {
+        ticket: Ticket,
+        kind: ShareCodeKind,
     },
     File {
         path: String,
@@ -176,6 +257,13 @@ enum Request {
 enum Response {
     Selected,
     Joined,
+    Stored,
+    Copies(BTreeMap<String, BTreeMap<String, String>>),
+    Conflict,
+    Invitation {
+        token: [u8; 32],
+        mode: SyncMode,
+    },
     /// 后面跟若干批文件和一条空帧作为结束标记。
     Index,
     PeerIndex(Stamp),
@@ -346,7 +434,6 @@ pub(crate) async fn start_replica(
 pub(crate) struct Router {
     pub origins: Arc<RwLock<BTreeMap<ShareId, Arc<Origin>>>>,
     pub replicas: Arc<RwLock<BTreeSet<PathBuf>>>,
-    pub device_name: Arc<RwLock<Option<String>>>,
 }
 
 pub(crate) struct Origin {
@@ -356,9 +443,73 @@ pub(crate) struct Origin {
     namespace: ShareId,
     identity: SecretKey,
     presence: Group,
+    inventories: std::sync::Mutex<BTreeMap<EndpointId, Inventory>>,
+}
+
+struct Inventory {
+    updated: std::time::Instant,
+    files: BTreeMap<String, String>,
 }
 
 impl Origin {
+    pub fn copies(&self) -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut members = self.inventories.lock().unwrap();
+        members.retain(|_, report| report.updated.elapsed() < Duration::from_secs(60));
+        members
+            .iter()
+            .map(|(peer, report)| (peer.to_string(), report.files.clone()))
+            .collect()
+    }
+
+    pub fn writable_directory(&self) -> Result<&Path> {
+        let ShareAccess::Codes { folder, .. } = &self.access else {
+            bail!("this share does not accept writes")
+        };
+        ensure!(
+            self.state.parent() == Some(folder),
+            "this share does not accept writes"
+        );
+        Ok(folder)
+    }
+
+    pub async fn lock(&self) -> Result<fs::File> {
+        let state = self.state.clone();
+        let namespace = self.namespace;
+        tokio::task::spawn_blocking(move || Catalog::lock_origin(&state, namespace)).await?
+    }
+
+    pub async fn rename(&self, path: &str, destination: &str) -> Result<()> {
+        crate::catalog::validate_path(path)?;
+        crate::catalog::validate_path(destination)?;
+        ensure!(
+            Path::new(path).parent() == Path::new(destination).parent(),
+            "rename must stay in the same folder"
+        );
+        let folder = self.writable_directory()?;
+        let _guard = self.lock().await?;
+        let prefix = format!("{path}/");
+        ensure!(
+            !Catalog::open(&self.state)?
+                .evicted()?
+                .keys()
+                .any(|key| key == path || key.starts_with(&prefix)),
+            "请先下载目录中仅在线的文件。"
+        );
+        let root = cap_std::fs::Dir::open_ambient_dir(folder, cap_std::ambient_authority())?;
+        ensure!(
+            root.canonicalize(path)? == Path::new(path),
+            "invalid shared path"
+        );
+        ensure!(
+            root.symlink_metadata(destination)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "a file or folder already uses that name"
+        );
+        root.rename(path, &root, destination)?;
+        self.share.refresh_since(std::time::Instant::now())?;
+        Ok(())
+    }
+
     pub fn new(
         identity: SecretKey,
         access: ShareAccess,
@@ -379,6 +530,7 @@ impl Origin {
             namespace,
             identity,
             presence,
+            inventories: Default::default(),
         })
     }
 }
@@ -406,8 +558,7 @@ async fn handle_routed(
         write_frame(&mut send, &encode(&reply, RESPONSE_LIMIT)?).await?;
         send.finish()?;
         if let Some(origin) = origin {
-            return handle_origin(conn, &origin, direct_peers, None, Some(&router.device_name))
-                .await;
+            return handle_origin(conn, &origin, direct_peers, None).await;
         }
         return Ok(());
     }
@@ -427,18 +578,11 @@ async fn handle_routed(
             }
         }
         if let Some(origin) = authorized {
-            return handle_origin(
-                conn,
-                &origin,
-                direct_peers,
-                Some((send, recv, request)),
-                Some(&router.device_name),
-            )
-            .await;
+            return handle_origin(conn, &origin, direct_peers, Some((send, recv, request))).await;
         }
     }
     let state = match &request {
-        Request::PeerHello { ticket, .. } | Request::WatchPresence { ticket } => {
+        Request::PeerHello { ticket, .. } | Request::WatchPresence { ticket, .. } => {
             let paths = router.replicas.read().unwrap().clone();
             paths.into_iter().find(|state| {
                 Catalog::open(state)
@@ -549,7 +693,7 @@ async fn accept_requests(
                     let result = async {
                         let conn = timeout(IO_TIMEOUT, incoming).await.context("handshake timed out")??;
                         match service.as_ref() {
-                            Service::Origin(origin) => handle_origin(conn, origin, &direct_peers, None, None).await,
+                            Service::Origin(origin) => handle_origin(conn, origin, &direct_peers, None).await,
                             Service::Router(router) => handle_routed(conn, router, &direct_peers, &identity).await,
                         }
                     }.await;
@@ -571,12 +715,84 @@ async fn signed_index(origin: Arc<Origin>, force: bool) -> Result<(Vec<FileEntry
         origin.share.refresh(std::time::Instant::now(), force)?;
         let entries = origin.share.snapshot();
         let digest = peer::digest(&entries)?;
-        let revision = Catalog::open(&origin.state)?.origin_revision(origin.namespace, digest)?;
-        let stamp = Stamp::issue(&origin.identity, origin.namespace, revision, digest)?;
+        let times = peer::times_digest(&entries)?;
+        let mut version = blake3::Hasher::new();
+        version.update(&digest);
+        version.update(&times);
+        let revision = Catalog::open(&origin.state)?
+            .origin_revision(origin.namespace, *version.finalize().as_bytes())?;
+        let mut stamp = Stamp::issue(&origin.identity, origin.namespace, revision, digest)?;
+        stamp.sign_times(&origin.identity, origin.namespace, times)?;
         Ok((entries, stamp))
     })
     .await
     .context("refresh shared index")?
+}
+
+async fn store_upload(
+    origin: &Origin,
+    peers: &DirectPeers,
+    device: EndpointId,
+    recv: &mut RecvStream,
+    entry: &FileEntry,
+    expected: Option<&str>,
+) -> Result<bool> {
+    entry.validate()?;
+    let folder = origin.writable_directory()?;
+    let transfer = peers
+        .transfers
+        .start(device, &entry.path, &entry.hash, entry.size, false);
+    let mut downloaded = 0;
+    let staged = receive_file(recv, entry, &origin.state, None, &mut downloaded, &transfer).await?;
+    crate::folder::apply_times(staged.as_file(), entry)?;
+    staged.as_file().sync_all()?;
+    let _guard = origin.lock().await?;
+    let root = cap_std::fs::Dir::open_ambient_dir(folder, cap_std::ambient_authority())?;
+    let target = Path::new(&entry.path);
+    if Catalog::open(&origin.state)?
+        .evicted()?
+        .contains_key(&entry.path)
+    {
+        return Ok(false);
+    }
+    let current = crate::folder::hash_file(&root, &entry.path)?;
+    if current.as_deref() == Some(entry.hash.as_str()) {
+        return Ok(true);
+    }
+    if current.as_deref() != expected
+        || (current.is_none() && root.symlink_metadata(target).is_ok())
+    {
+        return Ok(false);
+    }
+    prepare_target(&root, target)?;
+    let name = staged
+        .path()
+        .file_name()
+        .context("missing staged file name")?;
+    root.rename(Path::new(".RustSync").join(name), &root, target)?;
+    origin.share.refresh_since(std::time::Instant::now())?;
+    transfer.complete();
+    Ok(true)
+}
+
+pub(crate) fn prepare_target(root: &cap_std::fs::Dir, target: &Path) -> Result<()> {
+    let mut current = PathBuf::new();
+    if let Some(parent) = target.parent() {
+        for component in parent.components() {
+            current.push(component);
+            match root.symlink_metadata(&current) {
+                Ok(meta) => ensure!(
+                    meta.is_dir() && root.canonicalize(&current)? == current,
+                    "invalid shared parent"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    root.create_dir(&current)?
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn handle_origin(
@@ -584,7 +800,6 @@ async fn handle_origin(
     origin: &Arc<Origin>,
     direct_peers: &DirectPeers,
     mut first: Option<(SendStream, RecvStream, Request)>,
-    device_name: Option<&RwLock<Option<String>>>,
 ) -> Result<()> {
     let device = conn.remote_id();
     let mut authorized = origin.access.permits(device, None).await?;
@@ -610,9 +825,78 @@ async fn handle_origin(
                     Response::Error("共享码无效、已过期或已被另一台设备使用。".into())
                 }
             }
-            Request::WatchPresence { ticket } if authorized => {
+            Request::Inventory if authorized => {
+                let files = read_index(recv)
+                    .await?
+                    .into_iter()
+                    .map(|file| (file.path, file.hash))
+                    .collect();
+                origin.inventories.lock().unwrap().insert(
+                    device,
+                    Inventory {
+                        updated: std::time::Instant::now(),
+                        files,
+                    },
+                );
+                let mut copies = origin.copies();
+                let evicted = Catalog::open(&origin.state)?.evicted()?;
+                copies.insert(
+                    origin.identity.public().to_string(),
+                    origin
+                        .share
+                        .snapshot()
+                        .into_iter()
+                        .filter(|file| !evicted.contains_key(&file.path))
+                        .map(|file| (file.path, file.hash))
+                        .collect(),
+                );
+                Response::Copies(copies)
+            }
+            Request::Upload { entry, expected } if authorized => {
+                match store_upload(
+                    origin,
+                    direct_peers,
+                    device,
+                    &mut recv,
+                    &entry,
+                    expected.as_deref(),
+                )
+                .await
+                {
+                    Ok(true) => Response::Stored,
+                    Ok(false) => Response::Conflict,
+                    Err(error) => Response::Error(format!("{error:#}")),
+                }
+            }
+            Request::Rename { path, destination } if authorized => {
+                match origin.rename(&path, &destination).await {
+                    Ok(()) => Response::Stored,
+                    Err(error) => Response::Error(format!("{error:#}")),
+                }
+            }
+            Request::Invite { ticket, kind } if authorized => {
                 ticket.verify(origin.identity.public(), origin.namespace, device)?;
-                return serve_presence(send, recv, &origin.presence).await;
+                if let ShareAccess::Codes { state, folder } = &origin.access {
+                    let state = state.clone();
+                    let folder = folder.clone();
+                    tokio::task::spawn_blocking(move || -> Result<Response> {
+                        let mut catalog = Catalog::open(&state)?;
+                        let token =
+                            catalog.share_code(folder.as_os_str().as_encoded_bytes(), kind)?;
+                        Ok(Response::Invitation {
+                            token,
+                            mode: catalog.sync_mode()?,
+                        })
+                    })
+                    .await??
+                } else {
+                    Response::Error("该共享使用手动设备授权。".into())
+                }
+            }
+            Request::WatchPresence { ticket, reverse } if authorized => {
+                ticket.verify(origin.identity.public(), origin.namespace, device)?;
+                let _link = reverse.then(|| direct_peers.offer_reverse(origin.namespace, &conn));
+                return serve_presence(send, recv, &origin.presence, direct_peers, device).await;
             }
             Request::Index | Request::ForceIndex if authorized => {
                 tracked.get_or_insert_with(|| {
@@ -634,7 +918,7 @@ async fn handle_origin(
                     device,
                     stamp,
                     announcement,
-                    device_name.and_then(|name| name.read().unwrap().clone()),
+                    direct_peers.device_name.read().unwrap().clone(),
                 )?
             }
             Request::PeerHello {
@@ -653,7 +937,15 @@ async fn handle_origin(
                 tracked.get_or_insert_with(|| {
                     (direct_peers.track(device), origin.presence.track(device))
                 });
-                handle_content(send, &mut recv, request, Content::Origin(&origin.share)).await?;
+                handle_content(
+                    send,
+                    &mut recv,
+                    request,
+                    Content::Origin(&origin.share),
+                    &direct_peers.transfers,
+                    device,
+                )
+                .await?;
                 continue;
             }
             _ => Response::Error("此设备尚未获得访问权限，请使用共享码。".into()),
@@ -716,7 +1008,7 @@ async fn handle_replica(
     let device = conn.remote_id();
     let enrolled = (|| -> Result<(EndpointId, ShareId, Group)> {
         let ticket = match &request {
-            Request::PeerHello { ticket, .. } | Request::WatchPresence { ticket } => ticket,
+            Request::PeerHello { ticket, .. } | Request::WatchPresence { ticket, .. } => ticket,
             _ => bail!("a share membership is required"),
         };
         let catalog = Catalog::open(state)?;
@@ -750,7 +1042,7 @@ async fn handle_replica(
         announcement,
     } = request
     else {
-        return serve_presence(send, recv, &group).await;
+        return serve_presence(send, recv, &group, direct_peers, device).await;
     };
     let routes = remember_announcement(state, origin, ticket, announcement)?;
     write_frame(
@@ -762,6 +1054,9 @@ async fn handle_replica(
     let mut tracked = None;
     while let Ok(Ok((send, mut recv))) = timeout(IO_TIMEOUT, conn.accept_bi()).await {
         match read_frame(&mut recv, REQUEST_LIMIT).await? {
+            Request::Hold { path, hash, hold } if device == origin => {
+                respond_hold(send, state, share, path, hash, hold).await?;
+            }
             Request::Index => {
                 tracked.get_or_insert_with(|| (direct_peers.track(device), group.track(device)));
                 let state = state.to_owned();
@@ -773,7 +1068,15 @@ async fn handle_replica(
             }
             request @ (Request::File { .. } | Request::Previews(_)) => {
                 tracked.get_or_insert_with(|| (direct_peers.track(device), group.track(device)));
-                handle_content(send, &mut recv, request, Content::Replica(state, share)).await?
+                handle_content(
+                    send,
+                    &mut recv,
+                    request,
+                    Content::Replica(state, share),
+                    &direct_peers.transfers,
+                    device,
+                )
+                .await?
             }
             _ => bail!("unexpected content request"),
         }
@@ -781,7 +1084,75 @@ async fn handle_replica(
     Ok(())
 }
 
-async fn serve_presence(mut send: SendStream, recv: RecvStream, group: &Group) -> Result<()> {
+async fn respond_hold(
+    mut send: SendStream,
+    state: &Path,
+    share: ShareId,
+    path: String,
+    hash: String,
+    hold: bool,
+) -> Result<()> {
+    let state = state.to_owned();
+    let result = tokio::task::spawn_blocking(move || -> Result<()> {
+        let _guard = Catalog::lock_replication(&state)?;
+        let catalog = Catalog::open(&state)?;
+        if hold {
+            catalog.reserve_replica(share, &path, &hash)?;
+        } else {
+            catalog.set_hold(&path, &hash, false)?;
+        }
+        Ok(())
+    })
+    .await?;
+    let response = match result {
+        Ok(()) => Response::Stored,
+        Err(error) => Response::Error(format!("{error:#}")),
+    };
+    write_frame(&mut send, &encode(&response, RESPONSE_LIMIT)?).await?;
+    send.finish()?;
+    Ok(())
+}
+
+async fn accept_reverse_requests(
+    conn: &Connection,
+    state: &Path,
+    share: ShareId,
+    peers: &DirectPeers,
+) -> Result<()> {
+    let mut requests = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = requests.join_next(), if !requests.is_empty() => {}
+            stream = conn.accept_bi() => {
+                let (send, mut recv) = stream?;
+                if requests.len() >= 8 { continue; }
+                let state = state.to_owned();
+                let device = conn.remote_id();
+                let transfers = peers.transfers.clone();
+                requests.spawn(async move {
+                    let result = async {
+                        match read_frame(&mut recv, REQUEST_LIMIT).await? {
+                            Request::Hold { path, hash, hold } => respond_hold(send, &state, share, path, hash, hold).await,
+                            request @ Request::File { .. } => handle_content(send, &mut recv, request,
+                                Content::Replica(&state, share), &transfers, device).await,
+                            _ => bail!("unexpected reverse request"),
+                        }
+                    }.await;
+                    if let Err(error) = result { eprintln!("Reverse request ended: {error:#}"); }
+                });
+            }
+        }
+    }
+}
+
+async fn serve_presence(
+    mut send: SendStream,
+    recv: RecvStream,
+    group: &Group,
+    direct_peers: &DirectPeers,
+    remote: EndpointId,
+) -> Result<()> {
+    let _presence = direct_peers.track_presence(group, remote);
     write_frame(&mut send, &encode(&Response::PresenceReady, REQUEST_LIMIT)?).await?;
     let _ = exchange_presence(send, recv, group).await;
     Ok(())
@@ -839,7 +1210,11 @@ fn transfer_idle_timeout() -> Duration {
 }
 
 /// 逐块发送；每块都有空闲超时，整次传输不设总期限。
-async fn copy_file(mut file: impl AsyncRead + Unpin, send: &mut SendStream) -> Result<u64> {
+async fn copy_file(
+    mut file: impl AsyncRead + Unpin,
+    send: &mut SendStream,
+    transfer: &Transfer,
+) -> Result<u64> {
     let idle = transfer_idle_timeout();
     let mut buffer = vec![0; TRANSFER_CHUNK];
     let mut copied = 0u64;
@@ -854,6 +1229,7 @@ async fn copy_file(mut file: impl AsyncRead + Unpin, send: &mut SendStream) -> R
         timeout(idle, send.write_all(&buffer[..count]))
             .await
             .context("sending file data timed out")??;
+        transfer.progress(count, count);
     }
     Ok(copied)
 }
@@ -863,6 +1239,7 @@ async fn send_delta(
     size: u64,
     send: &mut SendStream,
     recv: &mut RecvStream,
+    transfer: &Transfer,
 ) -> Result<()> {
     let idle = transfer_idle_timeout();
     let data = read_payload_within(recv, delta::SIGNATURE_LIMIT, idle).await?;
@@ -879,8 +1256,10 @@ async fn send_delta(
         processed += chunk.length as u64;
         if let Some(index) = signature.find(&chunk.data) {
             timeout(idle, send.write_u32(delta::COPY_FLAG | index)).await??;
+            transfer.progress(chunk.length, 0);
         } else {
             write_frame(send, &chunk.data).await?;
+            transfer.progress(chunk.length, chunk.length);
         }
     }
     ensure!(
@@ -932,6 +1311,8 @@ async fn handle_content(
     recv: &mut RecvStream,
     request: Request,
     content: Content<'_>,
+    transfers: &Transfers,
+    device: EndpointId,
 ) -> Result<()> {
     match request {
         Request::Previews(hashes) => {
@@ -986,20 +1367,25 @@ async fn handle_content(
                 }
             };
             match source {
-                Ok((entry, file)) if delta && entry.size >= delta::MIN_FILE_SIZE => {
-                    write_frame(&mut send, &encode(&Response::Delta, RESPONSE_LIMIT)?).await?;
-                    let file = tokio::fs::File::from_std(file).take(entry.size);
-                    send_delta(file, entry.size, &mut send, recv).await?;
-                }
                 Ok((entry, file)) => {
-                    write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT)?).await?;
+                    let transfer =
+                        transfers.start(device, &entry.path, &entry.hash, entry.size, true);
                     let file = tokio::fs::File::from_std(file).take(entry.size);
-                    let copied = copy_file(file, &mut send).await?;
-                    if copied != entry.size {
-                        // 让客户端看到干净的流结束，从而按"版本过期"处理并重试。
-                        let _ = send.finish();
-                        bail!("indexed file was truncated during transfer");
+                    if delta && entry.size >= delta::MIN_FILE_SIZE {
+                        write_frame(&mut send, &encode(&Response::Delta, RESPONSE_LIMIT)?).await?;
+                        send_delta(file, entry.size, &mut send, recv, &transfer).await?;
+                    } else {
+                        write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT)?).await?;
+                        let copied = copy_file(file, &mut send, &transfer).await?;
+                        if copied != entry.size {
+                            // Close cleanly so the receiver can refresh the stale index.
+                            let _ = send.finish();
+                            bail!("indexed file was truncated during transfer");
+                        }
                     }
+                    send.finish()?;
+                    transfer.complete();
+                    return Ok(());
                 }
                 Err(error) => {
                     let reply = if error.is::<StaleFile>() {
@@ -1053,16 +1439,19 @@ pub(crate) async fn follow_presence(
     hosts: Vec<String>,
     ticket: Ticket,
     group: Group,
+    direct_peers: DirectPeers,
+    reverse_state: Option<PathBuf>,
 ) -> Result<()> {
     let endpoint = endpoint(identity, None).await?;
     let result = async {
-        let conn = timeout(Duration::from_secs(2), dial(&endpoint, peer, &hosts)).await??;
+        let conn = dial(&endpoint, peer, &hosts).await?;
         let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
-        write_frame(
-            &mut send,
-            &encode(&Request::WatchPresence { ticket }, REQUEST_LIMIT)?,
-        )
-        .await?;
+        let share = ticket.share;
+        let request = Request::WatchPresence {
+            ticket,
+            reverse: reverse_state.is_some(),
+        };
+        write_frame(&mut send, &encode(&request, REQUEST_LIMIT)?).await?;
         ensure!(
             matches!(
                 read_frame::<Response>(&mut recv, REQUEST_LIMIT).await?,
@@ -1070,7 +1459,15 @@ pub(crate) async fn follow_presence(
             ),
             "peer did not accept presence subscription"
         );
-        exchange_presence(send, recv, &group).await
+        let _presence = direct_peers.track_presence(&group, peer.id);
+        if let Some(state) = &reverse_state {
+            tokio::select! {
+                result = exchange_presence(send, recv, &group) => result,
+                result = accept_reverse_requests(&conn, state, share, &direct_peers) => result,
+            }
+        } else {
+            exchange_presence(send, recv, &group).await
+        }
     }
     .await;
     endpoint.close().await;
@@ -1102,6 +1499,7 @@ pub(crate) struct FetchedIndex {
 pub(crate) struct IndexOptions {
     pub token: Option<[u8; 32]>,
     pub force: bool,
+    pub fetch_previews: bool,
 }
 
 pub(crate) async fn fetch_index(
@@ -1135,9 +1533,11 @@ pub(crate) async fn fetch_index(
             _ => bail!("expected a directory index"),
         }
         let entries = read_index(recv).await?;
-        cache_previews(&conn, &entries, state).await;
+        if options.fetch_previews {
+            cache_previews(&conn, &entries, state).await;
+        }
         let announcement = listen
-            .map(|addr| Announcement::new(&identity, peer.id, addr))
+            .map(|addr| direct_peers.announcement(&identity, peer.id, addr))
             .transpose()?;
         let replica = match request(&conn, Request::Register { announcement }).await {
             Ok((
@@ -1243,6 +1643,7 @@ pub(crate) struct ReplicaClient<'a> {
     pub listen: Option<Addresses>,
     pub state: &'a Path,
     pub direct_peers: &'a DirectPeers,
+    pub fetch_previews: bool,
 }
 
 impl ReplicaClient<'_> {
@@ -1313,7 +1714,10 @@ impl ReplicaClient<'_> {
         let announcement = self
             .listen
             .clone()
-            .map(|addr| Announcement::new(&self.identity, self.origin.id, addr))
+            .map(|addr| {
+                self.direct_peers
+                    .announcement(&self.identity, self.origin.id, addr)
+            })
             .transpose()?;
         let (_, response) = request(
             &conn,
@@ -1332,6 +1736,215 @@ impl ReplicaClient<'_> {
             &routes,
         )?;
         Ok(conn)
+    }
+
+    pub async fn inventory(
+        &self,
+        hosts: &[String],
+        files: &[FileEntry],
+    ) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+        let endpoint = endpoint(self.identity.clone(), None).await?;
+        let result = async {
+            let conn = dial(&endpoint, self.origin, hosts).await?;
+            let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
+            write_frame(&mut send, &encode(&Request::Inventory, REQUEST_LIMIT)?).await?;
+            for frame in index_frames(files)?.into_iter().skip(1) {
+                write_frame(&mut send, &frame).await?;
+            }
+            send.finish()?;
+            match read_frame(&mut recv, RESPONSE_LIMIT).await? {
+                Response::Copies(copies) => Ok(copies),
+                _ => bail!("this peer does not support copy inventories"),
+            }
+        }
+        .await;
+        endpoint.close().await;
+        result
+    }
+
+    pub fn hold_candidates(
+        &self,
+        preferred: impl IntoIterator<Item = EndpointId>,
+    ) -> Result<Vec<EndpointId>> {
+        let share = self.replica.ticket.share;
+        let mut result: Vec<_> = preferred.into_iter().collect();
+        let reverse = self.direct_peers.reverse.lock().unwrap();
+        let members = reverse
+            .keys()
+            .filter(|(namespace, _)| *namespace == share)
+            .map(|(_, id)| *id);
+        for id in members.chain(self.candidates()?.into_iter().map(|peer| peer.id)) {
+            if !result.contains(&id) {
+                result.push(id);
+            }
+        }
+        Ok(result)
+    }
+
+    pub async fn hold(&self, member: EndpointId, file: &FileEntry, hold: bool) -> Result<bool> {
+        let request_hold = || Request::Hold {
+            path: file.path.clone(),
+            hash: file.hash.clone(),
+            hold,
+        };
+        if let Some(conn) = self
+            .direct_peers
+            .reverse_connection(self.replica.ticket.share, member)
+            && let Ok((_, response)) = request_within(&conn, request_hold(), INDEX_TIMEOUT).await
+        {
+            return Ok(matches!(response, Response::Stored));
+        }
+        let Some(peer) = self
+            .candidates()?
+            .into_iter()
+            .find(|peer| peer.id == member)
+        else {
+            return Ok(false);
+        };
+        let endpoint = endpoint(self.identity.clone(), None).await?;
+        let result = async {
+            let conn = self.connect(&endpoint, peer, &[]).await?;
+            Ok(matches!(
+                request_within(&conn, request_hold(), INDEX_TIMEOUT)
+                    .await?
+                    .1,
+                Response::Stored
+            ))
+        }
+        .await;
+        endpoint.close().await;
+        result
+    }
+
+    pub async fn restore_held(
+        &self,
+        member: EndpointId,
+        entry: &FileEntry,
+    ) -> Result<(NamedTempFile, u64)> {
+        if let Some(conn) = self
+            .direct_peers
+            .reverse_connection(self.replica.ticket.share, member)
+        {
+            let cache = self.state.join("cache");
+            fs::create_dir_all(&cache)?;
+            let mut downloaded = 0;
+            if let Ok(Some(file)) = transfer_file(
+                &conn,
+                entry,
+                &cache,
+                None,
+                &mut downloaded,
+                &self.direct_peers.transfers,
+            )
+            .await
+            {
+                return Ok((file, downloaded));
+            }
+        }
+        let peer = self
+            .candidates()?
+            .into_iter()
+            .find(|peer| peer.id == member)
+            .context("持有离线副本的设备暂不可达。")?;
+        self.file(peer, entry, None).await
+    }
+
+    pub async fn upload(
+        &self,
+        hosts: &[String],
+        entry: &FileEntry,
+        expected: Option<&str>,
+        file: fs::File,
+    ) -> Result<bool> {
+        let endpoint = endpoint(self.identity.clone(), None).await?;
+        let result = async {
+            let conn = dial(&endpoint, self.origin, hosts).await?;
+            let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
+            let transfer = self.direct_peers.transfers.start(
+                self.origin.id,
+                &entry.path,
+                &entry.hash,
+                entry.size,
+                true,
+            );
+            let upload = Request::Upload {
+                entry: entry.clone(),
+                expected: expected.map(str::to_owned),
+            };
+            write_frame(&mut send, &encode(&upload, REQUEST_LIMIT)?).await?;
+            let copied = copy_file(
+                tokio::fs::File::from_std(file).take(entry.size),
+                &mut send,
+                &transfer,
+            )
+            .await?;
+            ensure!(copied == entry.size, "file changed while uploading");
+            send.finish()?;
+            match read_frame::<Response>(&mut recv, REQUEST_LIMIT).await? {
+                Response::Stored => {
+                    transfer.complete();
+                    Ok(true)
+                }
+                Response::Conflict => Ok(false),
+                Response::Error(message) => bail!("{message}"),
+                _ => bail!("this peer does not accept writes"),
+            }
+        }
+        .await;
+        endpoint.close().await;
+        result
+    }
+
+    pub async fn rename(&self, hosts: &[String], path: &str, destination: &str) -> Result<()> {
+        let endpoint = endpoint(self.identity.clone(), None).await?;
+        let result = async {
+            let conn = dial(&endpoint, self.origin, hosts).await?;
+            match request(
+                &conn,
+                Request::Rename {
+                    path: path.into(),
+                    destination: destination.into(),
+                },
+            )
+            .await?
+            .1
+            {
+                Response::Stored => Ok(()),
+                Response::Error(message) => bail!("{message}"),
+                _ => bail!("this peer does not accept renames"),
+            }
+        }
+        .await;
+        endpoint.close().await;
+        result
+    }
+
+    pub async fn invite(
+        &self,
+        hosts: &[String],
+        kind: ShareCodeKind,
+    ) -> Result<([u8; 32], SyncMode)> {
+        let endpoint = endpoint(self.identity.clone(), None).await?;
+        let result = async {
+            let conn = dial(&endpoint, self.origin, hosts).await?;
+            match request(
+                &conn,
+                Request::Invite {
+                    ticket: self.replica.ticket.clone(),
+                    kind,
+                },
+            )
+            .await?
+            .1
+            {
+                Response::Invitation { token, mode } => Ok((token, mode)),
+                Response::Error(message) => bail!("{message}"),
+                _ => bail!("the publisher does not support member invitations"),
+            }
+        }
+        .await;
+        endpoint.close().await;
+        result
     }
 
     pub async fn announce(&self, hosts: &[String], offset: usize) -> Result<()> {
@@ -1371,7 +1984,9 @@ impl ReplicaClient<'_> {
             );
             let entries = read_index(recv).await?;
             stamp.verify(self.origin.id, self.replica.ticket.share, &entries)?;
-            cache_previews(&conn, &entries, self.state).await;
+            if self.fetch_previews {
+                cache_previews(&conn, &entries, self.state).await;
+            }
             Ok(FetchedIndex {
                 entries,
                 replica: Some(Replica {
@@ -1400,14 +2015,30 @@ impl ReplicaClient<'_> {
             let conn = self.connect(&endpoint, peer, &[]).await?;
             let group = self.group()?;
             let _tracked = (self.direct_peers.track(peer.id), group.track(peer.id));
-            if let Some(file) = transfer_file(&conn, entry, &cache, basis, &mut downloaded).await? {
+            if let Some(file) = transfer_file(
+                &conn,
+                entry,
+                &cache,
+                basis,
+                &mut downloaded,
+                &self.direct_peers.transfers,
+            )
+            .await?
+            {
                 return Ok(file);
             }
             conn.close(0u32.into(), b"retrying whole file");
             let conn = self.connect(&endpoint, peer, &[]).await?;
-            transfer_file(&conn, entry, &cache, None, &mut downloaded)
-                .await?
-                .context("expected whole file")
+            transfer_file(
+                &conn,
+                entry,
+                &cache,
+                None,
+                &mut downloaded,
+                &self.direct_peers.transfers,
+            )
+            .await?
+            .context("expected whole file")
         }
         .await;
         endpoint.close().await;
@@ -1451,15 +2082,31 @@ pub(crate) async fn fetch_file(
     let mut downloaded = 0;
     let result = async {
         let (conn, _tracked) = connect(&endpoint, peer, predefined_hosts, direct_peers).await?;
-        match transfer_file(&conn, entry, &cache, basis, &mut downloaded).await? {
+        match transfer_file(
+            &conn,
+            entry,
+            &cache,
+            basis,
+            &mut downloaded,
+            &direct_peers.transfers,
+        )
+        .await?
+        {
             Some(file) => Ok(file),
             None => {
                 conn.close(0u32.into(), b"retrying whole file");
                 let (conn, _tracked) =
                     connect(&endpoint, peer, predefined_hosts, direct_peers).await?;
-                transfer_file(&conn, entry, &cache, None, &mut downloaded)
-                    .await?
-                    .context("expected whole file")
+                transfer_file(
+                    &conn,
+                    entry,
+                    &cache,
+                    None,
+                    &mut downloaded,
+                    &direct_peers.transfers,
+                )
+                .await?
+                .context("expected whole file")
             }
         }
     }
@@ -1485,6 +2132,7 @@ async fn transfer_file(
     cache: &Path,
     mut basis: Option<delta::Basis>,
     downloaded: &mut u64,
+    transfers: &Transfers,
 ) -> Result<Option<NamedTempFile>> {
     let request_file = Request::File {
         path: entry.path.clone(),
@@ -1497,21 +2145,40 @@ async fn transfer_file(
         send.finish()?;
     }
     match read_frame(&mut recv, RESPONSE_LIMIT).await? {
-        Response::File => Ok(Some(
-            receive_file(&mut recv, entry, cache, None, downloaded).await?,
-        )),
+        Response::File => {
+            let transfer = transfers.start(
+                conn.remote_id(),
+                &entry.path,
+                &entry.hash,
+                entry.size,
+                false,
+            );
+            let file = receive_file(&mut recv, entry, cache, None, downloaded, &transfer).await?;
+            transfer.complete();
+            Ok(Some(file))
+        }
         Response::Delta => {
             let basis = basis
                 .as_mut()
                 .context("publisher sent an unsolicited delta")?;
+            let transfer = transfers.start(
+                conn.remote_id(),
+                &entry.path,
+                &entry.hash,
+                entry.size,
+                false,
+            );
             let result = async {
                 write_frame(&mut send, basis.signature()).await?;
                 send.finish()?;
-                receive_file(&mut recv, entry, cache, Some(basis), downloaded).await
+                receive_file(&mut recv, entry, cache, Some(basis), downloaded, &transfer).await
             }
             .await;
             match result {
-                Ok(file) => Ok(Some(file)),
+                Ok(file) => {
+                    transfer.complete();
+                    Ok(Some(file))
+                }
                 Err(error) => {
                     eprintln!(
                         "Delta for {:?} failed; fetching the whole file: {error:#}",
@@ -1533,6 +2200,7 @@ async fn receive_file(
     cache: &Path,
     mut basis: Option<&mut delta::Basis>,
     downloaded: &mut u64,
+    transfer: &Transfer,
 ) -> Result<NamedTempFile> {
     let temporary = NamedTempFile::new_in(cache)?;
     let mut output = tokio::fs::File::from_std(temporary.as_file().try_clone()?);
@@ -1545,6 +2213,7 @@ async fn receive_file(
             .map_or(TRANSFER_CHUNK, |basis| basis.max_chunk)
     ];
     loop {
+        let before = *downloaded;
         let count = if let Some(basis) = &mut basis {
             read_delta_block(recv, basis, &mut buffer, downloaded).await?
         } else {
@@ -1556,6 +2225,7 @@ async fn receive_file(
         };
         let Some(count) = count else { break };
         reconstructed += count as u64;
+        transfer.progress(count, (*downloaded - before) as usize);
         if reconstructed > entry.size {
             return Err(StaleFile.into());
         }
@@ -1611,6 +2281,7 @@ mod tests {
             size: 1,
             hash: "a".repeat(64),
             preview_hash: None,
+            times: None,
             mtime: None,
             created: None,
         }
