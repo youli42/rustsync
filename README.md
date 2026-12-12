@@ -24,6 +24,29 @@ cargo build --locked --release -p rustsync-desktop   # Windows 桌面应用
 
 Windows 可单独复制 `target\release\rustsync-desktop.exe` 运行，需要系统有 WebView2 运行时。前端资源已嵌入程序，配置和文件索引仍写在应用数据及各自的同步目录中。
 
+### Android 调试包
+
+Android 与桌面端共用 `src/`、`src-tauri/src/lib.rs` 和 `desktop-ui/`。Android 包名为 `org.rustsync.mobile`，工程在 `src-tauri/gen/android/`，克隆后无需再执行 `tauri android init`。
+
+目前面向 ARM64 手机。构建环境使用 JDK 21、Android SDK Platform 36、Build Tools 36.0.0、Platform Tools 和 NDK 28.2.13676358。设置 `JAVA_HOME`、`ANDROID_HOME` 和 `NDK_HOME`，其中 `NDK_HOME` 指向带版本号的 NDK 目录。Gradle 由项目的 Wrapper 管理。
+
+```powershell
+rustup target add aarch64-linux-android
+npm ci
+npm run android:build -- --debug
+adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+adb shell am start -n org.rustsync.mobile/.MainActivity
+```
+
+在手机上点「＋ → 创建共享文件夹」或「＋ → 打开其他人的共享」。两种方式都可选择存储位置。
+
+- **手机文件夹**（Android 11 及以上）。首次点击「手机文件夹」时，按提示在系统设置中允许 RustSync 管理所有文件，返回后在系统文件选择器中选择内部存储的子文件夹，点击「使用此文件夹」并确认。返回应用检查路径，再提交。接收时建议选择空目录，避免把已有文件同步给其他成员。
+- **应用内文件夹**。在输入框直接填单个名称，无需额外授权。清除应用数据或卸载会删除应用内副本。
+
+系统文件选择器负责选定目录。Rust 核心通过真实路径读写文件，因此需要保留所有文件访问权限。该权限范围大于选中的文件夹，应用只对确认的目录执行同步。同步索引保存在所选目录的 `.RustSync` 中。暂不支持云盘、外置卡、存储根目录和 Android 系统目录。
+
+当前支持在前台运行，平铺和网格模式下轻触文件夹进入，轻触远端文件下载，轻触本地文件查看详情和可用的图片预览。尚未接入外部文件打开和后台常驻服务。
+
 ## 使用
 
 ```bash

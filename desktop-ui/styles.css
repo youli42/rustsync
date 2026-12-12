@@ -321,3 +321,31 @@ th[aria-sort]:not([aria-sort="none"]) .sort-heading { @apply text-rust-600 dark:
 .index-metrics { @apply grid grid-cols-3 gap-2 px-4 py-4 text-[11px]; }
 .index-metrics dd { @apply mt-1 font-mono text-sm font-semibold text-slate-800 dark:text-slate-100; }
 .index-metrics div:first-child dd { @apply text-rust-600 dark:text-orange-400; }
+
+/* Keep the file browser at full width when a phone drawer opens. */
+.android #workspace { position: relative; }
+.android :is(#leftSidebar, #rightSidebar) {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 35;
+  max-width: 90vw;
+  @apply bg-slate-50 dark:bg-slate-900 shadow-xl;
+}
+.android #leftSidebar { left: 0; }
+.android #rightSidebar { right: 0; }
+.android #ipConnectModal > div { max-height: 100%; overflow-y: auto; }
+.android #fileScrollArea { touch-action: manipulation; }
+@media (max-width: 700px) {
+  .android header > div:first-child > div,
+  .android #currentRepoBackendPill,
+  .android #currentRepoLockIcon,
+  .android #transferBottomBar > div:first-child > div:first-child > span:not(:first-child) { display: none; }
+  .android header > div:nth-child(2) { min-width: 0; }
+  .android #browserView > div:first-child { padding: .625rem .75rem; gap: .5rem; }
+  .android #browserView > div:first-child > div:first-child { width: 100%; }
+  .android #fileCardView { padding: .75rem; }
+  .android #floatingActionBar { max-width: 96vw; overflow-x: auto; white-space: nowrap; }
+  .android #filterPopover { max-height: 55dvh; overflow-y: auto; }
+  .android #transferBottomBar > div:first-child { height: 2.75rem; padding-inline: .5rem; }
+}

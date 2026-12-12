@@ -614,6 +614,7 @@ async function openLocalFile(id) {
     if (findItemAcrossRepos(id)?.item.availability !== 'local') return;
   }
   try {
+    if (state.android) return showEntryProperties(id);
     await invoke('open_file', { id: found.repo.backendId, path: found.item.path });
   } catch (error) {
     notices.error('打开文件失败', error, { blocking: true });
@@ -858,6 +859,7 @@ async function submitIpConnect() {
   if (!pairing) return notices.error('需要共享码或配对 ID', '请填写共享码或配对地址。');
   const target = byId('receivePath');
   if (!target.value.trim()) {
+    if (state.android) return notices.error('需要文件夹名称', '请填写接收文件的文件夹名称。');
     await browsePath(target, byId('receiveBrowse'), byId('connectSubmit'), true);
     if (!target.value.trim()) return;
   }
@@ -911,6 +913,7 @@ async function forceSync(id = state.activeRepoId) {
 function openAddRepoModal() {
   closeRepoMenus();
   byId('share-setup-form').reset();
+  if (state.android) describeLocation(byId('newRepoPathInput'), false);
   setup.showModal();
   toasts.attachToModal(setup);
 }
@@ -1123,6 +1126,10 @@ byId('repoSyncMode').addEventListener('change', async event => {
 });
 
 function openReceiveDialog() {
+  if (state.android) {
+    byId('receivePath').value = '';
+    describeLocation(byId('receivePath'), true);
+  }
   receiveModeEdited = false;
   byId('receiveMode').value = 'full';
   openIpConnectModal();
@@ -1257,7 +1264,10 @@ async function browsePath(input, browse, submit, receiving) {
   submit.disabled = true;
   try {
     const directory = await invoke('choose_folder', { receiving });
-    if (directory) input.value = directory;
+    if (directory) {
+      input.value = directory;
+      if (state.android) describeLocation(input, receiving);
+    }
   } catch (error) {
     notices.error('选择文件夹失败', error);
   } finally {
@@ -1275,6 +1285,7 @@ byId('share-setup-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   if (starting || shareBrowse.disabled) return;
   const directory = byId('newRepoPathInput').value.trim();
+  if (!directory && state.android) return notices.error('需要文件夹名称', '请输入文件夹名称。');
   if (!directory) return notices.error('请选择本地文件夹', '请输入本地文件夹的完整路径。');
   starting = true;
   shareBrowse.disabled = true;
@@ -1345,11 +1356,36 @@ for (const type of ['click', 'dblclick', 'contextmenu', 'input', 'change', 'scro
   document.body.addEventListener(type, dispatch, type === 'scroll');
 }
 
+function describeLocation(input, receiving) {
+  const hint = byId(receiving ? 'receiveLocation' : 'shareLocation');
+  hint.hidden = false;
+  const value = input.value?.trim();
+  hint.textContent = value?.startsWith('/')
+    ? '手机存储 · ' + value + (receiving ? '。建议选择空目录，已有文件也可能参与同步。' : '。此目录内的文件将参与同步。')
+    : '输入名称使用应用内目录，卸载时会删除本机副本。也可选择手机文件夹。';
+}
+
+function configureAndroid() {
+  state.android = true;
+  document.body.classList.add('android');
+  if (!state.leftCollapsed) toggleLeftSidebar();
+  if (!state.rightCollapsed) toggleRightSidebar();
+  state.fileView = 'tiles';
+  for (const [input, browse] of [['receivePath', 'receiveBrowse'], ['newRepoPathInput', 'share-browse']]) {
+    byId(browse).textContent = '手机文件夹';
+    byId(input).placeholder = '应用内文件夹名称';
+    const receiving = input === 'receivePath';
+    describeLocation(byId(input), receiving);
+    byId(input).addEventListener('input', () => describeLocation(byId(input), receiving));
+  }
+}
+
 async function initialize() {
   initTheme();
   updateRepositories();
   renderTransferBar();
   try {
+    if (await invoke('is_android')) configureAndroid();
     const updates = new window.__TAURI__.core.Channel();
     updates.onmessage = updateDirectPeers;
     const topology = new window.__TAURI__.core.Channel();

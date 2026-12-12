@@ -83,7 +83,7 @@
   </header>
 
   <!-- 主工作区 -->
-  <div class="flex-1 flex min-h-0 overflow-hidden">
+  <div id="workspace" class="flex-1 flex min-h-0 overflow-hidden">
 
     <!-- 左侧边栏：同步仓库与设备节点 -->
     <aside id="leftSidebar" class="w-60 bg-slate-100/60 dark:bg-slate-900/70 border-r border-slate-200/80 dark:border-slate-800 flex flex-col shrink-0 transition-all duration-200 overflow-hidden">
@@ -509,6 +509,7 @@
         <input id="receivePath" type="text" required placeholder="选择本地文件夹" class="field-input min-w-0" />
         <button id="receiveBrowse" type="button" class="settings-button shrink-0">浏览…</button>
       </div>
+      <p id="receiveLocation" hidden class="text-xs text-slate-500 dark:text-slate-400 break-all"></p>
       <div class="space-y-1">
         <label for="receiveMode" class="block text-xs">同步类型</label>
         <select id="receiveMode" class="field-input">
@@ -562,6 +563,7 @@
           <input id="newRepoPathInput" type="text" required placeholder="选择文件夹或输入完整路径" class="min-w-0 flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono" />
           <button id="share-browse" type="button" class="settings-button shrink-0">浏览…</button>
         </div>
+        <p id="shareLocation" hidden class="text-xs text-slate-500 dark:text-slate-400 break-all"></p>
       </div>
       <div class="space-y-1">
         <label for="publishedMode" class="block">接收方默认同步类型</label>
