@@ -639,6 +639,7 @@ impl HostedShare {
 
 impl Drop for HostedShare {
     fn drop(&mut self) {
+        self.origin.stop();
         self.receiver
             .router
             .origins
@@ -654,7 +655,11 @@ impl Receiver {
             .with_context(|| format!("create state at {}", state.display()))?;
         let state = state.canonicalize().context("resolve state directory")?;
         let router = network::Router::default();
-        router.replicas.write().unwrap().insert(state.clone());
+        router
+            .replicas
+            .write()
+            .unwrap()
+            .insert(state.clone(), Default::default());
         Ok(Self {
             identity_state: state.clone(),
             state,
@@ -765,7 +770,7 @@ impl Receiver {
             .replicas
             .write()
             .unwrap()
-            .insert(self.state.clone());
+            .insert(self.state.clone(), Default::default());
         let receiver = self.clone();
         let subscriptions = tokio::spawn(receiver.clone().subscribe_presence());
         let announcements = tokio::spawn(async move {

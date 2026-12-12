@@ -275,6 +275,8 @@ async fn desktop_relay_serves_folder_rpcs_and_cancel() {
     dest.rename("added", "renamed").await.unwrap();
     assert!(source.join("renamed").is_file());
     assert!(b.network_status().forwarded > payload.len() as u64);
+    drop(_b);
+    until(|| path(&a, &c).is_empty() && path(&c, &a).is_empty()).await;
     for node in nodes {
         node.stop().await.unwrap();
     }

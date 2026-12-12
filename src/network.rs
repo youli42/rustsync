@@ -470,7 +470,7 @@ pub(crate) async fn start_replica(
 #[derive(Clone, Default)]
 pub(crate) struct Router {
     pub origins: Arc<RwLock<BTreeMap<ShareId, Arc<Origin>>>>,
-    pub replicas: Arc<RwLock<BTreeSet<PathBuf>>>,
+    pub replicas: Arc<RwLock<BTreeMap<PathBuf, watch::Sender<()>>>>,
 }
 
 pub(crate) struct Origin {
@@ -480,6 +480,7 @@ pub(crate) struct Origin {
     namespace: ShareId,
     identity: SecretKey,
     presence: Group,
+    stopped: watch::Sender<bool>,
     inventories: std::sync::Mutex<BTreeMap<EndpointId, Inventory>>,
 }
 
@@ -489,6 +490,15 @@ struct Inventory {
 }
 
 impl Origin {
+    pub fn stop(&self) {
+        self.stopped.send_replace(true);
+    }
+
+    async fn stopped(&self) {
+        let mut rx = self.stopped.subscribe();
+        let _ = rx.wait_for(|value| *value).await;
+    }
+
     pub fn has_release_peer(&self, peers: &DirectPeers) -> bool {
         !peers
             .persistent_tracking
@@ -625,6 +635,7 @@ impl Origin {
             namespace,
             identity,
             presence,
+            stopped: watch::Sender::default(),
             inventories: Default::default(),
         })
     }
@@ -688,8 +699,16 @@ async fn handle_routed(
     }
     let state = match &request {
         Request::PeerHello { ticket, .. } | Request::WatchPresence { ticket, .. } => {
-            let paths = router.replicas.read().unwrap().clone();
-            paths.into_iter().find(|state| {
+            // Subscribe while holding the registry lock, but do not keep the
+            // sender alive. Unregistering a folder cancels its inbound sessions.
+            let paths: Vec<_> = router
+                .replicas
+                .read()
+                .unwrap()
+                .iter()
+                .map(|(path, tx)| (path.clone(), tx.subscribe()))
+                .collect();
+            paths.into_iter().find(|(state, _)| {
                 Catalog::open(state)
                     .and_then(|catalog| catalog.replica_owner())
                     .is_ok_and(|current| {
@@ -699,8 +718,12 @@ async fn handle_routed(
         }
         _ => None,
     };
-    if let Some(state) = state {
-        handle_replica(conn, &state, direct_peers, identity, (send, recv, request)).await
+    if let Some((state, mut registration)) = state {
+        tokio::select! {
+            biased;
+            _=registration.changed()=>Ok(()),
+            result=handle_replica(conn,&state,direct_peers,identity,(send,recv,request))=>result,
+        }
     } else {
         write_frame(
             &mut send,
@@ -848,7 +871,7 @@ async fn probe_members(service: Arc<Service>, peers: DirectPeers) {
                             share: None,
                         };
                         let hosts = addrs.iter().skip(1).map(ToString::to_string).collect();
-                        let _ = follow_presence(
+                        let session = follow_presence(
                             origin.identity.clone(),
                             peer,
                             hosts,
@@ -856,8 +879,8 @@ async fn probe_members(service: Arc<Service>, peers: DirectPeers) {
                             origin.presence.clone(),
                             peers,
                             None,
-                        )
-                        .await;
+                        );
+                        tokio::select! {_=origin.stopped()=>{},_=session=>{}}
                     }
                     key
                 });
@@ -1049,8 +1072,9 @@ async fn handle_origin(
                 (send, recv, request)
             }
         };
+        ensure!(!*origin.stopped.borrow(), "share stopped");
         let response = match request {
-            Request::Join { token } => {
+            Request::Join { token } if conn.alpn() != presence::mesh::ALPN => {
                 if origin.access.permits(device, Some(token)).await? {
                     authorized = true;
                     Response::Joined
@@ -1159,7 +1183,7 @@ async fn handle_origin(
             } if authorized && conn.alpn() != presence::mesh::ALPN => {
                 ticket.verify(origin.identity.public(), origin.namespace, device)?;
                 let _link = reverse.then(|| direct_peers.offer_reverse(origin.namespace, &conn));
-                let result = serve_presence(
+                let session = serve_presence(
                     send,
                     recv,
                     &origin.presence,
@@ -1167,8 +1191,8 @@ async fn handle_origin(
                     &conn,
                     fast_heartbeat,
                     mesh,
-                )
-                .await;
+                );
+                let result = tokio::select! {_=origin.stopped()=>Ok(()),result=session=>result};
                 // A stalled presence stream also invalidates pending reverse requests.
                 conn.close(0u32.into(), b"presence ended");
                 return result;
