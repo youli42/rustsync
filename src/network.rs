@@ -1783,36 +1783,13 @@ pub(crate) struct ReplicaClient<'a> {
 
 impl ReplicaClient<'_> {
     pub fn candidates(&self) -> Result<Vec<Peer>> {
-        let mut peers: Vec<_> = Catalog::open(self.state)?
-            .routes(self.replica.ticket.share)?
+        let active = self.group()?.connected();
+        let mut peers: Vec<_> = self
+            .presence_targets(Vec::new())?
             .into_iter()
-            .filter(|route| {
-                route.ticket.member != self.identity.public()
-                    && route.ticket.member != self.origin.id
-                    && route
-                        .verify(self.origin.id, self.replica.ticket.share)
-                        .is_ok()
-            })
-            .map(|route| Peer {
-                id: route.ticket.member,
-                addr: route.announcement.addresses.address,
-                share: None,
-            })
+            .skip(1)
+            .map(|(peer, _)| peer)
             .collect();
-        let group = self.group()?;
-        let active = group.connected();
-        for (id, addrs) in group.candidates() {
-            if id != self.origin.id
-                && id != self.identity.public()
-                && !peers.iter().any(|p| p.id == id)
-            {
-                peers.push(Peer {
-                    id,
-                    addr: *addrs.first().unwrap(),
-                    share: None,
-                });
-            }
-        }
         peers.sort_by_key(|p| !active.contains(&p.id));
         Ok(peers)
     }
@@ -1831,16 +1808,52 @@ impl ReplicaClient<'_> {
     }
 
     pub fn presence_targets(&self, hosts: Vec<String>) -> Result<Vec<(Peer, Vec<String>)>> {
-        let mut peers = self.candidates()?;
-        peers.sort_unstable_by_key(|peer| peer.id);
+        // Read and verify the directory once per discovery round. Addresses
+        // observed by neighbors are ephemeral and never overwrite signed ones.
         let mut targets = vec![(self.origin, hosts)];
-        for peer in peers {
-            targets.push((peer, self.alternatives(peer)?));
+        let mut observed = self.group()?.candidates();
+        let local = self.identity.public();
+        for route in Catalog::open(self.state)?.routes(self.replica.ticket.share)? {
+            let id = route.ticket.member;
+            if id == local
+                || id == self.origin.id
+                || route
+                    .verify(self.origin.id, self.replica.ticket.share)
+                    .is_err()
+            {
+                continue;
+            }
+            let addresses = route.announcement.addresses;
+            targets.push((
+                Peer {
+                    id,
+                    addr: addresses.address,
+                    share: None,
+                },
+                addresses.alternatives,
+            ));
         }
-        let observed = self.group()?.candidates();
         for (peer, hosts) in &mut targets {
-            if let Some(addrs) = observed.get(&peer.id) {
-                hosts.extend(addrs.iter().map(ToString::to_string));
+            if let Some(addresses) = observed.remove(&peer.id) {
+                hosts.extend(
+                    addresses
+                        .into_iter()
+                        .filter(|addr| *addr != peer.addr)
+                        .map(|addr| addr.to_string()),
+                );
+            }
+        }
+        for (id, addresses) in observed {
+            let mut addresses = addresses.into_iter();
+            if let Some(addr) = addresses.next() {
+                targets.push((
+                    Peer {
+                        id,
+                        addr,
+                        share: None,
+                    },
+                    addresses.map(|addr| addr.to_string()).collect(),
+                ));
             }
         }
         Ok(targets)

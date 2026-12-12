@@ -336,8 +336,8 @@ pub(super) async fn routed_dial(
     // Once selected, the inner session survives subsequent next-hop changes.
     let (mesh, addr) = tokio::select! {
         biased;
-        ready=peers.presence.wait_target(share,peer.id)=>ready,
-        result=dial(endpoint,peer,hosts,peers)=>return result,
+        ready = peers.presence.wait_target(share, peer.id) => ready,
+        result = dial(endpoint, peer, hosts, peers) => return result,
     };
     let conn = timeout(IO_TIMEOUT, mesh.connect(addr, presence::mesh::ALPN)).await??;
     select_share(conn, peer).await
