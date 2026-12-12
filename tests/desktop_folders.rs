@@ -506,3 +506,42 @@ async fn inventories_survive_reopening_and_only_count_the_indexed_version() {
     assert!(share.info().await.unwrap().entries[0].holders.is_empty());
     node.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn publisher_restores_from_another_member_when_reserved_body_is_unavailable() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    let first = temp.path().join("first");
+    let other = temp.path().join("other");
+    for dir in [&source, &first, &other] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(source.join("data"), "verified").unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let a = Receiver::open(&temp.path().join("a")).unwrap();
+    let b = Receiver::open(&temp.path().join("b")).unwrap();
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let _nodes = [
+        owner.start_peer(bind).await.unwrap(),
+        a.start_peer(bind).await.unwrap(),
+        b.start_peer(bind).await.unwrap(),
+    ];
+    let share = owner.host_folder(&source).await.unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let a = FolderReplica::open(&a, &first).unwrap();
+    let b = FolderReplica::open(&b, &other).unwrap();
+    let _servers = [a.serve(), b.serve()];
+    a.sync(&code, true, true).await.unwrap();
+    b.sync(&code, true, true).await.unwrap();
+    share.release("data").await.unwrap();
+    let hash = &share.info().await.unwrap().entries[0].content_hash;
+    let reserved = if a.release("data").await.is_err() {
+        &first
+    } else {
+        a.download("data").await.unwrap();
+        &other
+    };
+    fs::write(reserved.join(".RustSync/cache").join(hash), "damaged!").unwrap();
+    share.download("data").await.unwrap();
+    assert_eq!(fs::read(source.join("data")).unwrap(), b"verified");
+}

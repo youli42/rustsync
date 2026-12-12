@@ -464,6 +464,13 @@ impl Catalog {
                 reported_ms INTEGER NOT NULL,
                 PRIMARY KEY (share, device)
             );
+            CREATE TABLE IF NOT EXISTS pending_unholds (
+                path TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                holder TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY (path, hash, holder)
+            );
             CREATE TABLE IF NOT EXISTS origin_evicted (
                 path TEXT PRIMARY KEY,
                 payload TEXT NOT NULL,
@@ -1301,6 +1308,44 @@ impl Catalog {
                 serde_json::to_string(entry)?,
                 holder.to_string()
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_restore(&self, entry: &FileEntry, holder: EndpointId) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO pending_unholds VALUES (?1, ?2, ?3, ?4)",
+            params![
+                entry.path,
+                entry.hash,
+                holder.to_string(),
+                serde_json::to_string(entry)?
+            ],
+        )?;
+        self.clear_evicted(&entry.path)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn pending_unholds(&self) -> Result<Vec<(FileEntry, EndpointId)>> {
+        let mut statement = self
+            .0
+            .prepare("SELECT payload, holder FROM pending_unholds")?;
+        let mut rows = statement.query([])?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            let entry: FileEntry = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            entry.validate()?;
+            pending.push((entry, row.get::<_, String>(1)?.parse()?));
+        }
+        Ok(pending)
+    }
+
+    pub fn forget_unhold(&self, entry: &FileEntry, holder: EndpointId) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM pending_unholds WHERE path=?1 AND hash=?2 AND holder=?3",
+            params![entry.path, entry.hash, holder.to_string()],
         )?;
         Ok(())
     }

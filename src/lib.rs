@@ -366,7 +366,33 @@ impl HostedShare {
         storage::Storage::touch(&self.state, path)
     }
 
+    // An alternate source may restore a file while the reserved member is offline.
+    // Serialize cleanup with new reservations so a retry cannot undo a later hold.
+    async fn retry_unholds(&self) -> Result<()> {
+        let catalog = Catalog::open(&self.state)?;
+        if catalog.pending_unholds()?.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.origin.lock().await?;
+        let client = self.host_client()?;
+        let connected = client.hold_candidates([])?;
+        let evicted = catalog.evicted()?;
+        for (entry, holder) in catalog.pending_unholds()? {
+            let renewed = evicted
+                .get(&entry.path)
+                .is_some_and(|(file, id)| *id == holder && file.hash == entry.hash);
+            if renewed
+                || (connected.contains(&holder)
+                    && client.hold(holder, &entry, false).await.unwrap_or(false))
+            {
+                catalog.forget_unhold(&entry, holder)?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn expire(&self) -> Result<()> {
+        self.retry_unholds().await?;
         let storage = storage::Storage::load(&self.state)?;
         if storage.options.idle_days == 0
             && !storage
@@ -486,7 +512,7 @@ impl HostedShare {
             return Ok(0);
         };
         let client = self.host_client()?;
-        let (cached, bytes) = client.restore_held(holder, &entry).await?;
+        let (cached, bytes) = client.restore_from_members(holder, &entry).await?;
         let _guard = self.origin.lock().await?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         ensure!(
@@ -500,9 +526,13 @@ impl HostedShare {
         folder::apply_times(tmp.as_file(), &entry)?;
         tmp.as_file().sync_all()?;
         root.rename(slot, &root, path)?;
-        catalog.clear_evicted(path)?;
+        catalog.finish_restore(&entry, holder)?;
         storage::Storage::touch(&self.state, path)?;
-        let _ = client.hold(holder, &entry, false).await;
+        if client.hold_candidates([holder])?.contains(&holder)
+            && client.hold(holder, &entry, false).await.unwrap_or(false)
+        {
+            catalog.forget_unhold(&entry, holder)?;
+        }
         self.origin.share.refresh_since(std::time::Instant::now())?;
         Ok(bytes)
     }

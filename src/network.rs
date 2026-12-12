@@ -1939,7 +1939,32 @@ impl ReplicaClient<'_> {
         result
     }
 
-    pub async fn restore_held(
+    pub async fn restore_from_members(
+        &self,
+        holder: EndpointId,
+        entry: &FileEntry,
+    ) -> Result<(NamedTempFile, u64)> {
+        let mut candidates = self.hold_candidates([holder])?;
+        if !candidates.contains(&holder) {
+            candidates.push(holder);
+        }
+        // Presence may lag behind the route table during reconnection.
+        for peer in self.candidates()? {
+            if !candidates.contains(&peer.id) {
+                candidates.push(peer.id);
+            }
+        }
+        let mut last = None;
+        for member in candidates {
+            match self.restore_held(member, entry).await {
+                Ok(body) => return Ok(body),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.context("没有已知副本")?).context("暂时无法从已知设备恢复此版本")
+    }
+
+    async fn restore_held(
         &self,
         member: EndpointId,
         entry: &FileEntry,
