@@ -63,12 +63,60 @@
   scroll-margin-top: 1.5rem;
 }
 
+/* Keep the list usable as either sidebar opens or closes. */
+#browserView { container-type: inline-size; }
+#leftSidebar.w-60 { width: clamp(10rem, 18vw, 15rem); }
+#rightSidebar.w-72 { width: clamp(14rem, 23vw, 18rem); padding: .75rem; }
+@media (max-width: 1000px) {
+  #rightSidebar.w-72 { padding: .5rem; }
+}
+#fileScrollArea { scrollbar-gutter: stable; }
+#fileListView {
+  --tree-limit: max(0px, 100% - 12rem);
+  min-width: 22rem;
+  white-space: nowrap;
+}
+#fileListView .size-column { width: 4.875rem; }
+#fileListView .replicas-column { width: 4.75rem; }
+#fileListView .actions-column { width: 5.5rem; }
+#fileListView th { @apply h-7 text-slate-500 dark:text-slate-400; }
+#fileListView td { @apply h-7 align-middle; }
+#fileListView :is(th, td):nth-child(2),
+#fileListView :is(th, td):nth-child(3) { @apply px-1.5; }
+.entry-line {
+  @apply flex min-w-0 items-center gap-1 overflow-hidden;
+  padding-left: min(var(--indent), var(--tree-limit));
+}
+.entry-name { @apply flex min-w-0 items-center; }
+.entry-extension { @apply max-w-[45%] shrink-0 truncate; }
+.entry-origin { @apply max-w-[20%]; }
+.entry-phase { @apply max-w-[42%] shrink-0 truncate; }
+.entry-actions { @apply grid grid-cols-3 items-center; }
+.entry-actions button { @apply flex h-6 items-center justify-center; }
+.entry-actions .pin-action { grid-column: 2; }
+@container (max-width: 40rem) {
+  #currentRepoBackendPill, .entry-eta { display: none; }
+  #browserView .file-view-controls button span { @apply sr-only; }
+}
+@container (max-width: 31rem) {
+  #fileListView { --tree-limit: max(0px, 100% - 8.5rem); }
+  #fileListView .size-column, #fileListView .replicas-column { width: 4.25rem; }
+  #fileListView :is(th, td):nth-child(2),
+  #fileListView :is(th, td):nth-child(3) { @apply px-0.5; }
+  #browserView .file-view-controls button { @apply px-1.5; }
+  #browserView #coverageSummary { @apply gap-x-2; }
+  .entry-speed { display: none; }
+  .entry-line { @apply gap-0.5; }
+  .entry-origin { display: none; }
+  #repoHealthPill { @apply max-w-24 truncate; }
+}
+
 .file-view-controls {
   @apply inline-flex gap-0.5 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-900;
 }
 
 .file-view-controls button {
-  @apply flex items-center gap-1 rounded-md px-2 py-1.5 text-[11px] text-slate-500 dark:text-slate-400;
+  @apply flex h-6 items-center gap-1 rounded-md px-2 text-[11px] text-slate-500 dark:text-slate-400;
 }
 
 .file-view-controls button[aria-pressed="true"] {
@@ -177,7 +225,8 @@
 }
 
 .tree-guides {
-  @apply pointer-events-none absolute inset-y-0 left-6 text-slate-300 dark:text-slate-600;
+  @apply pointer-events-none absolute inset-y-0 left-3 text-slate-300 dark:text-slate-600;
+  max-width: max(0px, calc(var(--tree-limit) - 1.125rem));
   /* Each 18px indent aligns with the centre of the parent's disclosure button. */
   background: repeating-linear-gradient(to right, transparent 0 9px, currentColor 9px 10px, transparent 10px 18px);
 }
@@ -221,7 +270,7 @@
 
 /* Repository summary and the device inventory snapshot. */
 #coverageSummary:not([hidden]) {
-  @apply flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-100 bg-slate-50/80 px-6 py-2 text-[11px] text-slate-500 hover:bg-rust-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400 dark:hover:bg-slate-800;
+  @apply flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-100 bg-slate-50/80 px-3 py-1 text-[11px] text-slate-500 hover:bg-rust-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400 dark:hover:bg-slate-800;
   font-variant-numeric: tabular-nums;
 }
 #coverageSummary b { @apply font-semibold text-slate-700 dark:text-slate-200; }
@@ -280,7 +329,7 @@
   @apply bg-indigo-500/10 text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-400;
 }
 .pin-action[aria-pressed="true"] svg { fill: currentColor; }
-.sort-heading { @apply inline-flex items-center gap-1 whitespace-nowrap hover:text-slate-700 dark:hover:text-slate-100; }
+.sort-heading { @apply inline-flex h-6 items-center gap-1 whitespace-nowrap hover:text-slate-700 dark:hover:text-slate-100; }
 .sort-heading::after { content: "↕"; opacity: .6; }
 th[aria-sort="ascending"] .sort-heading::after { content: "↑"; }
 th[aria-sort="descending"] .sort-heading::after { content: "↓"; }

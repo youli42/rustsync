@@ -395,6 +395,7 @@
 
       if (titleEl) {
         titleEl.textContent = state.searchQuery.trim() ? `跨设备搜索: "${state.searchQuery.trim()}"` : repo.name;
+        titleEl.title = titleEl.textContent;
       }
       document.getElementById('currentRepoDetails')?.classList.toggle('hidden', !repo.id);
       const summary = document.getElementById('coverageSummary');
@@ -543,20 +544,26 @@
       return item.alwaysOffline ? '取消始终离线' : '设为始终离线';
     }
 
+    function listName(item) {
+      const suffix = item.type === 'file' && item.name.match(/^.+(\.[^.]{1,10})$/u)?.[1];
+      if (!suffix) return `<span class="truncate">${escapeText(item.name)}</span>`;
+      return `<span class="truncate">${escapeText(item.name.slice(0, -suffix.length))}</span><span class="entry-extension">${escapeText(suffix)}</span>`;
+    }
+
     function rowActions(item, repo, busy) {
       const folder = item.type === 'folder';
       if ((folder && !item.filesCount) || (item.receiving && !repo.received)) return '';
       if (busy) {
         const action = folder ? 'stopFolderDownloads' : 'cancelDownload';
         const label = folder ? '停止文件夹下载' : '停止下载';
-        return `<button type="button" data-on-click="${action}('${item.id}', event)" class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white transition-colors" title="${label}" aria-label="${label}">
+        return `<button type="button" data-on-click="${action}('${item.id}', event)" class="col-span-3 inline-flex items-center justify-center gap-1 rounded-md text-[11px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white transition-colors" title="${label}" aria-label="${label}">
           <i data-lucide="square" class="w-3 h-3 fill-current"></i><span>停止下载</span>
         </button>`;
       }
       const buttons = [];
       if (!fullyLocal(item)) {
         const label = folder ? '下载文件夹' : copyStatus(item, repo) === 'waiting' ? '持有设备上线后自动下载' : '下载到本地';
-        buttons.push(`<button type="button" data-on-click="startDownload('${item.id}', event)" class="p-1 rounded-md text-sky-500 hover:bg-sky-500/10" title="${label}" aria-label="${label}">
+        buttons.push(`<button type="button" data-on-click="startDownload('${item.id}', event)" class="col-start-1 rounded-md text-sky-500 hover:bg-sky-500/10" title="${label}" aria-label="${label}">
           <i data-lucide="download" class="w-3.5 h-3.5"></i>
         </button>`);
       }
@@ -565,7 +572,7 @@
       </button>`);
       if (!item.alwaysOffline && (folder ? item.localCount > 0 : fullyLocal(item))) {
         const label = folder ? '释放文件夹空间' : '释放空间';
-        buttons.push(`<button type="button" data-on-click="freeLocalSpace('${item.id}', event)" class="p-1 rounded-md text-slate-400 hover:text-sky-500 hover:bg-slate-100 dark:hover:bg-slate-800" title="${label}" aria-label="${label}">
+        buttons.push(`<button type="button" data-on-click="freeLocalSpace('${item.id}', event)" class="col-start-3 rounded-md text-slate-400 hover:text-sky-500 hover:bg-slate-100 dark:hover:bg-slate-800" title="${label}" aria-label="${label}">
           <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>
         </button>`);
       }
@@ -639,21 +646,19 @@
         const folder = item.type === 'folder';
         let statusBadge = '';
         if (dl && downloadPhaseLabel(dl)) {
-          statusBadge = `<span class="text-[11px] text-sky-600 dark:text-sky-400" title="${dl.phase === 'waiting' ? '持有设备上线后将自动开始下载' : downloadPhaseLabel(dl)}">${downloadPhaseLabel(dl)}</span>`;
+          statusBadge = `<span class="entry-phase text-[11px] text-sky-600 dark:text-sky-400" title="${dl.phase === 'waiting' ? '持有设备上线后将自动开始下载' : downloadPhaseLabel(dl)}">${downloadPhaseLabel(dl)}</span>`;
         } else if (!folder && dl) {
           const dlTotalSpeed = dl.speed ?? 0;
           const dlEtaSec = dl.eta == null ? '估算中' : formatEta(dl.eta);
           statusBadge = `
-            <span class="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-sky-500/10 text-[10px] font-mono text-sky-600 dark:text-sky-400 shrink-0">
-              <span>正在下载 ${formatBytes(dlTotalSpeed)}/s</span>
-              <span class="opacity-50">·</span>
-              <span>剩余 ${dlEtaSec}</span>
-              <span class="opacity-50">·</span>
+            <span class="entry-download inline-flex items-center gap-1 text-[10px] font-mono text-sky-600 dark:text-sky-400 shrink-0" title="正在下载 ${formatBytes(dlTotalSpeed)}/s · 剩余 ${dlEtaSec}">
+              <span class="entry-speed">正在下载 ${formatBytes(dlTotalSpeed)}/s</span>
+              <span class="entry-eta">· 剩余 ${dlEtaSec}</span>
               <span class="font-semibold">${Math.round(dl.progress)}%</span>
             </span>
           `;
         } else if (unavailable) {
-          statusBadge = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 text-[10px] font-medium text-amber-600 dark:text-amber-400 shrink-0" title="${copyStatus(item, targetRepo) === 'waiting' ? '点击下载后，持有设备上线时将自动开始下载' : copyLabels[copyStatus(item, targetRepo)]}"><i data-lucide="alert-circle" class="w-3 h-3"></i>${copyLabels[copyStatus(item, targetRepo)]}</span>`;
+          statusBadge = `<span class="entry-phase inline-flex items-center gap-1 px-1 rounded bg-amber-500/10 text-[10px] font-medium text-amber-600 dark:text-amber-400" title="${copyStatus(item, targetRepo) === 'waiting' ? '点击下载后，持有设备上线时将自动开始下载' : copyLabels[copyStatus(item, targetRepo)]}"><i data-lucide="alert-circle" class="w-3 h-3 shrink-0"></i><span class="truncate">${copyLabels[copyStatus(item, targetRepo)]}</span></span>`;
         } else if (fullyLocal(item)) {
           statusBadge = `<span class="inline-flex items-center text-emerald-600 dark:text-emerald-400 shrink-0" title="${item.alwaysOffline ? '始终离线' : '本地可用'}"><i data-lucide="check-circle-2" class="w-3.5 h-3.5 ${item.alwaysOffline ? 'fill-emerald-500/15' : ''}"></i></span>`;
         } else if (!folder) {
@@ -681,32 +686,32 @@
             data-on-contextmenu="openContextMenu('${item.id}', '${targetRepo.id}', event)"
             class="group cursor-pointer transition-colors ${rowBg} ${isCloud && !unavailable ? 'opacity-80 hover:opacity-100' : ''}"
           >
-            <td class="relative py-2.5 pl-6 pr-3">
+            <td class="relative pl-3 pr-1.5">
               ${indentPx ? `<span class="tree-guides" aria-hidden="true" style="width: ${indentPx}px"></span>` : ''}
-              <div class="flex items-center gap-2 min-w-0" style="padding-left: ${indentPx}px">
+              <div class="entry-line" style="--indent: ${indentPx}px">
                 ${item.type === 'folder' ? `
                   <button data-on-click="toggleFolderExpand('${item.id}', '${targetRepo.id}', event)" class="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-400 shrink-0">
                     <i data-lucide="${item.expanded ? 'chevron-down' : 'chevron-right'}" class="w-3.5 h-3.5"></i>
                   </button>
-                ` : '<span class="w-4.5 shrink-0"></span>'}
+                ` : '<span class="w-[18px] shrink-0"></span>'}
                 <i data-lucide="${iconName}" class="w-4 h-4 ${iconColor} shrink-0"></i>
-                <span class="text-xs font-medium truncate ${isCloud ? 'text-slate-500 dark:text-slate-400' : 'text-slate-800 dark:text-slate-200'}">${escapeText(item.name)}</span>
-                ${state.searchQuery.trim() && item._repo ? `<span class="text-[10px] px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-slate-400 shrink-0">${escapeText(item._repo.name)}</span>` : ''}
+                <span title="${escapeText(item.path)}" class="entry-name text-xs font-medium ${isCloud ? 'text-slate-500 dark:text-slate-400' : 'text-slate-800 dark:text-slate-200'}">${listName(item)}</span>
+                ${state.searchQuery.trim() && item._repo ? `<span title="${escapeText(item._repo.name)}" class="entry-origin truncate text-[10px] px-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-400">${escapeText(item._repo.name)}</span>` : ''}
                 ${statusBadge}
               </div>
               ${dl ? `
-                <div class="mt-1.5 h-0.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden" style="margin-left: ${indentPx + 24}px">
+                <div class="absolute bottom-0 left-3 right-1.5 h-0.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div class="h-full bg-sky-500 transition-all duration-300" style="width: ${dl.progress}%"></div>
                 </div>
               ` : ''}
             </td>
-            <td class="py-2.5 px-3 w-24 text-right font-mono text-[11px] text-slate-500 dark:text-slate-400">
+            <td class="text-right font-mono text-[11px] text-slate-500 dark:text-slate-400">
               ${formatBytes(item.totalSize ?? item.size)}
             </td>
-            <td class="py-2.5 px-3 w-24 text-right text-[11px] font-mono ${replicaCount < 2 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'}"
+            <td class="text-right text-[11px] font-mono ${replicaCount < 2 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'}"
                 title="${folder ? '持有全部子文件的设备数量' : '持有此文件的设备数量'}">${folder && !item.filesCount ? '—' : replicaCount}</td>
-            <td class="py-2.5 pl-3 pr-6 w-28 text-right" data-on-click="event.stopPropagation()">
-              <div class="inline-flex items-center gap-0.5">
+            <td class="pl-2 pr-2" data-on-click="event.stopPropagation()">
+              <div class="entry-actions">
                 ${quickBtns}
               </div>
             </td>
