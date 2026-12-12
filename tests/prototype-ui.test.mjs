@@ -171,7 +171,7 @@ function desktop(published, received = []) {
     localDeviceId = 'local';
     folders = __TAURI__.folders;
     updateRepositories();
-    return { updateSharedConnections, sampleTransfers, loadFolders };
+    return { updateSharedConnections, sampleTransfers, loadFolders, configureAndroid };
   })()`, window);
   return { ...window, ...api, state, byId, calls, messages, core,
     visible: () => Array.from(window.getVisibleFiles(), row => row.path) };
@@ -181,6 +181,50 @@ function share(id, entries, names = {}) {
   const inventory_times = Object.fromEntries(entries.flatMap(e => e.holders || []).map(id => [id, Date.now()]));
   return { share_id: id, directory: id, entries, inventory_times, allowed: Object.keys(names), member_names: names };
 }
+
+test('安卓使用应用内文件夹，窄屏侧栏互斥，点击本地文件进入预览', () => {
+  const ui = desktop([share('A', [{ path: 'hello.txt', size: 8, local: true, holders: ['local'] }])]);
+  ui.configureAndroid();
+  assert.equal(ui.byId('share-browse').textContent, '手机文件夹');
+  assert.equal(ui.byId('receiveBrowse').textContent, '手机文件夹');
+  assert.equal(ui.state.fileView, 'tiles');
+  assert.ok(ui.state.leftCollapsed && ui.state.rightCollapsed);
+  ui.toggleLeftSidebar();
+  assert.equal(ui.state.leftCollapsed, false);
+  ui.toggleRightSidebar();
+  assert.ok(ui.state.leftCollapsed && !ui.state.rightCollapsed);
+  ui.toggleLeftSidebar();
+  assert.ok(!ui.state.leftCollapsed && ui.state.rightCollapsed);
+  const repo = ui.state.repos[0];
+  ui.browseRepo(repo.id);
+  assert.ok(ui.state.leftCollapsed);
+  ui.handleRowClick(repo.files[0].id, repo.id, {});
+  assert.equal(ui.state.rightCollapsed, false);
+  assert.ok(!ui.calls.some(({ command }) => command === 'open_file' || command === 'choose_folder'));
+});
+
+test('安卓发送和接收均通过原生选择目录，取消时保留输入', async () => {
+  const ui = desktop([]);
+  ui.configureAndroid();
+  for (const [button, input, hint, receiving] of [
+    ['share-browse', 'newRepoPathInput', 'shareLocation', false],
+    ['receiveBrowse', 'receivePath', 'receiveLocation', true],
+  ]) {
+    const path = '/storage/emulated/0/Documents/手机资料';
+    ui.core.invoke = async (command, args) => {
+      assert.equal(command, 'choose_folder');
+      assert.equal(args.receiving, receiving);
+      return path;
+    };
+    await ui.byId(button).listeners.click();
+    assert.equal(ui.byId(input).value, path);
+    assert.ok(ui.byId(hint).textContent.includes(path));
+    ui.core.invoke = async () => null;
+    await ui.byId(button).listeners.click();
+    assert.equal(ui.byId(input).value, path);
+    assert.equal(ui.byId(button).disabled, false);
+  }
+});
 
 test('软件设置打开时左栏仍会刷新设备连接，不重置正在编辑的设置', () => {
   const ui = desktop([share('A', [], { nas: 'NAS' })]);

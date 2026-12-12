@@ -26,6 +26,7 @@
       searchQuery: '',
       searchExpanded: new Set(),
       settingsScope: null,
+      android: false,
       leftCollapsed: false,
       rightCollapsed: false,
       transferDrawerOpen: false,
@@ -270,6 +271,7 @@
     }
 
     function toggleLeftSidebar() {
+      if (state.android && state.leftCollapsed && !state.rightCollapsed) toggleRightSidebar();
       state.leftCollapsed = !state.leftCollapsed;
       const el = document.getElementById('leftSidebar');
       el.classList.toggle('w-60', !state.leftCollapsed);
@@ -278,6 +280,7 @@
     }
 
     function toggleRightSidebar() {
+      if (state.android && !state.leftCollapsed && state.rightCollapsed) toggleLeftSidebar();
       state.rightCollapsed = !state.rightCollapsed;
       const el = document.getElementById('rightSidebar');
       el.classList.toggle('w-72', !state.rightCollapsed);
@@ -360,6 +363,7 @@
 
     function browseRepo(repoId) {
       if (state.settingsScope) closeSettings();
+      if (state.android && !state.leftCollapsed) toggleLeftSidebar();
       selectRepo(repoId);
     }
 
@@ -727,6 +731,12 @@
     // ==========================================
     function handleRowClick(id, repoId, event) {
       closeContextMenu();
+      if (state.android && state.fileView !== 'list') {
+        const item = findItemAcrossRepos(id)?.item;
+        if (item?.type === 'folder') return openCardDirectory(id, event);
+        if (item?.availability === 'cloud') return startDownload(id, event);
+        return showEntryProperties(id);
+      }
       const rows = getVisibleFiles();
 
       if (event.shiftKey && state.lastClickedId) {
@@ -758,6 +768,7 @@
     }
 
     function handleRowDblClick(id, repoId, event) {
+      if (state.android && state.fileView !== 'list') return;
       event.stopPropagation();
       const found = findItemAcrossRepos(id);
       if (!found) return;
@@ -1102,7 +1113,7 @@
         class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2">
         <i data-lucide="${icon}" class="w-3.5 h-3.5"></i>${label}</button>`;
       menu.innerHTML = [
-        action('在资源管理器中显示', 'folder-open', `revealEntry('${item.id}')`),
+        state.android ? '' : action('在资源管理器中显示', 'folder-open', `revealEntry('${item.id}')`),
         state.activeDownloads[item.id] ? action('停止下载', 'square', `cancelDownload('${item.id}', event)`) : '',
         action('重命名', 'pencil', `openRename('${item.id}')`),
         action('释放本地空间', 'cloud-off', `setEntryAvailability('${item.id}', 'online')`),
@@ -1299,6 +1310,7 @@
     // 独立设置视图控制
     // ==========================================
     function showSettings(scope) {
+      if (state.android && !state.leftCollapsed) toggleLeftSidebar();
       state.settingsScope = scope;
       document.getElementById('browserView').classList.add('hidden');
       document.getElementById('rightSidebar').classList.add('hidden');

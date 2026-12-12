@@ -1,0 +1,130 @@
+package org.rustsync.mobile
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
+import android.provider.DocumentsContract
+import androidx.activity.result.ActivityResult
+import app.tauri.annotation.ActivityCallback
+import app.tauri.annotation.Command
+import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSObject
+import app.tauri.plugin.Plugin
+import java.io.File
+@TauriPlugin
+class StoragePlugin(private val host: Activity) : Plugin(host) {
+    private fun allowed() =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+
+    private fun root() = Environment.getExternalStorageDirectory()
+
+    @Command
+    fun access(invoke: Invoke) {
+        val result = JSObject()
+        if (allowed()) result.put("root", root().absolutePath)
+        invoke.resolve(result)
+    }
+
+    @Command
+    fun chooseFolder(invoke: Invoke) {
+        host.runOnUiThread {
+            when {
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.R ->
+                    invoke.reject("手机文件夹需要 Android 11 或更高版本。仍可输入名称使用应用内文件夹。")
+                allowed() -> openPicker(invoke)
+                else -> AlertDialog.Builder(host)
+                    .setTitle("允许访问手机文件夹？")
+                    .setMessage("同步需要读取、写入和重命名文件。请在系统设置中开启 RustSync 的“所有文件访问权限”。该权限覆盖共享存储，只有你选定并确认的文件夹会参与同步。")
+                    .setPositiveButton("前往设置") { _, _ -> requestAccess(invoke) }
+                    .setNegativeButton("取消") { _, _ -> invoke.resolve(JSObject()) }
+                    .setOnCancelListener { invoke.resolve(JSObject()) }
+                    .show()
+            }
+        }
+    }
+
+    private fun requestAccess(invoke: Invoke) {
+        val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Uri.parse("package:" + host.packageName))
+        try {
+            try {
+                startActivityForResult(invoke, intent, "afterSettings")
+            } catch (_: ActivityNotFoundException) {
+                startActivityForResult(invoke, Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION), "afterSettings")
+            }
+        } catch (_: RuntimeException) {
+            invoke.reject("无法打开系统设置。请在手机设置的特殊应用权限中允许 RustSync 访问所有文件。")
+        }
+    }
+
+    @ActivityCallback
+    fun afterSettings(invoke: Invoke, result: ActivityResult) {
+        // Settings activities may report RESULT_CANCELED even after a successful grant.
+        if (allowed()) openPicker(invoke)
+        else invoke.reject("未获得所有文件访问权限。你仍可输入名称使用应用内文件夹。")
+    }
+
+    private fun openPicker(invoke: Invoke) {
+        val picker = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+        }
+        try {
+            startActivityForResult(invoke, picker, "afterPicker")
+        } catch (_: ActivityNotFoundException) {
+            invoke.reject("无法启动系统文件夹选择器，请启用系统“文件”应用。")
+        }
+    }
+
+    @ActivityCallback
+    fun afterPicker(invoke: Invoke, result: ActivityResult) {
+        val uri = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || uri == null) {
+            invoke.resolve(JSObject())
+            return
+        }
+        if (!allowed()) {
+            invoke.reject("访问权限已关闭，请重新授权。")
+            return
+        }
+
+        // SAF identifiers are provider-specific. Never interpret arbitrary URI paths
+        // as filesystem paths. The sync engine uses direct, writable local paths.
+        val directory = runCatching { localDirectory(uri) }.getOrNull()
+        if (directory == null) {
+            invoke.reject("请选择手机内部存储中可读写的子文件夹。暂不支持云盘、虚拟目录和系统目录。")
+            return
+        }
+        val selected = JSObject()
+        selected.put("path", directory.absolutePath)
+        invoke.resolve(selected)
+    }
+
+    private fun localDirectory(uri: Uri): File? {
+        if (uri.scheme != "content" || !DocumentsContract.isTreeUri(uri)) return null
+        val id = DocumentsContract.getTreeDocumentId(uri)
+        val root = root().canonicalFile
+        val folder = when (uri.authority) {
+            "com.android.externalstorage.documents" -> {
+                if (!id.startsWith("primary:")) return null
+                val name = id.removePrefix("primary:")
+                if (name.split('/').any { it.isEmpty() || it == "." || it == ".." }) return null
+                File(root, name)
+            }
+            "com.android.providers.downloads.documents" -> {
+                if (!id.startsWith("raw:")) return null
+                File(id.removePrefix("raw:"))
+            }
+            else -> return null
+        }
+        if (!folder.absolutePath.startsWith(root.path + "/") ||
+            folder.canonicalFile != folder || !folder.isDirectory ||
+            !folder.canRead() || !folder.canWrite()) return null
+        return folder
+    }
+}

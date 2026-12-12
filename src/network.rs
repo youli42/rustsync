@@ -24,7 +24,7 @@ use tokio::{
 
 use crate::{
     ShareCodeKind, SyncMode,
-    catalog::{Catalog, Copies, FileEntry, Reports, Share},
+    catalog::{Catalog, CatalogLock, Copies, FileEntry, Reports, Share},
     delta, hosts,
     peer::{self, Addresses, Announcement, Replica, Route, ShareId, Stamp, Ticket},
     presence::{self, Group, Report},
@@ -498,7 +498,7 @@ impl Origin {
         Ok(folder)
     }
 
-    pub async fn lock(&self) -> Result<fs::File> {
+    pub async fn lock(&self) -> Result<CatalogLock> {
         let state = self.state.clone();
         let namespace = self.namespace;
         tokio::task::spawn_blocking(move || Catalog::lock_origin(&state, namespace)).await?
@@ -1032,11 +1032,21 @@ async fn handle_origin(
                 tracked.get_or_insert_with(|| {
                     (direct_peers.track(device), origin.presence.track(device))
                 });
-                let (entries, stamp) =
-                    signed_index(origin.clone(), matches!(request, Request::ForceIndex)).await?;
-                send_index(send, &entries, None).await?;
-                last_stamp = Some(stamp);
-                continue;
+                match signed_index(origin.clone(), matches!(request, Request::ForceIndex)).await {
+                    Ok((entries, stamp)) => {
+                        send_index(send, &entries, None).await?;
+                        last_stamp = Some(stamp);
+                        continue;
+                    }
+                    Err(error) => {
+                        last_stamp = None;
+                        // Do not send local paths or database diagnostics to the peer.
+                        eprintln!("Signing folder index failed: {error:#}");
+                        Response::Error(
+                            "发布端生成文件索引失败，请检查该目录的访问权限和可用空间。".into(),
+                        )
+                    }
+                }
             }
             Request::Register { announcement } if authorized => {
                 let stamp = last_stamp
@@ -1743,7 +1753,9 @@ pub(crate) async fn fetch_index(
         } else {
             Request::Index
         };
-        let (recv, response) = request_within(&conn, index, INDEX_TIMEOUT).await?;
+        let (recv, response) = request_within(&conn, index, INDEX_TIMEOUT)
+            .await
+            .context("读取发布端索引响应失败")?;
         match response {
             Response::Index => {}
             Response::Error(message) => bail!("publisher: {message}"),

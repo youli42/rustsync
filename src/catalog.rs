@@ -467,6 +467,51 @@ fn keep_previous(
 
 pub(crate) struct Catalog(Connection, PathBuf);
 
+#[cfg(not(target_os = "android"))]
+pub(crate) type CatalogLock = File;
+#[cfg(target_os = "android")]
+pub(crate) type CatalogLock = tokio::sync::OwnedMutexGuard<()>;
+
+// Rust's File::lock is unsupported on Android, and emulated shared storage
+// can reject flock even when the app has full storage access. All sync jobs
+// in the Android app run in one process. Keep the desktop lock granularity.
+#[cfg(any(target_os = "android", test))]
+mod process_locks {
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex, Weak},
+    };
+    use tokio::sync::Mutex as JobMutex;
+
+    pub(super) fn for_path(path: &Path) -> Arc<JobMutex<()>> {
+        static LOCKS: Mutex<BTreeMap<PathBuf, Weak<JobMutex<()>>>> = Mutex::new(BTreeMap::new());
+        let mut locks = LOCKS.lock().unwrap();
+        if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(JobMutex::new(()));
+        locks.insert(path.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    #[test]
+    fn same_key_serializes_while_other_folders_and_jobs_stay_independent() {
+        let path = Path::new("a/sync.lock");
+        let held = for_path(path).blocking_lock_owned();
+        let waiter = for_path(path);
+        assert!(waiter.try_lock().is_err());
+        assert!(for_path(Path::new("a/replication.lock")).try_lock().is_ok());
+        assert!(for_path(Path::new("b/sync.lock")).try_lock().is_ok());
+        drop(held);
+        let resumed = waiter.try_lock_owned().unwrap();
+        assert!(for_path(path).try_lock().is_err());
+        drop(resumed);
+        assert!(for_path(path).try_lock().is_ok());
+    }
+}
+
 pub(crate) type Copies = BTreeMap<String, BTreeMap<String, String>>;
 
 #[derive(Default)]
@@ -476,22 +521,31 @@ pub(crate) struct Reports {
 }
 
 impl Catalog {
-    pub fn lock_replication(state: &Path) -> Result<File> {
+    pub fn lock_replication(state: &Path) -> Result<CatalogLock> {
         Self::lock_file(state, "replication.lock")
     }
 
-    pub fn lock_sync(state: &Path) -> Result<File> {
+    pub fn lock_sync(state: &Path) -> Result<CatalogLock> {
         Self::lock_file(state, "sync.lock")
     }
 
-    pub fn lock_origin(state: &Path, share: ShareId) -> Result<File> {
+    pub fn lock_origin(state: &Path, share: ShareId) -> Result<CatalogLock> {
         Self::lock_file(
             state,
             &format!("origin-{}.lock", blake3::Hash::from_bytes(share).to_hex()),
         )
     }
 
-    fn lock_file(state: &Path, name: &str) -> Result<File> {
+    #[cfg(target_os = "android")]
+    fn lock_file(state: &Path, name: &str) -> Result<CatalogLock> {
+        // All callers acquire the lock in spawn_blocking. Release the map
+        // mutex before waiting, and keep the owned guard across async work.
+        let key = state.canonicalize()?.join(name);
+        Ok(process_locks::for_path(&key).blocking_lock_owned())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn lock_file(state: &Path, name: &str) -> Result<CatalogLock> {
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
