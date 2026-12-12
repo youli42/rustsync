@@ -444,5 +444,21 @@ async fn source_can_offload_to_an_outbound_only_replica_and_restore_over_the_sam
     );
     assert_eq!(fs::read(source.join("report.txt")).unwrap(), contents);
     replica.release("report.txt").await.unwrap();
+    // The last inventory still advertises a copy, but the actual connection is gone.
+    drop(_registration);
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        publisher.direct_peers().wait_for(|peers| peers.is_empty()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(publisher.shared_connections().borrow().is_empty());
+    let failure = tokio::time::timeout(Duration::from_millis(500), share.release("report.txt"))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(failure.to_string().contains("没有已连接"));
+    assert_eq!(fs::read(source.join("report.txt")).unwrap(), contents);
     listener.stop().await.unwrap();
 }

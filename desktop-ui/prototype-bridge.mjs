@@ -29,7 +29,7 @@ function dateLabel(ms) {
   return Number.isNaN(date.valueOf()) ? undefined : date.toLocaleString();
 }
 
-export function indexTree(records, repoId, identify, expanded, published = false, deviceName = '本机', publisherName = '发布端', deviceLabels = new Map(), directoryPaths = []) {
+export function indexTree(records, repoId, identify, expanded, { localId, publisherId, directoryPaths = [] } = {}) {
   const root = { children: [] };
   const folders = new Map();
   function directory(parts) {
@@ -65,8 +65,8 @@ export function indexTree(records, repoId, identify, expanded, published = false
       previewAfterDownload: !local && !record.has_preview && Boolean(previewType),
       availability: local ? 'local' : 'cloud', alwaysOffline: record.pinned, expiresMs: record.expires_ms,
       devices: [...new Set([
-        ...(local ? [deviceName] : []),
-        ...(record.holders ? record.holders.map(peer => deviceLabels.get(peer)).filter(Boolean) : published ? [] : [publisherName]),
+        ...(local && localId ? [localId] : []),
+        ...(record.holders ?? (publisherId ? [publisherId] : [])),
       ])],
     });
   }

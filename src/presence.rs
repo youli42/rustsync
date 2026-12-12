@@ -176,14 +176,20 @@ impl Hub {
                 let share = share_label(*share);
                 shared.reports.values().flat_map(move |report| {
                     let share = share.clone();
-                    report.neighbors.iter().map(move |&neighbor| {
-                        let member = report.ticket.member;
-                        SharedConnection {
-                            share: share.clone(),
-                            first: member.min(neighbor).to_string(),
-                            second: member.max(neighbor).to_string(),
-                        }
-                    })
+                    // Only our own tracking knows whether our last local link was closed.
+                    // The other endpoint's final report can outlive that link by a lease.
+                    report
+                        .neighbors
+                        .iter()
+                        .filter(move |&&neighbor| neighbor != shared.ticket.member)
+                        .map(move |&neighbor| {
+                            let member = report.ticket.member;
+                            SharedConnection {
+                                share: share.clone(),
+                                first: member.min(neighbor).to_string(),
+                                second: member.max(neighbor).to_string(),
+                            }
+                        })
                 })
             })
             .collect();
@@ -216,6 +222,15 @@ pub(crate) struct Group {
 }
 
 impl Group {
+    pub fn connected(&self) -> BTreeSet<EndpointId> {
+        let groups = self
+            .hub
+            .groups
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        groups[&self.share].local.keys().copied().collect()
+    }
+
     pub fn track(&self, remote: EndpointId) -> Tracking {
         let mut groups = self
             .hub
@@ -316,6 +331,35 @@ impl Drop for Tracking {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_report_cannot_keep_a_closed_local_connection_alive() {
+        let a = SecretKey::generate();
+        let b = SecretKey::generate();
+        let share = [7; 32];
+        let hub = Hub::default();
+        let local = hub
+            .group(
+                a.public(),
+                a.clone(),
+                Ticket::issue(&a, share, a.public()).unwrap(),
+            )
+            .unwrap();
+        let remote = Hub::default()
+            .group(
+                a.public(),
+                b.clone(),
+                Ticket::issue(&a, share, b.public()).unwrap(),
+            )
+            .unwrap();
+        let link = local.track(b.public());
+        let _remote_link = remote.track(a.public());
+        local.receive(remote.subscribe().0.pop().unwrap()).unwrap();
+        assert_eq!(hub.connections().borrow().len(), 1);
+        drop(link);
+        assert!(hub.connections().borrow().is_empty());
+        assert!(local.connected().is_empty());
+    }
 
     #[test]
     fn a_relay_preserves_order_and_does_not_cross_share_boundaries() {

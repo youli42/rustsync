@@ -500,7 +500,11 @@ async fn set_availability(
     };
     let prefix = format!("{path}/");
     let files = if let Some(share) = &hosted {
-        share.set_policy(&path, availability).map_err(message)?;
+        if availability == Availability::Online {
+            share.ensure_release_peer().map_err(message)?;
+        } else {
+            share.set_policy(&path, availability).map_err(message)?;
+        }
         share.info().await.map_err(message)?.entries
     } else if let Some(repo) = &incoming {
         repo.folder
@@ -542,7 +546,14 @@ async fn set_availability(
             error = Some(message(failure));
         }
     }
-    error.map_or(Ok(()), Err)
+    error.map_or(Ok(()), Err)?;
+    // A failed release must not schedule a delayed removal on the next reconnect.
+    if availability == Availability::Online
+        && let Some(share) = hosted
+    {
+        share.set_policy(&path, availability).map_err(message)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

@@ -21,14 +21,16 @@
       sortBy: 'default',
       sortOrder: 'asc',
       fileView: 'list',
+      cardDirectory: '',
       filterPopoverOpen: false,
       searchQuery: '',
+      searchExpanded: new Set(),
       settingsScope: null,
       leftCollapsed: false,
       rightCollapsed: false,
       transferDrawerOpen: false,
       transferTab: 'overview',
-      speedHistory: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      speedHistory: [],
       activeDownloads: {},
       repos: []
     };
@@ -69,17 +71,23 @@
       return `${hrs}h ${mins % 60}m`;
     }
 
-    function flattenFiles(items, depth = 0, parentExpanded = true) {
-      let res = [];
-      for (const item of items) {
-        if (parentExpanded) {
-          res.push({ ...item, _depth: depth });
-        }
-        if (item.type === 'folder' && item.children) {
-          res = res.concat(flattenFiles(item.children, depth + 1, parentExpanded && !!item.expanded));
+    function flattenFiles(items, searchRepo = null) {
+      const rows = [];
+      const query = searchRepo && state.searchQuery.trim().toLowerCase();
+      function visit(children, depth, showChildren) {
+        const siblings = state.sortBy === 'default' && state.sortOrder === 'desc'
+          ? [...children].reverse() : children;
+        for (const item of siblings) {
+          const visible = showChildren || item.name.toLowerCase().includes(query);
+          const expanded = searchRepo ? state.fileView === 'list' && state.searchExpanded.has(item.id) : item.expanded;
+          if (visible) rows.push({ ...item, expanded, _depth: depth, _repo: searchRepo });
+          if (item.type !== 'folder') continue;
+          if (visible && expanded) visit(item.children, depth + 1, true);
+          else if (searchRepo) visit(item.children, 0, false);
         }
       }
-      return res;
+      visit(items, 0, !searchRepo);
+      return rows;
     }
 
     function collectAllFiles(items) {
@@ -112,8 +120,23 @@
       return null;
     }
 
-    function deviceInRepo(name, repo) {
-      return (repo.devices || []).find(device => device.name === name);
+    function deviceInRepo(id, repo) {
+      return repo.devices.find(device => device.id === id);
+    }
+
+    function deviceLabel(device, devices) {
+      if (!device) return '未知设备';
+      if (!devices.some(other => other.id !== device.id && other.name === device.name)) return device.name;
+      return device.name + ' · ' + (device.local ? '本机' : device.id.slice(0, 8));
+    }
+
+    function filterDevices() {
+      const repos = state.searchQuery.trim() ? state.repos : [getActiveRepo()];
+      const devices = new Map();
+      for (const repo of repos) {
+        for (const device of repo.devices) devices.set(device.id, device);
+      }
+      return [...devices.values()];
     }
 
     function connectionLabel(device) {
@@ -123,8 +146,8 @@
     }
 
     function isFileUnavailable(item, repo) {
-      if (item.availability !== 'cloud' || !item.devices?.length) return false;
-      return item.devices.every(name => repo.devices.find(device => device.name === name)?.online === false);
+      return item.availability === 'cloud'
+        && !item.devices?.some(id => deviceInRepo(id, repo)?.online);
     }
 
     function getFileIconName(ext) {
@@ -147,21 +170,21 @@
       const repo = getActiveRepo();
       const q = state.searchQuery.trim().toLowerCase();
       const hasReplicaFilter = state.replicaOp !== 'all' && state.replicaValue !== '' && !Number.isNaN(Number(state.replicaValue));
-      const isFlatMode = Boolean(q) || state.sortBy !== 'default' || state.statusFilter !== 'all' || hasReplicaFilter || state.deviceFilter !== 'all';
+      const hasFilter = state.statusFilter !== 'all' || hasReplicaFilter || state.deviceFilter !== 'all';
+      const cards = state.fileView !== 'list';
+      const entries = cards && !q ? cardTrail(repo).at(-1)?.children ?? repo.files : repo.files;
 
       let rows = [];
       if (q) {
-        for (const r of state.repos) {
-          for (const item of collectAllFiles(r.files)) {
-            if (item.name.toLowerCase().includes(q)) {
-              rows.push({ ...item, _depth: 0, _repo: r });
-            }
-          }
-        }
-      } else if (isFlatMode) {
-        rows = collectAllFiles(repo.files)
+        rows = state.repos.flatMap(r => flattenFiles(r.files, r));
+      } else if (cards && !hasFilter) {
+        rows = [...entries];
+        if (state.sortBy === 'default' && state.sortOrder === 'desc') rows.reverse();
+      } else if (hasFilter || state.sortBy !== 'default') {
+        rows = collectAllFiles(entries)
           .filter(item => item.type === 'file')
           .map(item => ({ ...item, _depth: 0 }));
+        if (state.sortBy === 'default' && state.sortOrder === 'desc') rows.reverse();
       } else {
         rows = flattenFiles(repo.files);
       }
@@ -171,7 +194,7 @@
           const targetRepo = item._repo || repo;
           const unavailable = isFileUnavailable(item, targetRepo);
           if (state.statusFilter === 'unavailable') return unavailable;
-          if (state.statusFilter === 'offline') return !!item.alwaysOffline;
+          if (state.statusFilter === 'offline') return !!item.alwaysOffline && item.availability === 'local';
           if (state.statusFilter === 'local') return item.availability === 'local';
           if (state.statusFilter === 'cloud') return item.availability === 'cloud' && !unavailable;
           return true;
@@ -202,7 +225,7 @@
             return diff !== 0 ? diff * dir : ((a.size || 0) - (b.size || 0)) * dir;
           }
           if (state.sortBy === 'size') {
-            return ((a.size || 0) - (b.size || 0)) * dir;
+            return ((a.totalSize ?? a.size ?? 0) - (b.totalSize ?? b.size ?? 0)) * dir;
           }
           if (state.sortBy === 'name') {
             return a.name.localeCompare(b.name, 'zh-CN') * dir;
@@ -278,7 +301,7 @@
               <div class="flex items-center justify-between gap-1 text-[11px] py-0.5 text-slate-500 dark:text-slate-400" ${dev.peerId ? `data-peer-id="${escapeText(dev.peerId)}"` : ''}>
                 <div class="flex items-center gap-1.5 min-w-0">
                   <span class="w-1.5 h-1.5 rounded-full ${dev.online ? (DEVICE_COLORS[dev.name] || 'bg-emerald-500') : 'bg-slate-300 dark:bg-slate-700'} shrink-0"></span>
-                  <span class="truncate ${dev.online ? 'text-slate-700 dark:text-slate-300' : 'opacity-60'}" title="${escapeText(dev.peerId ?? dev.name)}">${escapeText(dev.name)}</span>
+                  <span class="truncate ${dev.online ? 'text-slate-700 dark:text-slate-300' : 'opacity-60'}" title="${escapeText(dev.id)}">${escapeText(deviceLabel(dev, repo.devices))}</span>
                 </div>
                 ${dev.peerId ? `<span class="shrink-0 text-[10px] ${dev.online ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}">${connectionLabel(dev)}</span>` : ''}
               </div>
@@ -340,6 +363,7 @@
 
     function selectRepo(repoId) {
       state.activeRepoId = repoId;
+      state.cardDirectory = '';
       state.selectedIds.clear();
       state.deviceFilter = 'all';
       updateFloatingBar();
@@ -419,8 +443,58 @@
       }
     }
 
+    function cardTrail(repo) {
+      const trail = [];
+      let items = repo.files;
+      if (state.cardDirectory) {
+        for (const name of state.cardDirectory.split('/')) {
+          const folder = items.find(item => item.type === 'folder' && item.name === name);
+          if (!folder) break;
+          trail.push(folder);
+          items = folder.children;
+        }
+      }
+      return trail;
+    }
+
+    function openCardDirectory(id, event) {
+      event?.stopPropagation();
+      const target = id ? findItemAcrossRepos(id) : null;
+      if (id && target?.item.type !== 'folder') return;
+      if (target && target.repo.id !== state.activeRepoId) selectRepo(target.repo.id);
+      state.cardDirectory = target?.item.path ?? '';
+      state.selectedIds.clear();
+      state.lastClickedId = null;
+      state.inspectedId = target?.item.id ?? null;
+      if (state.searchQuery.trim()) clearSearch();
+      else renderFileTable();
+      document.getElementById('fileScrollArea').scrollTop = 0;
+      updateFloatingBar();
+      renderInspector();
+    }
+
+    function renderDirectoryTrail(repo) {
+      const nav = document.getElementById('directoryTrail');
+      const trail = cardTrail(repo);
+      state.cardDirectory = trail.at(-1)?.path ?? '';
+      nav.hidden = state.fileView === 'list' || !!state.searchQuery.trim() || !trail.length;
+      if (nav.hidden) return;
+      const crumbs = [{ id: '', name: repo.name }, ...trail];
+      nav.innerHTML = `<button type="button" title="返回上级目录" aria-label="返回上级目录"
+        data-on-click="openCardDirectory('${crumbs.at(-2).id}')"><i data-lucide="arrow-up"></i></button>
+        <div>${crumbs.map((entry, i) => i === crumbs.length - 1
+          ? `<span aria-current="page" title="${escapeText(entry.name)}">${escapeText(entry.name)}</span>`
+          : `<button type="button" data-on-click="openCardDirectory('${entry.id}')" title="${escapeText(entry.name)}">${escapeText(entry.name)}</button><i data-lucide="chevron-right"></i>`
+        ).join('')}</div>`;
+      const path = nav.querySelector('div');
+      if (path) path.scrollLeft = path.scrollWidth;
+    }
+
     function setFileView(view) {
       if (!['list', 'tiles', 'grid'].includes(view)) return;
+      if (view === 'list' && state.fileView !== 'list' && !state.searchQuery.trim()) {
+        for (const folder of cardTrail(getActiveRepo())) folder.expanded = true;
+      }
       state.fileView = view;
       localStorage.setItem('rustsync-file-view', view);
       renderFileTable();
@@ -432,22 +506,23 @@
       container.innerHTML = rows.map(item => {
         const home = item._repo || repo;
         const folder = item.type === 'folder';
-        const icon = folder ? (item.expanded ? 'folder-open' : 'folder') : getFileIconName(item.ext);
+        const icon = folder ? 'folder' : getFileIconName(item.ext);
         const thumb = item.previewType ? `<img data-card-thumbnail="${item.id}" alt="" hidden>` : '';
-        const toggle = folder ? `<button type="button" class="file-card-toggle" title="${item.expanded ? '折叠' : '展开'}文件夹"
-          data-on-click="toggleFolderExpand('${item.id}', '${home.id}', event)">
-          <i data-lucide="${item.expanded ? 'chevron-down' : 'chevron-right'}" aria-hidden="true"></i>
+        const toggle = folder ? `<button type="button" class="file-card-toggle" title="进入文件夹" aria-label="进入文件夹"
+          data-on-click="openCardDirectory('${item.id}', event)">
+          <i data-lucide="arrow-right" aria-hidden="true"></i>
         </button>` : '';
         const download = state.activeDownloads[item.id];
         const cardStatus = folder ? item.filesCount + ' 个文件' : download ? Math.round(download.progress) + '% 下载中' :
-          item.alwaysOffline ? '始终离线' : item.availability === 'local' ? '已下载' : '在线';
+          isFileUnavailable(item, home) ? '无法使用' : item.availability === 'cloud' ? '在线' :
+          item.alwaysOffline ? '始终离线' : '已下载';
         const info = folder
           ? [formatBytes(item.totalSize), item.localCount + ' 个已下载'].join(' · ')
           : [formatBytes(item.size), (item.devices?.length ?? 0) + ' 副本'].join(' · ');
         const details = tiles ? [info, item.modified].filter(Boolean)
           .map(line => `<span class="file-card-details" title="${escapeText(line)}">${escapeText(line)}</span>`).join('') : '';
         const parent = item.path.includes('/') ? item.path.slice(0, item.path.lastIndexOf('/')) : '';
-        const location = [item._repo?.name, parent].filter(Boolean).join(' / ');
+        const location = [item._repo?.name, item._repo || parent !== state.cardDirectory ? parent : ''].filter(Boolean).join(' / ');
         return `<article class="file-card ${rowColor(item.id)}" data-entry-id="${item.id}" tabindex="0"
           data-on-click="handleRowClick('${item.id}', '${home.id}', event)"
           data-on-dblclick="handleRowDblClick('${item.id}', '${home.id}', event)"
@@ -476,6 +551,7 @@
       });
 
       const repo = getActiveRepo();
+      renderDirectoryTrail(repo);
       const rows = getVisibleFiles();
 
       if (rows.length === 0) {
@@ -528,8 +604,8 @@
             </span>
           `;
         } else if (unavailable) {
-          statusBadge = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 text-[10px] font-medium text-amber-600 dark:text-amber-400 shrink-0" title="持有设备均离线，暂无法使用"><i data-lucide="alert-circle" class="w-3 h-3"></i>无法使用</span>`;
-        } else if (item.alwaysOffline) {
+          statusBadge = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 text-[10px] font-medium text-amber-600 dark:text-amber-400 shrink-0" title="暂无已连接的持有设备，仍可尝试下载"><i data-lucide="alert-circle" class="w-3 h-3"></i>无法使用</span>`;
+        } else if (item.alwaysOffline && !isCloud) {
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0" title="始终可用"><i data-lucide="check-circle-2" class="w-3.5 h-3.5 fill-emerald-500/15"></i></span>`;
         } else if (item.availability === 'local') {
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-emerald-500 shrink-0" title="本地可用"><i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i></span>`;
@@ -537,8 +613,9 @@
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-sky-500 shrink-0" title="在线可用"><i data-lucide="cloud" class="w-3.5 h-3.5"></i></span>`;
         }
 
-        const dotsHtml = (item.devices || []).map(devName => {
-          const device = deviceInRepo(devName, targetRepo);
+        const dotsHtml = (item.devices || []).map(id => {
+          const device = deviceInRepo(id, targetRepo);
+          const devName = deviceLabel(device, targetRepo.devices);
           const online = device?.online;
           const colorCls = online ? (DEVICE_COLORS[devName] || 'bg-sky-500') : 'bg-slate-300 dark:bg-slate-700 opacity-50';
           return `<span class="w-2 h-2 rounded-full ${colorCls}" title="${escapeText(devName)} (${connectionLabel(device)})"></span>`;
@@ -550,10 +627,6 @@
             <i data-lucide="square" class="w-3 h-3 fill-current"></i>
             <span>停止</span>
           </button>
-        ` : unavailable ? `
-          <span class="p-1 text-amber-500/70 cursor-not-allowed" title="持有设备均离线">
-            <i data-lucide="wifi-off" class="w-3.5 h-3.5"></i>
-          </span>
         ` : isCloud ? `
           <button data-on-click="startDownload('${item.id}', event)" class="p-1 rounded-md text-sky-500 hover:bg-sky-500/10" title="下载到本地">
             <i data-lucide="download" class="w-3.5 h-3.5"></i>
@@ -586,7 +659,8 @@
             data-on-contextmenu="openContextMenu('${item.id}', '${targetRepo.id}', event)"
             class="group cursor-pointer transition-colors ${rowBg} ${isCloud && !unavailable ? 'opacity-80 hover:opacity-100' : ''}"
           >
-            <td class="py-2.5 pl-6 pr-3">
+            <td class="relative py-2.5 pl-6 pr-3">
+              ${indentPx ? `<span class="tree-guides" aria-hidden="true" style="width: ${indentPx}px"></span>` : ''}
               <div class="flex items-center gap-2 min-w-0" style="padding-left: ${indentPx}px">
                 ${item.type === 'folder' ? `
                   <button data-on-click="toggleFolderExpand('${item.id}', '${targetRepo.id}', event)" class="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-400 shrink-0">
@@ -664,15 +738,11 @@
       event.stopPropagation();
       const found = findItemAcrossRepos(id);
       if (!found) return;
-      const { item, repo } = found;
+      const { item } = found;
 
       if (item.type === 'folder') {
-        toggleFolderExpand(id, repoId, event);
-        return;
-      }
-
-      if (isFileUnavailable(item, repo)) {
-        window.toasts?.warn('持有该文件的设备均处于离线状态，暂无法下载');
+        if (state.fileView === 'list') toggleFolderExpand(id, repoId, event);
+        else openCardDirectory(id, event);
         return;
       }
 
@@ -687,9 +757,25 @@
       if (event) event.stopPropagation();
       const found = findItemAcrossRepos(id);
       if (found && found.item.type === 'folder') {
-        found.item.expanded = !found.item.expanded;
+        if (state.searchQuery.trim()) {
+          if (!state.searchExpanded.delete(id)) state.searchExpanded.add(id);
+        } else {
+          found.item.expanded = !found.item.expanded;
+        }
         renderFileTable();
       }
+    }
+
+    // Traverse each tree once, even when both a folder and its children are selected.
+    function* selectedFiles() {
+      function* visit(items, repo, parentSelected) {
+        for (const item of items) {
+          const selected = parentSelected || state.selectedIds.has(item.id);
+          if (item.type === 'folder') yield* visit(item.children, repo, selected);
+          else if (selected) yield { repo, item };
+        }
+      }
+      for (const repo of state.repos) yield* visit(repo.files, repo, false);
     }
 
     function updateFloatingBar() {
@@ -703,10 +789,7 @@
       }
 
       let totalSize = 0;
-      for (const id of state.selectedIds) {
-        const found = findItemAcrossRepos(id);
-        if (found) totalSize += found.item.size || 0;
-      }
+      for (const { item } of selectedFiles()) totalSize += item.size;
       label.textContent = `已选 ${state.selectedIds.size} 项 · ${formatBytes(totalSize)}`;
       bar.classList.remove('hidden');
       lucide.createIcons();
@@ -716,16 +799,6 @@
       state.selectedIds.clear();
       updateFloatingBar();
       renderFileTable();
-    }
-
-    function batchDownloadSelected() {
-      for (const id of state.selectedIds) {
-        const found = findItemAcrossRepos(id);
-        if (found && found.item.availability === 'cloud' && !isFileUnavailable(found.item, found.repo)) {
-          startDownload(id);
-        }
-      }
-      clearSelection();
     }
 
     function batchPinSelected() {
@@ -933,8 +1006,9 @@
         </div>
       `).join('');
 
-      const devicesList = (item.devices || []).map(devName => {
-        const device = deviceInRepo(devName, repo);
+      const devicesList = (item.devices || []).map(id => {
+        const device = deviceInRepo(id, repo);
+        const devName = deviceLabel(device, repo.devices);
         const online = device?.online;
         return `
           <div class="flex items-center justify-between text-xs py-1">
@@ -942,7 +1016,7 @@
               <span class="w-2 h-2 rounded-full ${online ? (DEVICE_COLORS[devName] || 'bg-sky-500') : 'bg-slate-300 dark:bg-slate-700'}"></span>
               <span class="${online ? 'text-slate-700 dark:text-slate-200' : 'text-slate-400'}">${escapeText(devName)}</span>
             </div>
-            <span class="text-[11px] ${device?.peerId && online ? 'text-emerald-500' : 'text-slate-400'}">${device?.peerId ? connectionLabel(device) : ''}</span>
+            <span class="text-[11px] ${device?.peerId && online ? 'text-emerald-500' : 'text-slate-400'}">${connectionLabel(device)}</span>
           </div>
         `;
       }).join('');
@@ -972,6 +1046,7 @@
           <!-- 持有节点 -->
           <div class="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3 space-y-1">
             <div class="text-[11px] font-medium text-slate-400 mb-1">持有节点</div>
+            ${unavailable ? '<span class="text-xs text-amber-600">暂无已连接的持有设备</span>' : ''}
             ${devicesList}
           </div>
         </div>
@@ -1021,16 +1096,16 @@
     // ==========================================
     function handleSearchInput(val) {
       state.searchQuery = val;
+      state.searchExpanded.clear();
+      renderFilterControls();
       document.getElementById('clearSearchBtn').classList.toggle('hidden', !val.trim());
       if (state.settingsScope) closeSettings();
       renderFileTable();
     }
 
     function clearSearch() {
-      state.searchQuery = '';
       document.getElementById('globalSearchInput').value = '';
-      document.getElementById('clearSearchBtn').classList.add('hidden');
-      renderFileTable();
+      handleSearchInput('');
     }
 
     function setStatusFilter(filter) {
@@ -1067,7 +1142,7 @@
     }
 
     function setDeviceFilter(index) {
-      state.deviceFilter = getActiveRepo().devices[index - 1]?.name ?? 'all';
+      state.deviceFilter = filterDevices()[index - 1]?.id ?? 'all';
       renderFilterControls();
       renderFileTable();
     }
@@ -1080,9 +1155,6 @@
 
     function setSortOrder(order) {
       state.sortOrder = order;
-      if (state.sortBy === 'default') {
-        state.sortBy = 'replicas';
-      }
       renderFilterControls();
       renderFileTable();
     }
@@ -1118,13 +1190,14 @@
     }
 
     function renderFilterControls() {
-      const repo = getActiveRepo();
+      const devices = filterDevices();
+      if (!devices.some(device => device.id === state.deviceFilter)) state.deviceFilter = 'all';
       const hasReplicaFilter = state.replicaOp !== 'all' && state.replicaValue !== '' && !Number.isNaN(Number(state.replicaValue));
       const activeCount = [
         state.statusFilter !== 'all',
         hasReplicaFilter,
         state.deviceFilter !== 'all',
-        state.sortBy !== 'default'
+        state.sortBy !== 'default' || state.sortOrder !== 'asc'
       ].filter(Boolean).length;
 
       const badge = document.getElementById('filterActiveBadge');
@@ -1149,10 +1222,9 @@
 
       document.querySelectorAll('#sortOrderGroup .order-btn').forEach(btn => {
         const active = btn.dataset.order === state.sortOrder;
-        const dimmed = state.sortBy === 'default' ? ' opacity-50' : '';
         btn.className = active
-          ? `order-btn px-2 py-0.5 rounded-md text-[10px] font-medium bg-white dark:bg-slate-900 text-slate-800 dark:text-white shadow-2xs${dimmed}`
-          : `order-btn px-2 py-0.5 rounded-md text-[10px] font-medium text-slate-500 dark:text-slate-400${dimmed}`;
+          ? 'order-btn px-2 py-0.5 rounded-md text-[10px] font-medium bg-white dark:bg-slate-900 text-slate-800 dark:text-white shadow-2xs'
+          : 'order-btn px-2 py-0.5 rounded-md text-[10px] font-medium text-slate-500 dark:text-slate-400';
       });
 
       document.querySelectorAll('#filterStatusGroup .filter-btn').forEach(btn => {
@@ -1172,13 +1244,14 @@
 
       const deviceGroup = document.getElementById('filterDeviceGroup');
       if (deviceGroup) {
-        const devOptions = [{ name: 'all', label: '全部设备' }, ...(repo.devices || []).map(d => ({ name: d.name, label: d.name }))];
+        const devOptions = [{ id: 'all', label: '全部设备' },
+          ...devices.map(d => ({ id: d.id, label: deviceLabel(d, devices) }))];
         deviceGroup.innerHTML = devOptions.map((opt, index) => {
-          const active = state.deviceFilter === opt.name;
+          const active = state.deviceFilter === opt.id;
           const cls = active
             ? 'px-2 py-1 rounded-md text-[11px] font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900'
             : 'px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700';
-          return `<button type="button" data-on-click="setDeviceFilter(${index})" class="${cls}">${escapeText(opt.label)}</button>`;
+          return `<button type="button" title="${escapeText(opt.id)}" data-on-click="setDeviceFilter(${index})" class="${cls}">${escapeText(opt.label)}</button>`;
         }).join('');
       }
     }

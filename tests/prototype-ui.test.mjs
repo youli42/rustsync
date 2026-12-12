@@ -81,10 +81,12 @@ test('实际索引映射为原型的目录树并保留展开状态', () => {
     { path: '相册/远端.jpg', size: 20, local: false, has_preview: true },
   ];
   const identify = (repo, file) => `${repo}:${file}`;
-  const [folder] = indexTree(entries, 'incoming', identify, new Set(['incoming:dir:相册']));
+  const [folder] = indexTree(entries, 'incoming', identify, new Set(['incoming:dir:相册']), {
+    localId: 'local-id', publisherId: 'publisher-id',
+  });
   assert.equal(folder.expanded, true);
   assert.equal(folder.children[0].availability, 'local');
-  assert.deepEqual(folder.children[0].devices, ['本机', '发布端']);
+  assert.deepEqual(folder.children[0].devices, ['local-id', 'publisher-id']);
   assert.equal(folder.children[1].availability, 'cloud');
   assert.equal(folder.size, undefined);
   assert.equal(folder.availability, undefined);
@@ -93,7 +95,7 @@ test('实际索引映射为原型的目录树并保留展开状态', () => {
   assert.equal(folder.children[1].previewAfterDownload, false);
 });
 
-test('网格和平铺共用展开后的目录树，只为可预览的图片生成缩略图', () => {
+test('网格和平铺只为可预览的图片生成缩略图', () => {
   const { state, renderFileCards, flattenFiles } = runInNewContext(
     prototypeSource + '\n({ state, renderFileCards, flattenFiles })',
     { document: { addEventListener() {} } },
@@ -104,11 +106,15 @@ test('网格和平铺共用展开后的目录树，只为可预览的图片生�
     { path: '离线预览.jpg', local: false, size: 4096, has_preview: true },
   ];
   let sequence = 0;
-  const files = indexTree(entries, 'repo-1', () => 'entry-' + ++sequence, new Set(['entry-1']));
+  const files = indexTree(entries, 'repo-1', () => 'entry-' + ++sequence, new Set(['entry-1']), {
+    localId: 'local-id', publisherId: 'publisher-id',
+  });
   const container = { dataset: {} };
   for (const view of ['grid', 'tiles']) {
     state.fileView = view;
-    renderFileCards(container, flattenFiles(files), { id: 'repo-1' });
+    renderFileCards(container, flattenFiles(files), {
+      id: 'repo-1', devices: [{ id: 'publisher-id', online: true }],
+    });
     assert.equal(container.dataset.layout, view);
     assert.equal(container.innerHTML.match(/<article /g).length, 4);
     assert.deepEqual([...container.innerHTML.matchAll(/data-card-thumbnail="([^"]+)"/g)].map(m => m[1]),
@@ -120,4 +126,287 @@ test('网格和平铺共用展开后的目录树，只为可预览的图片生�
     assert.equal(container.innerHTML.includes('1.0 KB · 2 副本'), view === 'tiles');
     assert.equal(container.innerHTML.includes(files[0].children[0].modified), view === 'tiles');
   }
+});
+
+// Run the classic script and module in separate scopes, with the same global window.
+// Only the DOM, notification delivery, and Tauri boundary are simulated.
+function desktop(published, received = []) {
+  const calls = [], messages = [], nodes = new Map();
+  function element() {
+    return {
+      dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {} },
+      addEventListener() {}, setCustomValidity() {}, querySelector() {}, querySelectorAll: () => [],
+      replaceChildren(...children) { this.children = children; },
+    };
+  }
+  const byId = id => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id);
+  };
+  const document = { ...element(), body: element(), getElementById: byId, createElement: element };
+  const notify = message => messages.push(message);
+  const core = {
+    async invoke(command, args) {
+      calls.push({ command, ...args });
+      if (command === 'list_folders') return [published, received];
+    },
+  };
+  const window = {
+    document, performance: { now: () => performance.now() }, localStorage: { setItem() {} },
+    indexTree, parseAttribute, __TAURI__: { core, folders: [published, received] },
+    lucide: { createIcons() {} }, IntersectionObserver: class { disconnect() {} },
+    createToasts: () => ({ info: notify, success: notify, warn: notify }),
+    createNotices: () => ({ error: notify }),
+  };
+  window.window = window;
+  const state = runInNewContext(prototypeSource + '\nstate', window);
+  const moduleBody = appSource.replace(/^import .*$/gm, '').replace('void initialize();', '');
+  const api = runInNewContext(`(() => {
+    ${moduleBody}
+    localDeviceId = 'local';
+    folders = __TAURI__.folders;
+    updateRepositories();
+    return { updateSharedConnections, sampleTransfers };
+  })()`, window);
+  return { ...window, ...api, state, byId, calls, messages, core,
+    visible: () => Array.from(window.getVisibleFiles(), row => row.path) };
+}
+
+function share(id, entries, names = {}) {
+  return { share_id: id, directory: id, entries, allowed: Object.keys(names), member_names: names };
+}
+
+test('软件设置打开时左栏仍会刷新设备连接，不重置正在编辑的设置', () => {
+  const ui = desktop([share('A', [], { nas: 'NAS' })]);
+  ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
+  ui.openAppSettings();
+  ui.byId('deviceNameInput').value = '未保存的名称';
+  assert.match(ui.byId('repoListContainer').innerHTML, /P2P 直连/);
+  ui.updateSharedConnections([]);
+  assert.match(ui.byId('repoListContainer').innerHTML, /未连接/);
+  assert.doesNotMatch(ui.byId('repoListContainer').innerHTML, /P2P 直连/);
+  assert.equal(ui.state.settingsScope, 'app');
+  assert.equal(ui.byId('deviceNameInput').value, '未保存的名称');
+});
+
+test('总览按实际收取字节和经过时间绘制最近一分钟的下载速度，细节保留任务和总量', async () => {
+  const ui = desktop([]);
+  let now = 0, bytes = 0;
+  ui.performance.now = () => now;
+  ui.core.invoke = async () => ({
+    received_bytes: bytes, sent_bytes: bytes * 2, synced_bytes: 0,
+    active: [{ path: 'sample.txt', peer: 'nas', upload: true, size: 10, processed: 3 }],
+  });
+  await ui.sampleTransfers();
+  now = 1500;
+  bytes = 3072;
+  await ui.sampleTransfers();
+  ui.setTransferTab('overview');
+  const drawer = ui.byId('transferDrawerContent');
+  assert.match(drawer.innerHTML, /<polyline points="975.00,100.00 1000.00,9.09"/);
+  assert.match(drawer.innerHTML, /峰值 2.0 KB\/s/);
+  assert.doesNotMatch(drawer.innerHTML, /sample.txt/);
+  ui.setTransferTab('nodes');
+  assert.match(drawer.children[0].textContent, /实际传输/);
+  assert.match(drawer.children[1].textContent, /sample.txt/);
+  now = 62000;
+  await ui.sampleTransfers();
+  assert.equal(ui.state.speedHistory.length, 1);
+  assert.equal(ui.state.speedHistory[0].speed, 0);
+});
+
+test('列表显示各级竖线，切换卡片视图后只在当前目录内导航且支持返回', () => {
+  const ui = desktop([share('A', [{ path: 'docs/sub/a' }, { path: 'docs/b' }, { path: 'root' }])]);
+  const dir = ui.state.repos[0].files[0];
+  ui.toggleFolderExpand(dir.id);
+  ui.toggleFolderExpand(dir.children[0].id);
+  const body = ui.byId('fileTableBody');
+  assert.equal(body.innerHTML.match(/class="tree-guides"/g).length, 3);
+  assert.match(body.innerHTML, /width: 36px/);
+  ui.setFileView('grid');
+  assert.deepEqual(ui.visible(), ['docs', 'root']);
+  ui.handleRowDblClick(dir.id, 'A', { stopPropagation() {} });
+  assert.deepEqual(ui.visible(), ['docs/sub', 'docs/b']);
+  assert.equal(ui.byId('directoryTrail').hidden, false);
+  ui.setFileView('tiles');
+  ui.setSortBy('name');
+  assert.deepEqual(ui.visible(), ['docs/b', 'docs/sub']);
+  ui.handleRowDblClick(dir.children[0].id, 'A', { stopPropagation() {} });
+  assert.deepEqual(ui.visible(), ['docs/sub/a']);
+  assert.match(ui.byId('directoryTrail').innerHTML, /返回上级目录/);
+  ui.openCardDirectory(dir.id);
+  assert.deepEqual(ui.visible(), ['docs/b', 'docs/sub']);
+  ui.openCardDirectory('');
+  assert.equal(ui.byId('directoryTrail').hidden, true);
+  assert.deepEqual(ui.visible(), ['docs', 'root']);
+});
+
+test('从跨仓库搜索结果进入目录后退出搜索，目录被移除时回到可用的上级', () => {
+  const repo = share('B', [{ path: 'a/photos/one' }, { path: 'a/two' }]);
+  const ui = desktop([share('A', []), repo]);
+  ui.setFileView('tiles');
+  ui.handleSearchInput('photos');
+  const [match] = ui.getVisibleFiles();
+  ui.openCardDirectory(match.id);
+  assert.equal(ui.state.searchQuery, '');
+  assert.equal(ui.getActiveRepo().backendId, 'B');
+  assert.deepEqual(ui.visible(), ['a/photos/one']);
+  repo.entries.shift();
+  ui.updateSharedConnections([]);
+  assert.deepEqual(ui.visible(), ['a/two']);
+  assert.equal(ui.state.cardDirectory, 'a');
+});
+
+test('无已连接副本时展示无法使用，连接变化会更新筛选、卡片及仓库状态', () => {
+  const ui = desktop([share('A', [
+    { path: 'local', local: true, size: 1, holders: [] },
+    { path: 'remote', local: false, size: 1, holders: ['nas'] },
+    { path: 'unknown', local: false, size: 1, holders: [] },
+  ])]);
+  assert.match(ui.byId('repoHealthPill').innerHTML, /2 项无法使用/);
+  ui.setStatusFilter('unavailable');
+  assert.deepEqual(ui.visible(), ['remote', 'unknown']);
+  ui.state.fileView = 'grid';
+  ui.renderFileTable();
+  assert.match(ui.byId('fileCardView').innerHTML, /无法使用/);
+  ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
+  assert.deepEqual(ui.visible(), ['unknown']);
+  ui.setStatusFilter('cloud');
+  assert.deepEqual(ui.visible(), ['remote']);
+  ui.updateSharedConnections([]);
+  assert.deepEqual(ui.visible(), []);
+  ui.updateSharedConnections([{ share: 'A', first: 'nas', second: 'another' }]);
+  assert.deepEqual(ui.visible(), ['remote']);
+  ui.setStatusFilter('local');
+  assert.deepEqual(ui.visible(), ['local']);
+});
+
+test('同名设备按 ID 计数和筛选，重复上报同一设备只计一次', () => {
+  const ui = desktop([share('A', [
+    { path: 'both', size: 1, holders: ['a', 'a', 'b'] },
+    { path: 'one', size: 1, holders: ['a'] },
+  ], { a: 'NAS', b: 'NAS' })]);
+  assert.match(ui.byId('filterDeviceGroup').innerHTML, /NAS · a/);
+  assert.match(ui.byId('filterDeviceGroup').innerHTML, /NAS · b/);
+  ui.setReplicaValue(2);
+  assert.deepEqual(ui.visible(), ['both']);
+  ui.resetAllFilters();
+  ui.setDeviceFilter(3);
+  assert.deepEqual(ui.visible(), ['both']);
+  ui.resetAllFilters();
+  ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'b' }]);
+  ui.setStatusFilter('cloud');
+  assert.deepEqual(ui.visible(), ['both']);
+});
+
+test('多选目录统计和批量下载递归去重，保留固定策略，跳过本地和不可用文件', async () => {
+  const ui = desktop([share('A', [
+    { path: 'dir/sub/a', size: 1024, holders: ['nas'] },
+    { path: 'dir/b', size: 512, holders: ['nas'], pinned: true },
+    { path: 'dir/c', size: 256, holders: [], local: true },
+    { path: 'dir/d', size: 256, holders: [] },
+  ], { nas: 'NAS' })]);
+  ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
+  const folder = ui.state.repos[0].files[0];
+  ui.state.selectedIds.add(folder.id);
+  ui.updateFloatingBar();
+  assert.match(ui.byId('selectedStatsText').textContent, /1 项 · 2.0 KB/);
+  ui.state.selectedIds.add(folder.children[0].children[0].id);
+  ui.updateFloatingBar();
+  assert.match(ui.byId('selectedStatsText').textContent, /2 项 · 2.0 KB/);
+  await ui.batchDownloadSelected();
+  assert.deepEqual(ui.calls, [
+    { command: 'download_file', id: 'A', path: 'dir/sub/a' },
+    { command: 'set_availability', id: 'A', path: 'dir/b', availability: 'pinned' },
+    { command: 'list_folders' },
+  ]);
+  assert.ok(ui.messages.some(text => text.includes('跳过 1 个')));
+  assert.equal(ui.state.selectedIds.size, 0);
+});
+
+test('批量下载可以在设备重连后重试，单项失败不会中断后续文件或锁住队列', async () => {
+  const entries = Array.from({ length: 5 }, (_, i) => ({ path: 'dir/' + i, size: 1, holders: ['nas'] }));
+  const ui = desktop([share('A', entries)]);
+  const id = ui.state.repos[0].files[0].id;
+  ui.state.selectedIds.add(id);
+  await ui.batchDownloadSelected();
+  assert.equal(ui.calls.length, 0);
+  assert.ok(ui.state.selectedIds.has(id));
+  ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
+  const invoke = ui.core.invoke;
+  let concurrent = 0, peak = 0;
+  ui.core.invoke = async (command, args) => {
+    if (command !== 'download_file') return invoke(command, args);
+    peak = Math.max(peak, ++concurrent);
+    await invoke(command, args);
+    concurrent--;
+    if (args.path === 'dir/1') throw new Error('download interrupted');
+  };
+  await ui.batchDownloadSelected();
+  assert.equal(peak, 3);
+  assert.equal(ui.calls.filter(c => c.command === 'download_file').length, 5);
+  assert.ok(ui.messages.includes('已下载 4 个，失败 1 个'));
+  ui.state.selectedIds.add(ui.state.repos[0].files[0].children[1].id);
+  ui.core.invoke = invoke;
+  await ui.batchDownloadSelected();
+  assert.equal(ui.calls.filter(c => c.path === 'dir/1').length, 2);
+  assert.ok(ui.messages.includes('已下载 1 个文件'));
+});
+
+test('全局搜索合并各仓库设备，清空搜索后移除不再适用的设备筛选', () => {
+  const ui = desktop([
+    share('A', [{ path: 'a.jpg', holders: ['a'] }], { a: '主机' }),
+  ], [{ id: 'B', directory: 'B', index: { peer: 'b@host', publisher_name: '远端',
+    share_id: 'B', files: [{ path: 'b.jpg', holders: ['b'] }], peers: ['a'] } }]);
+  ui.selectRepo(ui.state.repos.find(repo => repo.backendId === 'A').id);
+  ui.handleSearchInput('jpg');
+  assert.match(ui.byId('filterDeviceGroup').innerHTML, /远端/);
+  assert.equal(ui.filterDevices().length, 3);
+  ui.setDeviceFilter(ui.filterDevices().findIndex(device => device.id === 'b') + 1);
+  assert.deepEqual(ui.visible(), ['b.jpg']);
+  ui.clearSearch();
+  assert.equal(ui.state.deviceFilter, 'all');
+  assert.deepEqual(ui.visible(), ['a.jpg']);
+  assert.doesNotMatch(ui.byId('filterDeviceGroup').innerHTML, /远端/);
+});
+
+test('搜索目录展开可见未匹配的子项，匹配项不重复，退出搜索恢复原目录状态', () => {
+  const ui = desktop([share('A', [
+    { path: 'photos/a.jpg' }, { path: 'photos/photos.jpg' }, { path: 'photos/sub/b' },
+  ])]);
+  const dir = ui.state.repos[0].files[0];
+  ui.handleSearchInput('photos');
+  assert.deepEqual(ui.visible(), ['photos', 'photos/photos.jpg']);
+  ui.toggleFolderExpand(dir.id);
+  assert.deepEqual(ui.visible(), ['photos', 'photos/a.jpg', 'photos/photos.jpg', 'photos/sub']);
+  ui.toggleFolderExpand(dir.children[2].id);
+  assert.equal(ui.visible().at(-1), 'photos/sub/b');
+  ui.toggleFolderExpand(dir.id);
+  assert.deepEqual(ui.visible(), ['photos', 'photos/photos.jpg']);
+  ui.clearSearch();
+  assert.deepEqual(ui.visible(), ['photos']);
+});
+
+test('目录树倒序只反转同层条目，不拆散父子关系或修改原索引', () => {
+  const ui = desktop([share('A', [{ path: 'dir/a' }, { path: 'dir/b' }, { path: 'z' }])]);
+  ui.toggleFolderExpand(ui.state.repos[0].files[0].id);
+  ui.setSortOrder('desc');
+  assert.equal(ui.state.sortBy, 'default');
+  assert.deepEqual(ui.visible(), ['z', 'dir', 'dir/b', 'dir/a']);
+  ui.setSortOrder('asc');
+  assert.deepEqual(ui.visible(), ['dir', 'dir/a', 'dir/b', 'z']);
+});
+
+test('跨仓库同路径同哈希的传输只更新目标仓库', async () => {
+  const entry = { path: 'a.bin', content_hash: 'same', size: 100, holders: ['a'] };
+  const ui = desktop([share('A', [entry]), share('B', [entry])]);
+  ui.core.invoke = async () => ({
+    received_bytes: 30, sent_bytes: 0, synced_bytes: 0,
+    active: [{ id: 12, folder_id: 'B', path: 'a.bin', hash: 'same', size: 100,
+      processed: 30, bytes: 30, peer: 'a', upload: false }],
+  });
+  await ui.sampleTransfers();
+  const [a, b] = ui.state.repos.map(repo => repo.files[0].id);
+  assert.equal(ui.state.activeDownloads[a], undefined);
+  assert.equal(ui.state.activeDownloads[b].progress, 30);
 });

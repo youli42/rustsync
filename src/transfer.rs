@@ -3,12 +3,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::catalog::FileEntry;
 use iroh::EndpointId;
 use serde::Serialize;
 
 #[derive(Clone, Serialize)]
 pub struct ActiveTransfer {
     pub id: u64,
+    pub folder_id: String,
     pub hash: String,
     pub bytes: u64,
     pub peer: String,
@@ -51,10 +53,9 @@ impl Transfers {
 
     pub fn start(
         &self,
+        folder_id: &str,
         peer: EndpointId,
-        path: &str,
-        hash: &str,
-        size: u64,
+        entry: &FileEntry,
         upload: bool,
     ) -> Transfer {
         let mut state = self.0.lock().unwrap();
@@ -64,12 +65,13 @@ impl Transfers {
             id,
             ActiveTransfer {
                 id,
-                hash: hash.to_owned(),
+                folder_id: folder_id.to_owned(),
+                hash: entry.hash.clone(),
                 bytes: 0,
                 peer: peer.to_string(),
-                path: path.to_owned(),
+                path: entry.path.clone(),
                 upload,
-                size,
+                size: entry.size,
                 processed: 0,
             },
         );

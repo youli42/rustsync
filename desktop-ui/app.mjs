@@ -37,13 +37,15 @@ let previewEpoch = 0;
 let inspectedPreview = null;
 let directPeers = new Set();
 let transfers = { active: [], synced_bytes: 0, sent_bytes: 0, received_bytes: 0 };
-let transferSampleTime = 0;
+let transferSampleTime = null;
+const speedWindowMs = 60_000;
 let downloadSpeed = 0;
 let uploadSpeed = 0;
 let receiveModeEdited = false;
 let readingTransfers = false;
 let invitationRequest = 0;
 const manualDownloads = new Set();
+const queuedDownloads = new Set();
 const entryActions = new Set();
 let renaming;
 let localDeviceId;
@@ -52,7 +54,7 @@ let sharedConnections = new Map();
 function connectionState(shareId, peerId) {
   const neighbors = sharedConnections.get(shareId)?.get(peerId);
   const direct = shareId ? neighbors?.has(localDeviceId) === true : directPeers.has(peerId);
-  return { direct, online: direct || Boolean(neighbors?.size) ? true : null };
+  return { direct, online: direct || Boolean(neighbors?.size) };
 }
 
 function shareMembers(shareId, known, names = {}, origin) {
@@ -62,7 +64,7 @@ function shareMembers(shareId, known, names = {}, origin) {
   return [...ids].map(peerId => ({ peerId, name: names[peerId] || '成员 ' + peerId.slice(0, 8) }));
 }
 
-function repository(backendId, directory, records, { peers = [], shareId, received = false, pairing, backupDeleted, publisherName, syncMode, directories } = {}) {
+function repository(backendId, directory, records, { peers = [], shareId, received = false, pairing, backupDeleted, publisherId, syncMode, directories } = {}) {
   if (!repoIds.has(backendId)) repoIds.set(backendId, 'repo-' + (repoIds.size + 1));
   const id = repoIds.get(backendId);
   const name = directory.replace(/^\\\\\?\\/, '').split(/[\\/]/).filter(Boolean).at(-1) ?? directory;
@@ -75,16 +77,26 @@ function repository(backendId, directory, records, { peers = [], shareId, receiv
     }
   };
   rememberExpansion(previous?.files ?? []);
+  const devices = [{ id: localDeviceId, name: network.name, local: true, online: true }];
+  const names = new Map(peers.map(peer => [peer.peerId, peer.name]));
+  // A holder report can arrive before the corresponding member announcement.
+  for (const record of records) {
+    for (const holder of record.holders ?? []) {
+      if (!names.has(holder)) names.set(holder, '成员 ' + holder.slice(0, 8));
+    }
+  }
+  names.delete(localDeviceId);
+  for (const [peerId, name] of names) {
+    devices.push({ id: peerId, peerId, name, ...connectionState(shareId, peerId) });
+  }
   return {
     id, backendId, name, pairing, received, backupDeleted, syncMode,
     backend: 'local', blockStorage: false, localPath: directory.replace(/^\\\\\?\\/, ''), encrypted: true,
     repoPassword: '', shareId, expandedInSidebar: previous?.expandedInSidebar ?? true,
-    devices: [
-      { name: network.name, local: true, online: true },
-      ...peers.map(({ peerId, name }) => ({ peerId, name, ...connectionState(shareId, peerId) })),
-    ],
-    files: indexTree(records, id, identify, expanded, !received, network.name, publisherName,
-      new Map(peers.map(peer => [peer.peerId, peer.name])), directories),
+    devices,
+    files: indexTree(records, id, identify, expanded, {
+      localId: localDeviceId, publisherId, directoryPaths: directories,
+    }),
   };
 }
 
@@ -96,7 +108,7 @@ function updateRepositories(preferred) {
       const publisherName = index.publisher_name || '发布端';
       return repository(id, directory, index.files, {
         received: true, backupDeleted: backup_deleted, syncMode: sync_mode, directories: index.directories, pairing: index.peer, shareId: index.share_id,
-        publisherName, peers: [
+        publisherId: origin, peers: [
           { peerId: origin, name: publisherName },
           ...shareMembers(index.share_id, index.peers ?? [], index.member_names, origin),
         ],
@@ -270,10 +282,18 @@ function redraw() {
   renderTransferBar();
 }
 
+function downloadEntry(repo, item) {
+  const args = { id: repo.backendId, path: item.path };
+  // download_file sets the policy to offline. Retrying a pinned file must keep its pin.
+  return item.alwaysOffline
+    ? invoke('set_availability', { ...args, availability: 'pinned' })
+    : invoke('download_file', args);
+}
+
 async function startDownload(id, event) {
   event?.stopPropagation();
   const found = findItemAcrossRepos(id);
-  if (!found || state.activeDownloads[id]) return;
+  if (!found || state.activeDownloads[id] || queuedDownloads.has(id)) return;
   if (found.item.type === 'folder') return setEntryAvailability(id, 'offline');
   if (found.item.availability === 'local') return openLocalFile(id);
   const { repo, item } = found;
@@ -281,7 +301,7 @@ async function startDownload(id, event) {
   state.activeDownloads[id] = { size: item.size, progress: 0, speed: 0, eta: null, sources: [] };
   redraw();
   try {
-    await invoke('download_file', { id: repo.backendId, path: item.path });
+    await downloadEntry(repo, item);
     await loadFolders();
     toasts.success('已下载 ' + item.name);
   } catch (error) {
@@ -291,6 +311,55 @@ async function startDownload(id, event) {
     delete state.activeDownloads[id];
     redraw();
   }
+}
+
+async function batchDownloadSelected() {
+  const queue = [];
+  let unavailable = 0;
+  for (const { repo, item } of selectedFiles()) {
+    if (item.availability !== 'cloud' || state.activeDownloads[item.id] || queuedDownloads.has(item.id)) continue;
+    if (isFileUnavailable(item, repo)) {
+      unavailable++;
+      continue;
+    }
+    queuedDownloads.add(item.id);
+    queue.push({ repo, item });
+  }
+  if (unavailable) toasts.warn(`已跳过 ${unavailable} 个暂无连接副本的文件，可单独尝试下载`);
+  if (!queue.length) {
+    if (!unavailable) toasts.info('所选项目没有需要下载的文件');
+    return;
+  }
+  clearSelection();
+  toasts.info(`开始下载 ${queue.length} 个文件`);
+  let completed = 0;
+  const failures = [];
+  // Limit concurrent network requests. Refresh once at the end in addition to normal polling.
+  const jobs = queue.values();
+  async function run() {
+    for (const { repo, item } of jobs) {
+      if (state.activeDownloads[item.id]) {
+        queuedDownloads.delete(item.id);
+        continue;
+      }
+      try {
+        manualDownloads.add(item.id);
+        await downloadEntry(repo, item);
+        completed++;
+      } catch (error) {
+        failures.push(`${repo.name}/${item.path} · ${error}`);
+      } finally {
+        queuedDownloads.delete(item.id);
+        manualDownloads.delete(item.id);
+        delete state.activeDownloads[item.id];
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(3, queue.length) }, run));
+  await loadFolders().catch(error => notices.error('刷新文件列表失败', error));
+  redraw();
+  if (failures.length) notices.error(`已下载 ${completed} 个，失败 ${failures.length} 个`, failures.join('\n'));
+  else toasts.success(`已下载 ${completed} 个文件`);
 }
 
 function freeLocalSpace(id, event) {
@@ -385,6 +454,36 @@ function setAlwaysOffline(id, enabled = true) {
   return setEntryAvailability(id, enabled ? 'pinned' : 'offline');
 }
 
+function renderDownloadChart(drawer) {
+  const samples = state.speedHistory;
+  const peak = Math.max(0, ...samples.map(sample => sample.speed));
+  const limit = Math.max(1024, peak * 1.1);
+  const now = transferSampleTime ?? performance.now();
+  const points = samples.map(({ time, speed }) => {
+    const x = 1000 * (1 - (now - time) / speedWindowMs);
+    return [x.toFixed(2), (100 - 100 * speed / limit).toFixed(2)];
+  });
+  const line = points.length > 1
+    ? `<polygon points="${points[0][0]},100 ${points.join(' ')} 1000,100" fill="url(#downloadFill)"/>
+       <polyline points="${points.join(' ')}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`
+    : '';
+  const current = formatBytes(downloadSpeed) + '/s';
+  const highest = formatBytes(peak) + '/s';
+  drawer.className = 'speed-chart';
+  drawer.innerHTML = `
+    <div class="speed-caption"><strong>下载速度</strong><b>${current}</b><span>峰值 ${highest}</span></div>
+    <div class="speed-axis"><span>${formatBytes(limit)}/s</span><span>${formatBytes(limit / 2)}/s</span><span>0</span></div>
+    <svg role="img" aria-label="最近 60 秒下载速度，当前 ${current}，峰值 ${highest}" viewBox="0 0 1000 100" preserveAspectRatio="none">
+      <defs><linearGradient id="downloadFill" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="currentColor" stop-opacity=".24"/>
+        <stop offset="1" stop-color="currentColor" stop-opacity=".025"/>
+      </linearGradient></defs>
+      <path d="M0 0H1000 M0 50H1000 M0 100H1000 M250 0V100 M500 0V100 M750 0V100" stroke="currentColor" opacity=".18" vector-effect="non-scaling-stroke"/>
+      ${line}
+    </svg>
+    <div class="speed-time"><span>60 秒前</span><span>30 秒前</span><span>现在</span></div>`;
+}
+
 function renderTransferBar() {
   const count = transfers.active.length;
   byId('transferStatusIndicator').textContent = count ? count + ' 项传输中' :
@@ -395,27 +494,27 @@ function renderTransferBar() {
   byId('totalSyncedVolume').textContent = formatBytes(transfers.synced_bytes);
   if (!state.transferDrawerOpen) return;
   const drawer = byId('transferDrawerContent');
+  if (state.transferTab === 'overview') return renderDownloadChart(drawer);
   drawer.className = 'space-y-1 text-xs text-slate-500';
   const deviceName = peer => state.repos.flatMap(repo => repo.devices)
     .find(device => device.peerId === peer)?.name ?? peer.slice(0, 8);
   const rows = transfers.active.map(transfer => {
     const line = document.createElement('div');
-    const status = (transfer.upload ? '上传' : '下载') + ' · ' + deviceName(transfer.peer);
+    const folder = state.repos.find(repo => repo.backendId === transfer.folder_id);
+    const status = [transfer.upload ? '上传' : '下载', folder?.name, deviceName(transfer.peer)].filter(Boolean).join(' · ');
     const progress = transfer.size ? Math.floor(100 * transfer.processed / transfer.size) : 0;
     line.textContent = status + ' · ' + transfer.path + ' · ' + progress + '%';
     line.className = 'break-all';
     return line;
   });
-  if (state.transferTab === 'overview' || rows.length === 0) {
-    const totals = document.createElement('div');
-    totals.textContent = '本次运行实际传输  ↓ ' + formatBytes(transfers.received_bytes) +
-      '  ↑ ' + formatBytes(transfers.sent_bytes);
-    rows.unshift(totals);
-    if (state.transferTab === 'nodes' && directPeers.size) {
-      const links = document.createElement('div');
-      links.textContent = '已连接 · ' + [...directPeers].map(deviceName).join('、');
-      rows.push(links);
-    }
+  const totals = document.createElement('div');
+  totals.textContent = '本次运行实际传输  ↓ ' + formatBytes(transfers.received_bytes) +
+    '  ↑ ' + formatBytes(transfers.sent_bytes);
+  rows.unshift(totals);
+  if (directPeers.size) {
+    const links = document.createElement('div');
+    links.textContent = '已连接 · ' + [...directPeers].map(deviceName).join('、');
+    rows.push(links);
   }
   drawer.replaceChildren(...rows);
 }
@@ -423,13 +522,14 @@ function renderTransferBar() {
 async function sampleTransfers() {
   const next = await invoke('transfer_status');
   const now = performance.now();
-  if (transferSampleTime) {
-    const elapsed = Math.max(1, now - transferSampleTime) / 1000;
+  const elapsed = transferSampleTime === null ? 0 : Math.max(1, now - transferSampleTime) / 1000;
+  if (elapsed) {
     downloadSpeed = Math.max(0, next.received_bytes - transfers.received_bytes) / elapsed;
     uploadSpeed = Math.max(0, next.sent_bytes - transfers.sent_bytes) / elapsed;
   }
+  state.speedHistory.push({ time: now, speed: downloadSpeed });
+  while (state.speedHistory[0].time < now - speedWindowMs) state.speedHistory.shift();
   const previous = new Map(transfers.active.map(transfer => [transfer.id, transfer]));
-  const elapsed = transferSampleTime ? Math.max(1, now - transferSampleTime) / 1000 : 0;
   const active = {};
   for (const id of manualDownloads) active[id] = { progress: 0, speed: 0, eta: null, sources: [] };
   if (next.active.some(transfer => !transfer.upload)) {
@@ -437,7 +537,7 @@ async function sampleTransfers() {
       for (const item of collectAllFiles(repo.files)) {
         if (item.type !== 'file') continue;
         const download = next.active.find(transfer => !transfer.upload &&
-          transfer.hash === item.contentHash && transfer.path === item.path);
+          transfer.folder_id === repo.backendId && transfer.hash === item.contentHash && transfer.path === item.path);
         if (!download) continue;
         const old = previous.get(download.id);
         const logical = elapsed && old ? (download.processed - old.processed) / elapsed : 0;
@@ -831,16 +931,16 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 });
 
 const actions = {
-  startDownload, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
+  startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
   openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, showPending,
   cancelDownload: (_id, event) => { event?.stopPropagation(); notices.pending('停止下载'); },
   batchPinSelected: () => notices.pending('批量设为始终可用'),
 };
 Object.assign(window, actions);
 
-const layoutActions = new Set(`batchDownloadSelected batchFreeSelected browseRepo clearSearch clearSelection
+const layoutActions = new Set(`batchFreeSelected browseRepo clearSearch clearSelection
   closeContextMenu closeFilterPopover closeIpConnectModal closeSettings handleRowClick handleRowDblClick
-  handleSearchInput openContextMenu openIpConnectModal resetAllFilters
+  handleSearchInput openCardDirectory openContextMenu openIpConnectModal resetAllFilters
   setDeviceFilter setReplicaOp setReplicaValue setSortBy setSortOrder setStatusFilter setTransferTab
   toggleAlwaysOffline toggleFilterPopover toggleFolderExpand toggleLeftSidebar toggleRepoDevices toggleRightSidebar
   toggleTheme toggleTransferDrawer toggleUnavailableFilter setFileView`.split(/\s+/));

@@ -149,3 +149,71 @@
 #fileCardView[data-layout="tiles"] .file-card-image > svg {
   @apply h-7 w-7;
 }
+
+#directoryTrail:not([hidden]) {
+  @apply flex min-w-0 shrink-0 items-center gap-2 border-b border-slate-100 px-5 py-1.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400;
+}
+
+#directoryTrail > div {
+  @apply flex min-w-0 items-center gap-1 overflow-x-auto;
+  scrollbar-width: thin;
+}
+
+#directoryTrail button, #directoryTrail span {
+  @apply max-w-48 shrink-0 truncate rounded-md px-1.5 py-1;
+}
+
+#directoryTrail button:hover, .file-card:focus-visible {
+  @apply bg-slate-100 text-slate-900 dark:bg-slate-800 dark:text-white;
+}
+
+#directoryTrail span {
+  @apply font-medium text-slate-800 dark:text-slate-200;
+}
+
+#directoryTrail svg {
+  @apply h-3.5 w-3.5 shrink-0;
+}
+
+.tree-guides {
+  @apply pointer-events-none absolute inset-y-0 left-6 text-slate-300 dark:text-slate-600;
+  /* Each 18px indent aligns with the centre of the parent's disclosure button. */
+  background: repeating-linear-gradient(to right, transparent 0 9px, currentColor 9px 10px, transparent 10px 18px);
+}
+
+.speed-chart {
+  @apply grid items-center gap-x-3 gap-y-2 text-[10px] tabular-nums text-slate-500 dark:text-slate-400;
+  grid-template-columns: max-content minmax(0, 1fr);
+}
+
+.speed-caption {
+  @apply col-span-2 flex flex-wrap items-center gap-x-3 text-[11px];
+}
+
+.speed-caption strong {
+  @apply font-medium text-slate-800 dark:text-slate-200;
+}
+
+.speed-caption b, .speed-chart svg {
+  @apply text-sky-600 dark:text-sky-400;
+}
+
+.speed-caption span {
+  @apply ml-auto;
+}
+
+.speed-axis, .speed-time {
+  @apply flex justify-between;
+}
+
+.speed-axis {
+  @apply h-28 flex-col items-end;
+}
+
+.speed-chart svg {
+  @apply h-24 w-full overflow-visible;
+}
+
+.speed-time {
+  @apply col-start-2;
+}

@@ -219,7 +219,17 @@ pub struct HostedShare {
     receiver: Receiver,
 }
 
+const NO_HOLDER: &str = "没有已连接且持有完整文件的设备，暂时保留本地文件。";
+
 impl HostedShare {
+    pub fn ensure_release_peer(&self) -> Result<()> {
+        ensure!(
+            self.origin.has_release_peer(&self.receiver.direct_peers),
+            NO_HOLDER
+        );
+        Ok(())
+    }
+
     pub fn directory(&self) -> &Path {
         &self.directory
     }
@@ -370,6 +380,9 @@ impl HostedShare {
                 }
             })?;
         }
+        if self.ensure_release_peer().is_err() {
+            return Ok(());
+        }
         let copies = self.origin.copies();
         let offloaded = Catalog::open(&self.state)?.evicted()?;
         for file in files {
@@ -407,6 +420,7 @@ impl HostedShare {
 
     pub async fn release(&self, path: &str) -> Result<u64> {
         use cap_std::{ambient_authority, fs::Dir};
+        self.ensure_release_peer()?;
         let _guard = self.origin.lock().await?;
         let entry = self
             .origin
@@ -438,7 +452,7 @@ impl HostedShare {
                 break;
             }
         }
-        let holder = holder.context("没有已连接且持有完整文件的设备，暂时保留本地文件。")?;
+        let holder = holder.context(NO_HOLDER)?;
         ensure!(
             folder::hash_file(&root, path)? == local,
             "file changed while checking other copies"
@@ -605,9 +619,7 @@ impl Receiver {
         } else {
             self.parse_pairing(connection.lines().next().unwrap_or_default())?
         };
-        Ok(peer
-            .share
-            .map_or_else(|| peer.to_string(), presence::share_label))
+        Ok(peer.folder_id())
     }
 
     fn parse_pairing(&self, pairing: &str) -> Result<network::Peer> {

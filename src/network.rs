@@ -160,6 +160,13 @@ pub(crate) struct Peer {
     pub share: Option<ShareId>,
 }
 
+impl Peer {
+    pub fn folder_id(&self) -> String {
+        self.share
+            .map_or_else(|| self.to_string(), presence::share_label)
+    }
+}
+
 impl fmt::Display for Peer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}@{}", self.id, self.addr)?;
@@ -237,6 +244,8 @@ enum Request {
     },
     WatchPresence {
         ticket: Ticket,
+        #[serde(default)]
+        fast_heartbeat: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reverse: bool,
     },
@@ -275,6 +284,7 @@ enum Response {
     },
     Members(Vec<Route>),
     PresenceReady,
+    FastPresenceReady,
     File,
     Delta,
     Previews,
@@ -452,6 +462,13 @@ struct Inventory {
 }
 
 impl Origin {
+    pub fn has_release_peer(&self, peers: &DirectPeers) -> bool {
+        !peers
+            .persistent_tracking
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || !self.presence.connected().is_empty()
+    }
+
     pub fn copies(&self) -> BTreeMap<String, BTreeMap<String, String>> {
         let mut members = self.inventories.lock().unwrap();
         members.retain(|_, report| report.updated.elapsed() < Duration::from_secs(60));
@@ -739,9 +756,12 @@ async fn store_upload(
 ) -> Result<bool> {
     entry.validate()?;
     let folder = origin.writable_directory()?;
-    let transfer = peers
-        .transfers
-        .start(device, &entry.path, &entry.hash, entry.size, false);
+    let transfer = peers.transfers.start(
+        &presence::share_label(origin.namespace),
+        device,
+        entry,
+        false,
+    );
     let mut downloaded = 0;
     let staged = receive_file(recv, entry, &origin.state, None, &mut downloaded, &transfer).await?;
     crate::folder::apply_times(staged.as_file(), entry)?;
@@ -893,10 +913,25 @@ async fn handle_origin(
                     Response::Error("该共享使用手动设备授权。".into())
                 }
             }
-            Request::WatchPresence { ticket, reverse } if authorized => {
+            Request::WatchPresence {
+                ticket,
+                reverse,
+                fast_heartbeat,
+            } if authorized => {
                 ticket.verify(origin.identity.public(), origin.namespace, device)?;
                 let _link = reverse.then(|| direct_peers.offer_reverse(origin.namespace, &conn));
-                return serve_presence(send, recv, &origin.presence, direct_peers, device).await;
+                let result = serve_presence(
+                    send,
+                    recv,
+                    &origin.presence,
+                    direct_peers,
+                    device,
+                    fast_heartbeat,
+                )
+                .await;
+                // A stalled presence stream also invalidates pending reverse requests.
+                conn.close(0u32.into(), b"presence ended");
+                return result;
             }
             Request::Index | Request::ForceIndex if authorized => {
                 tracked.get_or_insert_with(|| {
@@ -941,7 +976,7 @@ async fn handle_origin(
                     send,
                     &mut recv,
                     request,
-                    Content::Origin(&origin.share),
+                    Content::Origin(&origin.share, origin.namespace),
                     &direct_peers.transfers,
                     device,
                 )
@@ -1037,12 +1072,15 @@ async fn handle_replica(
             return Ok(());
         }
     };
+    if let Request::WatchPresence { fast_heartbeat, .. } = request {
+        return serve_presence(send, recv, &group, direct_peers, device, fast_heartbeat).await;
+    }
     let Request::PeerHello {
         ticket,
         announcement,
     } = request
     else {
-        return serve_presence(send, recv, &group, direct_peers, device).await;
+        bail!("expected peer introduction");
     };
     let routes = remember_announcement(state, origin, ticket, announcement)?;
     write_frame(
@@ -1151,10 +1189,16 @@ async fn serve_presence(
     group: &Group,
     direct_peers: &DirectPeers,
     remote: EndpointId,
+    fast: bool,
 ) -> Result<()> {
     let _presence = direct_peers.track_presence(group, remote);
-    write_frame(&mut send, &encode(&Response::PresenceReady, REQUEST_LIMIT)?).await?;
-    let _ = exchange_presence(send, recv, group).await;
+    let ready = if fast {
+        Response::FastPresenceReady
+    } else {
+        Response::PresenceReady
+    };
+    write_frame(&mut send, &encode(&ready, REQUEST_LIMIT)?).await?;
+    let _ = exchange_presence(send, recv, group, fast).await;
     Ok(())
 }
 
@@ -1162,13 +1206,16 @@ async fn exchange_presence(
     mut send: SendStream,
     mut recv: RecvStream,
     group: &Group,
+    fast: bool,
 ) -> Result<()> {
+    // Older peers send keepalives once every ten seconds.
+    let heartbeat = Duration::from_secs(if fast { 2 } else { 10 });
     let (snapshot, mut changes) = group.subscribe();
     let outgoing = async {
         for report in snapshot {
             write_frame(&mut send, &encode(&report, REQUEST_LIMIT)?).await?;
         }
-        let mut keepalive = tokio::time::interval(Duration::from_secs(10));
+        let mut keepalive = tokio::time::interval(heartbeat);
         loop {
             tokio::select! {
                 _ = keepalive.tick() => write_frame(&mut send, b"null").await?,
@@ -1189,7 +1236,7 @@ async fn exchange_presence(
     let incoming = async {
         loop {
             let report: Option<Report> =
-                read_frame_within(&mut recv, REQUEST_LIMIT, Duration::from_secs(30)).await?;
+                read_frame_within(&mut recv, REQUEST_LIMIT, heartbeat * 3).await?;
             if let Some(report) = report {
                 group.receive(report)?;
             }
@@ -1302,7 +1349,7 @@ async fn send_index(
 }
 
 enum Content<'a> {
-    Origin(&'a Share),
+    Origin(&'a Share, ShareId),
     Replica(&'a Path, ShareId),
 }
 
@@ -1321,7 +1368,7 @@ async fn handle_content(
                 "invalid thumbnail batch size"
             );
             let previews = match content {
-                Content::Origin(share) => hashes
+                Content::Origin(share, _) => hashes
                     .iter()
                     .map(|hash| share.preview(hash))
                     .collect::<Result<Vec<_>>>(),
@@ -1353,8 +1400,11 @@ async fn handle_content(
             }
         }
         Request::File { path, hash, delta } => {
+            let namespace = match content {
+                Content::Origin(_, id) | Content::Replica(_, id) => id,
+            };
             let source = match content {
-                Content::Origin(share) => share
+                Content::Origin(share, _) => share
                     .entry(&path, &hash)
                     .ok_or_else(|| anyhow::Error::from(StaleFile))
                     .and_then(|entry| share.open(&entry).map(|file| (entry, file))),
@@ -1369,7 +1419,7 @@ async fn handle_content(
             match source {
                 Ok((entry, file)) => {
                     let transfer =
-                        transfers.start(device, &entry.path, &entry.hash, entry.size, true);
+                        transfers.start(&presence::share_label(namespace), device, &entry, true);
                     let file = tokio::fs::File::from_std(file).take(entry.size);
                     if delta && entry.size >= delta::MIN_FILE_SIZE {
                         write_frame(&mut send, &encode(&Response::Delta, RESPONSE_LIMIT)?).await?;
@@ -1449,24 +1499,23 @@ pub(crate) async fn follow_presence(
         let share = ticket.share;
         let request = Request::WatchPresence {
             ticket,
+            fast_heartbeat: true,
             reverse: reverse_state.is_some(),
         };
         write_frame(&mut send, &encode(&request, REQUEST_LIMIT)?).await?;
-        ensure!(
-            matches!(
-                read_frame::<Response>(&mut recv, REQUEST_LIMIT).await?,
-                Response::PresenceReady
-            ),
-            "peer did not accept presence subscription"
-        );
+        let fast = match read_frame::<Response>(&mut recv, REQUEST_LIMIT).await? {
+            Response::FastPresenceReady => true,
+            Response::PresenceReady => false,
+            _ => bail!("peer did not accept presence subscription"),
+        };
         let _presence = direct_peers.track_presence(&group, peer.id);
         if let Some(state) = &reverse_state {
             tokio::select! {
-                result = exchange_presence(send, recv, &group) => result,
+                result = exchange_presence(send, recv, &group, fast) => result,
                 result = accept_reverse_requests(&conn, state, share, &direct_peers) => result,
             }
         } else {
-            exchange_presence(send, recv, &group).await
+            exchange_presence(send, recv, &group, fast).await
         }
     }
     .await;
@@ -1768,6 +1817,16 @@ impl ReplicaClient<'_> {
     ) -> Result<Vec<EndpointId>> {
         let share = self.replica.ticket.share;
         let mut result: Vec<_> = preferred.into_iter().collect();
+        if self
+            .direct_peers
+            .persistent_tracking
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let mut connected = self.group()?.connected();
+            result.retain(|id| connected.remove(id));
+            result.extend(connected);
+            return Ok(result);
+        }
         let reverse = self.direct_peers.reverse.lock().unwrap();
         let members = reverse
             .keys()
@@ -1793,6 +1852,15 @@ impl ReplicaClient<'_> {
             && let Ok((_, response)) = request_within(&conn, request_hold(), INDEX_TIMEOUT).await
         {
             return Ok(matches!(response, Response::Stored));
+        }
+        if hold
+            && self
+                .direct_peers
+                .persistent_tracking
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && !self.group()?.connected().contains(&member)
+        {
+            return Ok(false);
         }
         let Some(peer) = self
             .candidates()?
@@ -1830,6 +1898,7 @@ impl ReplicaClient<'_> {
             let mut downloaded = 0;
             if let Ok(Some(file)) = transfer_file(
                 &conn,
+                &self.origin.folder_id(),
                 entry,
                 &cache,
                 None,
@@ -1861,10 +1930,9 @@ impl ReplicaClient<'_> {
             let conn = dial(&endpoint, self.origin, hosts).await?;
             let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
             let transfer = self.direct_peers.transfers.start(
+                &self.origin.folder_id(),
                 self.origin.id,
-                &entry.path,
-                &entry.hash,
-                entry.size,
+                entry,
                 true,
             );
             let upload = Request::Upload {
@@ -2017,6 +2085,7 @@ impl ReplicaClient<'_> {
             let _tracked = (self.direct_peers.track(peer.id), group.track(peer.id));
             if let Some(file) = transfer_file(
                 &conn,
+                &self.origin.folder_id(),
                 entry,
                 &cache,
                 basis,
@@ -2031,6 +2100,7 @@ impl ReplicaClient<'_> {
             let conn = self.connect(&endpoint, peer, &[]).await?;
             transfer_file(
                 &conn,
+                &self.origin.folder_id(),
                 entry,
                 &cache,
                 None,
@@ -2084,6 +2154,7 @@ pub(crate) async fn fetch_file(
         let (conn, _tracked) = connect(&endpoint, peer, predefined_hosts, direct_peers).await?;
         match transfer_file(
             &conn,
+            &peer.folder_id(),
             entry,
             &cache,
             basis,
@@ -2099,6 +2170,7 @@ pub(crate) async fn fetch_file(
                     connect(&endpoint, peer, predefined_hosts, direct_peers).await?;
                 transfer_file(
                     &conn,
+                    &peer.folder_id(),
                     entry,
                     &cache,
                     None,
@@ -2128,6 +2200,7 @@ async fn prepare_basis(entry: &FileEntry, path: Option<PathBuf>) -> Result<Optio
 /// Only send the signature after a publisher has opted in.
 async fn transfer_file(
     conn: &Connection,
+    folder_id: &str,
     entry: &FileEntry,
     cache: &Path,
     mut basis: Option<delta::Basis>,
@@ -2146,13 +2219,7 @@ async fn transfer_file(
     }
     match read_frame(&mut recv, RESPONSE_LIMIT).await? {
         Response::File => {
-            let transfer = transfers.start(
-                conn.remote_id(),
-                &entry.path,
-                &entry.hash,
-                entry.size,
-                false,
-            );
+            let transfer = transfers.start(folder_id, conn.remote_id(), entry, false);
             let file = receive_file(&mut recv, entry, cache, None, downloaded, &transfer).await?;
             transfer.complete();
             Ok(Some(file))
@@ -2161,13 +2228,7 @@ async fn transfer_file(
             let basis = basis
                 .as_mut()
                 .context("publisher sent an unsolicited delta")?;
-            let transfer = transfers.start(
-                conn.remote_id(),
-                &entry.path,
-                &entry.hash,
-                entry.size,
-                false,
-            );
+            let transfer = transfers.start(folder_id, conn.remote_id(), entry, false);
             let result = async {
                 write_frame(&mut send, basis.signature()).await?;
                 send.finish()?;
@@ -2285,6 +2346,27 @@ mod tests {
             mtime: None,
             created: None,
         }
+    }
+
+    #[test]
+    fn active_transfers_distinguish_identical_files_in_different_folders() {
+        let mut peer = Peer {
+            id: SecretKey::generate().public(),
+            addr: "127.0.0.1:48222".parse().unwrap(),
+            share: None,
+        };
+        assert_eq!(peer.folder_id(), peer.to_string());
+        let transfers = Transfers::default();
+        let entry = sample_entry(0, 0);
+        peer.share = Some([1; 32]);
+        let first = transfers.start(&peer.folder_id(), peer.id, &entry, false);
+        peer.share = Some([2; 32]);
+        let _second = transfers.start(&peer.folder_id(), peer.id, &entry, false);
+        let active = transfers.snapshot().active;
+        assert_eq!(active[0].folder_id, presence::share_label([1; 32]));
+        assert_eq!(active[1].folder_id, presence::share_label([2; 32]));
+        first.complete();
+        assert_eq!(transfers.snapshot().active[0].folder_id, peer.folder_id());
     }
 
     #[tokio::test]
