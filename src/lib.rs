@@ -8,7 +8,9 @@ mod presence;
 mod share_code;
 mod storage;
 mod thumbnail;
-pub use storage::{Availability, StorageOptions};
+pub use storage::{Availability, IndexQuality, StorageOptions};
+mod index_task;
+pub use index_task::IndexProgress;
 pub use thumbnail::browser_thumbnail;
 mod transfer;
 pub use transfer::TransferSnapshot;
@@ -90,6 +92,7 @@ pub struct IndexSnapshot {
     pub predefined_hosts: Vec<String>,
     pub peers: Vec<String>,
     pub member_names: BTreeMap<String, String>,
+    pub inventory_times: BTreeMap<String, u64>,
     pub share_id: Option<String>,
     pub publisher_name: Option<String>,
 }
@@ -123,6 +126,7 @@ pub struct FolderSyncReport {
 
 #[derive(Clone, Serialize)]
 pub struct ShareInfo {
+    pub backup_deleted: bool,
     pub directory: PathBuf,
     pub pairing: String,
     pub listen_addr: SocketAddr,
@@ -131,6 +135,7 @@ pub struct ShareInfo {
     pub directories: Vec<String>,
     pub allowed: Vec<String>,
     pub member_names: BTreeMap<String, String>,
+    pub inventory_times: BTreeMap<String, u64>,
     pub predefined_hosts: Vec<String>,
     pub share_id: String,
     pub sync_mode: SyncMode,
@@ -212,6 +217,8 @@ impl Drop for ReplicaRegistration {
 }
 
 pub struct HostedShare {
+    indexing: tokio::sync::Mutex<()>,
+    downloads: transfer::Downloads,
     directory: PathBuf,
     state: PathBuf,
     namespace: peer::ShareId,
@@ -251,10 +258,29 @@ impl HostedShare {
     }
 
     pub async fn refresh(&self, force: bool) -> Result<()> {
+        self.scan_directory(force).await?;
+        self.update_images(true).await
+    }
+
+    pub async fn scan_directory(&self, force: bool) -> Result<()> {
         let origin = self.origin.clone();
         tokio::task::spawn_blocking(move || origin.share.refresh(std::time::Instant::now(), force))
             .await??;
         Ok(())
+    }
+
+    /// Periodic scans can continue while a previous batch is processing images.
+    pub async fn update_images(&self, wait: bool) -> Result<()> {
+        let _guard = if wait {
+            self.indexing.lock().await
+        } else if let Ok(guard) = self.indexing.try_lock() {
+            guard
+        } else {
+            return Ok(());
+        };
+        let origin = self.origin.clone();
+        tokio::task::spawn_blocking(move || origin.share.generate_images(origin.share.snapshot()))
+            .await?
     }
 
     pub async fn info(&self) -> Result<ShareInfo> {
@@ -271,7 +297,7 @@ impl HostedShare {
             let catalog = Catalog::open(&state)?;
             let offline = catalog.evicted()?;
             let policy = catalog.load_storage()?;
-            let copies = origin.copies();
+            let reports = catalog.reports(&share_id)?;
             let entries: Vec<_> = origin
                 .share
                 .snapshot()
@@ -284,11 +310,19 @@ impl HostedShare {
                     };
                     let local =
                         !offline.contains_key(&entry.path) || origin.share.open(&entry).is_ok();
-                    let holds = copies
+                    let mut holds: Vec<_> = reports
+                        .copies
                         .iter()
                         .filter(|(_, files)| files.get(&entry.path) == Some(&entry.hash))
                         .map(|(id, _)| id.clone())
                         .collect();
+                    // A reserved copy is known even before its next inventory arrives.
+                    if let Some((held, device)) = offline.get(&entry.path)
+                        && held.hash == entry.hash
+                        && !holds.contains(&device.to_string())
+                    {
+                        holds.push(device.to_string());
+                    }
                     Ok(FileStatus {
                         dimensions,
                         pinned: policy.policy(&entry.path) == Some(Availability::Pinned),
@@ -321,6 +355,7 @@ impl HostedShare {
                 cap_std::fs::Dir::open_ambient_dir(&directory, cap_std::ambient_authority())?;
             let directories = folder::directories(&root)?;
             Ok(ShareInfo {
+                backup_deleted: catalog.backup_deleted()?,
                 directory,
                 share_id,
                 pairing,
@@ -330,6 +365,7 @@ impl HostedShare {
                 directories,
                 allowed,
                 member_names,
+                inventory_times: reports.times,
                 sync_mode: catalog.sync_mode()?,
                 predefined_hosts: Vec::new(),
             })
@@ -355,14 +391,37 @@ impl HostedShare {
         storage::Storage::touch(&self.state, path)
     }
 
+    // An alternate source may restore a file while the reserved member is offline.
+    // Serialize cleanup with new reservations so a retry cannot undo a later hold.
+    async fn retry_unholds(&self) -> Result<()> {
+        let catalog = Catalog::open(&self.state)?;
+        if catalog.pending_unholds()?.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.origin.lock().await?;
+        let client = self.host_client()?;
+        let connected = client.hold_candidates([])?;
+        let evicted = catalog.evicted()?;
+        for (entry, holder) in catalog.pending_unholds()? {
+            let renewed = evicted
+                .get(&entry.path)
+                .is_some_and(|(file, id)| *id == holder && file.hash == entry.hash);
+            if renewed
+                || (connected.contains(&holder)
+                    && client.hold(holder, &entry, false).await.unwrap_or(false))
+            {
+                catalog.forget_unhold(&entry, holder)?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn expire(&self) -> Result<()> {
+        self.retry_unholds().await?;
         let storage = storage::Storage::load(&self.state)?;
-        if storage.options.idle_days == 0
-            && !storage
-                .policies
-                .values()
-                .any(|mode| *mode == Availability::Online)
-        {
+        // Online-only releases are applied explicitly to existing files. A future
+        // local addition must not be evicted just because its parent was released.
+        if storage.options.idle_days == 0 {
             return Ok(());
         }
         let files = self.origin.share.snapshot();
@@ -386,10 +445,9 @@ impl HostedShare {
         let copies = self.origin.copies();
         let offloaded = Catalog::open(&self.state)?.evicted()?;
         for file in files {
-            let should_release = storage.policy(&file.path) == Some(Availability::Online)
-                || storage
-                    .expires(&file.path)
-                    .is_some_and(|at| at <= storage::now());
+            let should_release = storage
+                .expires(&file.path)
+                .is_some_and(|at| at <= storage::now());
             if should_release
                 && !offloaded.contains_key(&file.path)
                 && copies
@@ -412,6 +470,20 @@ impl HostedShare {
 
     pub fn set_policy(&self, path: &str, policy: Availability) -> Result<()> {
         storage::set_policy(&self.state, path, policy)
+    }
+
+    pub fn set_backup_deleted(&self, enabled: bool) -> Result<()> {
+        Catalog::open(&self.state)?.set_backup_deleted(enabled)
+    }
+
+    pub async fn delete_everywhere(
+        &self,
+        path: &str,
+        expected: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.origin
+            .delete(path, &folder::deletion_digest(path, expected)?)
+            .await
     }
 
     pub async fn rename(&self, path: &str, destination: &str) -> Result<()> {
@@ -457,6 +529,18 @@ impl HostedShare {
             folder::hash_file(&root, path)? == local,
             "file changed while checking other copies"
         );
+        // The background worker may still be indexing this newly added or renamed image.
+        let entry = if thumbnail::supported(path) && entry.preview_hash.is_none() {
+            let origin = self.origin.clone();
+            let copy = entry.clone();
+            tokio::task::spawn_blocking(move || origin.share.generate_images(vec![copy])).await??;
+            self.origin
+                .share
+                .entry(path, &entry.hash)
+                .context("文件已变更")?
+        } else {
+            entry
+        };
         let catalog = Catalog::open(&self.state)?;
         catalog.set_evicted(&entry, holder)?;
         if let Err(error) = root.remove_file(path) {
@@ -467,6 +551,10 @@ impl HostedShare {
         Ok(entry.size)
     }
 
+    pub fn cancel_download(&self, path: &str, queued: bool) -> bool {
+        self.downloads.cancel(path, queued)
+    }
+
     pub async fn download(&self, path: &str) -> Result<u64> {
         use cap_std::{ambient_authority, fs::Dir};
         let catalog = Catalog::open(&self.state)?;
@@ -475,8 +563,14 @@ impl HostedShare {
             return Ok(0);
         };
         let client = self.host_client()?;
-        let (cached, bytes) = client.restore_held(holder, &entry).await?;
-        let _guard = self.origin.lock().await?;
+        let job = self.downloads.begin(path, true).context("此文件正在下载")?;
+        let ((cached, bytes), _guard) = job
+            .fetch(async {
+                let body = client.restore_from_members(holder, &entry).await?;
+                Ok((body, self.origin.lock().await?))
+            })
+            .await?
+            .context("下载已停止")?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         ensure!(
             root.symlink_metadata(path)
@@ -489,9 +583,13 @@ impl HostedShare {
         folder::apply_times(tmp.as_file(), &entry)?;
         tmp.as_file().sync_all()?;
         root.rename(slot, &root, path)?;
-        catalog.clear_evicted(path)?;
+        catalog.finish_restore(&entry, holder)?;
         storage::Storage::touch(&self.state, path)?;
-        let _ = client.hold(holder, &entry, false).await;
+        if client.hold_candidates([holder])?.contains(&holder)
+            && client.hold(holder, &entry, false).await.unwrap_or(false)
+        {
+            catalog.forget_unhold(&entry, holder)?;
+        }
         self.origin.share.refresh_since(std::time::Instant::now())?;
         Ok(bytes)
     }
@@ -714,6 +812,8 @@ impl Receiver {
         );
         origins.insert(namespace, origin.clone());
         Ok(HostedShare {
+            indexing: Default::default(),
+            downloads: Default::default(),
             directory,
             state,
             namespace,
@@ -894,7 +994,8 @@ impl Receiver {
         if let Some(origin) = catalog.source()?
             && catalog.replica(origin)?.is_none()
         {
-            self.refresh_index(origin, true, None, None, false).await?;
+            self.refresh_index(origin, true, None, None, false, false)
+                .await?;
         }
         Ok(())
     }
@@ -976,6 +1077,17 @@ impl Receiver {
         host_override: Option<&[String]>,
         force: bool,
     ) -> Result<(network::Peer, Vec<catalog::FileEntry>)> {
+        self.read_directory(connection, host_override, force, false)
+            .await
+    }
+
+    async fn read_directory(
+        &self,
+        connection: &str,
+        host_override: Option<&[String]>,
+        force: bool,
+        directory_only: bool,
+    ) -> Result<(network::Peer, Vec<catalog::FileEntry>)> {
         let connection = connection.trim();
         let (peer, mut hosts, token) = if let Some(code) = share_code::decode(connection)? {
             (code.peer, code.hosts, Some(code.token))
@@ -996,6 +1108,7 @@ impl Receiver {
                 save_hosts.then_some(hosts.as_slice()),
                 token,
                 force,
+                directory_only,
             )
             .await?;
         Ok((peer, entries))
@@ -1020,6 +1133,7 @@ impl Receiver {
         host_override: Option<&[String]>,
         token: Option<[u8; 32]>,
         force: bool,
+        directory_only: bool,
     ) -> Result<Vec<catalog::FileEntry>> {
         // 串行化同一状态目录的索引同步，包括其他进程。缩略图从检查缓存到
         // 提交索引之间，不能被另一轮同步的垃圾回收删除。
@@ -1110,6 +1224,7 @@ impl Receiver {
             host_override,
             fetched.replica.as_ref(),
         )?;
+        fetched.finish_images(&self.state, directory_only).await;
         if let Err(error) = catalog.collect_garbage(&self.state) {
             eprintln!("Cache cleanup skipped: {error:#}");
         }
@@ -1127,7 +1242,8 @@ impl Receiver {
         let (peer, entry) = catalog.lookup(path)?;
         match self.get_once(&mut catalog, peer, &entry).await {
             Err(error) if error.downcast_ref::<network::StaleFile>().is_some() => {
-                self.refresh_index(peer, true, None, None, false).await?;
+                self.refresh_index(peer, true, None, None, false, false)
+                    .await?;
                 let (current, entry) = catalog.lookup(path)?;
                 ensure!(
                     current == peer,
@@ -1342,6 +1458,7 @@ impl Receiver {
         )
         .await?;
         let info = ShareInfo {
+            backup_deleted: true,
             directory,
             pairing: running.peer.to_string(),
             listen_addr: running.bound,
@@ -1351,6 +1468,7 @@ impl Receiver {
             directories: Vec::new(),
             sync_mode: SyncMode::Full,
             member_names: BTreeMap::new(),
+            inventory_times: BTreeMap::new(),
             predefined_hosts,
             share_id: presence::share_label(namespace),
         };

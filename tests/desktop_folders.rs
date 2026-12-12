@@ -3,6 +3,24 @@ use std::{fs, net::SocketAddr, path::Path};
 use rustsync::{FolderReplica, Receiver, ShareCodeKind};
 use tempfile::tempdir;
 
+fn archived(root: &Path, relative: &str) -> Vec<String> {
+    let path = Path::new(relative);
+    let dir = root.join(".RustSync/backup").join(path.parent().unwrap());
+    let stem = path.file_stem().unwrap().to_string_lossy();
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|item| {
+            item.file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{stem}-"))
+                && item.path().extension() == path.extension()
+        })
+        .map(|item| fs::read_to_string(item.path()).unwrap())
+        .collect()
+}
+
 fn backup(root: &Path, kind: &str, name: &str) -> String {
     fs::read_dir(root.join(".RustSync").join(kind))
         .unwrap()
@@ -91,10 +109,7 @@ async fn one_listener_serves_multiple_folders_and_replicates_later_changes_on_di
     fs::remove_file(source.join("first.txt")).unwrap();
     replica.sync(&pairing, true, false).await.unwrap();
     assert!(!target.join("first.txt").exists());
-    assert_eq!(
-        backup(&target, "deleted", "first.txt"),
-        "updated by publisher"
-    );
+    assert_eq!(archived(&target, "first.txt"), ["updated by publisher"]);
     fs::remove_file(source.join("nested").join("second.txt")).unwrap();
     replica.sync(&pairing, false, false).await.unwrap();
     assert!(!target.join("nested").join("second.txt").exists());
@@ -312,6 +327,7 @@ async fn member_changes_are_published_and_the_source_can_offload_and_restore_a_v
             idle_days: 7,
             thumbnails: true,
             metadata: true,
+            ..Default::default()
         })
         .unwrap();
     let replica = FolderReplica::open(&member, &target).unwrap();
@@ -319,6 +335,7 @@ async fn member_changes_are_published_and_the_source_can_offload_and_restore_a_v
         idle_days: 7,
         thumbnails: true,
         metadata: true,
+        ..Default::default()
     };
     replica.set_storage_options(options).unwrap();
     let registration = replica.serve();
@@ -335,6 +352,8 @@ async fn member_changes_are_published_and_the_source_can_offload_and_restore_a_v
         fs::read(source.join("Pictures/photo.png")).unwrap(),
         contents
     );
+    // Image details are produced after the directory has been published.
+    share.refresh(false).await.unwrap();
     let info = share.info().await.unwrap();
     assert_eq!(info.entries[0].dimensions, Some([8, 4]));
     assert_eq!(info.entries[0].holders, [member.device_id().unwrap()]);
@@ -461,4 +480,392 @@ async fn source_can_offload_to_an_outbound_only_replica_and_restore_over_the_sam
     assert!(failure.to_string().contains("没有已连接"));
     assert_eq!(fs::read(source.join("report.txt")).unwrap(), contents);
     listener.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn inventories_survive_reopening_and_only_count_the_indexed_version() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("data"), "one").unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let member = Receiver::open(&temp.path().join("member")).unwrap();
+    let node = owner
+        .start_peer("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let share = owner.host_folder(&source).await.unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let folder = FolderReplica::open(&member, &target).unwrap();
+    folder.sync(&code, true, true).await.unwrap();
+    let member_id = member.device_id().unwrap();
+    let owner_id = owner.device_id().unwrap();
+    let before = share.info().await.unwrap();
+    assert!(before.inventory_times[&member_id] > 0);
+    drop(folder);
+    drop(share);
+    let share = owner.host_folder(&source).await.unwrap();
+    let reopened = share.info().await.unwrap();
+    assert_eq!(before.inventory_times, reopened.inventory_times);
+    assert_eq!(
+        reopened.entries[0].holders,
+        std::slice::from_ref(&member_id)
+    );
+    let folder = FolderReplica::open(&member, &target).unwrap();
+    let index = folder.index().unwrap().unwrap();
+    assert_eq!(index.files[0].holders, std::slice::from_ref(&owner_id));
+    assert!(index.inventory_times[&owner_id] > 0);
+    folder.release("data").await.unwrap();
+    folder.sync(&index.peer, true, false).await.unwrap();
+    assert!(share.info().await.unwrap().entries[0].holders.is_empty());
+    folder.download("data").await.unwrap();
+    folder.sync(&index.peer, true, false).await.unwrap();
+    assert_eq!(share.info().await.unwrap().entries[0].holders, [member_id]);
+    fs::write(source.join("data"), "version two").unwrap();
+    share.refresh(true).await.unwrap();
+    assert!(share.info().await.unwrap().entries[0].holders.is_empty());
+    node.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn publisher_restores_from_another_member_when_reserved_body_is_unavailable() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    let first = temp.path().join("first");
+    let other = temp.path().join("other");
+    for dir in [&source, &first, &other] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(source.join("data"), "verified").unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let a = Receiver::open(&temp.path().join("a")).unwrap();
+    let b = Receiver::open(&temp.path().join("b")).unwrap();
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let _nodes = [
+        owner.start_peer(bind).await.unwrap(),
+        a.start_peer(bind).await.unwrap(),
+        b.start_peer(bind).await.unwrap(),
+    ];
+    let share = owner.host_folder(&source).await.unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let a = FolderReplica::open(&a, &first).unwrap();
+    let b = FolderReplica::open(&b, &other).unwrap();
+    let _servers = [a.serve(), b.serve()];
+    a.sync(&code, true, true).await.unwrap();
+    b.sync(&code, true, true).await.unwrap();
+    share.release("data").await.unwrap();
+    let hash = &share.info().await.unwrap().entries[0].content_hash;
+    let reserved = if a.release("data").await.is_err() {
+        &first
+    } else {
+        a.download("data").await.unwrap();
+        &other
+    };
+    fs::write(reserved.join(".RustSync/cache").join(hash), "damaged!").unwrap();
+    share.download("data").await.unwrap();
+    assert_eq!(fs::read(source.join("data")).unwrap(), b"verified");
+}
+
+#[tokio::test]
+async fn stopping_a_live_download_skips_periodic_retry_until_manual_restart() {
+    use std::time::Duration;
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let data = vec![37; 8 * 1024 * 1024];
+    fs::write(source.join("large.bin"), &data).unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let member = Receiver::open(&temp.path().join("member")).unwrap();
+    let _node = owner
+        .start_peer("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let share = owner.host_folder(&source).await.unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let folder = FolderReplica::open(&member, &target).unwrap();
+    folder.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
+    folder.sync(&code, true, true).await.unwrap();
+    let index = folder.index().unwrap().unwrap();
+    assert!(!index.files[0].local);
+    let path = "large.bin";
+    let mut job = std::pin::pin!(folder.download(path));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::select! {
+                result = &mut job => panic!("download finished before cancellation: {result:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            if member
+                .transfer_status()
+                .active
+                .iter()
+                .any(|t| t.path == path && !t.upload && t.processed > 0)
+            {
+                assert!(folder.cancel_download(path, false));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(job.await.unwrap_err().to_string(), "下载已停止");
+    assert!(member.transfer_status().active.is_empty());
+    assert!(!target.join(path).exists());
+    folder.set_sync_mode(rustsync::SyncMode::Full).unwrap();
+    folder.sync(&index.peer, true, false).await.unwrap();
+    assert!(!target.join(path).exists());
+    folder.download(path).await.unwrap();
+    assert_eq!(fs::read(target.join(path)).unwrap(), data);
+}
+
+#[tokio::test]
+async fn selective_sync_fetches_existing_image_index_and_respects_remote_generation() {
+    use rustsync::{StorageOptions, SyncMode};
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    image::RgbImage::from_pixel(32, 13, image::Rgb([0, 140, 90]))
+        .save(source.join("sample.png"))
+        .unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let node = owner
+        .start_peer("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let share = owner.host_folder(&source).await.unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let options = StorageOptions {
+        thumbnails: true,
+        metadata: true,
+        ..Default::default()
+    };
+    assert!(!share.storage_options().unwrap().generate_for_peers);
+    for mode in ["denied", "generated", "cached"] {
+        let target = temp.path().join(mode);
+        fs::create_dir(&target).unwrap();
+        let client = Receiver::open(&temp.path().join(format!("client-{mode}"))).unwrap();
+        let folder = FolderReplica::open(&client, &target).unwrap();
+        folder.set_sync_mode(SyncMode::Selective).unwrap();
+        folder.set_storage_options(options).unwrap();
+        share
+            .set_storage_options(match mode {
+                "generated" => StorageOptions {
+                    generate_for_peers: true,
+                    ..Default::default()
+                },
+                "cached" => options,
+                _ => StorageOptions::default(),
+            })
+            .unwrap();
+        share.refresh(true).await.unwrap();
+        let result = folder.sync(&code, true, true).await.unwrap();
+        assert_eq!(result.downloaded_bytes, 0);
+        drop(folder);
+        let folder = FolderReplica::open(&client, &target).unwrap();
+        let index = folder.index().unwrap().unwrap();
+        let file = &index.files[0];
+        assert!(!file.local && !target.join("sample.png").exists());
+        assert_eq!(file.has_preview, mode != "denied", "{mode}");
+        assert_eq!(
+            file.dimensions,
+            (mode != "denied").then_some([32, 13]),
+            "{mode}"
+        );
+        assert_eq!(
+            folder.offline_preview("sample.png").is_ok(),
+            mode != "denied"
+        );
+        assert_eq!(client.transfer_status().received_bytes, 0);
+        if mode == "denied" {
+            share
+                .set_storage_options(StorageOptions {
+                    generate_for_peers: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            folder.sync_index_only(&index.peer).await.unwrap();
+            let refreshed = folder.index().unwrap().unwrap();
+            assert!(refreshed.files[0].has_preview);
+            assert!(!refreshed.files[0].local);
+            assert!(!target.join("sample.png").exists());
+        }
+        if mode == "generated" {
+            let status = share.info().await.unwrap();
+            assert!(!status.entries[0].has_preview);
+            assert!(status.entries[0].dimensions.is_none());
+        }
+    }
+    node.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn additions_under_online_only_folders_survive_sync_and_restart() {
+    use rustsync::{Availability, SyncMode};
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir_all(target.join("sub")).unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let client = Receiver::open(&temp.path().join("client")).unwrap();
+    let node = owner
+        .start_peer("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let share = owner.host_folder(&source).await.unwrap();
+    share.set_policy("", Availability::Online).unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let folder = FolderReplica::open(&client, &target).unwrap();
+    folder.set_sync_mode(SyncMode::Selective).unwrap();
+    folder.set_policy("sub", Availability::Online).unwrap();
+    folder.sync(&code, true, false).await.unwrap();
+    fs::write(target.join("sub/new"), b"keep me").unwrap();
+    assert_eq!(
+        folder
+            .sync(&code, true, false)
+            .await
+            .unwrap()
+            .downloaded_bytes,
+        0
+    );
+    assert!(folder.index().unwrap().unwrap().files[0].local);
+    drop(folder);
+    let folder = FolderReplica::open(&client, &target).unwrap();
+    folder.sync(&code, true, true).await.unwrap();
+    share.expire().await.unwrap();
+    assert_eq!(fs::read(target.join("sub/new")).unwrap(), b"keep me");
+    assert_eq!(fs::read(source.join("sub/new")).unwrap(), b"keep me");
+    folder.set_policy("sub", Availability::Online).unwrap();
+    folder.release("sub/new").await.unwrap();
+    fs::write(target.join("sub/new"), b"keep me").unwrap();
+    folder.sync(&code, true, false).await.unwrap();
+    assert_eq!(fs::read(target.join("sub/new")).unwrap(), b"keep me");
+    assert!(folder.index().unwrap().unwrap().files[0].local);
+    node.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn delete_checks_versions_and_archives_per_device_even_after_reconnect() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    let other = temp.path().join("other");
+    fs::create_dir_all(source.join("docs/sub")).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::create_dir(&other).unwrap();
+    let path = "docs/sub/report.txt";
+    fs::write(source.join(path), "version one").unwrap();
+    fs::write(source.join("docs/other.txt"), "second").unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let node = owner
+        .start_peer("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let share = owner.host_folder(&source).await.unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let client = Receiver::open(&temp.path().join("client")).unwrap();
+    let folder = FolderReplica::open(&client, &target).unwrap();
+    let third = Receiver::open(&temp.path().join("third")).unwrap();
+    let offline = FolderReplica::open(&third, &other).unwrap();
+    folder.sync(&code, true, false).await.unwrap();
+    offline.sync(&code, true, false).await.unwrap();
+    let expected = folder
+        .index()
+        .unwrap()
+        .unwrap()
+        .files
+        .into_iter()
+        .map(|e| (e.path, e.content_hash))
+        .collect();
+    fs::write(source.join(path), "new changes").unwrap();
+    assert!(folder.delete_everywhere("docs", &expected).await.is_err());
+    assert_eq!(
+        fs::read_to_string(source.join(path)).unwrap(),
+        "new changes"
+    );
+    assert!(source.join("docs/other.txt").exists());
+    fs::write(source.join(path), "version one").unwrap();
+    folder.delete_everywhere("docs", &expected).await.unwrap();
+    assert_eq!(archived(&source, path), ["version one"]);
+    assert_eq!(archived(&target, path), ["version one"]);
+    assert!(!source.join(path).exists() && !target.join(path).exists());
+    assert!(other.join(path).exists());
+    offline.sync(&code, false, false).await.unwrap();
+    assert!(!other.join(path).exists());
+    assert!(archived(&other, path).is_empty());
+    fs::create_dir_all(source.join("docs/sub")).unwrap();
+    fs::write(source.join(path), "version two").unwrap();
+    folder.sync(&code, true, false).await.unwrap();
+    let expected = folder
+        .index()
+        .unwrap()
+        .unwrap()
+        .files
+        .into_iter()
+        .map(|e| (e.path, e.content_hash))
+        .collect();
+    share.set_backup_deleted(false).unwrap();
+    share.delete_everywhere(path, &expected).await.unwrap();
+    folder.sync(&code, true, false).await.unwrap();
+    assert_eq!(archived(&source, path), ["version one"]);
+    assert_eq!(archived(&target, path).len(), 2);
+    node.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn image_index_reports_progress_and_renders_the_selected_quality() {
+    use rustsync::{IndexQuality, StorageOptions};
+    use std::time::Duration;
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("photos");
+    fs::create_dir(&source).unwrap();
+    let image = image::RgbImage::from_pixel(600, 300, image::Rgb([150, 35, 10]));
+    image.save(source.join("test.png")).unwrap();
+    fs::copy(source.join("test.png"), source.join("another.png")).unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let share = owner.host_folder(&source).await.unwrap();
+    let directory = source.canonicalize().unwrap();
+    let options: StorageOptions = serde_json::from_str(r#"{"thumbnails":true}"#).unwrap();
+    assert_eq!(options.quality, IndexQuality::Standard);
+    for (quality, edge) in [
+        (IndexQuality::Compact, 128),
+        (IndexQuality::Standard, 256),
+        (IndexQuality::High, 512),
+    ] {
+        share
+            .set_storage_options(StorageOptions { quality, ..options })
+            .unwrap();
+        let progress = || {
+            owner
+                .transfer_status()
+                .index_tasks
+                .into_iter()
+                .find(|t| t.directory == directory && t.phase == "生成图片索引")
+        };
+        let mut seen = false;
+        let refresh = share.refresh(false);
+        tokio::pin!(refresh);
+        loop {
+            tokio::select! {
+                result = &mut refresh => {result.unwrap(); break;}
+                _ = tokio::time::sleep(Duration::from_millis(2)) => {
+                    if let Some(task) = progress() {
+                        seen = true;
+                        assert_eq!(task.total,2);
+                        assert!(task.done <= task.total);
+                        assert_eq!(share.info().await.unwrap().files, 2);
+                    }
+                }
+            }
+        }
+        assert!(seen);
+        assert!(progress().is_none());
+        let jpeg = share.offline_preview("test.png").unwrap();
+        assert_eq!(image::load_from_memory(&jpeg).unwrap().width(), edge);
+        assert_eq!(share.storage_options().unwrap().quality, quality);
+    }
 }

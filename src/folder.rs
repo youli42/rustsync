@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, FileTimes},
     io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -74,8 +74,8 @@ pub enum SyncMode {
 pub struct FolderReplica {
     pub directory: PathBuf,
     receiver: Receiver,
-    local_index: Mutex<BTreeMap<String, FileEntry>>,
-    copies: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
+    downloads: crate::transfer::Downloads,
+    local_index: Arc<Mutex<BTreeMap<String, FileEntry>>>,
 }
 
 impl FolderReplica {
@@ -85,8 +85,8 @@ impl FolderReplica {
         Ok(Self {
             directory,
             receiver,
-            local_index: Mutex::default(),
-            copies: Mutex::default(),
+            downloads: Default::default(),
+            local_index: Default::default(),
         })
     }
 
@@ -99,7 +99,11 @@ impl FolderReplica {
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let storage = catalog.load_storage()?;
         index.directories = directories(&root)?;
-        let copies = self.copies.lock().unwrap();
+        let mut reports = catalog.reports(index.share_id.as_deref().unwrap_or(&index.peer))?;
+        let local = self.receiver.device_id()?;
+        reports.copies.remove(&local);
+        reports.times.remove(&local);
+        index.inventory_times = reports.times;
         for entry in &mut index.files {
             entry.local = materialized.get(&entry.path) == Some(&entry.content_hash)
                 && root
@@ -123,16 +127,12 @@ impl FolderReplica {
                         .join("offline-previews")
                         .join(format!("{}.jpg", entry.content_hash))
                         .is_file());
-            entry.holders = copies
+            entry.holders = reports
+                .copies
                 .iter()
                 .filter(|(_, files)| files.get(&entry.path) == Some(&entry.content_hash))
                 .map(|(peer, _)| peer.clone())
                 .collect();
-            if copies.is_empty() {
-                entry
-                    .holders
-                    .extend(index.peer.split_once('@').map(|(peer, _)| peer.to_owned()));
-            }
         }
         Ok(Some(index))
     }
@@ -167,24 +167,56 @@ impl FolderReplica {
         }
     }
 
-    fn remember_index(&self, root: &Dir, entry: &FileEntry) -> Result<()> {
-        let directory = self.receiver.state.join("offline-previews");
-        let path = directory.join(format!("{}.jpg", entry.hash));
+    async fn index_local(&self, entries: &[FileEntry]) -> Result<()> {
         let options = self.storage_options()?;
-        if options.metadata {
-            Catalog::open(&self.receiver.state)?.index_image(root, entry)?;
-        }
-        if !options.thumbnails || path.is_file() {
+        if !options.metadata && !options.thumbnails {
             return Ok(());
         }
-        if let Some(bytes) = crate::thumbnail::generate(root, entry) {
-            fs::create_dir_all(&directory)?;
-            let mut temp = NamedTempFile::new_in(&directory)?;
-            use std::io::Write;
-            temp.write_all(&bytes)?;
-            temp.persist(path)?;
+        let files: Vec<_> = entries
+            .iter()
+            .filter(|entry| crate::thumbnail::supported(&entry.path))
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let state = self.receiver.state.clone();
+        let directory = self.directory.clone();
+        tokio::task::spawn_blocking(move || {
+            let root = Dir::open_ambient_dir(&directory, ambient_authority())?;
+            let catalog = Catalog::open(&state)?;
+            let local = catalog.materialized_files()?;
+            let files: Vec<_> = files
+                .into_iter()
+                .filter(|entry| local.get(&entry.path) == Some(&entry.hash))
+                .collect();
+            let progress = crate::index_task::Task::new(&state, "补充本地图片索引", files.len());
+            for entry in files {
+                let current = catalog.load_storage()?.options;
+                if current.quality != options.quality || (!current.thumbnails && !current.metadata)
+                {
+                    break;
+                }
+                if current.metadata {
+                    catalog.index_image(&root, &entry)?;
+                }
+                if current.thumbnails
+                    && !crate::thumbnail::offline_path(&state, &entry).is_file()
+                    && !entry.preview_hash.as_ref().is_some_and(|hash| {
+                        crate::thumbnail::path(&state, hash).is_ok_and(|p| p.is_file())
+                    })
+                    && let Some(bytes) = crate::thumbnail::generate(&root, &entry, current.quality)
+                {
+                    let latest = catalog.load_storage()?.options;
+                    if latest.thumbnails && latest.quality == current.quality {
+                        crate::thumbnail::store_offline(&state, &entry, &bytes)?;
+                    }
+                }
+                progress.advance(1);
+            }
+            Ok(())
+        })
+        .await?
     }
 
     async fn report_inventory(
@@ -217,13 +249,13 @@ impl FolderReplica {
             }
         }
         let hosts = self.receiver.received_hosts(&catalog, peer)?;
-        let copies = self
+        let share = crate::presence::share_label(replica.ticket.share);
+        let reports = self
             .receiver
             .replica_client(peer, replica)?
             .inventory(&hosts, &available)
             .await?;
-        *self.copies.lock().unwrap() = copies;
-        Ok(())
+        catalog.save_reports(&share, &reports)
     }
 
     pub fn sync_mode(&self) -> Result<SyncMode> {
@@ -290,16 +322,30 @@ impl FolderReplica {
             "the local copy has changes that are not on the publisher"
         );
         if file.is_some() {
-            self.remember_index(&root, &entry)?;
+            self.index_local(std::slice::from_ref(&entry)).await?;
             root.remove_file(path)?;
         }
         let cached = catalog.release(path, &self.receiver.state)?;
         Ok(cached.saturating_add(file.map_or(0, |_| entry.size)))
     }
 
+    pub fn defer_download(&self, path: &str) {
+        self.downloads.defer(path);
+    }
+
+    pub fn cancel_download(&self, path: &str, queued: bool) -> bool {
+        self.downloads.cancel(path, queued)
+    }
+
     pub async fn download(&self, path: &str) -> Result<u64> {
-        let (cached, received) = self.receiver.get_with_stats(path).await?;
-        let _guard = self.lock().await?;
+        let job = self.downloads.begin(path, true).context("此文件正在下载")?;
+        let ((cached, received), _guard) = job
+            .fetch(async {
+                let body = self.receiver.get_with_stats(path).await?;
+                Ok((body, self.lock().await?))
+            })
+            .await?
+            .context("下载已停止")?;
         let catalog = Catalog::open(&self.receiver.state)?;
         let (_, entry) = catalog.lookup(path)?;
         ensure!(
@@ -315,7 +361,7 @@ impl FolderReplica {
             apply_existing_times(&root, &entry)?;
         }
         catalog.mark_materialized(&entry)?;
-        self.remember_index(&root, &entry)?;
+        self.index_local(std::slice::from_ref(&entry)).await?;
         self.touch(path)?;
         Ok(received)
     }
@@ -345,10 +391,17 @@ impl FolderReplica {
         Ok(())
     }
 
-    fn scan_local(&self, root: &Dir, force: bool) -> Result<Vec<FileEntry>> {
-        let mut indexed = self.local_index.lock().unwrap();
-        *indexed = crate::catalog::scan_tree(root, Some(&indexed), force)?;
-        Ok(indexed.values().cloned().collect())
+    async fn scan_local(&self, root: &Dir, force: bool) -> Result<Vec<FileEntry>> {
+        let cache = self.local_index.clone();
+        let root = root.try_clone()?;
+        let state = self.receiver.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _scan = crate::index_task::Task::new(&state, "检查本地文件", 0);
+            let mut indexed = cache.lock().unwrap();
+            *indexed = crate::catalog::scan_tree(&root, Some(&indexed), force)?;
+            Ok(indexed.values().cloned().collect())
+        })
+        .await?
     }
 
     async fn upload_changes(
@@ -356,6 +409,7 @@ impl FolderReplica {
         peer: crate::network::Peer,
         entries: &[FileEntry],
         force: bool,
+        contributions: &mut Vec<FileEntry>,
     ) -> Result<bool> {
         if peer.share.is_none() {
             return Ok(false);
@@ -373,11 +427,18 @@ impl FolderReplica {
         let manifest = catalog.materialized_files()?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let state = self.receiver.state.clone();
-        let local = self.scan_local(&root, force)?;
+        let local = self.scan_local(&root, force).await?;
         let mut uploaded = false;
         for entry in local {
             let current = versions.get(entry.path.as_str()).copied();
             let baseline = manifest.get(&entry.path).map(String::as_str);
+            if current == Some(&entry.hash)
+                && (baseline != current || catalog.is_released(&entry)?)
+            {
+                // A local addition can already exist remotely after a lost upload reply.
+                contributions.push(entry);
+                continue;
+            }
             if current == Some(&entry.hash) || current != baseline {
                 continue;
             }
@@ -395,7 +456,7 @@ impl FolderReplica {
             {
                 Ok(true) => {
                     staged.persist(cache.join(&entry.hash))?;
-                    catalog.mark_materialized(&entry)?;
+                    contributions.push(entry);
                     uploaded = true;
                 }
                 Ok(false) => {}
@@ -403,6 +464,56 @@ impl FolderReplica {
             }
         }
         Ok(uploaded)
+    }
+
+    pub async fn delete_everywhere(
+        &self,
+        path: &str,
+        expected: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let digest = deletion_digest(path, expected)?;
+        let catalog = Catalog::open(&self.receiver.state)?;
+        let (peer, replica) = catalog.replica_owner()?.context("没有可用的发布端")?;
+        let hosts = self.receiver.received_hosts(&catalog, peer)?;
+        self.receiver
+            .replica_client(peer, replica)?
+            .delete(&hosts, path, digest)
+            .await?;
+        // Only apply removals after verifying the publisher's new signed directory.
+        self.join_directory(&peer.to_string())
+            .await
+            .context("删除请求已提交，等待下次同步更新本机")?;
+        let index = self.index()?.context("没有可用的索引")?;
+        let remaining: BTreeSet<_> = index.files.iter().map(|f| f.path.as_str()).collect();
+        let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        let _guard = self.lock().await?;
+        for (file, previous) in catalog.materialized_files()? {
+            if expected.contains_key(&file) && !remaining.contains(file.as_str()) {
+                self.remove_deleted(&root, &catalog, &file, &previous, self.backup_deleted()?)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_deleted(
+        &self,
+        root: &Dir,
+        catalog: &Catalog,
+        path: &str,
+        previous: &str,
+        backup: bool,
+    ) -> Result<()> {
+        crate::catalog::validate_path(path)?;
+        if let Some(local) = hash_file(root, path)? {
+            if local != previous {
+                archive(root, &self.directory, path, "conflicts")?;
+            } else {
+                remove_copy(root, path, backup)?;
+            }
+        }
+        catalog.set_hold(path, previous, false)?;
+        catalog.forget_materialized(path)?;
+        Ok(())
     }
 
     pub async fn rename(&self, path: &str, destination: &str) -> Result<()> {
@@ -428,6 +539,20 @@ impl FolderReplica {
         Ok(())
     }
 
+    /// Join and publish the verified list immediately. The scheduler handles bodies and images.
+    pub async fn join_directory(&self, pairing: &str) -> Result<()> {
+        self.receiver
+            .read_directory(pairing, None, false, true)
+            .await?;
+        Ok(())
+    }
+
+    /// Refresh the signed file list and enabled image details without materializing files.
+    pub async fn sync_index_only(&self, pairing: &str) -> Result<()> {
+        let (_, entries) = self.receiver.sync_connection(pairing, None, false).await?;
+        self.index_local(&entries).await
+    }
+
     pub async fn sync(
         &self,
         pairing: &str,
@@ -436,7 +561,11 @@ impl FolderReplica {
     ) -> Result<FolderSyncReport> {
         let mode = self.sync_mode()?;
         let (peer, mut entries) = self.receiver.sync_connection(pairing, None, force).await?;
-        if self.upload_changes(peer, &entries, force).await? {
+        let mut contributions = Vec::new();
+        if self
+            .upload_changes(peer, &entries, force, &mut contributions)
+            .await?
+        {
             entries = self
                 .receiver
                 .sync_connection(&peer.to_string(), None, false)
@@ -445,6 +574,7 @@ impl FolderReplica {
         }
         let relative_paths: BTreeSet<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
         let mut catalog = Catalog::open(&self.receiver.state)?;
+        catalog.accept_local_copies(&contributions)?;
         let manifest = catalog.materialized_files()?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let guard = self.lock().await?;
@@ -452,26 +582,7 @@ impl FolderReplica {
             if relative_paths.contains(path.as_str()) {
                 continue;
             }
-            let old = FileEntry {
-                path: path.clone(),
-                size: 0,
-                hash: previous.clone(),
-                preview_hash: None,
-                times: None,
-                mtime: None,
-                created: None,
-            };
-            old.validate()?;
-            if let Some(local) = hash_file(&root, path)? {
-                if local != *previous {
-                    archive(&root, &self.directory, path, "conflicts")?;
-                } else if backup_deleted {
-                    archive(&root, &self.directory, path, "deleted")?;
-                } else {
-                    root.remove_file(path)?;
-                }
-            }
-            catalog.forget_materialized(path)?;
+            self.remove_deleted(&root, &catalog, path, previous, backup_deleted)?;
         }
         drop(guard);
         let policy = catalog.load_storage()?;
@@ -519,7 +630,6 @@ impl FolderReplica {
                 && meta.is_file()
             {
                 // A timestamp-only refresh must preserve locally edited bodies.
-                self.remember_index(&root, entry)?;
                 if times_need_update(&meta, entry)
                     && hash_file(&root, &entry.path)?.as_ref() == Some(&entry.hash)
                 {
@@ -532,9 +642,19 @@ impl FolderReplica {
                 if mode == SyncMode::Selective && availability.is_none() {
                     continue;
                 }
-                let (cached, received) = self.receiver.get_once(&mut catalog, peer, entry).await?;
+                let Some(job) = self.downloads.begin(&entry.path, false) else {
+                    continue;
+                };
+                let Some(((cached, received), _guard)) = job
+                    .fetch(async {
+                        let body = self.receiver.get_once(&mut catalog, peer, entry).await?;
+                        Ok((body, self.lock().await?))
+                    })
+                    .await?
+                else {
+                    continue;
+                };
                 downloaded_bytes = downloaded_bytes.saturating_add(received);
-                let _guard = self.lock().await?;
                 if Storage::load(&self.receiver.state)?.policy(&entry.path)
                     == Some(Availability::Online)
                 {
@@ -545,12 +665,14 @@ impl FolderReplica {
             } else {
                 apply_existing_times(&root, entry)?;
             }
-            self.remember_index(&root, entry)?;
             if previous != Some(&entry.hash) {
                 catalog.mark_materialized(entry)?;
             }
         }
-        let _ = self.report_inventory(peer, &entries).await;
+        self.index_local(&entries).await?;
+        if let Err(error) = self.report_inventory(peer, &entries).await {
+            eprintln!("inventory refresh failed, keeping previous reports: {error:#}");
+        }
         Ok(FolderSyncReport {
             files: entries.len(),
             downloaded_bytes,
@@ -684,5 +806,74 @@ fn archive(root: &Dir, root_path: &Path, path: &str, category: &str) -> Result<(
     let original = Path::new(path).file_name().context("invalid backup name")?;
     root.rename(path, root, folder.join(original))?;
     drop(temp);
+    Ok(())
+}
+
+/// Bind a destructive request to the complete set of paths and versions the user saw.
+pub(crate) fn deletion_digest(path: &str, files: &BTreeMap<String, String>) -> Result<String> {
+    crate::catalog::validate_path(path)?;
+    let prefix = format!("{path}/");
+    ensure!(!files.is_empty(), "没有可删除的索引文件");
+    for (file, hash) in files {
+        crate::catalog::validate_path(file)?;
+        crate::catalog::validate_hash(hash)?;
+        ensure!(
+            file == path || file.starts_with(&prefix),
+            "文件超出所选范围"
+        );
+    }
+    Ok(blake3::hash(&serde_json::to_vec(files)?)
+        .to_hex()
+        .to_string())
+}
+
+/// Only remove verified regular files. Never recurse into unindexed directories.
+pub(crate) fn remove_copy(root: &Dir, path: &str, backup: bool) -> Result<()> {
+    let file = Path::new(path);
+    if backup {
+        let mut folder = PathBuf::new();
+        let parent = Path::new(METADATA)
+            .join("backup")
+            .join(file.parent().unwrap_or(Path::new("")));
+        for component in parent.components() {
+            folder.push(component);
+            match root.create_dir(&folder) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err.into()),
+            }
+            ensure!(
+                root.symlink_metadata(&folder)?.is_dir() && root.canonicalize(&folder)? == folder,
+                "备份目录无效，已保留原文件"
+            );
+        }
+        let stamp = storage::now();
+        let stem = file.file_stem().context("文件名无效")?.to_string_lossy();
+        let ext = file
+            .extension()
+            .map_or(String::new(), |ext| format!(".{}", ext.to_string_lossy()));
+        for number in 0.. {
+            let extra = if number == 0 {
+                String::new()
+            } else {
+                format!("-{number}")
+            };
+            let dest = folder.join(format!("{stem}-{stamp}{extra}{ext}"));
+            match root.symlink_metadata(&dest) {
+                Ok(_) => continue,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+            root.rename(path, root, dest)?;
+            break;
+        }
+    } else {
+        root.remove_file(path)?;
+    }
+    for parent in file.ancestors().skip(1) {
+        if parent.as_os_str().is_empty() || root.remove_dir(parent).is_err() {
+            break;
+        }
+    }
     Ok(())
 }

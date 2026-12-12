@@ -127,6 +127,7 @@ pub(crate) struct Share {
 }
 
 struct IndexState {
+    quality: crate::IndexQuality,
     entries: BTreeMap<String, FileEntry>,
     preview_hashes: BTreeSet<String>,
 }
@@ -139,6 +140,7 @@ impl Share {
             root,
             state: state.to_owned(),
             index: RwLock::new(IndexState {
+                quality: Default::default(),
                 entries: BTreeMap::new(),
                 preview_hashes: BTreeSet::new(),
             }),
@@ -174,31 +176,32 @@ impl Share {
         if !force && refreshed.is_some_and(|at| at >= requested_at) {
             return Ok(false);
         }
+        let _scan = crate::index_task::Task::new(&self.state, "扫描文件目录", 0);
         let previous = self.read_index().entries.clone();
         let preview_directory = thumbnail::share_directory(&self.state);
         let mut entries = scan_tree(&self.root, Some(&previous), force)?;
-        let policy = if self
+        let desktop = self
             .state
             .file_name()
-            .is_some_and(|name| name == ".RustSync")
-        {
+            .is_some_and(|name| name == ".RustSync");
+        let options = if desktop {
             let catalog = Catalog::open(&self.state)?;
             for (path, (entry, _)) in catalog.evicted()? {
                 entries.entry(path).or_insert(entry);
             }
-            let options = catalog.load_storage()?.options;
-            if options.metadata {
-                for file in entries.values() {
-                    catalog.index_image(&self.root, file)?;
-                }
-            }
-            options.thumbnails
+            catalog.load_storage()?.options
         } else {
-            true // Existing CLI preview behavior.
+            crate::StorageOptions {
+                thumbnails: true,
+                ..Default::default()
+            }
         };
+        let quality_changed = self.read_index().quality != options.quality;
         let mut preview_hashes = BTreeSet::new();
         for entry in entries.values_mut() {
-            if !policy {
+            if !options.thumbnails
+                || (quality_changed && self.root.symlink_metadata(&entry.path).is_ok())
+            {
                 entry.preview_hash = None;
                 continue;
             }
@@ -208,8 +211,16 @@ impl Share {
             {
                 entry.preview_hash = old.preview_hash.clone();
             }
-            if entry.preview_hash.is_none()
-                && let Some(data) = thumbnail::generate(&self.root, entry)
+            if entry
+                .preview_hash
+                .as_ref()
+                .is_some_and(|hash| !preview_directory.join(format!("{hash}.jpg")).is_file())
+            {
+                entry.preview_hash = None;
+            }
+            if !desktop
+                && entry.preview_hash.is_none()
+                && let Some(data) = thumbnail::generate(&self.root, entry, options.quality)
             {
                 let hash = blake3::hash(&data).to_hex().to_string();
                 if preview_hashes.insert(hash.clone()) {
@@ -227,12 +238,69 @@ impl Share {
                 .index
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
+            index.quality = options.quality;
             index.entries = entries;
             index.preview_hashes = preview_hashes;
         }
         *refreshed = Some(Instant::now());
         sweep_hashed(&preview_directory, &live, Some(".jpg"));
         Ok(true)
+    }
+
+    /// Decode off the scan lock. The directory remains readable and new revisions
+    /// can be signed while a large photo collection is being processed.
+    pub fn generate_images(&self, files: Vec<FileEntry>) -> Result<()> {
+        let catalog = Catalog::open(&self.state)?;
+        let options = catalog.load_storage()?.options;
+        if !options.thumbnails && !options.metadata {
+            return Ok(());
+        }
+        let mut pending = Vec::new();
+        for file in files {
+            if thumbnail::supported(&file.path)
+                && self.root.symlink_metadata(&file.path).is_ok()
+                && ((options.thumbnails && file.preview_hash.is_none())
+                    || (options.metadata && catalog.dimensions(&file.hash)?.is_none()))
+            {
+                pending.push(file);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let progress = crate::index_task::Task::new(&self.state, "生成图片索引", pending.len());
+        let directory = thumbnail::share_directory(&self.state);
+        for file in pending {
+            let current = catalog.load_storage()?.options;
+            if current.quality != options.quality || (!current.thumbnails && !current.metadata) {
+                break;
+            }
+            if current.metadata {
+                catalog.index_image(&self.root, &file)?;
+            }
+            if current.thumbnails
+                && file.preview_hash.is_none()
+                && let Some(data) = thumbnail::generate(&self.root, &file, current.quality)
+            {
+                let hash = blake3::hash(&data).to_hex().to_string();
+                let latest = catalog.load_storage()?.options;
+                if !latest.thumbnails || latest.quality != current.quality {
+                    break;
+                }
+                thumbnail::store_in(&directory, &hash, &data)?;
+                let _scan = self.refreshed_at.lock().unwrap_or_else(|e| e.into_inner());
+                let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
+                if index.quality == current.quality
+                    && let Some(entry) = index.entries.get_mut(&file.path)
+                    && entry.hash == file.hash
+                {
+                    entry.preview_hash = Some(hash.clone());
+                    index.preview_hashes.insert(hash);
+                }
+            }
+            progress.advance(1);
+        }
+        Ok(())
     }
 
     pub fn preview(&self, hash: &str) -> Result<Vec<u8>> {
@@ -399,6 +467,14 @@ fn keep_previous(
 
 pub(crate) struct Catalog(Connection, PathBuf);
 
+pub(crate) type Copies = BTreeMap<String, BTreeMap<String, String>>;
+
+#[derive(Default)]
+pub(crate) struct Reports {
+    pub copies: Copies,
+    pub times: BTreeMap<String, u64>,
+}
+
 impl Catalog {
     pub fn lock_replication(state: &Path) -> Result<File> {
         Self::lock_file(state, "replication.lock")
@@ -443,6 +519,25 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS storage_settings (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS device_inventory (
+                share TEXT NOT NULL,
+                device TEXT NOT NULL,
+                files TEXT NOT NULL,
+                PRIMARY KEY (share, device)
+            );
+            CREATE TABLE IF NOT EXISTS inventory_times (
+                share TEXT NOT NULL,
+                device TEXT NOT NULL,
+                reported_ms INTEGER NOT NULL,
+                PRIMARY KEY (share, device)
+            );
+            CREATE TABLE IF NOT EXISTS pending_unholds (
+                path TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                holder TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY (path, hash, holder)
             );
             CREATE TABLE IF NOT EXISTS origin_evicted (
                 path TEXT PRIMARY KEY,
@@ -759,6 +854,7 @@ impl Catalog {
             predefined_hosts,
             peers,
             member_names: names,
+            inventory_times: BTreeMap::new(),
             share_id,
             publisher_name: self
                 .0
@@ -1156,11 +1252,17 @@ impl Catalog {
         if self.dimensions(&file.hash)?.is_none()
             && let Some((width, height)) = thumbnail::dimensions(root, file)
         {
-            self.0.execute(
-                "INSERT OR IGNORE INTO image_metadata VALUES (?1, ?2, ?3)",
-                params![file.hash, width, height],
-            )?;
+            self.save_dimensions(&file.hash, [width, height])?;
         }
+        Ok(())
+    }
+
+    pub fn save_dimensions(&self, hash: &str, [width, height]: [u32; 2]) -> Result<()> {
+        ensure!(width > 0 && height > 0, "invalid image dimensions");
+        self.0.execute(
+            "INSERT OR IGNORE INTO image_metadata VALUES (?1, ?2, ?3)",
+            params![hash, width, height],
+        )?;
         Ok(())
     }
 
@@ -1208,6 +1310,49 @@ impl Catalog {
         Ok(())
     }
 
+    // Replace the full path/hash set, including an explicitly empty report.
+    // A missed poll must never erase another member's last known inventory.
+    pub fn save_reports(&self, share: &str, reports: &Reports) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        for (device, files) in &reports.copies {
+            let time = reports.times.get(device).copied().unwrap_or_default();
+            let payload = serde_json::to_string(files)?;
+            tx.execute(
+                "INSERT INTO device_inventory VALUES (?1, ?2, ?3)
+                 ON CONFLICT(share, device) DO UPDATE SET files = excluded.files
+                 WHERE files <> excluded.files",
+                params![share, device, payload],
+            )?;
+            // Heartbeats should not rewrite large JSON payloads.
+            tx.execute(
+                "INSERT INTO inventory_times VALUES (?1, ?2, ?3)
+                 ON CONFLICT(share, device) DO UPDATE SET reported_ms = excluded.reported_ms
+                 WHERE reported_ms <> excluded.reported_ms",
+                params![share, device, i64::try_from(time)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn reports(&self, share: &str) -> Result<Reports> {
+        let mut reports = Reports::default();
+        let mut statement = self
+            .0
+            .prepare("SELECT device, reported_ms, files FROM device_inventory JOIN inventory_times USING (share, device) WHERE share = ?1")?;
+        let mut rows = statement.query([share])?;
+        while let Some(row) = rows.next()? {
+            let device: String = row.get(0)?;
+            reports
+                .times
+                .insert(device.clone(), u64::try_from(row.get::<_, i64>(1)?)?);
+            reports
+                .copies
+                .insert(device, serde_json::from_str(&row.get::<_, String>(2)?)?);
+        }
+        Ok(reports)
+    }
+
     pub fn evicted(&self) -> Result<BTreeMap<String, (FileEntry, EndpointId)>> {
         let mut query = self
             .0
@@ -1237,6 +1382,44 @@ impl Catalog {
                 serde_json::to_string(entry)?,
                 holder.to_string()
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_restore(&self, entry: &FileEntry, holder: EndpointId) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO pending_unholds VALUES (?1, ?2, ?3, ?4)",
+            params![
+                entry.path,
+                entry.hash,
+                holder.to_string(),
+                serde_json::to_string(entry)?
+            ],
+        )?;
+        self.clear_evicted(&entry.path)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn pending_unholds(&self) -> Result<Vec<(FileEntry, EndpointId)>> {
+        let mut statement = self
+            .0
+            .prepare("SELECT payload, holder FROM pending_unholds")?;
+        let mut rows = statement.query([])?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            let entry: FileEntry = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            entry.validate()?;
+            pending.push((entry, row.get::<_, String>(1)?.parse()?));
+        }
+        Ok(pending)
+    }
+
+    pub fn forget_unhold(&self, entry: &FileEntry, holder: EndpointId) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM pending_unholds WHERE path=?1 AND hash=?2 AND holder=?3",
+            params![entry.path, entry.hash, holder.to_string()],
         )?;
         Ok(())
     }
@@ -1315,6 +1498,42 @@ impl Catalog {
 
     pub fn materialized_files(&self) -> Result<BTreeMap<String, String>> {
         read_materialized(&self.0)
+    }
+
+    /// A file contributed here has the same retention policy as a manual download.
+    pub fn accept_local_copies(&mut self, files: &[FileEntry]) -> Result<()> {
+        use crate::storage::Availability;
+        if files.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut saved = read_storage(&tx)?;
+        let now = crate::storage::now();
+        for entry in files {
+            // A stale peer may have returned an older directory after our upload.
+            // Never mark unconfirmed files as deletable members of that directory.
+            let (_, confirmed) = lookup(&tx, &entry.path).context("等待发布端确认新增文件")?;
+            ensure!(entry.hash == confirmed.hash, "等待发布端确认文件版本");
+            if saved.policy(&entry.path) != Some(Availability::Pinned) {
+                saved
+                    .policies
+                    .insert(entry.path.clone(), Availability::Offline);
+            }
+            saved.accessed.insert(entry.path.clone(), now);
+            tx.execute("DELETE FROM released_files WHERE path=?1", [&entry.path])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO materialized_files VALUES (?1, ?2)",
+                params![entry.path, entry.hash],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO storage_settings VALUES (1, ?1)",
+            [serde_json::to_string(&saved)?],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn mark_materialized(&self, entry: &FileEntry) -> Result<()> {

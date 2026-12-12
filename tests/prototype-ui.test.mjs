@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 import { indexTree, parseAttribute } from '../desktop-ui/prototype-bridge.mjs';
 
 const html = readFileSync(new URL('../desktop-ui/index.html', import.meta.url), 'utf8');
-const prototypeSource = readFileSync(new URL('../desktop-ui/prototype.js', import.meta.url), 'utf8');
+const prototypeSource = readFileSync(new URL('../desktop-ui/coverage.js', import.meta.url), 'utf8') + '\n' + readFileSync(new URL('../desktop-ui/prototype.js', import.meta.url), 'utf8');
 
 test('软件设置从侧栏进入，仓库设置从各自菜单进入', () => {
   assert.match(html, /data-on-click="openAddRepoModal\(\)"/);
@@ -134,8 +134,11 @@ function desktop(published, received = []) {
   const calls = [], messages = [], nodes = new Map();
   function element() {
     return {
+      showModal() { this.open = true; }, close() { this.open = false; },
       dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {} },
-      addEventListener() {}, setCustomValidity() {}, querySelector() {}, querySelectorAll: () => [],
+      setAttribute(key,value) { this[key] = value; }, listeners: {}, addEventListener(type, handler) { this.listeners[type] = handler; },
+      reportValidity() { return true; }, setCustomValidity() {}, querySelector() {}, querySelectorAll: () => [],
+      append(child) { (this.children ??= []).push(child); },
       replaceChildren(...children) { this.children = children; },
     };
   }
@@ -146,8 +149,10 @@ function desktop(published, received = []) {
   const document = { ...element(), body: element(), getElementById: byId, createElement: element };
   const notify = message => messages.push(message);
   const core = {
+    Channel: class {},
     async invoke(command, args) {
       calls.push({ command, ...args });
+      if (command === 'refresh_index_only') await args.finished.onmessage(null);
       if (command === 'list_folders') return [published, received];
     },
   };
@@ -155,7 +160,7 @@ function desktop(published, received = []) {
     document, performance: { now: () => performance.now() }, localStorage: { setItem() {} },
     indexTree, parseAttribute, __TAURI__: { core, folders: [published, received] },
     lucide: { createIcons() {} }, IntersectionObserver: class { disconnect() {} },
-    createToasts: () => ({ info: notify, success: notify, warn: notify }),
+    createToasts: () => ({ attachToModal() {}, info: notify, success: notify, warn: notify }),
     createNotices: () => ({ error: notify }),
   };
   window.window = window;
@@ -166,14 +171,15 @@ function desktop(published, received = []) {
     localDeviceId = 'local';
     folders = __TAURI__.folders;
     updateRepositories();
-    return { updateSharedConnections, sampleTransfers };
+    return { updateSharedConnections, sampleTransfers, loadFolders };
   })()`, window);
   return { ...window, ...api, state, byId, calls, messages, core,
     visible: () => Array.from(window.getVisibleFiles(), row => row.path) };
 }
 
 function share(id, entries, names = {}) {
-  return { share_id: id, directory: id, entries, allowed: Object.keys(names), member_names: names };
+  const inventory_times = Object.fromEntries(entries.flatMap(e => e.holders || []).map(id => [id, Date.now()]));
+  return { share_id: id, directory: id, entries, inventory_times, allowed: Object.keys(names), member_names: names };
 }
 
 test('软件设置打开时左栏仍会刷新设备连接，不重置正在编辑的设置', () => {
@@ -208,7 +214,7 @@ test('总览按实际收取字节和经过时间绘制最近一分钟的下载�
   assert.doesNotMatch(drawer.innerHTML, /sample.txt/);
   ui.setTransferTab('nodes');
   assert.match(drawer.children[0].textContent, /实际传输/);
-  assert.match(drawer.children[1].textContent, /sample.txt/);
+  assert.match(drawer.children[2].textContent, /sample.txt/);
   now = 62000;
   await ui.sampleTransfers();
   assert.equal(ui.state.speedHistory.length, 1);
@@ -257,18 +263,18 @@ test('从跨仓库搜索结果进入目录后退出搜索，目录被移除时�
   assert.equal(ui.state.cardDirectory, 'a');
 });
 
-test('无已连接副本时展示无法使用，连接变化会更新筛选、卡片及仓库状态', () => {
+test('区分直连、间接在线和离线副本，连接变化会更新筛选、卡片及仓库状态', () => {
   const ui = desktop([share('A', [
     { path: 'local', local: true, size: 1, holders: [] },
     { path: 'remote', local: false, size: 1, holders: ['nas'] },
     { path: 'unknown', local: false, size: 1, holders: [] },
   ])]);
-  assert.match(ui.byId('repoHealthPill').innerHTML, /2 项无法使用/);
+  assert.match(ui.byId('repoHealthPill').textContent, /2 个文件暂未确认可获取/);
   ui.setStatusFilter('unavailable');
   assert.deepEqual(ui.visible(), ['remote', 'unknown']);
   ui.state.fileView = 'grid';
   ui.renderFileTable();
-  assert.match(ui.byId('fileCardView').innerHTML, /无法使用/);
+  assert.match(ui.byId('fileCardView').innerHTML, /持有设备未上线/);
   ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
   assert.deepEqual(ui.visible(), ['unknown']);
   ui.setStatusFilter('cloud');
@@ -276,7 +282,8 @@ test('无已连接副本时展示无法使用，连接变化会更新筛选、�
   ui.updateSharedConnections([]);
   assert.deepEqual(ui.visible(), []);
   ui.updateSharedConnections([{ share: 'A', first: 'nas', second: 'another' }]);
-  assert.deepEqual(ui.visible(), ['remote']);
+  assert.deepEqual(ui.visible(), []);
+  assert.match(ui.byId('coverageSummary').innerHTML, /66.6%/);
   ui.setStatusFilter('local');
   assert.deepEqual(ui.visible(), ['local']);
 });
@@ -317,22 +324,22 @@ test('多选目录统计和批量下载递归去重，保留固定策略，跳�
   await ui.batchDownloadSelected();
   assert.deepEqual(ui.calls, [
     { command: 'download_file', id: 'A', path: 'dir/sub/a' },
-    { command: 'set_availability', id: 'A', path: 'dir/b', availability: 'pinned' },
+    { command: 'download_file', id: 'A', path: 'dir/b', pinned: true },
     { command: 'list_folders' },
   ]);
   assert.ok(ui.messages.some(text => text.includes('跳过 1 个')));
   assert.equal(ui.state.selectedIds.size, 0);
 });
 
-test('批量下载可以在设备重连后重试，单项失败不会中断后续文件或锁住队列', async () => {
+test('批量下载在设备重连后自动开始，单项失败不会中断后续文件或锁住队列', async () => {
   const entries = Array.from({ length: 5 }, (_, i) => ({ path: 'dir/' + i, size: 1, holders: ['nas'] }));
   const ui = desktop([share('A', entries)]);
   const id = ui.state.repos[0].files[0].id;
   ui.state.selectedIds.add(id);
   await ui.batchDownloadSelected();
   assert.equal(ui.calls.length, 0);
-  assert.ok(ui.state.selectedIds.has(id));
-  ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
+  assert.equal(ui.state.selectedIds.size, 0);
+  assert.ok(ui.messages.some(text => text.includes('持有设备上线后将自动开始下载')));
   const invoke = ui.core.invoke;
   let concurrent = 0, peak = 0;
   ui.core.invoke = async (command, args) => {
@@ -342,7 +349,7 @@ test('批量下载可以在设备重连后重试，单项失败不会中断后�
     concurrent--;
     if (args.path === 'dir/1') throw new Error('download interrupted');
   };
-  await ui.batchDownloadSelected();
+  await ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
   assert.equal(peak, 3);
   assert.equal(ui.calls.filter(c => c.command === 'download_file').length, 5);
   assert.ok(ui.messages.includes('已下载 4 个，失败 1 个'));
@@ -409,4 +416,410 @@ test('跨仓库同路径同哈希的传输只更新目标仓库', async () => {
   const [a, b] = ui.state.repos.map(repo => repo.files[0].id);
   assert.equal(ui.state.activeDownloads[a], undefined);
   assert.equal(ui.state.activeDownloads[b].progress, 30);
+});
+
+test('覆盖率按文件计数，区分历史和近期清单，上线建议只计算新增文件', () => {
+  const repo = share('A', [
+    { path: 'local', size: 1, local: true, holders: ['a'] },
+    { path: 'nested/direct', size: 2, holders: ['a', 'a', 'b'] },
+    { path: 'shared', size: 3, holders: ['b', 'c'] },
+    { path: 'onlyB', size: 4, holders: ['b'] },
+    { path: 'onlyC', size: 5, holders: ['c'] },
+    { path: 'lost', size: 6, holders: [] },
+    { path: 'old', size: 7, holders: ['old'] },
+  ], { a: 'NAS', b: '离线<B>', c: '笔记本', old: '历史' });
+  repo.inventory_times.old -= 120000;
+  const ui = desktop([repo, share('B', [{ path: 'local', local: true, size: 1 }])]);
+  ui.updateSharedConnections(['a', 'old'].map(second => ({ share: 'A', first: 'local', second })));
+  const s = ui.summarizeCopies([ui.getActiveRepo()], true);
+  assert.deepEqual([s.count, s.bytes, s.local, s.direct, s.online, s.known], [7, 28, 1, 2, 2, 6]);
+  assert.deepEqual([s.unique, s.missing, s.waiting, s.stale], [3, 1, 3, 1]);
+  assert.deepEqual(Array.from(ui.suggestedDevices(s), step => [step.id, step.gain]), [['b', 2], ['c', 1]]);
+  assert.equal(s.devices.get('b').atRisk, 4);
+  ui.openCoverage(false);
+  assert.match(ui.byId('coverageBody').innerHTML, /离线&lt;B&gt;（\+2）/);
+  ui.inspectCoverage('risk', 2);
+  assert.match(ui.byId('coverageFiles').innerHTML, /onlyB/);
+  assert.doesNotMatch(ui.byId('coverageFiles').innerHTML, /shared/);
+  ui.changeCopyGoal(3);
+  assert.match(ui.byId('coverageFiles').innerHTML, /低于目标 · 7 个文件/);
+  ui.openCoverage(true);
+  assert.match(ui.byId('coverageBody').innerHTML, /8 个文件/);
+  ui.inspectCoverage('direct');
+  ui.locateCopy(1);
+  assert.equal(ui.byId('coverageDialog').open, false);
+  assert.ok(ui.visible().includes('nested/direct'));
+});
+
+test('未报告的设备不计作持有者，空仓库和接近完整的仓库不会误报完整', () => {
+  const ui = desktop([], [{ id: 'in', directory: 'in', index: {
+    peer: 'owner@host', share_id: 'x', files: [{ path: 'remote', size: 1, holders: [] }],
+  } }]);
+  ui.updateSharedConnections([{ share: 'x', first: 'local', second: 'owner' }]);
+  const s = ui.summarizeCopies(ui.state.repos);
+  assert.deepEqual([s.direct, s.known, s.unknown, s.missing], [0, 0, 1, 0]);
+  assert.equal(ui.coveragePercent(0, 0), '—');
+  assert.equal(ui.coveragePercent(99999, 100000), '99.9%');
+});
+
+test('等待上线不发起传输，状态轮询后仍可停止，取消与上线同时发生也不启动', async () => {
+  const ui = desktop([share('A', [{path: 'notes', holders: ['nas'], content_hash: 'v1'}])]);
+  const id = ui.getActiveRepo().files[0].id;
+  await ui.startDownload(id);
+  await ui.startDownload(id);
+  assert.equal(ui.calls.length, 0);
+  assert.equal(ui.state.activeDownloads[id].phase, 'waiting');
+  assert.match(ui.byId('fileTableBody').innerHTML, /等待持有设备上线/);
+  assert.match(ui.byId('inspectorContent').innerHTML, /上线后将自动开始下载/);
+  const invoke = ui.core.invoke;
+  ui.core.invoke = (cmd, args) => cmd === 'transfer_status'
+    ? { active: [], sent_bytes: 0, received_bytes: 0, synced_bytes: 0 } : invoke(cmd, args);
+  ui.state.transferDrawerOpen = true;
+  ui.state.transferTab = 'details';
+  await ui.sampleTransfers();
+  assert.equal(ui.state.activeDownloads[id].phase, 'waiting');
+  assert.match(ui.byId('transferDrawerContent').children.at(-1).textContent, /等待持有设备上线/);
+  const stop = ui.cancelDownload(id);
+  const edges = [{ share: 'A', first: 'local', second: 'nas' }];
+  await ui.updateSharedConnections(edges);
+  await stop;
+  await ui.updateSharedConnections(edges);
+  assert.equal(ui.state.activeDownloads[id], undefined);
+  assert.deepEqual(ui.calls, [{command:'cancel_download', id:'A', path:'notes', queued:true}]);
+  await ui.startDownload(id);
+  assert.equal(ui.calls.filter(call => call.command === 'download_file').length, 1);
+});
+
+test('只在对应持有设备上线后发起一次下载，等待中的文件版本变化会移出任务', async () => {
+  const repo = share('A', [{path: 'x', holders: ['nas'], content_hash: 'v1'},
+    {path: 'y', holders: ['nas'], content_hash: 'v1'}]);
+  const ui = desktop([repo]);
+  const [x,y] = ui.getActiveRepo().files;
+  await ui.startDownload(x.id);
+  await ui.setEntryAvailability(y.id, 'pinned');
+  await ui.updateSharedConnections([{share:'A', first:'local', second:'other'}]);
+  assert.equal(ui.calls.length, 0);
+  repo.entries[0].content_hash = 'v2';
+  const edges = [{share:'A', first:'local', second:'nas'}];
+  await Promise.all([ui.updateSharedConnections(edges), ui.updateSharedConnections(edges)]);
+  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
+    [{command:'download_file', id:'A', path:'y', pinned:true}]);
+  assert.ok(ui.messages.some(m => m.includes('已变更或移除')));
+});
+
+test('进行中的下载发送停止命令，取消不报下载失败并且允许手动重启', async () => {
+  const ui = desktop([share('A', [{path:'a', holders:['nas']}])]);
+  const id = ui.getActiveRepo().files[0].id;
+  await ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+  let stop;
+  const invoke = ui.core.invoke;
+  ui.core.invoke = (cmd, args) => {
+    if (cmd === 'download_file') return new Promise((resolve,reject) => { stop = () => reject('下载已停止'); });
+    if (cmd === 'cancel_download') {
+      assert.equal(args.queued, false);
+      stop();
+      return true;
+    }
+    return invoke(cmd,args);
+  };
+  const running = ui.startDownload(id);
+  await ui.cancelDownload(id);
+  await running;
+  assert.equal(ui.state.activeDownloads[id], undefined);
+  assert.ok(ui.messages.includes('已停止下载 a'));
+  assert.ok(!ui.messages.some(m => m.includes('失败')));
+  ui.core.invoke = invoke;
+  await ui.startDownload(id);
+  assert.ok(ui.messages.includes('已下载 1 个文件'));
+});
+
+test('仓库状态区分本地、可获取、等待上线，分布页显示独占文件大小', () => {
+  const repo = share('A', [{path: 'x', holders: ['nas']}]);
+  const ui = desktop([repo]);
+  const pill = ui.byId('repoHealthPill');
+  assert.equal(pill.textContent, '1 个文件的持有设备未上线');
+  ui.openCoverage(false);
+  assert.match(ui.byId('coverageBody').innerHTML, /独占文件\/大小/);
+  ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+  assert.equal(pill.textContent, '可获取全部文件');
+  repo.entries[0].local = true;
+  ui.updateSharedConnections([]);
+  assert.equal(pill.textContent, '文件全部在本地');
+});
+
+test('三个下载槽占满时持有设备上线，空出槽位后仍能自动下载，可取消排队项', async () => {
+  const entries = ['wait', 'a', 'b', 'c', 'cancel'].map(path =>
+    ({ path, holders: [path === 'wait' ? 'nas' : 'other'] }));
+  const ui = desktop([share('A', entries)]);
+  const edges = [{share:'A', first:'local', second:'other'}];
+  await ui.updateSharedConnections(edges);
+  const invoke = ui.core.invoke;
+  const starts = [], finish = [];
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd !== 'download_file') return invoke(cmd, args);
+    starts.push(args.path);
+    if (args.path !== 'wait') await new Promise(resolve => finish.push(resolve));
+  };
+  for (const file of ui.getActiveRepo().files) ui.state.selectedIds.add(file.id);
+  const running = ui.batchDownloadSelected();
+  assert.deepEqual(starts, ['a', 'b', 'c']);
+  await ui.cancelDownload(ui.getActiveRepo().files[4].id);
+  await ui.updateSharedConnections([...edges, {share:'A', first:'local', second:'nas'}]);
+  assert.deepEqual(starts, ['a', 'b', 'c']);
+  for (const done of finish) done();
+  await running;
+  assert.deepEqual(starts, ['a', 'b', 'c', 'wait']);
+});
+
+test('表头切换同层排序，文件夹保留操作，副本数量只算持有全部子文件的设备', () => {
+  const ui = desktop([share('A', [
+    {path:'dir/b', holders:['nas','pc'], size:3, local:true},
+    {path:'dir/a', holders:['nas'], size:2},
+    {path:'z', holders:['nas','pc'], size:1},
+  ])]);
+  const dir = ui.getActiveRepo().files[0];
+  assert.deepEqual(dir.devices, ['nas']);
+  assert.match(ui.byId('repoListContainer').innerHTML, /在线 1\/3/);
+  ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+  assert.match(ui.byId('repoListContainer').innerHTML, /在线 2\/3/);
+  const table = ui.byId('fileTableBody');
+  assert.match(table.innerHTML, /下载文件夹/);
+  assert.match(table.innerHTML, /释放文件夹空间/);
+  assert.doesNotMatch(table.innerHTML, /P2P 直连/);
+  ui.toggleFolderExpand(dir.id);
+  ui.sortColumn('size');
+  assert.deepEqual(ui.visible(), ['z','dir','dir/a','dir/b']);
+  ui.sortColumn('size');
+  assert.deepEqual(ui.visible(), ['dir','dir/b','dir/a','z']);
+  ui.sortColumn('replicas');
+  assert.deepEqual(ui.visible(), ['dir','dir/a','dir/b','z']);
+  ui.sortColumn('name');
+  assert.deepEqual(ui.visible(), ['dir','dir/a','dir/b','z']);
+});
+
+test('细节视图按设备合并跨仓库的上行和下行，已结束的小文件也计入采样', async () => {
+  const ui = desktop([share('A', [], { nas: 'NAS', other: 'PC' }),share('B', [], { nas: 'NAS' })]);
+  let now = 0;
+  ui.performance.now = () => now;
+  ui.core.invoke = async () => ({ received_bytes: now, sent_bytes: now, synced_bytes: 0, active: [],
+    peers: { nas: { received: now ? 1024 : 0, sent: now ? 2048 : 0 } } });
+  await ui.sampleTransfers();
+  now = 1000;
+  await ui.sampleTransfers();
+  ui.setTransferTab('nodes');
+  const drawer = ui.byId('transferDrawerContent');
+  assert.equal(drawer.children.length, 3);
+  assert.match(drawer.children[1].innerHTML, /NAS.*下载 1.0 KB\/s.*上传 2.0 KB\/s/s);
+  assert.match(drawer.children[2].innerHTML, /PC.*下载 0 B\/s.*上传 0 B\/s/s);
+  now = 2000;
+  await ui.sampleTransfers();
+  assert.match(drawer.children[1].innerHTML, /上传 0 B\/s/);
+});
+
+test('索引开关保存完整配置，仅刷新索引，失败后恢复开关', async () => {
+  const ui = desktop([share('A', [{path:'远端.png', dimensions:[2,3], has_preview:true}])]);
+  const el = ui.byId;
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (command, args) => {
+    if (command === 'storage_options') return {idle_days:0, thumbnails:false, metadata:true, generate_for_peers:true};
+    if (command === 'index_sizes') return [1024, 512];
+    return invoke(command, args);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  assert.match(el('indexCoverage').textContent, /已缓存 1 张缩略图、1 条尺寸/);
+  assert.equal(el('idleDaysRow').hidden, true);
+  assert.equal(el('generateForPeers').checked, true);
+  el('storeThumbnails').checked = true;
+  await el('storeThumbnails').listeners.change();
+  const save = ui.calls.find(call => call.command === 'save_storage_options');
+  assert.deepEqual({...save.options}, {quality:'standard', idle_days:0, thumbnails:true, metadata:true, generate_for_peers:true});
+  assert.equal(ui.calls.filter(call => call.command === 'refresh_index_only').length, 1);
+  el('autoRelease').checked = true;
+  await el('autoRelease').listeners.change();
+  assert.equal(el('idleDaysRow').hidden, false);
+  assert.equal(ui.calls.filter(call => call.command === 'save_storage_options').at(-1).options.idle_days, 30);
+  await el('refreshIndex').listeners.click();
+  assert.equal(ui.calls.filter(call => call.command === 'refresh_index_only').length, 2);
+  assert.equal(ui.calls.some(call => call.command === 'download_file'), false);
+  ui.core.invoke = async () => { throw Error('read-only'); };
+  el('generateForPeers').checked = false;
+  await el('generateForPeers').listeners.change();
+  assert.equal(el('generateForPeers').checked, true);
+  assert.equal(el('generateForPeers').disabled, false);
+  assert.match(el('storageSaveStatus').textContent, /已恢复/);
+});
+
+test('切换文件夹后忽略前一个文件夹迟到的索引设置', async () => {
+  const ui = desktop([share('A', []), share('B', [])]);
+  let finish;
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd === 'index_sizes') return [0,0];
+    if (args.id === 'A') return new Promise(resolve => { finish = resolve; });
+    return {idle_days:7, thumbnails:true, metadata:false, generate_for_peers:false};
+  };
+  const pending = ui.openRepoSettings(ui.state.repos[0].id);
+  await ui.openRepoSettings(ui.state.repos[1].id);
+  finish({idle_days:0, thumbnails:false, metadata:true, generate_for_peers:true});
+  await pending;
+  assert.equal(ui.byId('idleDays').value, 7);
+  assert.equal(ui.byId('storeThumbnails').checked, true);
+  assert.equal(ui.byId('generateForPeers').checked, false);
+});
+
+test('设置页打开期间后台索引发生变化时同时更新缩略图数量和大小', async () => {
+  const repo = share('A', [{path:'a.jpg', has_preview:false}]);
+  const ui = desktop([repo]);
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd === 'storage_options') return {idle_days:0, thumbnails:true, metadata:false};
+    if (cmd === 'index_sizes') return [1024, repo.entries[0].has_preview ? 500 : 0];
+    return invoke(cmd, args);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  assert.equal(ui.byId('indexThumbSizeText').textContent, '0 B');
+  repo.entries[0].has_preview = true;
+  await ui.loadFolders();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(ui.byId('indexCoverage').textContent, /已缓存 1 张/);
+  assert.equal(ui.byId('indexThumbSizeText').textContent, '500 B');
+});
+
+test('下载文件夹保留子项的固定设置，整组停止后不会因上线重启', async () => {
+  const ui = desktop([share('A', [
+    {path:'dir/sub/a', holders:['nas'], pinned:true}, {path:'dir/b', holders:['nas']},
+    {path:'dir/c', local:true, pinned:true}, {path:'other', holders:['nas']},
+  ])]);
+  const dir = ui.getActiveRepo().files.find(item => item.path === 'dir');
+  await ui.startDownload(dir.id);
+  assert.equal(Object.keys(ui.state.activeDownloads).length, 2);
+  assert.match(ui.byId('fileTableBody').innerHTML, /停止文件夹下载/);
+  await ui.stopFolderDownloads(dir.id);
+  assert.equal(Object.keys(ui.state.activeDownloads).length, 0);
+  ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+  assert.equal(ui.calls.some(c => c.command === 'download_file'), false);
+  await ui.startDownload(dir.id);
+  assert.equal(ui.calls.some(c => c.command === 'set_availability'), false);
+  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file').map(c => [c.path,!!c.pinned]).sort(),
+    [['dir/b',false],['dir/sub/a',true]]);
+});
+
+test('接收成员上传时先展示新文件和下载进度，落盘后保留同一条目', async () => {
+  const repo = share('A', [], {nas:'NAS'});
+  const ui = desktop([repo]);
+  let active = [{folder_id:'A', id:1, peer:'nas', path:'new.bin', hash:'abc', upload:false, size:100, processed:42, bytes:42}];
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd,args) => cmd === 'transfer_status'
+    ? {active,received_bytes:42,sent_bytes:0,synced_bytes:0} : invoke(cmd,args);
+  await ui.sampleTransfers();
+  const row = ui.getActiveRepo().files[0];
+  assert.equal(row.availability, 'cloud');
+  assert.equal(ui.state.activeDownloads[row.id].progress, 42);
+  assert.match(ui.byId('fileTableBody').innerHTML, /正在下载/);
+  repo.entries.push({path:'new.bin', content_hash:'abc', size:100, local:true});
+  active = [];
+  await ui.sampleTransfers();
+  const files = ui.getActiveRepo().files;
+  assert.equal(files.length, 1);
+  assert.equal(files[0].id, row.id);
+  assert.equal(files[0].availability, 'local');
+  assert.equal(ui.state.activeDownloads[row.id], undefined);
+});
+
+test('全设备删除必须确认，确认时使用弹窗打开时的目录和版本', async () => {
+  const repo = share('A', [{path:'docs/a',content_hash:'v1'}, {path:'docs/sub/b',content_hash:'v2'}, {path:'other',content_hash:'v3'}]);
+  repo.backup_deleted = true;
+  const ui = desktop([repo]);
+  ui.openDelete(ui.getActiveRepo().files.find(file => file.path === 'docs').id);
+  assert.equal(ui.byId('deleteEverywhere').open,true);
+  assert.match(ui.byId('deleteBackup').textContent,/RustSync\/backup/);
+  assert.equal(ui.calls.length,0);
+  repo.entries[0].content_hash = 'v4';
+  await ui.byId('deleteForm').listeners.submit({preventDefault(){}});
+  const call = ui.calls.find(c => c.command === 'delete_everywhere');
+  assert.equal(call.path,'docs');
+  assert.deepEqual({...call.expected},{'docs/a':'v1','docs/sub/b':'v2'});
+});
+
+test('后台索引可查看进度，运行中修改质量会在本次结束后合并刷新', async () => {
+  const ui = desktop([share('A',[])]);
+  const pending = [];
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd === 'storage_options') return {idle_days:0,thumbnails:true,metadata:false,quality:'compact'};
+    if (cmd === 'refresh_index_only') { pending.push(args.finished); return; }
+    if (cmd === 'index_sizes') return [0,0];
+    if (cmd === 'transfer_status') return {active:[],index_tasks:[{directory:'A',phase:'生成图片索引',done:3,total:8}]};
+    return invoke(cmd,args);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  const quality = ui.byId('indexQuality');
+  assert.equal(quality.value,'compact');
+  await ui.byId('refreshIndex').listeners.click();
+  assert.equal(quality.disabled,false);
+  assert.equal(ui.byId('refreshIndex').disabled,true);
+  await ui.sampleTransfers();
+  assert.match(ui.byId('indexProgress').children[0].textContent,/3 \/ 8（37%）/);
+  quality.value = 'high';
+  await quality.listeners.change();
+  assert.equal(ui.calls.find(c => c.command === 'save_storage_options').options.quality,'high');
+  assert.equal(pending.length,1);
+  await pending[0].onmessage(null);
+  assert.equal(pending.length,2);
+  await pending[1].onmessage(null);
+  assert.equal(ui.byId('refreshIndex').disabled,false);
+});
+
+test('文件与文件夹使用相同图钉、选中状态和切换操作，空子目录不影响固定状态', async () => {
+  const repo = share('A', [{path:'docs/a.txt', local:true, pinned:true}]);
+  repo.directories = ['docs/empty'];
+  const ui = desktop([repo]);
+  const folder = ui.getActiveRepo().files[0];
+  const file = folder.children.find(child => child.type === 'file');
+  ui.toggleFolderExpand(folder.id);
+  const table = ui.byId('fileTableBody');
+  const checkPins = pinned => {
+    const pins = [...table.innerHTML.matchAll(/<button [^>]*class="pin-action"[^>]*>[\s\S]*?<\/button>/g)];
+    assert.equal(pins.length, 2);
+    for (const [button] of pins) {
+      assert.match(button, /data-lucide="pin"/);
+      assert.ok(button.includes(`aria-pressed="${pinned}"`));
+      assert.ok(button.includes(pinned ? 'title="取消始终离线"' : 'title="设为始终离线"'));
+    }
+    assert.doesNotMatch(table.innerHTML, /pin-off/);
+    assert.equal((table.innerHTML.match(/data-lucide="cloud-off"/g) ?? []).length, pinned ? 0 : 2);
+  };
+  checkPins(true);
+  assert.equal((table.innerHTML.match(/title="始终离线"/g) ?? []).length, 2);
+  for (const item of [file, folder]) {
+    ui.openContextMenu(item.id, ui.state.activeRepoId, {preventDefault(){},stopPropagation(){}});
+    assert.match(ui.byId('contextMenu').innerHTML, /取消始终离线/);
+  }
+  const invoke = ui.core.invoke;
+  ui.core.invoke = (command,args) => {
+    if (command === 'set_availability') repo.entries[0].pinned = args.availability === 'pinned';
+    return invoke(command,args);
+  };
+  await ui.toggleAlwaysOffline(folder.id);
+  checkPins(false);
+  await ui.toggleAlwaysOffline(file.id);
+  checkPins(true);
+  assert.deepEqual(ui.calls.filter(call => call.command === 'set_availability').map(call => [call.path,call.availability]),
+    [['docs','offline'],['docs/a.txt','pinned']]);
+  for (const view of ['tiles','grid']) {
+    ui.setFileView(view);
+    assert.match(ui.byId('fileCardView').innerHTML, /1 个文件 · 始终离线/);
+  }
+});
+
+test('固定策略和实际持有分别展示，部分下载的文件夹不显示本地完成标记', () => {
+  const ui = desktop([share('A', [
+    {path:'docs/a.txt',local:true,pinned:true},
+    {path:'docs/b.txt',local:false,pinned:true,holders:['nas']},
+  ])]);
+  const markup = ui.byId('fileTableBody').innerHTML;
+  assert.match(markup, /class="pin-action" aria-pressed="true"/);
+  assert.match(markup, /下载文件夹/);
+  assert.doesNotMatch(markup, /check-circle-2|pin-off/);
+  ui.setFileView('grid');
+  assert.doesNotMatch(ui.byId('fileCardView').innerHTML, /始终离线/);
 });

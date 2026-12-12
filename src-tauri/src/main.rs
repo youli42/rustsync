@@ -292,25 +292,29 @@ struct ReceivedInfo {
 async fn list_folders(
     desktop: State<'_, Desktop>,
 ) -> Result<(Vec<ShareInfo>, Vec<ReceivedInfo>), String> {
-    let published = desktop.published.lock().await;
+    let published: Vec<_> = desktop.published.lock().await.values().cloned().collect();
     let mut local = Vec::with_capacity(published.len());
-    for share in published.values() {
+    for share in published {
         local.push(share.info().await.map_err(message)?);
     }
-    drop(published);
-    let received = desktop.received.lock().await;
-    let mut remote = Vec::with_capacity(received.len());
-    for (id, repo) in received.iter() {
-        if let Some(index) = repo.folder.index().map_err(message)? {
-            remote.push(ReceivedInfo {
-                id: id.clone(),
-                directory: repo.config.directory.clone(),
-                backup_deleted: repo.folder.backup_deleted().map_err(message)?,
-                sync_mode: repo.folder.sync_mode().map_err(message)?,
-                index,
-            });
+    let received = desktop.received.lock().await.clone();
+    let remote = async_runtime::spawn_blocking(move || -> Result<_, String> {
+        let mut remote = Vec::with_capacity(received.len());
+        for (id, repo) in received {
+            if let Some(index) = repo.folder.index().map_err(message)? {
+                remote.push(ReceivedInfo {
+                    id,
+                    directory: repo.config.directory.clone(),
+                    backup_deleted: repo.folder.backup_deleted().map_err(message)?,
+                    sync_mode: repo.folder.sync_mode().map_err(message)?,
+                    index,
+                });
+            }
         }
-    }
+        Ok(remote)
+    })
+    .await
+    .map_err(message)??;
     Ok((local, remote))
 }
 
@@ -319,12 +323,10 @@ async fn sync_folder(
     desktop: State<'_, Desktop>,
     id: String,
 ) -> Result<Option<FolderSyncReport>, String> {
-    {
-        let published = desktop.published.lock().await;
-        if let Some(share) = published.get(&id) {
-            share.refresh(true).await.map_err(message)?;
-            return Ok(None);
-        }
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    if let Some(share) = hosted {
+        share.refresh(true).await.map_err(message)?;
+        return Ok(None);
     }
     desktop.incoming(&id).await?.sync(true).await.map(Some)
 }
@@ -351,10 +353,9 @@ async fn join_share(
         return Err("该目录已用于接收另一个共享，请选择其他目录。".into());
     }
     folder.set_sync_mode(mode).map_err(message)?;
-    let backup_deleted = folder.backup_deleted().map_err(message)?;
-    let result = folder.sync(&pairing, backup_deleted, true).await;
+    folder.join_directory(&pairing).await.map_err(message)?;
     let Some(index) = folder.index().map_err(message)? else {
-        return result.map(|_| None).map_err(message);
+        return Err("无法读取已加入的文件夹。".into());
     };
     let config = IncomingConfig {
         directory,
@@ -368,8 +369,7 @@ async fn join_share(
         .lock()
         .await
         .insert(id, Arc::new(Incoming::new(folder, config)));
-    // Retain the verified pairing after a partial transfer so a retry needs no new code.
-    Ok(result.err().map(message))
+    Ok(None)
 }
 
 #[tauri::command]
@@ -378,6 +378,9 @@ async fn set_backup_deleted(
     id: String,
     enabled: bool,
 ) -> Result<(), String> {
+    if let Some(share) = desktop.published.lock().await.get(&id) {
+        return share.set_backup_deleted(enabled).map_err(message);
+    }
     let incoming = desktop.incoming(&id).await?;
     incoming.folder.set_backup_deleted(enabled).map_err(message)
 }
@@ -466,23 +469,49 @@ async fn preview_file(
 }
 
 #[tauri::command]
+async fn cancel_download(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    queued: bool,
+) -> Result<bool, String> {
+    if let Some(share) = desktop.published.lock().await.get(&id) {
+        return Ok(share.cancel_download(&path, queued));
+    }
+    Ok(desktop
+        .incoming(&id)
+        .await?
+        .folder
+        .cancel_download(&path, queued))
+}
+
+#[tauri::command]
 async fn download_file(
     desktop: State<'_, Desktop>,
     id: String,
     path: String,
+    pinned: Option<bool>,
+    inherit: Option<bool>,
 ) -> Result<u64, String> {
+    let policy = if pinned.unwrap_or(false) {
+        Availability::Pinned
+    } else {
+        Availability::Offline
+    };
     let hosted = desktop.published.lock().await.get(&id).cloned();
     if let Some(share) = hosted {
-        share
-            .set_policy(&path, Availability::Offline)
-            .map_err(message)?;
-        return share.download(&path).await.map_err(message);
+        let bytes = share.download(&path).await.map_err(message)?;
+        if !inherit.unwrap_or(false) {
+            share.set_policy(&path, policy).map_err(message)?;
+        }
+        return Ok(bytes);
     }
     let repo = desktop.incoming(&id).await?;
-    repo.folder
-        .set_policy(&path, Availability::Offline)
-        .map_err(message)?;
-    repo.folder.download(&path).await.map_err(message)
+    let bytes = repo.folder.download(&path).await.map_err(message)?;
+    if !inherit.unwrap_or(false) {
+        repo.folder.set_policy(&path, policy).map_err(message)?;
+    }
+    Ok(bytes)
 }
 
 #[tauri::command]
@@ -491,6 +520,7 @@ async fn set_availability(
     id: String,
     path: String,
     availability: Availability,
+    defer_downloads: Option<bool>,
 ) -> Result<(), String> {
     let hosted = desktop.published.lock().await.get(&id).cloned();
     let incoming = if hosted.is_none() {
@@ -535,6 +565,12 @@ async fn set_availability(
             }
             continue;
         }
+        if defer_downloads.unwrap_or(false) && availability != Availability::Online {
+            if let Some(repo) = &incoming {
+                repo.folder.defer_download(&file.path);
+            }
+            continue;
+        }
         let result = match (&hosted, &incoming, availability) {
             (Some(share), _, Availability::Online) => share.release(&file.path).await,
             (Some(share), _, _) => share.download(&file.path).await,
@@ -552,6 +588,29 @@ async fn set_availability(
         && let Some(share) = hosted
     {
         share.set_policy(&path, availability).map_err(message)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn refresh_index_only(
+    desktop: State<'_, Desktop>,
+    id: String,
+    finished: Channel<Option<String>>,
+) -> Result<(), String> {
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    if let Some(share) = hosted {
+        async_runtime::spawn(async move {
+            let result = share.refresh(false).await;
+            let _ = finished.send(result.err().map(message));
+        });
+    } else {
+        let repo = desktop.incoming(&id).await?;
+        async_runtime::spawn(async move {
+            let _guard = repo.sync.lock().await;
+            let result = repo.folder.sync_index_only(&repo.config.pairing).await;
+            let _ = finished.send(result.err().map(message));
+        });
     }
     Ok(())
 }
@@ -581,13 +640,37 @@ async fn save_storage_options(
 ) -> Result<(), String> {
     let hosted = desktop.published.lock().await.get(&id).cloned();
     if let Some(share) = hosted {
-        return share.set_storage_options(options).map_err(message);
+        return async_runtime::spawn_blocking(move || share.set_storage_options(options))
+            .await
+            .map_err(message)?
+            .map_err(message);
     }
-    desktop
-        .incoming(&id)
-        .await?
-        .folder
-        .set_storage_options(options)
+    let repo = desktop.incoming(&id).await?;
+    async_runtime::spawn_blocking(move || repo.folder.set_storage_options(options))
+        .await
+        .map_err(message)?
+        .map_err(message)
+}
+
+#[tauri::command]
+async fn delete_everywhere(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    expected: BTreeMap<String, String>,
+) -> Result<(), String> {
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    if let Some(share) = hosted {
+        return share
+            .delete_everywhere(&path, &expected)
+            .await
+            .map_err(message);
+    }
+    let repo = desktop.incoming(&id).await?;
+    let _guard = repo.sync.lock().await;
+    repo.folder
+        .delete_everywhere(&path, &expected)
+        .await
         .map_err(message)
 }
 
@@ -849,16 +932,29 @@ async fn run_scheduler(handle: tauri::AppHandle) {
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tasks = tokio::task::JoinSet::new();
+    let mut scans = BTreeMap::new();
     loop {
         interval.tick().await;
         let shares: Vec<_> = desktop.published.lock().await.values().cloned().collect();
         for share in shares {
-            if let Err(error) = share.refresh(false).await {
-                eprintln!("Scan {}: {error:#}", share.directory().display());
-            }
-            if let Err(error) = share.expire().await {
-                eprintln!("Expire {}: {error:#}", share.directory().display());
-            }
+            let guard = scans
+                .entry(share.id())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
+            let Ok(guard) = guard.clone().try_lock_owned() else {
+                continue;
+            };
+            tasks.spawn(async move {
+                if let Err(error) = share.scan_directory(false).await {
+                    eprintln!("Scan {}: {error:#}", share.directory().display());
+                }
+                if let Err(error) = share.expire().await {
+                    eprintln!("Expire {}: {error:#}", share.directory().display());
+                }
+                drop(guard);
+                if let Err(error) = share.update_images(false).await {
+                    eprintln!("Index images {}: {error:#}", share.directory().display());
+                }
+            });
         }
         while tasks.try_join_next().is_some() {}
         for incoming in desktop.received.lock().await.values().cloned() {
@@ -937,9 +1033,12 @@ fn main() {
             preview_file,
             card_thumbnail,
             download_file,
+            cancel_download,
             set_availability,
+            refresh_index_only,
             storage_options,
             save_storage_options,
+            delete_everywhere,
             rename_entry,
             reveal_entry,
             open_file,

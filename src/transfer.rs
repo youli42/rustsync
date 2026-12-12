@@ -20,17 +20,26 @@ pub struct ActiveTransfer {
     pub processed: u64,
 }
 
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct PeerBytes {
+    received: u64,
+    sent: u64,
+}
+
 #[derive(Serialize)]
 pub struct TransferSnapshot {
+    pub index_tasks: Vec<crate::IndexProgress>,
     pub synced_bytes: u64,
     pub received_bytes: u64,
     pub sent_bytes: u64,
     pub active: Vec<ActiveTransfer>,
+    pub peers: BTreeMap<String, PeerBytes>,
 }
 
 #[derive(Default)]
 struct State {
     next_id: u64,
+    peers: BTreeMap<EndpointId, PeerBytes>,
     synced_bytes: u64,
     received_bytes: u64,
     sent_bytes: u64,
@@ -44,9 +53,15 @@ impl Transfers {
     pub fn snapshot(&self) -> TransferSnapshot {
         let state = self.0.lock().unwrap();
         TransferSnapshot {
+            index_tasks: crate::index_task::snapshot(),
             synced_bytes: state.synced_bytes,
             received_bytes: state.received_bytes,
             sent_bytes: state.sent_bytes,
+            peers: state
+                .peers
+                .iter()
+                .map(|(id, totals)| (id.to_string(), *totals))
+                .collect(),
             active: state.active.values().cloned().collect(),
         }
     }
@@ -77,6 +92,7 @@ impl Transfers {
         );
         Transfer {
             transfers: self.clone(),
+            peer,
             id,
             upload,
         }
@@ -85,6 +101,7 @@ impl Transfers {
 
 pub(crate) struct Transfer {
     transfers: Transfers,
+    peer: EndpointId,
     id: u64,
     upload: bool,
 }
@@ -99,6 +116,14 @@ impl Transfer {
                 .saturating_add(processed as u64)
                 .min(item.size);
         }
+        // Persist per-peer totals across samples, including short finished transfers.
+        let totals = state.peers.entry(self.peer).or_default();
+        let peer_bytes = if self.upload {
+            &mut totals.sent
+        } else {
+            &mut totals.received
+        };
+        *peer_bytes = peer_bytes.saturating_add(transferred as u64);
         let bytes = if self.upload {
             &mut state.sent_bytes
         } else {
@@ -118,5 +143,118 @@ impl Transfer {
 impl Drop for Transfer {
     fn drop(&mut self) {
         self.transfers.0.lock().unwrap().active.remove(&self.id);
+    }
+}
+
+// Scoped to a single folder. Keep stopped paths out of periodic sync until the
+// user explicitly requests them again, without changing their storage policy.
+#[derive(Default)]
+pub(crate) struct Downloads(Mutex<DownloadState>);
+
+#[derive(Default)]
+struct DownloadState {
+    active: BTreeMap<String, tokio::sync::oneshot::Sender<()>>,
+    paused: std::collections::BTreeSet<String>,
+}
+
+pub(crate) struct Download<'a> {
+    owner: &'a Downloads,
+    path: &'a str,
+    stop: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl Downloads {
+    pub fn begin<'a>(&'a self, path: &'a str, manual: bool) -> Option<Download<'a>> {
+        let mut state = self.0.lock().unwrap();
+        if state.active.contains_key(path) || (!manual && state.paused.contains(path)) {
+            return None;
+        }
+        state.paused.remove(path);
+        let (sender, stop) = tokio::sync::oneshot::channel();
+        state.active.insert(path.to_owned(), sender);
+        Some(Download {
+            owner: self,
+            path,
+            stop,
+        })
+    }
+
+    pub fn defer(&self, path: &str) {
+        self.0.lock().unwrap().paused.insert(path.to_owned());
+    }
+
+    pub fn cancel(&self, path: &str, queued: bool) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if let Some(sender) = state.active.remove(path) {
+            let _ = sender.send(());
+        } else if !queued {
+            return false;
+        }
+        state.paused.insert(path.to_owned());
+        true
+    }
+}
+
+impl Download<'_> {
+    // Dropping the complete fetch future also stops delta fallback and retries
+    // against other peers. Never interrupt the atomic file install afterwards.
+    pub async fn fetch<T>(
+        mut self,
+        work: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<Option<T>> {
+        let result = tokio::select! {
+            biased;
+            _ = &mut self.stop => return Ok(None),
+            result = work => result,
+        };
+        let mut state = self.owner.0.lock().unwrap();
+        if self.stop.try_recv().is_ok() {
+            return Ok(None);
+        }
+        state.active.remove(self.path);
+        result.map(Some)
+    }
+}
+
+impl Drop for Download<'_> {
+    fn drop(&mut self) {
+        let mut state = self.owner.0.lock().unwrap();
+        // Only an unfinished receiver can still own this path. A cancelled
+        // task may have been replaced by a new manual request already.
+        if matches!(
+            self.stop.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ) {
+            state.active.remove(self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::Downloads;
+
+    #[tokio::test]
+    async fn cancelling_one_fetch_drops_work_and_does_not_cancel_its_replacement() {
+        let downloads = Downloads::default();
+        let other = Downloads::default();
+        let job = downloads.begin("x", true).unwrap();
+        let mut running = std::pin::pin!(job.fetch(std::future::pending::<anyhow::Result<u64>>()));
+        tokio::select! {
+            biased;
+            _ = &mut running => panic!("pending task finished"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(downloads.cancel("x", false));
+        assert!(downloads.begin("x", false).is_none());
+        assert!(other.begin("x", false).is_some());
+        let retry = downloads.begin("x", true).unwrap();
+        assert!(running.await.unwrap().is_none());
+        assert!(downloads.begin("x", false).is_none());
+        assert_eq!(retry.fetch(async { Ok(42) }).await.unwrap(), Some(42));
+        assert!(!downloads.cancel("x", false));
+        assert!(downloads.cancel("waiting", true));
+        assert!(downloads.begin("waiting", false).is_none());
+        assert!(downloads.begin("waiting", true).is_some());
     }
 }

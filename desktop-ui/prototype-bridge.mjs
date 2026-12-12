@@ -61,6 +61,7 @@ export function indexTree(records, repoId, identify, expanded, { localId, publis
       id: identify(repoId, `file:${record.path}`), name, path: record.path, type: 'file',
       ext, size: record.size, contentHash: record.content_hash, modified,
       meta: { ...(created ? { '创建时间': created } : {}), ...(record.dimensions ? { '图片分辨率': record.dimensions.join(' × ') } : {}) },
+      receiving: Boolean(record.receiving), hasPreview: Boolean(record.has_preview),
       previewType: local && record.size <= 64 * 1024 * 1024 ? previewType : record.has_preview ? 'image/jpeg' : undefined,
       previewAfterDownload: !local && !record.has_preview && Boolean(previewType),
       availability: local ? 'local' : 'cloud', alwaysOffline: record.pinned, expiresMs: record.expires_ms,
@@ -74,7 +75,10 @@ export function indexTree(records, repoId, identify, expanded, { localId, publis
     folder.filesCount = folder.children.reduce((sum, item) => sum + (item.filesCount ?? 1), 0);
     folder.totalSize = folder.children.reduce((sum, item) => sum + (item.totalSize ?? item.size ?? 0), 0);
     folder.localCount = folder.children.reduce((sum, item) => sum + (item.localCount ?? Number(item.availability === 'local')), 0);
-    folder.alwaysOffline = folder.children.length > 0 && folder.children.every(item => item.alwaysOffline);
+    // Only count devices that hold every file under the folder.
+    const populated = folder.children.filter(item => item.filesCount !== 0);
+    folder.devices = (populated[0]?.devices ?? []).filter(id => populated.every(item => item.devices.includes(id)));
+    folder.alwaysOffline = populated.length > 0 && populated.every(item => item.alwaysOffline);
     const deadlines = folder.children.map(item => item.expiresMs).filter(Number.isFinite);
     folder.expiresMs = deadlines.length ? Math.min(...deadlines) : undefined;
   }

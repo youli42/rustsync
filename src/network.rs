@@ -24,7 +24,7 @@ use tokio::{
 
 use crate::{
     ShareCodeKind, SyncMode,
-    catalog::{Catalog, FileEntry, Share},
+    catalog::{Catalog, Copies, FileEntry, Reports, Share},
     delta, hosts,
     peer::{self, Addresses, Announcement, Replica, Route, ShareId, Stamp, Ticket},
     presence::{self, Group, Report},
@@ -32,6 +32,8 @@ use crate::{
     transfer::{Transfer, Transfers},
 };
 use tokio_stream::StreamExt;
+
+mod image_index;
 
 const PROTOCOL: &[u8] = b"rustsync/2";
 const REQUEST_LIMIT: usize = 16 * 1024;
@@ -231,6 +233,10 @@ enum Request {
         entry: FileEntry,
         expected: Option<String>,
     },
+    Delete {
+        path: String,
+        digest: String,
+    },
     Rename {
         path: String,
         destination: String,
@@ -260,6 +266,7 @@ enum Request {
         delta: bool,
     },
     Previews(Vec<String>),
+    ImageIndex(Vec<image_index::Query>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -267,7 +274,8 @@ enum Response {
     Selected,
     Joined,
     Stored,
-    Copies(BTreeMap<String, BTreeMap<String, String>>),
+    Copies(Copies),
+    CopyChunks(usize),
     Conflict,
     Invitation {
         token: [u8; 32],
@@ -288,6 +296,7 @@ enum Response {
     File,
     Delta,
     Previews,
+    ImageIndex(Vec<image_index::Details>),
     /// 请求的版本已经不在发布端索引里，接收端应刷新索引后重试。
     Stale,
     Error(String),
@@ -493,6 +502,57 @@ impl Origin {
         let state = self.state.clone();
         let namespace = self.namespace;
         tokio::task::spawn_blocking(move || Catalog::lock_origin(&state, namespace)).await?
+    }
+
+    pub async fn delete(&self, path: &str, digest: &str) -> Result<()> {
+        crate::catalog::validate_path(path)?;
+        let folder = self.writable_directory()?;
+        let _guard = self.lock().await?;
+        let root = cap_std::fs::Dir::open_ambient_dir(folder, cap_std::ambient_authority())?;
+        let catalog = Catalog::open(&self.state)?;
+        let offloaded = catalog.evicted()?;
+        let prefix = format!("{path}/");
+        let files: BTreeMap<_, _> = self
+            .share
+            .snapshot()
+            .into_iter()
+            .filter(|entry| entry.path == path || entry.path.starts_with(&prefix))
+            .map(|entry| (entry.path, entry.hash))
+            .collect();
+        ensure!(
+            crate::folder::deletion_digest(path, &files)? == digest,
+            "文件列表已变更，请刷新后重新确认"
+        );
+        for (key, hash) in &files {
+            let current = crate::folder::hash_file(&root, key)?;
+            ensure!(
+                current.as_ref() == Some(hash)
+                    || (current.is_none()
+                        && offloaded
+                            .get(key)
+                            .is_some_and(|(entry, _)| &entry.hash == hash)),
+                "文件已变更，请刷新后重新确认"
+            );
+        }
+        let backup = catalog.backup_deleted()?;
+        for (key, hash) in files {
+            if let Some((entry, holder)) = offloaded.get(&key) {
+                catalog.finish_restore(entry, *holder)?;
+                if root
+                    .symlink_metadata(&key)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+            }
+            ensure!(
+                crate::folder::hash_file(&root, &key)?.as_ref() == Some(&hash),
+                "文件已变更"
+            );
+            crate::folder::remove_copy(&root, &key, backup)?;
+        }
+        self.share.refresh_since(std::time::Instant::now())?;
+        Ok(())
     }
 
     pub async fn rename(&self, path: &str, destination: &str) -> Result<()> {
@@ -747,7 +807,7 @@ async fn signed_index(origin: Arc<Origin>, force: bool) -> Result<(Vec<FileEntry
 }
 
 async fn store_upload(
-    origin: &Origin,
+    origin: &Arc<Origin>,
     peers: &DirectPeers,
     device: EndpointId,
     recv: &mut RecvStream,
@@ -791,7 +851,17 @@ async fn store_upload(
         .context("missing staged file name")?;
     root.rename(Path::new(".RustSync").join(name), &root, target)?;
     origin.share.refresh_since(std::time::Instant::now())?;
+    drop(_guard);
     transfer.complete();
+    if thumbnail::supported(&entry.path) {
+        let origin = origin.clone();
+        let file = entry.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = origin.share.generate_images(vec![file]) {
+                eprintln!("Index uploaded image: {err:#}");
+            }
+        });
+    }
     Ok(true)
 }
 
@@ -851,26 +921,45 @@ async fn handle_origin(
                     .into_iter()
                     .map(|file| (file.path, file.hash))
                     .collect();
+                let share = presence::share_label(origin.namespace);
+                let catalog = Catalog::open(&origin.state)?;
+                let member = device.to_string();
+                let report = Reports {
+                    copies: BTreeMap::from([(member.clone(), files)]),
+                    times: BTreeMap::from([(member, crate::storage::now())]),
+                };
+                catalog.save_reports(&share, &report)?;
+                // Keep the short live lease separate from the offline history used by the UI.
                 origin.inventories.lock().unwrap().insert(
                     device,
                     Inventory {
                         updated: std::time::Instant::now(),
-                        files,
+                        files: report.copies.into_values().next().unwrap(),
                     },
                 );
-                let mut copies = origin.copies();
-                let evicted = Catalog::open(&origin.state)?.evicted()?;
-                copies.insert(
-                    origin.identity.public().to_string(),
-                    origin
-                        .share
-                        .snapshot()
+                let mut reports = catalog.reports(&share)?;
+                let evicted = catalog.evicted()?;
+                let owner = origin.identity.public().to_string();
+                reports.times.insert(owner.clone(), crate::storage::now());
+                let current: BTreeMap<_, _> = origin
+                    .share
+                    .snapshot()
+                    .into_iter()
+                    .map(|file| (file.path, file.hash))
+                    .collect();
+                // Historical reports can contain deleted paths. Only disclose this index.
+                for files in reports.copies.values_mut() {
+                    files.retain(|path, hash| current.get(path) == Some(hash));
+                }
+                reports.copies.insert(
+                    owner,
+                    current
                         .into_iter()
-                        .filter(|file| !evicted.contains_key(&file.path))
-                        .map(|file| (file.path, file.hash))
+                        .filter(|(path, _)| !evicted.contains_key(path))
                         .collect(),
                 );
-                Response::Copies(copies)
+                send_reports(&mut send, reports).await?;
+                continue;
             }
             Request::Upload { entry, expected } if authorized => {
                 match store_upload(
@@ -885,6 +974,12 @@ async fn handle_origin(
                 {
                     Ok(true) => Response::Stored,
                     Ok(false) => Response::Conflict,
+                    Err(error) => Response::Error(format!("{error:#}")),
+                }
+            }
+            Request::Delete { path, digest } if authorized => {
+                match origin.delete(&path, &digest).await {
+                    Ok(()) => Response::Stored,
                     Err(error) => Response::Error(format!("{error:#}")),
                 }
             }
@@ -968,6 +1063,11 @@ async fn handle_origin(
                     announcement,
                 )?)
             }
+            Request::ImageIndex(batch) if authorized => {
+                image_index::serve(send, image_index::Source::Publisher(origin.clone()), batch)
+                    .await?;
+                continue;
+            }
             request @ (Request::File { .. } | Request::Previews(_)) if authorized => {
                 tracked.get_or_insert_with(|| {
                     (direct_peers.track(device), origin.presence.track(device))
@@ -989,6 +1089,48 @@ async fn handle_origin(
         send.finish()?;
     }
     Ok(())
+}
+
+// Keep the original first frame for older readers. The timestamp trailer records
+// when each member reported, not when a receiver retrieved its history.
+async fn send_reports(send: &mut SendStream, reports: Reports) -> Result<()> {
+    let payload = encode(&Response::Copies(reports.copies), INDEX_MAX_BYTES)?;
+    if payload.len() > RESPONSE_LIMIT {
+        write_frame(
+            send,
+            &encode(&Response::CopyChunks(payload.len()), RESPONSE_LIMIT)?,
+        )
+        .await?;
+    }
+    for batch in payload.chunks(RESPONSE_LIMIT) {
+        write_frame(send, batch).await?;
+    }
+    write_frame(send, &encode(&reports.times, RESPONSE_LIMIT)?).await?;
+    send.finish()?;
+    Ok(())
+}
+
+async fn read_reports(recv: &mut RecvStream) -> Result<Reports> {
+    let mut response = read_frame(recv, RESPONSE_LIMIT).await?;
+    if let Response::CopyChunks(size) = response {
+        ensure!(
+            (RESPONSE_LIMIT + 1..=INDEX_MAX_BYTES).contains(&size),
+            "invalid report size"
+        );
+        let mut payload = Vec::new();
+        while payload.len() < size {
+            let batch = read_payload(recv, RESPONSE_LIMIT.min(size - payload.len())).await?;
+            ensure!(!batch.is_empty(), "empty inventory batch");
+            payload.extend(batch);
+        }
+        response = serde_json::from_slice(&payload)?;
+    }
+    let Response::Copies(copies) = response else {
+        bail!("this peer does not support copy inventories")
+    };
+    // Legacy publishers end the stream immediately after Copies.
+    let times = read_frame(recv, RESPONSE_LIMIT).await.unwrap_or_default();
+    Ok(Reports { copies, times })
 }
 
 fn register(
@@ -1103,6 +1245,14 @@ async fn handle_replica(
                 })
                 .await??;
                 send_index(send, &entries, Some(replica.stamp)).await?;
+            }
+            Request::ImageIndex(batch) => {
+                image_index::serve(
+                    send,
+                    image_index::Source::Member(state.to_owned(), share),
+                    batch,
+                )
+                .await?;
             }
             request @ (Request::File { .. } | Request::Previews(_)) => {
                 tracked.get_or_insert_with(|| (direct_peers.track(device), group.track(device)));
@@ -1543,6 +1693,24 @@ async fn request_within(
 pub(crate) struct FetchedIndex {
     pub entries: Vec<FileEntry>,
     pub replica: Option<Replica>,
+    images: Option<(Endpoint, Connection, bool)>,
+}
+
+impl FetchedIndex {
+    /// Persist the verified directory before waiting on any optional image work.
+    pub async fn finish_images(&mut self, state: &Path, directory_only: bool) {
+        if let Some((endpoint, conn, previews)) = self.images.take() {
+            if !directory_only {
+                if previews {
+                    cache_previews(&conn, &self.entries, state).await;
+                }
+                if self.replica.is_some() {
+                    image_index::sync(&conn, state, &self.entries).await;
+                }
+            }
+            endpoint.close().await;
+        }
+    }
 }
 
 pub(crate) struct IndexOptions {
@@ -1582,7 +1750,8 @@ pub(crate) async fn fetch_index(
             _ => bail!("expected a directory index"),
         }
         let entries = read_index(recv).await?;
-        if options.fetch_previews {
+        let desktop = state.file_name().is_some_and(|name| name == ".RustSync");
+        if options.fetch_previews && !desktop {
             cache_previews(&conn, &entries, state).await;
         }
         let announcement = listen
@@ -1613,10 +1782,17 @@ pub(crate) async fn fetch_index(
             // A rustsync/2 publisher predating peer support closes the registration stream.
             _ => None,
         };
-        Ok(FetchedIndex { entries, replica })
+        let images = desktop.then(|| (endpoint.clone(), conn, options.fetch_previews));
+        Ok(FetchedIndex {
+            entries,
+            replica,
+            images,
+        })
     }
     .await;
-    endpoint.close().await;
+    if result.as_ref().map_or(true, |index| index.images.is_none()) {
+        endpoint.close().await;
+    }
     result
 }
 
@@ -1665,6 +1841,7 @@ async fn cache_previews(conn: &Connection, entries: &[FileEntry], state: &Path) 
             let _ = fs::remove_file(path);
         }
     }
+    let progress = crate::index_task::Task::new(state, "同步缩略图", missing.len());
     for batch in missing.chunks(PREVIEW_BATCH) {
         // 缩略图是可再生的附属数据，缺失或损坏不应该连累索引落库。
         match fetch_previews(conn, batch, state).await {
@@ -1682,6 +1859,7 @@ async fn cache_previews(conn: &Connection, entries: &[FileEntry], state: &Path) 
             Err(error) => eprintln!("Skipped {} thumbnail(s): {error:#}", batch.len()),
             Ok(_) => {}
         }
+        progress.advance(batch.len());
     }
 }
 
@@ -1787,11 +1965,7 @@ impl ReplicaClient<'_> {
         Ok(conn)
     }
 
-    pub async fn inventory(
-        &self,
-        hosts: &[String],
-        files: &[FileEntry],
-    ) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    pub async fn inventory(&self, hosts: &[String], files: &[FileEntry]) -> Result<Reports> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
         let result = async {
             let conn = dial(&endpoint, self.origin, hosts).await?;
@@ -1801,10 +1975,7 @@ impl ReplicaClient<'_> {
                 write_frame(&mut send, &frame).await?;
             }
             send.finish()?;
-            match read_frame(&mut recv, RESPONSE_LIMIT).await? {
-                Response::Copies(copies) => Ok(copies),
-                _ => bail!("this peer does not support copy inventories"),
-            }
+            read_reports(&mut recv).await
         }
         .await;
         endpoint.close().await;
@@ -1884,7 +2055,32 @@ impl ReplicaClient<'_> {
         result
     }
 
-    pub async fn restore_held(
+    pub async fn restore_from_members(
+        &self,
+        holder: EndpointId,
+        entry: &FileEntry,
+    ) -> Result<(NamedTempFile, u64)> {
+        let mut candidates = self.hold_candidates([holder])?;
+        if !candidates.contains(&holder) {
+            candidates.push(holder);
+        }
+        // Presence may lag behind the route table during reconnection.
+        for peer in self.candidates()? {
+            if !candidates.contains(&peer.id) {
+                candidates.push(peer.id);
+            }
+        }
+        let mut last = None;
+        for member in candidates {
+            match self.restore_held(member, entry).await {
+                Ok(body) => return Ok(body),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.context("没有已知副本")?).context("暂时无法从已知设备恢复此版本")
+    }
+
+    async fn restore_held(
         &self,
         member: EndpointId,
         entry: &FileEntry,
@@ -1963,23 +2159,36 @@ impl ReplicaClient<'_> {
         result
     }
 
+    pub async fn delete(&self, hosts: &[String], path: &str, digest: String) -> Result<()> {
+        self.change_directory(
+            hosts,
+            Request::Delete {
+                path: path.into(),
+                digest,
+            },
+        )
+        .await
+    }
+
     pub async fn rename(&self, hosts: &[String], path: &str, destination: &str) -> Result<()> {
+        self.change_directory(
+            hosts,
+            Request::Rename {
+                path: path.into(),
+                destination: destination.into(),
+            },
+        )
+        .await
+    }
+
+    async fn change_directory(&self, hosts: &[String], change: Request) -> Result<()> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
         let result = async {
             let conn = dial(&endpoint, self.origin, hosts).await?;
-            match request(
-                &conn,
-                Request::Rename {
-                    path: path.into(),
-                    destination: destination.into(),
-                },
-            )
-            .await?
-            .1
-            {
+            match request(&conn, change).await?.1 {
                 Response::Stored => Ok(()),
                 Response::Error(message) => bail!("{message}"),
-                _ => bail!("this peer does not accept renames"),
+                _ => bail!("发布端不支持此操作"),
             }
         }
         .await;
@@ -2052,10 +2261,8 @@ impl ReplicaClient<'_> {
             );
             let entries = read_index(recv).await?;
             stamp.verify(self.origin.id, self.replica.ticket.share, &entries)?;
-            if self.fetch_previews {
-                cache_previews(&conn, &entries, self.state).await;
-            }
             Ok(FetchedIndex {
+                images: Some((endpoint.clone(), conn, self.fetch_previews)),
                 entries,
                 replica: Some(Replica {
                     ticket: self.replica.ticket.clone(),
@@ -2064,7 +2271,9 @@ impl ReplicaClient<'_> {
             })
         }
         .await;
-        endpoint.close().await;
+        if result.is_err() {
+            endpoint.close().await;
+        }
         result
     }
 
@@ -2365,7 +2574,14 @@ mod tests {
         let active = transfers.snapshot().active;
         assert_eq!(active[0].folder_id, presence::share_label([1; 32]));
         assert_eq!(active[1].folder_id, presence::share_label([2; 32]));
+        first.progress(1, 7);
         first.complete();
+        let upload = transfers.start(&peer.folder_id(), peer.id, &entry, true);
+        upload.progress(1, 11);
+        upload.complete();
+        let totals = serde_json::to_value(transfers.snapshot()).unwrap();
+        assert_eq!(totals["peers"][peer.id.to_string()]["sent"], 11);
+        assert_eq!(totals["peers"][peer.id.to_string()]["received"], 7);
         assert_eq!(transfers.snapshot().active[0].folder_id, peer.folder_id());
     }
 

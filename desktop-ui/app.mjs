@@ -8,6 +8,10 @@ const toasts = createToasts(byId('toastContainer'));
 const notices = createNotices(byId('notice'), toasts);
 // 原型脚本是经典脚本，通过 window 复用同一套 toast。
 window.toasts = toasts;
+byId('coverageDialog').addEventListener('close', () => {
+  coverage = null;
+  byId('coverageBody').replaceChildren();
+});
 const setup = byId('share-setup');
 const shareBrowse = byId('share-browse');
 const shareStart = byId('share-start');
@@ -24,6 +28,7 @@ const identify = (repo, path) => {
 
 let folders = [[], []];
 let foldersSignature = '';
+let lastInventoryCheck = 0;
 let refreshing = false;
 let foldersRequest = 0;
 let foldersApplied = 0;
@@ -41,11 +46,13 @@ let transferSampleTime = null;
 const speedWindowMs = 60_000;
 let downloadSpeed = 0;
 let uploadSpeed = 0;
+const peerRates = new Map();
 let receiveModeEdited = false;
 let readingTransfers = false;
 let invitationRequest = 0;
-const manualDownloads = new Set();
-const queuedDownloads = new Set();
+const downloads = new Map();
+const readyDownloads = new Set();
+let runningDownloads = 0;
 const entryActions = new Set();
 let renaming;
 let localDeviceId;
@@ -64,7 +71,7 @@ function shareMembers(shareId, known, names = {}, origin) {
   return [...ids].map(peerId => ({ peerId, name: names[peerId] || '成员 ' + peerId.slice(0, 8) }));
 }
 
-function repository(backendId, directory, records, { peers = [], shareId, received = false, pairing, backupDeleted, publisherId, syncMode, directories } = {}) {
+function repository(backendId, directory, records, { peers = [], inventoryTimes = {}, shareId, received = false, pairing, backupDeleted, publisherId, syncMode, directories } = {}) {
   if (!repoIds.has(backendId)) repoIds.set(backendId, 'repo-' + (repoIds.size + 1));
   const id = repoIds.get(backendId);
   const name = directory.replace(/^\\\\\?\\/, '').split(/[\\/]/).filter(Boolean).at(-1) ?? directory;
@@ -77,6 +84,12 @@ function repository(backendId, directory, records, { peers = [], shareId, receiv
     }
   };
   rememberExpansion(previous?.files ?? []);
+  // A member can be uploading a new file before the host has committed its directory entry.
+  for (const transfer of transfers.active) {
+    if (transfer.upload || transfer.folder_id !== backendId || records.some(row => row.path === transfer.path)) continue;
+    records = [...records, {path: transfer.path, size: transfer.size, content_hash: transfer.hash,
+      receiving: true, holders: [transfer.peer]}];
+  }
   const devices = [{ id: localDeviceId, name: network.name, local: true, online: true }];
   const names = new Map(peers.map(peer => [peer.peerId, peer.name]));
   // A holder report can arrive before the corresponding member announcement.
@@ -85,9 +98,12 @@ function repository(backendId, directory, records, { peers = [], shareId, receiv
       if (!names.has(holder)) names.set(holder, '成员 ' + holder.slice(0, 8));
     }
   }
+  for (const id of Object.keys(inventoryTimes)) {
+    if (!names.has(id)) names.set(id, '成员 ' + id.slice(0, 8));
+  }
   names.delete(localDeviceId);
   for (const [peerId, name] of names) {
-    devices.push({ id: peerId, peerId, name, ...connectionState(shareId, peerId) });
+    devices.push({ id: peerId, peerId, name, reported: inventoryTimes[peerId], ...connectionState(shareId, peerId) });
   }
   return {
     id, backendId, name, pairing, received, backupDeleted, syncMode,
@@ -108,15 +124,15 @@ function updateRepositories(preferred) {
       const publisherName = index.publisher_name || '发布端';
       return repository(id, directory, index.files, {
         received: true, backupDeleted: backup_deleted, syncMode: sync_mode, directories: index.directories, pairing: index.peer, shareId: index.share_id,
-        publisherId: origin, peers: [
+        inventoryTimes: index.inventory_times, publisherId: origin, peers: [
           { peerId: origin, name: publisherName },
           ...shareMembers(index.share_id, index.peers ?? [], index.member_names, origin),
         ],
       });
     }),
     ...published.map(share => repository(share.share_id, share.directory, share.entries, {
-      shareId: share.share_id, pairing: share.pairing, syncMode: share.sync_mode, directories: share.directories,
-      peers: shareMembers(share.share_id, share.allowed, share.member_names),
+      shareId: share.share_id, pairing: share.pairing, backupDeleted: share.backup_deleted, syncMode: share.sync_mode, directories: share.directories,
+      inventoryTimes: share.inventory_times, peers: shareMembers(share.share_id, share.allowed, share.member_names),
     })),
   ];
   const preferredId = repoIds.get(preferred);
@@ -133,6 +149,7 @@ function updateRepositories(preferred) {
   renderFileTable();
   renderInspector();
   updateFloatingBar();
+  return reconcileDownloads();
 }
 
 function updateSharedConnections(edges) {
@@ -145,7 +162,7 @@ function updateSharedConnections(edges) {
       members.get(id).add(neighbor);
     }
   }
-  updateRepositories();
+  return updateRepositories();
 }
 
 function updateDirectPeers(active) {
@@ -165,6 +182,7 @@ function updateDirectPeers(active) {
   renderSidebar();
   renderFileTable();
   renderInspector();
+  return reconcileDownloads();
 }
 
 const cardCache = new Map();
@@ -282,84 +300,182 @@ function redraw() {
   renderTransferBar();
 }
 
-function downloadEntry(repo, item) {
-  const args = { id: repo.backendId, path: item.path };
-  // download_file sets the policy to offline. Retrying a pinned file must keep its pin.
-  return item.alwaysOffline
-    ? invoke('set_availability', { ...args, availability: 'pinned' })
-    : invoke('download_file', args);
+// A waiting file never occupies a network slot. Resolve holder state against
+// the latest repository snapshot whenever topology or inventory changes.
+function hasOnlineHolder(repo, item) {
+  return item.devices.some(id => deviceInRepo(id, repo)?.online);
 }
 
-async function startDownload(id, event) {
-  event?.stopPropagation();
-  const found = findItemAcrossRepos(id);
-  if (!found || state.activeDownloads[id] || queuedDownloads.has(id)) return;
-  if (found.item.type === 'folder') return setEntryAvailability(id, 'offline');
-  if (found.item.availability === 'local') return openLocalFile(id);
-  const { repo, item } = found;
-  manualDownloads.add(id);
-  state.activeDownloads[id] = { size: item.size, progress: 0, speed: 0, eta: null, sources: [] };
-  redraw();
-  try {
-    await downloadEntry(repo, item);
-    await loadFolders();
-    toasts.success('已下载 ' + item.name);
-  } catch (error) {
-    notices.error('下载失败', error, { blocking: true });
-  } finally {
-    manualDownloads.delete(id);
-    delete state.activeDownloads[id];
-    redraw();
+function downloadState(job) {
+  return { phase: job.phase, progress: 0, speed: 0, eta: null, sources: [] };
+}
+
+function removeJob(job) {
+  if (downloads.get(job.id) !== job) return;
+  readyDownloads.delete(job);
+  downloads.delete(job.id);
+  delete state.activeDownloads[job.id];
+}
+
+function reconcileDownloads() {
+  if (!downloads.size) return;
+  const current = new Map();
+  for (const repo of state.repos) {
+    for (const item of collectAllFiles(repo.files)) {
+      if (downloads.has(item.id)) current.set(item.id, { repo, item });
+    }
   }
-}
-
-async function batchDownloadSelected() {
-  const queue = [];
-  let unavailable = 0;
-  for (const { repo, item } of selectedFiles()) {
-    if (item.availability !== 'cloud' || state.activeDownloads[item.id] || queuedDownloads.has(item.id)) continue;
-    if (isFileUnavailable(item, repo)) {
-      unavailable++;
+  let invalid = 0;
+  for (const job of downloads.values()) {
+    if (job.phase === 'running' || job.phase === 'stopping') continue;
+    const found = current.get(job.id);
+    if (!found || found.item.contentHash !== job.item.contentHash || found.item.availability === 'local') {
+      if (!found || found.item.availability !== 'local') invalid++;
+      removeJob(job);
       continue;
     }
-    queuedDownloads.add(item.id);
-    queue.push({ repo, item });
+    Object.assign(job, found);
+    job.phase = hasOnlineHolder(job.repo, job.item) ? 'queued' : 'waiting';
+    if (job.phase === 'queued') readyDownloads.add(job);
+    else readyDownloads.delete(job);
+    state.activeDownloads[job.id] = downloadState(job);
   }
-  if (unavailable) toasts.warn(`已跳过 ${unavailable} 个暂无连接副本的文件，可单独尝试下载`);
-  if (!queue.length) {
-    if (!unavailable) toasts.info('所选项目没有需要下载的文件');
+  if (invalid) toasts.warn(`${invalid} 个待下载文件已变更或移除，请重新选择`);
+  return runDownloads();
+}
+
+function enqueueDownloads(files, policy) {
+  let waiting = 0, added = 0, missing = 0;
+  for (const { repo, item } of files) {
+    if (item.availability !== 'cloud' || downloads.has(item.id) || state.activeDownloads[item.id]) continue;
+    if (!item.devices.length && policy !== 'inherit') { missing++; continue; }
+    const phase = hasOnlineHolder(repo, item) ? 'queued' : 'waiting';
+    if (phase === 'waiting') waiting++;
+    const job = { id: item.id, repo, item, phase, policy };
+    downloads.set(item.id, job);
+    if (phase === 'queued') readyDownloads.add(job);
+    state.activeDownloads[item.id] = downloadState(job);
+    added++;
+  }
+  if (missing) toasts.warn(`已跳过 ${missing} 个暂无已知副本的文件，请更新文件清单`);
+  if (!added) {
+    if (!missing) toasts.info('没有需要新增的下载任务');
     return;
   }
-  clearSelection();
-  toasts.info(`开始下载 ${queue.length} 个文件`);
-  let completed = 0;
+  if (waiting) toasts.info(`${waiting} 个文件正在等待，持有设备上线后将自动开始下载`);
+  return runDownloads();
+}
+
+async function runDownloads() {
+  let completed = 0, started = 0;
   const failures = [];
-  // Limit concurrent network requests. Refresh once at the end in addition to normal polling.
-  const jobs = queue.values();
-  async function run() {
-    for (const { repo, item } of jobs) {
-      if (state.activeDownloads[item.id]) {
-        queuedDownloads.delete(item.id);
-        continue;
-      }
+  async function worker() {
+    while (readyDownloads.size) {
+      const job = readyDownloads.values().next().value;
+      readyDownloads.delete(job);
+      if (job.phase !== 'queued') continue;
+      const { id, repo, item, policy } = job;
+      job.phase = 'running';
+      state.activeDownloads[id] = downloadState(job);
+      runningDownloads++;
+      started++;
       try {
-        manualDownloads.add(item.id);
-        await downloadEntry(repo, item);
+        const args = { id: repo.backendId, path: item.path };
+        if (policy === 'inherit') args.inherit = true;
+        else if (policy === 'pinned' || (!policy && item.alwaysOffline)) args.pinned = true;
+        await invoke('download_file', args);
         completed++;
       } catch (error) {
-        failures.push(`${repo.name}/${item.path} · ${error}`);
+        if (String(error) === '下载已停止') continue;
+        const latest = findItemAcrossRepos(id);
+        if (job.phase !== 'stopping' && latest?.item.contentHash === item.contentHash &&
+            latest?.item.devices.length && !hasOnlineHolder(latest.repo, latest.item)) {
+          job.phase = 'waiting';
+          state.activeDownloads[id] = downloadState(job);
+          toasts.info('连接已断开，持有设备上线后将自动开始下载');
+        } else {
+          failures.push(`${repo.name}/${item.path} · ${error}`);
+        }
       } finally {
-        queuedDownloads.delete(item.id);
-        manualDownloads.delete(item.id);
-        delete state.activeDownloads[item.id];
+        runningDownloads--;
+        if (job.phase !== 'waiting') removeJob(job);
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(3, queue.length) }, run));
+  const workers = Array.from({ length: Math.max(0, 3 - runningDownloads) }, worker);
+  redraw();
+  if (!started) return;
+  await Promise.all(workers);
   await loadFolders().catch(error => notices.error('刷新文件列表失败', error));
   redraw();
   if (failures.length) notices.error(`已下载 ${completed} 个，失败 ${failures.length} 个`, failures.join('\n'));
-  else toasts.success(`已下载 ${completed} 个文件`);
+  else if (completed) toasts.success(`已下载 ${completed} 个文件`);
+}
+
+function startDownload(id, event) {
+  event?.stopPropagation();
+  const found = findItemAcrossRepos(id);
+  if (!found || state.activeDownloads[id] || downloads.has(id)) return;
+  if (found.item.type === 'folder') {
+    const files = collectAllFiles(found.item.children).filter(item => item.type === 'file');
+    return enqueueDownloads(files.map(item => ({ repo: found.repo, item })));
+  }
+  if (found.item.availability === 'local') return openLocalFile(id);
+  return enqueueDownloads([found]);
+}
+
+function batchDownloadSelected() {
+  const files = [...selectedFiles()];
+  clearSelection();
+  return enqueueDownloads(files);
+}
+
+async function cancelDownload(id, event, grouped = false) {
+  event?.stopPropagation();
+  const found = findItemAcrossRepos(id);
+  const job = downloads.get(id);
+  const active = state.activeDownloads[id];
+  if (!found || !active || active.phase === 'stopping') return;
+  const phase = job?.phase;
+  const queued = phase === 'waiting' || phase === 'queued';
+  // Change phase synchronously so an online event cannot start a cancelled job.
+  if (job) {
+    readyDownloads.delete(job);
+    job.phase = 'stopping';
+  }
+  active.phase = 'stopping';
+  if (!grouped) redraw();
+  try {
+    const stopped = await invoke('cancel_download', {
+      id: found.repo.backendId, path: found.item.path, queued,
+    });
+    if (stopped || queued) {
+      if (job) removeJob(job);
+      else if (state.activeDownloads[id] === active) delete state.activeDownloads[id];
+      if (!grouped) toasts.info('已停止下载 ' + found.item.name);
+    } else {
+      toasts.info('下载已结束或正在保存文件');
+    }
+  } catch (error) {
+    if (job && downloads.get(id) === job) {
+      job.phase = phase;
+      active.phase = phase;
+      if (queued) void reconcileDownloads();
+    } else delete active.phase;
+    notices.error('停止下载失败', error);
+  } finally {
+    if (!grouped) redraw();
+  }
+}
+
+async function stopFolderDownloads(id, event) {
+  event?.stopPropagation();
+  const folder = findItemAcrossRepos(id)?.item;
+  if (!folder?.children) return;
+  const active = collectAllFiles(folder.children).filter(file => state.activeDownloads[file.id]);
+  await Promise.all(active.map(file => cancelDownload(file.id, null, true)));
+  redraw();
+  toasts.info('已处理文件夹中的停止请求');
 }
 
 function freeLocalSpace(id, event) {
@@ -370,6 +486,9 @@ function freeLocalSpace(id, event) {
 async function setEntryAvailability(id, availability) {
   const found = findItemAcrossRepos(id);
   if (!found) return;
+  if (found.item.type === 'file' && found.item.availability === 'cloud' && availability !== 'online') {
+    return enqueueDownloads([found], availability);
+  }
   return applyAvailability(found.repo, found.item.path, availability, id);
 }
 
@@ -383,7 +502,18 @@ async function applyAvailability(repo, path, availability, id) {
   if (entryActions.has(id)) return;
   entryActions.add(id);
   try {
-    await invoke('set_availability', { id: repo.backendId, path, availability });
+    const files = collectAllFiles(repo.files).filter(item => item.type === 'file' &&
+      (!path || item.path === path || item.path.startsWith(path + '/')));
+    if (availability === 'online') {
+      for (const item of files) {
+        if (state.activeDownloads[item.id]) await cancelDownload(item.id);
+      }
+    }
+    const deferDownloads = availability !== 'online' && files.some(item => item.availability === 'cloud');
+    await invoke('set_availability', { id: repo.backendId, path, availability, deferDownloads });
+    if (deferDownloads) {
+      await enqueueDownloads(files.map(item => ({ repo, item })), 'inherit');
+    }
     toasts.success(availability === 'online' ? '已释放本地空间' : '已更新可用性');
   } catch (error) {
     notices.error('更新可用性失败', error, { blocking: true });
@@ -404,6 +534,46 @@ function revealEntry(id) {
   if (found) void invoke('reveal_entry', { id: found.repo.backendId, path: found.item.path, folder: found.item.type === 'folder' })
     .catch(error => notices.error('打开资源管理器失败', error));
 }
+
+let deleting;
+const deleteDialog = byId('deleteEverywhere');
+
+function openDelete(id) {
+  const found = findItemAcrossRepos(id);
+  if (!found || deleting) return;
+  const {item, repo} = found;
+  const files = collectAllFiles([item]).filter(file => file.type === 'file');
+  if (!files.length || files.some(file => !file.contentHash || file.receiving || state.activeDownloads[file.id])) {
+    toasts.warn('请等待传输完成或停止下载后再删除');
+    return;
+  }
+  deleting = { id: repo.backendId, path: item.path,
+    expected: Object.fromEntries(files.map(file => [file.path, file.contentHash])) };
+  byId('deleteTarget').textContent = `${repo.name} / ${item.path}（${files.length} 个文件）`;
+  byId('deleteBackup').textContent = repo.backupDeleted
+    ? '本机已开启备份，文件保留在 .RustSync/backup。' : '本机未开启备份，删除后无法从本机备份恢复。';
+  deleteDialog.showModal();
+  toasts.attachToModal(deleteDialog);
+}
+
+byId('deleteCancel').addEventListener('click', () => deleteDialog.close());
+deleteDialog.addEventListener('close', () => { deleting = null; });
+byId('deleteForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!deleting || byId('deleteConfirm').disabled) return;
+  const request = deleting;
+  byId('deleteConfirm').disabled = true;
+  deleteDialog.close();
+  try {
+    await invoke('delete_everywhere', request);
+    toasts.success('已从共享目录删除，其他设备将在同步时处理');
+  } catch (error) {
+    notices.error('未能完成全部删除，请刷新后核对', error, {blocking:true});
+  } finally {
+    byId('deleteConfirm').disabled = false;
+    await loadFolders().catch(console.error);
+  }
+});
 
 function openRename(id) {
   const found = findItemAcrossRepos(id);
@@ -484,9 +654,58 @@ function renderDownloadChart(drawer) {
     <div class="speed-time"><span>60 秒前</span><span>30 秒前</span><span>现在</span></div>`;
 }
 
+const indexUpdates = new Map();
+
+function indexTasks() {
+  const jobs = (transfers.index_tasks ?? []).map(job => {
+    const path = job.directory.replace(/^\\\\\?\\/, '');
+    const repo = state.repos.find(repo => repo.localPath === path);
+    return {...job, id: repo?.backendId, name: repo?.name ?? path.split(/[\\/]/).pop()};
+  });
+  for (const [id, update] of indexUpdates) {
+    if (!jobs.some(job => job.id === id)) jobs.push({id, name:update.name, phase:'等待更新索引'});
+  }
+  return jobs;
+}
+
+function indexTaskRow(job) {
+  const line = document.createElement('div');
+  line.className = 'py-1 text-xs text-slate-600 dark:text-slate-300';
+  const fraction = job.total ? ` · 本批 ${job.done} / ${job.total}（${Math.floor(job.done * 100 / job.total)}%）` : '';
+  line.textContent = `${job.name} · ${job.phase}${fraction}`;
+  const bar = document.createElement('progress');
+  bar.className = 'block mt-1 h-1.5 w-full accent-orange-500';
+  bar.setAttribute('aria-label', line.textContent);
+  if (job.total) {
+    bar.max = job.total;
+    bar.value = job.done;
+  }
+  line.append(bar);
+  return line;
+}
+
+function renderIndexProgress(tasks = indexTasks()) {
+  if (state.settingsScope !== 'repo' || !storageView) return;
+  const rows = tasks.filter(job => job.id === storageView.id).map(indexTaskRow);
+  byId('indexProgress').hidden = !rows.length;
+  if (rows.length && byId('storageSaveStatus').textContent === '已更新可用索引。') {
+    byId('storageSaveStatus').textContent = '';
+  }
+  byId('indexProgress').replaceChildren(...rows);
+  const pending = indexUpdates.has(storageView.id);
+  byId('refreshIndex').textContent = pending ? '后台更新中…' : '更新索引';
+  byId('refreshIndex').disabled = pending || !storageView.options || storageView.saving;
+}
+
 function renderTransferBar() {
   const count = transfers.active.length;
-  byId('transferStatusIndicator').textContent = count ? count + ' 项传输中' :
+  const pending = [...downloads.values()].filter(job => ['waiting', 'queued'].includes(job.phase));
+  const waiting = pending.filter(job => job.phase === 'waiting').length;
+  const tasks = indexTasks();
+  renderIndexProgress(tasks);
+  const labels = [tasks.length && tasks.length + ' 项后台索引', count && count + ' 项传输中', waiting && waiting + ' 项等待上线',
+    pending.length > waiting && (pending.length - waiting) + ' 项排队中'].filter(Boolean);
+  byId('transferStatusIndicator').textContent = labels.length ? labels.join(' · ') :
     (connecting || syncing.size ? '检查同步' : '传输空闲');
   byId('totalDownloadSpeed').textContent = formatBytes(downloadSpeed) + '/s';
   byId('totalUploadSpeed').textContent = formatBytes(uploadSpeed) + '/s';
@@ -498,6 +717,13 @@ function renderTransferBar() {
   drawer.className = 'space-y-1 text-xs text-slate-500';
   const deviceName = peer => state.repos.flatMap(repo => repo.devices)
     .find(device => device.peerId === peer)?.name ?? peer.slice(0, 8);
+  function addStop(line, id) {
+    const stop = document.createElement('button');
+    stop.textContent = '停止下载';
+    stop.className = 'ml-2 text-rose-500';
+    stop.addEventListener('click', event => cancelDownload(id, event));
+    line.append(stop);
+  }
   const rows = transfers.active.map(transfer => {
     const line = document.createElement('div');
     const folder = state.repos.find(repo => repo.backendId === transfer.folder_id);
@@ -505,17 +731,47 @@ function renderTransferBar() {
     const progress = transfer.size ? Math.floor(100 * transfer.processed / transfer.size) : 0;
     line.textContent = status + ' · ' + transfer.path + ' · ' + progress + '%';
     line.className = 'break-all';
+    if (!transfer.upload && folder) {
+      const id = ids.get(folder.id + '/file:' + transfer.path);
+      if (id && state.activeDownloads[id]) addStop(line, id);
+    }
     return line;
   });
+  for (const job of pending) {
+    const line = document.createElement('div');
+    line.className = 'break-all';
+    line.textContent = downloadPhaseLabel(job) + ' · ' + job.repo.name + ' / ' + job.item.path;
+    addStop(line, job.id);
+    rows.push(line);
+  }
   const totals = document.createElement('div');
   totals.textContent = '本次运行实际传输  ↓ ' + formatBytes(transfers.received_bytes) +
     '  ↑ ' + formatBytes(transfers.sent_bytes);
   rows.unshift(totals);
-  if (directPeers.size) {
-    const links = document.createElement('div');
-    links.textContent = '已连接 · ' + [...directPeers].map(deviceName).join('、');
-    rows.push(links);
+  const devices = new Map();
+  for (const repo of state.repos) {
+    for (const d of repo.devices) {
+      if (d.local) continue;
+      const previous = devices.get(d.id);
+      if (!previous || d.direct || (!previous.online && d.online)) devices.set(d.id, d);
+    }
   }
+  const peers = new Set([...devices.keys(), ...directPeers, ...transfers.active.map(t => t.peer), ...peerRates.keys()]);
+  const names = [...devices.values()];
+  const rates = [];
+  for (const id of peers) {
+    const d = devices.get(id);
+    const speed = peerRates.get(id);
+    const online = d?.online || directPeers.has(id);
+    if (!d && !online && !speed && !transfers.active.some(t => t.peer === id)) continue;
+    const line = document.createElement('div');
+    line.className = 'node-rate';
+    const name = d ? deviceLabel(d, names) : id.slice(0, 8);
+    line.innerHTML = `<span title="${escapeText(id)}">${escapeText(name)} <small>${online ? '在线' : '未连接'}</small></span>
+      <span>↓ 下载 ${formatBytes(speed?.down)}/s</span><span>↑ 上传 ${formatBytes(speed?.up)}/s</span>`;
+    rates.push(line);
+  }
+  rows.splice(1, 0, ...tasks.map(indexTaskRow), ...rates);
   drawer.replaceChildren(...rows);
 }
 
@@ -527,11 +783,25 @@ async function sampleTransfers() {
     downloadSpeed = Math.max(0, next.received_bytes - transfers.received_bytes) / elapsed;
     uploadSpeed = Math.max(0, next.sent_bytes - transfers.sent_bytes) / elapsed;
   }
+  peerRates.clear();
+  for (const [id, total] of Object.entries(next.peers ?? {})) {
+    const before = transfers.peers?.[id];
+    const down = elapsed ? Math.max(0, total.received - (before?.received ?? 0)) / elapsed : 0;
+    const up = elapsed ? Math.max(0, total.sent - (before?.sent ?? 0)) / elapsed : 0;
+    if (down || up) peerRates.set(id, { down, up });
+  }
   state.speedHistory.push({ time: now, speed: downloadSpeed });
   while (state.speedHistory[0].time < now - speedWindowMs) state.speedHistory.shift();
   const previous = new Map(transfers.active.map(transfer => [transfer.id, transfer]));
+  const started = next.active.some(t => !t.upload && !previous.has(t.id));
+  const ended = transfers.active.some(t => !t.upload && !next.active.some(current => current.id === t.id));
+  transfers = next;
+  if (ended && state.repos.some(repo => collectAllFiles(repo.files).some(item => item.receiving))) {
+    await loadFolders().catch(console.error);
+  }
+  if (started || ended) updateRepositories();
   const active = {};
-  for (const id of manualDownloads) active[id] = { progress: 0, speed: 0, eta: null, sources: [] };
+  for (const [id, job] of downloads) active[id] = downloadState(job);
   if (next.active.some(transfer => !transfer.upload)) {
     for (const repo of state.repos) {
       for (const item of collectAllFiles(repo.files)) {
@@ -543,6 +813,7 @@ async function sampleTransfers() {
         const logical = elapsed && old ? (download.processed - old.processed) / elapsed : 0;
         const speed = elapsed && old ? (download.bytes - old.bytes) / elapsed : 0;
         const name = repo.devices.find(device => device.peerId === download.peer)?.name ?? '共享节点';
+        if (active[item.id]?.phase === 'stopping') continue;
         active[item.id] = {
           progress: download.size ? 100 * download.processed / download.size : 0,
           speed, eta: logical > 0 ? Math.ceil((download.size - download.processed) / logical) : null,
@@ -553,7 +824,6 @@ async function sampleTransfers() {
   }
   const changed = JSON.stringify(active) !== JSON.stringify(state.activeDownloads);
   state.activeDownloads = active;
-  transfers = next;
   transferSampleTime = now;
   if (changed) redraw();
   else renderTransferBar();
@@ -565,7 +835,18 @@ async function loadFolders(preferred) {
   if (request < foldersApplied) return;
   foldersApplied = request;
   const signature = JSON.stringify(result);
-  if (signature === foldersSignature && !preferred) return;
+  if (signature === foldersSignature && !preferred) {
+    // Expiration can change the estimate even without a new topology event.
+    if (state.repos.some(repo => repo.devices.some(device =>
+      device.online && device.reported && device.reported + 60000 > lastInventoryCheck
+      && device.reported + 60000 <= Date.now()))) {
+      renderFileTable();
+      renderInspector();
+    }
+    lastInventoryCheck = Date.now();
+    return;
+  }
+  lastInventoryCheck = Date.now();
   folders = result;
   foldersSignature = signature;
   updateRepositories(preferred);
@@ -591,7 +872,7 @@ async function submitIpConnect() {
     closeIpConnectModal();
     await loadFolders();
     if (partial) notices.error('已添加文件夹，部分文件待同步', partial, { blocking: true });
-    else toasts.success(mode === 'selective' ? '已同步文件列表' : '已连接并同步文件夹');
+    else toasts.success(mode === 'selective' ? '已同步文件列表' : '已载入文件列表，正在后台同步');
   } catch (error) {
     notices.error('建立连接失败', error, { blocking: true });
   } finally {
@@ -721,35 +1002,78 @@ byId('deviceSettingsForm').addEventListener('submit', async (event) => {
   }
 });
 
-function openRepoSettings(repoId) {
+const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers', 'indexQuality'].map(byId);
+let storageView;
+
+function displayStorageOptions(options) {
+  byId('autoRelease').checked = options.idle_days > 0;
+  byId('idleDaysRow').hidden = !byId('autoRelease').checked;
+  byId('idleDays').value = options.idle_days || 30;
+  byId('storeThumbnails').checked = options.thumbnails;
+  byId('indexQuality').value = options.quality ?? 'standard';
+  byId('storeMetadata').checked = options.metadata;
+  byId('generateForPeers').checked = options.generate_for_peers ?? false;
+}
+
+function setStorageBusy(busy) {
+  for (const field of storageFields) field.disabled = busy;
+  storageView.saving = busy;
+  renderIndexProgress();
+}
+
+async function readIndexSizes(view) {
+  const request = ++view.sizesRequest;
+  try {
+    const [metadata, thumbnails] = await invoke('index_sizes', { id: view.id });
+    if (storageView !== view || request !== view.sizesRequest) return;
+    byId('indexTotalSizeLabel').textContent = formatBytes(metadata + thumbnails);
+    byId('indexMetaSizeText').textContent = formatBytes(metadata);
+    byId('indexThumbSizeText').textContent = formatBytes(thumbnails);
+  } catch (error) {
+    if (storageView === view && request === view.sizesRequest) notices.error('读取本地索引大小失败', error);
+  }
+}
+
+async function openRepoSettings(repoId) {
   const repo = state.repos.find(item => item.id === repoId);
   if (!repo) return;
   closeRepoMenus();
   selectRepo(repoId);
+  const view = storageView = { id: repo.backendId, sizesRequest: 0 };
   renderRepoSettings();
   showSettings('repo');
   for (const id of ['indexTotalSizeLabel', 'indexMetaSizeText', 'indexThumbSizeText']) byId(id).textContent = '—';
-  const settings = ['idleDays', 'storeThumbnails', 'storeMetadata'].map(byId);
-  settings.forEach(field => { field.disabled = true; });
-  void invoke('storage_options', { id: repo.backendId }).then(options => {
-    if (state.activeRepoId !== repoId) return;
-    byId('idleDays').value = options.idle_days;
-    byId('storeThumbnails').checked = options.thumbnails;
-    byId('storeMetadata').checked = options.metadata;
-    settings.forEach(field => { field.disabled = false; });
-  }).catch(error => notices.error('读取储存设置失败', error));
-  void invoke('index_sizes', { id: repo.backendId }).then(([metadata, thumbnails]) => {
-    if (state.activeRepoId !== repoId) return;
-    byId('indexTotalSizeLabel').textContent = formatBytes(metadata + thumbnails);
-    byId('indexMetaSizeText').textContent = formatBytes(metadata);
-    byId('indexThumbSizeText').textContent = formatBytes(thumbnails);
-  }).catch(error => notices.error('读取本地索引大小失败', error));
+  setStorageBusy(true);
+  displayStorageOptions({ idle_days: 0, thumbnails: false, metadata: false });
+  byId('storageSaveStatus').textContent = '正在读取设置…';
+  try {
+    const [options] = await Promise.all([invoke('storage_options', { id: view.id }), readIndexSizes(view)]);
+    if (storageView !== view) return;
+    view.options = options;
+    displayStorageOptions(options);
+    setStorageBusy(false);
+    byId('storageSaveStatus').textContent = '';
+  } catch (error) {
+    if (storageView !== view) return;
+    byId('storageSaveStatus').textContent = '无法读取设置，请重新打开文件夹设置。';
+    notices.error('读取存储设置失败', error);
+  }
 }
 
 function renderRepoSettings() {
   const repo = getActiveRepo();
   if (!repo.id) return;
   byId('settingsRepoName').textContent = repo.name;
+  const images = collectAllFiles(repo.files).filter(item => ['jpg', 'jpeg', 'png'].includes(item.ext));
+  const previews = images.filter(item => item.hasPreview).length;
+  const sizes = images.filter(item => item.meta['图片分辨率']).length;
+  const coverageText = `共 ${images.length} 张 JPEG / PNG 图片，已缓存 ${previews} 张缩略图、${sizes} 条尺寸记录。`;
+  if (byId('indexCoverage').textContent !== coverageText) {
+    byId('indexCoverage').textContent = coverageText;
+    if (storageView?.id === repo.backendId && storageView.options && !storageView.saving) {
+      void readIndexSizes(storageView);
+    }
+  }
   byId('settingsRepoPath').textContent = repo.localPath;
   document.querySelectorAll('[data-local-repo]').forEach(row => { row.hidden = repo.received; });
   document.querySelectorAll('[data-received-repo]').forEach(row => { row.hidden = !repo.received; });
@@ -820,26 +1144,84 @@ async function readInvitationMode() {
 byId('receiveMode').addEventListener('change', () => { receiveModeEdited = true; });
 byId('ipAddressInput').addEventListener('input', readInvitationMode);
 
-for (const field of ['idleDays', 'storeThumbnails', 'storeMetadata'].map(byId)) {
-  field.addEventListener('change', async () => {
-    const repo = getActiveRepo();
-    if (!repo.id || !byId('idleDays').reportValidity()) return;
-    try {
-      await invoke('save_storage_options', { id: repo.backendId, options: {
-        idle_days: byId('idleDays').valueAsNumber,
-        thumbnails: byId('storeThumbnails').checked,
-        metadata: byId('storeMetadata').checked,
-      } });
-      await loadFolders();
-      toasts.success('已保存文件夹设置');
-    } catch (error) {
-      notices.error('保存文件夹设置失败', error);
+async function refreshIndex(view = storageView) {
+  if (!view?.options) return;
+  const id = view.id;
+  const existing = indexUpdates.get(id);
+  if (existing) {
+    existing.repeat = true;
+    return;
+  }
+  const job = {name: state.repos.find(r => r.backendId === id)?.name, repeat: false};
+  indexUpdates.set(id, job);
+  if (storageView?.id === id) byId('storageSaveStatus').textContent = '已在后台更新索引，可继续使用其他功能。';
+  renderTransferBar();
+  const finished = new window.__TAURI__.core.Channel();
+  const complete = async error => {
+    if (indexUpdates.get(id) !== job) return;
+    indexUpdates.delete(id);
+    if (job.repeat) return refreshIndex(view);
+    renderTransferBar();
+    if (storageView?.id === id) {
+      byId('storageSaveStatus').textContent = error ? '索引更新失败，请检查连接后重试。' : '已更新可用索引。';
+      void readIndexSizes(storageView);
     }
-  });
+    if (error) notices.error(`${job.name} 更新索引失败`, error);
+    else {
+      revokePreviews();
+      for (const url of cardCache.values()) URL.revokeObjectURL(url);
+      cardCache.clear();
+    }
+    await loadFolders().catch(console.error);
+  };
+  finished.onmessage = complete;
+  try {
+    await invoke('refresh_index_only', { id, finished });
+  } catch (error) {
+    await complete(error);
+  }
 }
 
-function showPending(feature) {
-  notices.dialog({ heading: feature, message: '此功能暂未实现。' });
+byId('refreshIndex').addEventListener('click', () => refreshIndex());
+
+for (const field of storageFields) {
+  field.addEventListener('change', async () => {
+    const view = storageView;
+    if (!view?.options || field.disabled) return;
+    const days = byId('idleDays');
+    const autoRelease = byId('autoRelease').checked;
+    byId('idleDaysRow').hidden = !autoRelease;
+    if (autoRelease && !days.reportValidity()) {
+      displayStorageOptions(view.options);
+      return;
+    }
+    const options = {
+      quality: byId('indexQuality').value,
+      idle_days: autoRelease ? Number(days.value) : 0,
+      thumbnails: byId('storeThumbnails').checked,
+      metadata: byId('storeMetadata').checked,
+      generate_for_peers: byId('generateForPeers').checked,
+    };
+    const enabledIndex = (options.thumbnails && (!view.options.thumbnails || options.quality !== (view.options.quality ?? 'standard')))
+      || (options.metadata && !view.options.metadata);
+    setStorageBusy(true);
+    try {
+      await invoke('save_storage_options', { id: view.id, options });
+    } catch (error) {
+      if (storageView !== view) return;
+      displayStorageOptions(view.options);
+      byId('storageSaveStatus').textContent = '未能保存，已恢复原设置。';
+      notices.error('保存文件夹设置失败', error);
+      return;
+    } finally {
+      if (storageView === view) setStorageBusy(false);
+    }
+    if (storageView !== view) return;
+    view.options = options;
+    byId('storageSaveStatus').textContent = '已保存设置。';
+    if (enabledIndex) return refreshIndex(view);
+    await Promise.all([loadFolders().catch(error => notices.error('刷新文件列表失败', error)), readIndexSizes(view)]);
+  });
 }
 
 function openShareDialog(id = state.activeRepoId) {
@@ -931,18 +1313,19 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 });
 
 const actions = {
-  startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
-  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, showPending,
-  cancelDownload: (_id, event) => { event?.stopPropagation(); notices.pending('停止下载'); },
-  batchPinSelected: () => notices.pending('批量设为始终可用'),
+  startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
+  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync,
+  cancelDownload, stopFolderDownloads,
+  batchPinSelected: () => notices.pending('批量设为始终离线'),
 };
 Object.assign(window, actions);
 
 const layoutActions = new Set(`batchFreeSelected browseRepo clearSearch clearSelection
   closeContextMenu closeFilterPopover closeIpConnectModal closeSettings handleRowClick handleRowDblClick
   handleSearchInput openCardDirectory openContextMenu openIpConnectModal resetAllFilters
-  setDeviceFilter setReplicaOp setReplicaValue setSortBy setSortOrder setStatusFilter setTransferTab
+  sortColumn setDeviceFilter setReplicaOp setReplicaValue setSortBy setSortOrder setStatusFilter setTransferTab
   toggleAlwaysOffline toggleFilterPopover toggleFolderExpand toggleLeftSidebar toggleRepoDevices toggleRightSidebar
+  openCoverage refreshCoverage inspectCoverage changeCopyGoal coveragePage locateCopy
   toggleTheme toggleTransferDrawer toggleUnavailableFilter setFileView`.split(/\s+/));
 
 function dispatch(event) {
