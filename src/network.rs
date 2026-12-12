@@ -764,10 +764,9 @@ async fn store_upload(
         recv,
         entry,
         &origin.state,
-        None,
         &mut downloaded,
         &transfer,
-        None,
+        ReceiveMode::Upload,
     )
     .await?;
     crate::folder::apply_times(staged.as_file(), entry)?;
@@ -2489,7 +2488,12 @@ async fn transfer_file(
             };
             let transfer = transfers.start(folder_id, conn.remote_id(), entry, false);
             let file = receive_file(
-                &mut recv, entry, cache, None, downloaded, &transfer, partial,
+                &mut recv,
+                entry,
+                cache,
+                downloaded,
+                &transfer,
+                ReceiveMode::Download(partial),
             )
             .await?;
             transfer.complete();
@@ -2507,10 +2511,9 @@ async fn transfer_file(
                     &mut recv,
                     entry,
                     cache,
-                    Some(basis),
                     downloaded,
                     &transfer,
-                    None,
+                    ReceiveMode::Delta(basis),
                 )
                 .await
             }
@@ -2535,18 +2538,24 @@ async fn transfer_file(
     }
 }
 
+enum ReceiveMode<'a> {
+    Upload,
+    Download(Option<NamedTempFile>),
+    Delta(&'a mut delta::Basis),
+}
 async fn receive_file(
     recv: &mut RecvStream,
     entry: &FileEntry,
     cache: &Path,
-    mut basis: Option<&mut delta::Basis>,
     downloaded: &mut u64,
     transfer: &Transfer,
-    partial: Option<NamedTempFile>,
+    mode: ReceiveMode<'_>,
 ) -> Result<NamedTempFile> {
-    let temporary = match partial {
-        Some(f) => f,
-        None => NamedTempFile::new_in(cache)?,
+    let resumable = matches!(mode, ReceiveMode::Download(_));
+    let (temporary, mut basis) = match mode {
+        ReceiveMode::Download(Some(file)) => (file, None),
+        ReceiveMode::Delta(basis) => (NamedTempFile::new_in(cache)?, Some(basis)),
+        _ => (NamedTempFile::new_in(cache)?, None),
     };
     let mut output = tokio::fs::File::from_std(temporary.reopen()?);
     let mut hasher = blake3::Hasher::new();
@@ -2578,7 +2587,7 @@ async fn receive_file(
             let count = match timeout(IO_TIMEOUT, recv.read(&mut buffer)).await {
                 Ok(Ok(count)) => count,
                 result => {
-                    if reconstructed > 0 && reconstructed < entry.size {
+                    if resumable && reconstructed > 0 && reconstructed < entry.size {
                         output.flush().await?;
                         drop(output);
                         transfer.checkpoint(cache.join(&entry.hash), temporary);
