@@ -187,3 +187,86 @@ async fn failover_partition_resume_and_upgrade() {
     cn.stop().await.unwrap();
     origin.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn desktop_relay_serves_folder_rpcs_and_cancel() {
+    use crate::FolderReplica;
+
+    let root = tempdir().unwrap();
+    let [a, b, c] = ["a", "b", "c"].map(|s| Receiver::open(&root.path().join(s)).unwrap());
+    let [target, relay, source, private] = ["target", "relay", "source", "private"].map(|s| {
+        let dir = root.path().join(s);
+        fs::create_dir(&dir).unwrap();
+        dir
+    });
+    let payload = vec![7; 384 * 1024];
+    fs::write(source.join("body"), &payload).unwrap();
+    fs::write(private.join("secret"), b"separate").unwrap();
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let mut nodes = vec![];
+    for node in [&a, &b, &c] {
+        node.set_device_name(node.device_id().unwrap());
+        nodes.push(node.start_peer(bind).await.unwrap());
+    }
+    let origin = c.host_folder(&source).await.unwrap();
+    let second = c.host_folder(&private).await.unwrap();
+    let code = origin.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let middle = FolderReplica::open(&b, &relay).unwrap();
+    let dest = FolderReplica::open(&a, &target).unwrap();
+    for folder in [&middle, &dest] {
+        folder.set_sync_mode(SyncMode::Selective).unwrap();
+        folder.sync(&code, true, true).await.unwrap();
+    }
+    let pairing = dest.index().unwrap().unwrap().peer;
+    restrict(&a, &[&b]);
+    restrict(&c, &[&b]);
+    let _b = middle.serve();
+    let _a = dest.serve();
+    let scope = *blake3::Hash::from_hex(origin.id()).unwrap().as_bytes();
+    wait_route(&a, scope, &c).await;
+    wait_route(&c, scope, &a).await;
+    assert_eq!(
+        path(&a, &c),
+        vec![b.device_id().unwrap(), c.device_id().unwrap()]
+    );
+    let (ep, addr) = a.direct_peers.presence.target(scope, id(&c)).unwrap();
+    let conn = ep.connect(addr, presence::mesh::ALPN).await.unwrap();
+    let other = *blake3::Hash::from_hex(second.id()).unwrap().as_bytes();
+    assert!(
+        request(&conn, Request::Select { share: other })
+            .await
+            .is_err()
+    );
+    assert!(a.direct_peers.presence.target(other, id(&c)).is_none());
+
+    b.configure_relay(true, 128);
+    let mut running = std::pin::pin!(dest.download("body"));
+    tokio::select! {
+        result=&mut running=>panic!("unexpected completion {result:?}"),
+        _=until(||a.transfer_status().received_bytes>16384)=>{}
+    }
+    assert!(dest.cancel_download("body", false));
+    assert_eq!(
+        timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string(),
+        "下载已停止"
+    );
+    assert!(!target.join("body").exists());
+    assert!(a.transfer_status().active.is_empty());
+    b.configure_relay(true, 0);
+    dest.download("body").await.unwrap();
+    assert_eq!(fs::read(target.join("body")).unwrap(), payload);
+    assert!(!relay.join("body").exists());
+    fs::write(target.join("added"), b"upload").unwrap();
+    dest.sync(&pairing, true, false).await.unwrap();
+    assert_eq!(fs::read(source.join("added")).unwrap(), b"upload");
+    dest.rename("added", "renamed").await.unwrap();
+    assert!(source.join("renamed").is_file());
+    assert!(b.network_status().forwarded > payload.len() as u64);
+    for node in nodes {
+        node.stop().await.unwrap();
+    }
+}
