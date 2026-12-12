@@ -1316,7 +1316,7 @@ const actions = {
   startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
   openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync,
   cancelDownload, stopFolderDownloads,
-  batchPinSelected: () => notices.pending('批量设为始终可用'),
+  batchPinSelected: () => notices.pending('批量设为始终离线'),
 };
 Object.assign(window, actions);
 

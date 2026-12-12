@@ -768,3 +768,58 @@ test('后台索引可查看进度，运行中修改质量会在本次结束后�
   await pending[1].onmessage(null);
   assert.equal(ui.byId('refreshIndex').disabled,false);
 });
+
+test('文件与文件夹使用相同图钉、选中状态和切换操作，空子目录不影响固定状态', async () => {
+  const repo = share('A', [{path:'docs/a.txt', local:true, pinned:true}]);
+  repo.directories = ['docs/empty'];
+  const ui = desktop([repo]);
+  const folder = ui.getActiveRepo().files[0];
+  const file = folder.children.find(child => child.type === 'file');
+  ui.toggleFolderExpand(folder.id);
+  const table = ui.byId('fileTableBody');
+  const checkPins = pinned => {
+    const pins = [...table.innerHTML.matchAll(/<button [^>]*class="pin-action"[^>]*>[\s\S]*?<\/button>/g)];
+    assert.equal(pins.length, 2);
+    for (const [button] of pins) {
+      assert.match(button, /data-lucide="pin"/);
+      assert.ok(button.includes(`aria-pressed="${pinned}"`));
+      assert.ok(button.includes(pinned ? 'title="取消始终离线"' : 'title="设为始终离线"'));
+    }
+    assert.doesNotMatch(table.innerHTML, /pin-off/);
+    assert.equal((table.innerHTML.match(/data-lucide="cloud-off"/g) ?? []).length, pinned ? 0 : 2);
+  };
+  checkPins(true);
+  assert.equal((table.innerHTML.match(/title="始终离线"/g) ?? []).length, 2);
+  for (const item of [file, folder]) {
+    ui.openContextMenu(item.id, ui.state.activeRepoId, {preventDefault(){},stopPropagation(){}});
+    assert.match(ui.byId('contextMenu').innerHTML, /取消始终离线/);
+  }
+  const invoke = ui.core.invoke;
+  ui.core.invoke = (command,args) => {
+    if (command === 'set_availability') repo.entries[0].pinned = args.availability === 'pinned';
+    return invoke(command,args);
+  };
+  await ui.toggleAlwaysOffline(folder.id);
+  checkPins(false);
+  await ui.toggleAlwaysOffline(file.id);
+  checkPins(true);
+  assert.deepEqual(ui.calls.filter(call => call.command === 'set_availability').map(call => [call.path,call.availability]),
+    [['docs','offline'],['docs/a.txt','pinned']]);
+  for (const view of ['tiles','grid']) {
+    ui.setFileView(view);
+    assert.match(ui.byId('fileCardView').innerHTML, /1 个文件 · 始终离线/);
+  }
+});
+
+test('固定策略和实际持有分别展示，部分下载的文件夹不显示本地完成标记', () => {
+  const ui = desktop([share('A', [
+    {path:'docs/a.txt',local:true,pinned:true},
+    {path:'docs/b.txt',local:false,pinned:true,holders:['nas']},
+  ])]);
+  const markup = ui.byId('fileTableBody').innerHTML;
+  assert.match(markup, /class="pin-action" aria-pressed="true"/);
+  assert.match(markup, /下载文件夹/);
+  assert.doesNotMatch(markup, /check-circle-2|pin-off/);
+  ui.setFileView('grid');
+  assert.doesNotMatch(ui.byId('fileCardView').innerHTML, /始终离线/);
+});

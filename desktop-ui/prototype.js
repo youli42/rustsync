@@ -498,6 +498,10 @@
       renderFileTable();
     }
 
+    function fullyLocal(item) {
+      return item.type === 'folder' ? item.filesCount > 0 && item.localCount === item.filesCount : item.availability === 'local';
+    }
+
     function renderFileCards(container, rows, repo) {
       const tiles = state.fileView === 'tiles';
       container.dataset.layout = state.fileView;
@@ -511,7 +515,7 @@
           <i data-lucide="arrow-right" aria-hidden="true"></i>
         </button>` : '';
         const download = state.activeDownloads[item.id];
-        const cardStatus = folder ? item.filesCount + ' 个文件' : download ? downloadPhaseLabel(download) || Math.round(download.progress) + '% 下载中' :
+        const cardStatus = folder ? item.filesCount + ' 个文件' + (item.alwaysOffline && fullyLocal(item) ? ' · 始终离线' : '') : download ? downloadPhaseLabel(download) || Math.round(download.progress) + '% 下载中' :
           item.availability === 'cloud' ? copyLabels[copyStatus(item, home)] :
           item.alwaysOffline ? '始终离线' : '已下载';
         const info = folder
@@ -535,17 +539,37 @@
       }).join('');
     }
 
-    function folderActions(item, busy) {
-      if (!item.filesCount) return '';
-      function button(icon, label, action) {
-        return `<button type="button" class="folder-action" title="${label}" aria-label="${label}" data-on-click="${action}('${item.id}', event)"><i data-lucide="${icon}" class="w-3.5 h-3.5"></i></button>`;
+    function pinActionLabel(item) {
+      return item.alwaysOffline ? '取消始终离线' : '设为始终离线';
+    }
+
+    function rowActions(item, repo, busy) {
+      const folder = item.type === 'folder';
+      if ((folder && !item.filesCount) || (item.receiving && !repo.received)) return '';
+      if (busy) {
+        const action = folder ? 'stopFolderDownloads' : 'cancelDownload';
+        const label = folder ? '停止文件夹下载' : '停止下载';
+        return `<button type="button" data-on-click="${action}('${item.id}', event)" class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white transition-colors" title="${label}" aria-label="${label}">
+          <i data-lucide="square" class="w-3 h-3 fill-current"></i><span>停止下载</span>
+        </button>`;
       }
-      if (busy) return button('square', '停止文件夹下载', 'stopFolderDownloads');
-      return [
-        item.localCount < item.filesCount ? button('download', '下载文件夹', 'startDownload') : '',
-        button(item.alwaysOffline ? 'pin-off' : 'pin', item.alwaysOffline ? '取消始终离线' : '始终离线', 'toggleAlwaysOffline'),
-        item.localCount && !item.alwaysOffline ? button('cloud-off', '释放文件夹空间', 'freeLocalSpace') : '',
-      ].join('');
+      const buttons = [];
+      if (!fullyLocal(item)) {
+        const label = folder ? '下载文件夹' : copyStatus(item, repo) === 'waiting' ? '持有设备上线后自动下载' : '下载到本地';
+        buttons.push(`<button type="button" data-on-click="startDownload('${item.id}', event)" class="p-1 rounded-md text-sky-500 hover:bg-sky-500/10" title="${label}" aria-label="${label}">
+          <i data-lucide="download" class="w-3.5 h-3.5"></i>
+        </button>`);
+      }
+      buttons.push(`<button type="button" data-on-click="toggleAlwaysOffline('${item.id}', event)" class="pin-action" aria-pressed="${Boolean(item.alwaysOffline)}" aria-label="始终离线" title="${pinActionLabel(item)}">
+        <i data-lucide="pin" class="w-3.5 h-3.5" aria-hidden="true"></i>
+      </button>`);
+      if (!item.alwaysOffline && (folder ? item.localCount > 0 : fullyLocal(item))) {
+        const label = folder ? '释放文件夹空间' : '释放空间';
+        buttons.push(`<button type="button" data-on-click="freeLocalSpace('${item.id}', event)" class="p-1 rounded-md text-slate-400 hover:text-sky-500 hover:bg-slate-100 dark:hover:bg-slate-800" title="${label}" aria-label="${label}">
+          <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>
+        </button>`);
+      }
+      return buttons.join('');
     }
 
     function renderFileTable() {
@@ -630,35 +654,15 @@
           `;
         } else if (unavailable) {
           statusBadge = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 text-[10px] font-medium text-amber-600 dark:text-amber-400 shrink-0" title="${copyStatus(item, targetRepo) === 'waiting' ? '点击下载后，持有设备上线时将自动开始下载' : copyLabels[copyStatus(item, targetRepo)]}"><i data-lucide="alert-circle" class="w-3 h-3"></i>${copyLabels[copyStatus(item, targetRepo)]}</span>`;
-        } else if (item.alwaysOffline && !isCloud) {
-          statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0" title="始终可用"><i data-lucide="check-circle-2" class="w-3.5 h-3.5 fill-emerald-500/15"></i></span>`;
-        } else if (item.availability === 'local') {
-          statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-emerald-500 shrink-0" title="本地可用"><i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i></span>`;
+        } else if (fullyLocal(item)) {
+          statusBadge = `<span class="inline-flex items-center text-emerald-600 dark:text-emerald-400 shrink-0" title="${item.alwaysOffline ? '始终离线' : '本地可用'}"><i data-lucide="check-circle-2" class="w-3.5 h-3.5 ${item.alwaysOffline ? 'fill-emerald-500/15' : ''}"></i></span>`;
         } else if (!folder) {
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-sky-500 shrink-0" title="持有设备已直连，可下载"><i data-lucide="cloud" class="w-3.5 h-3.5"></i></span>`;
         }
 
         const replicaCount = (item.devices || []).length;
 
-        const quickBtns = folder ? folderActions(item, busyFolders.has(item.id)) : item.receiving && !targetRepo.received ? '' : dl ? `
-          <button data-on-click="cancelDownload('${item.id}', event)" class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white transition-colors" title="停止下载">
-            <i data-lucide="square" class="w-3 h-3 fill-current"></i>
-            <span>停止下载</span>
-          </button>
-        ` : isCloud ? `
-          <button data-on-click="startDownload('${item.id}', event)" class="p-1 rounded-md text-sky-500 hover:bg-sky-500/10" title="${copyStatus(item, targetRepo) === 'waiting' ? '持有设备上线后自动下载' : '下载到本地'}">
-            <i data-lucide="download" class="w-3.5 h-3.5"></i>
-          </button>
-        ` : `
-          <button data-on-click="toggleAlwaysOffline('${item.id}', event)" class="p-1 rounded-md ${item.alwaysOffline ? 'text-indigo-500 bg-indigo-500/10' : 'text-slate-400 hover:text-indigo-500 hover:bg-slate-100 dark:hover:bg-slate-800'}" title="${item.alwaysOffline ? '取消始终可用' : '设为始终可用'}">
-            <i data-lucide="pin" class="w-3.5 h-3.5"></i>
-          </button>
-          ${!item.alwaysOffline ? `
-            <button data-on-click="freeLocalSpace('${item.id}', event)" class="p-1 rounded-md text-slate-400 hover:text-sky-500 hover:bg-slate-100 dark:hover:bg-slate-800" title="释放空间">
-              <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>
-            </button>
-          ` : ''}
-        `;
+        const quickBtns = rowActions(item, targetRepo, dl || busyFolders.has(item.id));
 
         const rowBg = rowColor(item.id);
 
@@ -702,7 +706,7 @@
             <td class="py-2.5 px-3 w-24 text-right text-[11px] font-mono ${replicaCount < 2 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'}"
                 title="${folder ? '持有全部子文件的设备数量' : '持有此文件的设备数量'}">${folder && !item.filesCount ? '—' : replicaCount}</td>
             <td class="py-2.5 pl-3 pr-6 w-28 text-right" data-on-click="event.stopPropagation()">
-              <div class="inline-flex items-center gap-0.5 ${dl || folder ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'} transition-opacity">
+              <div class="inline-flex items-center gap-0.5">
                 ${quickBtns}
               </div>
             </td>
@@ -835,7 +839,7 @@
     function toggleAlwaysOffline(fileId, event) {
       if (event) event.stopPropagation();
       const found = findItemAcrossRepos(fileId);
-      if (found) setAlwaysOffline(fileId, !found.item.alwaysOffline);
+      if (found) return setAlwaysOffline(fileId, !found.item.alwaysOffline);
     }
 
     function toggleTransferDrawer() {
@@ -867,7 +871,7 @@
     // ==========================================
     function availabilityControl(item) {
       const directory = item.type === 'folder';
-      const local = directory ? item.localCount === item.filesCount : item.availability === 'local';
+      const local = fullyLocal(item) || (directory && item.filesCount === 0);
       const selected = item.alwaysOffline ? 'pinned' : local ? 'offline' :
         directory && item.localCount ? '' : 'online';
       const options = [
@@ -1097,8 +1101,8 @@
         state.activeDownloads[item.id] ? action('停止下载', 'square', `cancelDownload('${item.id}', event)`) : '',
         action('重命名', 'pencil', `openRename('${item.id}')`),
         action('释放本地空间', 'cloud-off', `setEntryAvailability('${item.id}', 'online')`),
-        action('离线', 'download', `setEntryAvailability('${item.id}', 'offline')`),
-        action('始终离线', 'pin', `setEntryAvailability('${item.id}', 'pinned')`),
+        item.alwaysOffline ? '' : action('离线', 'download', `setEntryAvailability('${item.id}', 'offline')`),
+        action(pinActionLabel(item), 'pin', `toggleAlwaysOffline('${item.id}')`),
         action('属性', 'info', `showEntryProperties('${item.id}')`),
         !item.receiving && (item.type === 'file' || item.filesCount) ?
           action('在所有设备中删除', 'trash-2', `openDelete('${item.id}')`) : '',

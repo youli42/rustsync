@@ -273,7 +273,13 @@
 #coverageBody #coverageFiles td:nth-child(3) { white-space: normal; }
 #coverageBody td button, .coverage-total button { @apply text-left font-medium text-sky-700 hover:underline dark:text-sky-400; overflow-wrap: anywhere; }
 
-.folder-action { @apply rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-sky-600 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-sky-400; }
+.pin-action {
+  @apply rounded-md p-1 text-slate-400 hover:text-indigo-500 hover:bg-slate-100 dark:hover:bg-slate-800 focus-visible:ring-2 focus-visible:ring-indigo-400;
+}
+.pin-action[aria-pressed="true"] {
+  @apply bg-indigo-500/10 text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-400;
+}
+.pin-action[aria-pressed="true"] svg { fill: currentColor; }
 .sort-heading { @apply inline-flex items-center gap-1 whitespace-nowrap hover:text-slate-700 dark:hover:text-slate-100; }
 .sort-heading::after { content: "↕"; opacity: .6; }
 th[aria-sort="ascending"] .sort-heading::after { content: "↑"; }
