@@ -296,16 +296,15 @@
 .coverage-tools button[data-active=true] { @apply bg-rust-50 text-rust-600 dark:bg-rust-500/15 dark:text-orange-400; }
 #coverageBody { @apply px-6 pb-6 pt-4; }
 .coverage-total { @apply mb-3 font-medium; }
-.coverage-metrics { @apply grid grid-cols-4 gap-3; }
+.coverage-metrics { @apply grid grid-cols-3 gap-3; }
 .coverage-metrics button {
   @apply rounded-xl border border-slate-200 px-3.5 py-3 text-left text-[11px] text-slate-500 hover:border-orange-400 dark:border-slate-700 dark:text-slate-400 dark:hover:border-orange-400;
 }
 .coverage-metrics b { @apply my-1 block text-xl font-semibold text-slate-900 dark:text-white; }
 .coverage-metrics i { @apply mb-2 block h-1 rounded-full bg-slate-100 dark:bg-slate-700; }
 .coverage-metrics i i { @apply bg-slate-400; }
-.coverage-metrics button:nth-child(2) i i { @apply bg-emerald-500; }
-.coverage-metrics button:nth-child(3) i i { @apply bg-sky-500; }
-.coverage-metrics button:nth-child(4) i i { @apply bg-orange-400; }
+.coverage-metrics button:nth-child(2) i i { @apply bg-sky-500; }
+.coverage-metrics button:nth-child(3) i i { @apply bg-orange-400; }
 #coverageBody h3 { @apply mb-2 mt-5 text-sm font-semibold; }
 #coverageBody p { @apply my-1 leading-5; overflow-wrap: anywhere; }
 #coverageBody .coverage-note { @apply mt-2 text-[11px] text-slate-500 dark:text-slate-400; }

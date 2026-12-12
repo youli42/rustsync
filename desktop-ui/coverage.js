@@ -1,7 +1,7 @@
 // Files are counted once per indexed path. Remote holders have already been
 // matched to the current path and hash in Rust. Never infer a copy from a route.
 const copyLabels = {
-  local: '本机已有', direct: '可下载', indirect: '未直连',
+  local: '本机已有', online: '可下载',
   stale: '清单待更新', waiting: '持有设备未上线', unknown: '清单待补全', missing: '无已知副本',
 };
 
@@ -14,17 +14,15 @@ function copyStatus(file, repo, now = Date.now()) {
   for (const id of file.devices) {
     const d = deviceInRepo(id, repo);
     if (!d?.online || d.local) continue;
-    if (d.reported && Math.abs(now - d.reported) < 60000) {
-      if (d.direct) return 'direct';
-      status = 'indirect';
-    } else if (status !== 'indirect') status = 'stale';
+    if (d.reported && Math.abs(now - d.reported) < 60000) return 'online';
+    status = 'stale';
   }
   return status;
 }
 
 function summarizeCopies(repos, details = false, now = Date.now()) {
-  const stats = { count: 0, bytes: 0, local: 0, direct: 0, online: 0, known: 0,
-    unique: 0, missing: 0, unknown: 0, waiting: 0, stale: 0, indirect: 0,
+  const stats = { count: 0, bytes: 0, local: 0, online: 0, known: 0,
+    unique: 0, missing: 0, unknown: 0, waiting: 0, stale: 0,
     devices: new Map(), rows: [] };
   for (const repo of repos) {
     if (details) for (const device of repo.devices) {
@@ -62,8 +60,7 @@ function summarizeCopies(repos, details = false, now = Date.now()) {
     }
     visit(repo.files);
   }
-  stats.direct += stats.local;
-  stats.online = stats.direct + stats.indirect;
+  stats.online += stats.local;
   return stats;
 }
 
@@ -100,10 +97,9 @@ function coveragePercent(value, total) {
 function coverageMessage(stats) {
   if (!stats.count) return '暂无文件';
   if (stats.local === stats.count) return '文件全部在本地';
-  if (stats.direct === stats.count) return '可获取全部文件';
-  const remaining = stats.count - stats.direct;
+  if (stats.online === stats.count) return '可获取全部文件';
+  const remaining = stats.count - stats.online;
   if (remaining === stats.waiting) return remaining + ' 个文件的持有设备未上线';
-  if (remaining === stats.indirect) return remaining + ' 个文件尚未直连持有设备';
   if (remaining === stats.stale) return remaining + ' 个文件的清单待更新';
   if (remaining === stats.unknown + stats.missing) return remaining + ' 个文件暂无已知副本';
   return remaining + ' 个文件暂未确认可获取';
@@ -151,9 +147,9 @@ function renderCoverage() {
   const name = d => escapeText(deviceLabel(d, devices));
   const steps = suggestedDevices(s).map(({ id, gain }) =>
     `${name(s.devices.get(id))}（+${gain}）`);
-  const metrics = [['local', '本机已有'], ['direct', '本机 + 直连'], ['online', '在线设备合计'], ['known', '含离线记录']];
+  const metrics = [['local', '本机已有'], ['online', '在线设备合计'], ['known', '含离线记录']];
   const below = s.rows.filter(row => row.file.devices.length < goal).length;
-  const chips = [['waiting', '持有设备未上线'], ['indirect', '在线未直连'], ['stale', '清单待更新'],
+  const chips = [['waiting', '持有设备未上线'], ['stale', '清单待更新'],
     ['unknown', '清单待补全'], ['missing', '无已知副本'], ['unique', '唯一副本'], ['below', '低于目标']];
   document.getElementById('coverageBody').innerHTML = `
     <div class="coverage-total"><button data-on-click="inspectCoverage('all')">${s.count.toLocaleString()} 个文件</button>
@@ -164,10 +160,9 @@ function renderCoverage() {
         <i><i style="width:${s.count ? 100 * s[key] / s.count : 0}%"></i></i>
         ${s[key]} / ${s.count} 个
       </button>`).join('')}</div>
-    <p class="coverage-note">按当前索引路径计数，所有比例均含本机。在线覆盖率按近 60 秒的上报估算，未直连时需先建立连接。离线记录仅供参考，下载时校验内容。</p>
+    <p class="coverage-note">按当前索引路径计数，所有比例均含本机。在线覆盖率按在线设备近 60 秒内上报的副本估算，不区分连接方式。离线记录仅供参考，下载时校验内容。</p>
     <h3>${coverageMessage(s)}</h3>
     ${steps.length ? `<p>建议依次让以下设备上线： ${steps.join(' → ')}</p>` : ''}
-    ${s.indirect + s.stale ? `<p>另有 ${s.indirect + s.stale} 个文件需确认连接或更新清单。</p>` : ''}
     ${s.count > s.known ? `<p>根据现有清单，仍有 ${s.count - s.known} 个文件没有已知来源。</p>` : ''}
     <div class="coverage-risks">${chips.map(([key, label]) =>
       `<button data-on-click="inspectCoverage('${key}')">${label} <b>${key === 'below' ? below : s[key]}</b></button>`).join('')}
@@ -190,14 +185,13 @@ function inspectCoverage(key, index) {
   const { stats, goal } = coverage;
   const devices = [...stats.devices.values()];
   const device = devices[index];
-  const names = { ...copyLabels, all: '全部文件', local: '本机已有', direct: '本机和直连', online: '在线设备合计',
+  const names = { ...copyLabels, all: '全部文件', local: '本机已有', online: '在线设备合计',
     known: '含离线记录', unique: '唯一副本', below: '低于目标' };
   coverage.title = device ? deviceLabel(device, devices) + (key === 'risk' ? ' · 独占文件' : ' · 持有文件') : names[key];
   coverage.matches = stats.rows.filter(({ file, status }) => {
     switch (key) {
       case 'all': return true;
-      case 'direct': return ['local', 'direct'].includes(status);
-      case 'online': return ['local', 'direct', 'indirect'].includes(status);
+      case 'online': return status === 'local' || status === 'online';
       case 'known': return file.devices.length > 0;
       case 'unique': return file.devices.length === 1;
       case 'below': return file.devices.length < goal;

@@ -263,7 +263,7 @@ test('从跨仓库搜索结果进入目录后退出搜索，目录被移除时�
   assert.equal(ui.state.cardDirectory, 'a');
 });
 
-test('区分直连、间接在线和离线副本，连接变化会更新筛选、卡片及仓库状态', () => {
+test('直连与间接在线副本均可下载，连接变化会更新筛选、卡片及仓库状态', () => {
   const ui = desktop([share('A', [
     { path: 'local', local: true, size: 1, holders: [] },
     { path: 'remote', local: false, size: 1, holders: ['nas'] },
@@ -282,10 +282,26 @@ test('区分直连、间接在线和离线副本，连接变化会更新筛选�
   ui.updateSharedConnections([]);
   assert.deepEqual(ui.visible(), []);
   ui.updateSharedConnections([{ share: 'A', first: 'nas', second: 'another' }]);
-  assert.deepEqual(ui.visible(), []);
+  assert.deepEqual(ui.visible(), ['remote']);
+  ui.setStatusFilter('unavailable');
+  assert.deepEqual(ui.visible(), ['unknown']);
   assert.match(ui.byId('coverageSummary').innerHTML, /66.6%/);
   ui.setStatusFilter('local');
   assert.deepEqual(ui.visible(), ['local']);
+});
+
+test('仅有间接在线副本也能覆盖全部文件，文件分布不再单列直连', () => {
+  const ui = desktop([share('A', [
+    { path: 'remote', size: 1, holders: ['nas'] },
+  ])]);
+  ui.updateSharedConnections([{ share: 'A', first: 'nas', second: 'another' }]);
+  assert.match(ui.byId('repoHealthPill').textContent, /可获取全部文件/);
+  ui.openCoverage(false);
+  const body = ui.byId('coverageBody').innerHTML;
+  assert.doesNotMatch(body, /本机 \+ 直连|在线未直连/);
+  assert.match(body, /在线设备合计<b>100%/);
+  ui.inspectCoverage('online');
+  assert.match(ui.byId('coverageFiles').innerHTML, /remote.*可下载/s);
 });
 
 test('同名设备按 ID 计数和筛选，重复上报同一设备只计一次', () => {
@@ -432,7 +448,7 @@ test('覆盖率按文件计数，区分历史和近期清单，上线建议只�
   const ui = desktop([repo, share('B', [{ path: 'local', local: true, size: 1 }])]);
   ui.updateSharedConnections(['a', 'old'].map(second => ({ share: 'A', first: 'local', second })));
   const s = ui.summarizeCopies([ui.getActiveRepo()], true);
-  assert.deepEqual([s.count, s.bytes, s.local, s.direct, s.online, s.known], [7, 28, 1, 2, 2, 6]);
+  assert.deepEqual([s.count, s.bytes, s.local, s.online, s.known], [7, 28, 1, 2, 6]);
   assert.deepEqual([s.unique, s.missing, s.waiting, s.stale], [3, 1, 3, 1]);
   assert.deepEqual(Array.from(ui.suggestedDevices(s), step => [step.id, step.gain]), [['b', 2], ['c', 1]]);
   assert.equal(s.devices.get('b').atRisk, 4);
@@ -445,7 +461,7 @@ test('覆盖率按文件计数，区分历史和近期清单，上线建议只�
   assert.match(ui.byId('coverageFiles').innerHTML, /低于目标 · 7 个文件/);
   ui.openCoverage(true);
   assert.match(ui.byId('coverageBody').innerHTML, /8 个文件/);
-  ui.inspectCoverage('direct');
+  ui.inspectCoverage('online');
   ui.locateCopy(1);
   assert.equal(ui.byId('coverageDialog').open, false);
   assert.ok(ui.visible().includes('nested/direct'));
@@ -457,7 +473,7 @@ test('未报告的设备不计作持有者，空仓库和接近完整的仓库�
   } }]);
   ui.updateSharedConnections([{ share: 'x', first: 'local', second: 'owner' }]);
   const s = ui.summarizeCopies(ui.state.repos);
-  assert.deepEqual([s.direct, s.known, s.unknown, s.missing], [0, 0, 1, 0]);
+  assert.deepEqual([s.online, s.known, s.unknown, s.missing], [0, 0, 1, 0]);
   assert.equal(ui.coveragePercent(0, 0), '—');
   assert.equal(ui.coveragePercent(99999, 100000), '99.9%');
 });

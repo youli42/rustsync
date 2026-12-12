@@ -167,7 +167,7 @@
     }
 
     function isFileUnavailable(item, repo) {
-      return item.availability === 'cloud' && copyStatus(item, repo) !== 'direct';
+      return item.availability === 'cloud' && copyStatus(item, repo) !== 'online';
     }
 
     function getFileIconName(ext) {
@@ -416,10 +416,10 @@
 
       const stats = summarizeCopies([repo]);
       if (!summary.hidden) summary.innerHTML = coverageStrip(stats);
-      const pending = stats.count - stats.direct;
+      const pending = stats.count - stats.online;
       healthEl.className = pending ? 'text-[11px] text-amber-600' : 'text-[11px] text-slate-500';
       healthEl.textContent = coverageMessage(stats);
-      healthEl.title = pending ? '查看暂未确认可获取的文件' : '按本机索引和近期直连副本统计';
+      healthEl.title = pending ? '查看暂未确认可获取的文件' : '按本机索引和在线设备近期上报的副本统计';
       healthEl.hidden = Boolean(state.searchQuery.trim());
     }
 
@@ -662,7 +662,7 @@
         } else if (fullyLocal(item)) {
           statusBadge = `<span class="inline-flex items-center text-emerald-600 dark:text-emerald-400 shrink-0" title="${item.alwaysOffline ? '始终离线' : '本地可用'}"><i data-lucide="check-circle-2" class="w-3.5 h-3.5 ${item.alwaysOffline ? 'fill-emerald-500/15' : ''}"></i></span>`;
         } else if (!folder) {
-          statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-sky-500 shrink-0" title="持有设备已直连，可下载"><i data-lucide="cloud" class="w-3.5 h-3.5"></i></span>`;
+          statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-sky-500 shrink-0" title="持有设备在线，可下载"><i data-lucide="cloud" class="w-3.5 h-3.5"></i></span>`;
         }
 
         const replicaCount = (item.devices || []).length;
