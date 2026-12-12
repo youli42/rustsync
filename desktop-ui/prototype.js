@@ -145,6 +145,13 @@
       return device.direct === false ? '共享内已连接' : 'P2P 直连';
     }
 
+    function downloadPhaseLabel(job) {
+      if (job.phase === 'waiting') return '等待持有设备上线';
+      if (job.phase === 'queued') return '等待下载';
+      if (job.phase === 'stopping') return '正在停止下载';
+      return '';
+    }
+
     function isFileUnavailable(item, repo) {
       return item.availability === 'cloud' && copyStatus(item, repo) !== 'direct';
     }
@@ -414,7 +421,8 @@
       if (!summary.hidden) summary.innerHTML = coverageStrip(stats);
       const pending = stats.count - stats.direct;
       healthEl.className = pending ? 'text-[11px] text-amber-600' : 'text-[11px] text-slate-500';
-      healthEl.innerHTML = pending ? pending + ' 项待确认' : stats.count ? '预计可凑齐' : '空仓库';
+      healthEl.textContent = coverageMessage(stats);
+      healthEl.title = pending ? '查看暂未确认可获取的文件' : '按本机索引和近期直连副本统计';
       healthEl.hidden = Boolean(state.searchQuery.trim());
     }
 
@@ -507,7 +515,7 @@
           <i data-lucide="arrow-right" aria-hidden="true"></i>
         </button>` : '';
         const download = state.activeDownloads[item.id];
-        const cardStatus = folder ? item.filesCount + ' 个文件' : download ? Math.round(download.progress) + '% 下载中' :
+        const cardStatus = folder ? item.filesCount + ' 个文件' : download ? downloadPhaseLabel(download) || Math.round(download.progress) + '% 下载中' :
           item.availability === 'cloud' ? copyLabels[copyStatus(item, home)] :
           item.alwaysOffline ? '始终离线' : '已下载';
         const info = folder
@@ -585,7 +593,9 @@
 
         const folder = item.type === 'folder';
         let statusBadge = '';
-        if (!folder && dl) {
+        if (dl && downloadPhaseLabel(dl)) {
+          statusBadge = `<span class="text-[11px] text-sky-600 dark:text-sky-400" title="${dl.phase === 'waiting' ? '持有设备上线后将自动开始下载' : downloadPhaseLabel(dl)}">${downloadPhaseLabel(dl)}</span>`;
+        } else if (!folder && dl) {
           const dlTotalSpeed = dl.speed ?? 0;
           const dlEtaSec = dl.eta == null ? '估算中' : formatEta(dl.eta);
           statusBadge = `
@@ -598,13 +608,13 @@
             </span>
           `;
         } else if (unavailable) {
-          statusBadge = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 text-[10px] font-medium text-amber-600 dark:text-amber-400 shrink-0" title="尚未确认直连来源，仍可尝试下载"><i data-lucide="alert-circle" class="w-3 h-3"></i>${copyLabels[copyStatus(item, targetRepo)]}</span>`;
+          statusBadge = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 text-[10px] font-medium text-amber-600 dark:text-amber-400 shrink-0" title="${copyStatus(item, targetRepo) === 'waiting' ? '点击下载后，持有设备上线时将自动开始下载' : copyLabels[copyStatus(item, targetRepo)]}"><i data-lucide="alert-circle" class="w-3 h-3"></i>${copyLabels[copyStatus(item, targetRepo)]}</span>`;
         } else if (item.alwaysOffline && !isCloud) {
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0" title="始终可用"><i data-lucide="check-circle-2" class="w-3.5 h-3.5 fill-emerald-500/15"></i></span>`;
         } else if (item.availability === 'local') {
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-emerald-500 shrink-0" title="本地可用"><i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i></span>`;
         } else if (!folder) {
-          statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-sky-500 shrink-0" title="近期有直连副本，预计可下载"><i data-lucide="cloud" class="w-3.5 h-3.5"></i></span>`;
+          statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-sky-500 shrink-0" title="持有设备已直连，可下载"><i data-lucide="cloud" class="w-3.5 h-3.5"></i></span>`;
         }
 
         const dotsHtml = (item.devices || []).map(id => {
@@ -619,10 +629,10 @@
         const quickBtns = folder ? '' : dl ? `
           <button data-on-click="cancelDownload('${item.id}', event)" class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white transition-colors" title="停止下载">
             <i data-lucide="square" class="w-3 h-3 fill-current"></i>
-            <span>停止</span>
+            <span>停止下载</span>
           </button>
         ` : isCloud ? `
-          <button data-on-click="startDownload('${item.id}', event)" class="p-1 rounded-md text-sky-500 hover:bg-sky-500/10" title="下载到本地">
+          <button data-on-click="startDownload('${item.id}', event)" class="p-1 rounded-md text-sky-500 hover:bg-sky-500/10" title="${copyStatus(item, targetRepo) === 'waiting' ? '持有设备上线后自动下载' : '下载到本地'}">
             <i data-lucide="download" class="w-3.5 h-3.5"></i>
           </button>
         ` : `
@@ -890,7 +900,7 @@
       const { item, repo } = found;
       const dl = state.activeDownloads[item.id];
       const unavailable = isFileUnavailable(item, repo);
-      const isCloud = item.availability === 'cloud' && !dl;
+      const isCloud = item.availability === 'cloud';
 
       let previewBox = '';
       if (item.type === 'folder') {
@@ -947,19 +957,24 @@
         previewBox = `
           <div class="rounded-xl bg-slate-100/70 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-5 flex flex-col items-center justify-center text-center">
             <i data-lucide="${getFileIconName(item.ext)}" class="w-9 h-9 text-slate-400 mb-2"></i>
-            <span class="text-[11px] text-slate-400">${isCloud ? '云端文件 · 仅保存元数据索引' : '已缓存至本地'}</span>
+            <span class="text-[11px] text-slate-400">${isCloud ? '本机仅保存文件索引' : '已缓存至本地'}</span>
           </div>
         `;
       }
 
       let activeDlSection = '';
-      if (dl) {
+      if (dl && downloadPhaseLabel(dl)) {
+        activeDlSection = `<div class="rounded-xl bg-sky-500/5 border border-sky-500/20 p-3 text-xs space-y-2">
+          <p>${dl.phase === 'waiting' ? '持有设备上线后将自动开始下载' : downloadPhaseLabel(dl)}</p>
+          <button type="button" class="text-rose-500" data-on-click="cancelDownload('${item.id}', event)">停止下载</button>
+        </div>`;
+      } else if (dl) {
         const dlSpeed = dl.speed ?? 0;
         const eta = dl.eta == null ? '估算中' : formatEta(dl.eta);
         activeDlSection = `
           <div class="rounded-xl bg-sky-500/5 border border-sky-500/20 p-3 space-y-2.5">
             <div class="flex items-center justify-between text-xs gap-2">
-              <span class="font-medium text-sky-600 dark:text-sky-400 truncate">正在同步数据块</span>
+              <span class="font-medium text-sky-600 dark:text-sky-400 truncate">正在下载</span>
               <div class="flex items-center gap-1.5 font-mono text-[11px] text-sky-600 dark:text-sky-400 shrink-0">
                 <span>${formatBytes(dlSpeed)}/s</span>
                 <span class="opacity-50">·</span>
@@ -1039,7 +1054,7 @@
 
           <!-- 持有节点 -->
           <div class="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3 space-y-1">
-            <div class="text-[11px] font-medium text-slate-400 mb-1">持有节点</div>
+            <div class="text-[11px] font-medium text-slate-400 mb-1">持有设备</div>
             ${unavailable ? `<span class="text-xs text-amber-600">${copyLabels[copyStatus(item, repo)]}</span>` : ''}
             ${devicesList}
           </div>
@@ -1069,6 +1084,7 @@
         <i data-lucide="${icon}" class="w-3.5 h-3.5"></i>${label}</button>`;
       menu.innerHTML = [
         action('在资源管理器中显示', 'folder-open', `revealEntry('${item.id}')`),
+        state.activeDownloads[item.id] ? action('停止下载', 'square', `cancelDownload('${item.id}', event)`) : '',
         action('重命名', 'pencil', `openRename('${item.id}')`),
         action('释放本地空间', 'cloud-off', `setEntryAvailability('${item.id}', 'online')`),
         action('离线', 'download', `setEntryAvailability('${item.id}', 'offline')`),

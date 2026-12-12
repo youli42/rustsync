@@ -1,8 +1,8 @@
 // Files are counted once per indexed path. Remote holders have already been
 // matched to the current path and hash in Rust. Never infer a copy from a route.
 const copyLabels = {
-  local: '本机已有', direct: '预计可下载', indirect: '未直连',
-  stale: '清单待更新', waiting: '仅离线持有', unknown: '清单不全', missing: '无已知副本',
+  local: '本机已有', direct: '可下载', indirect: '未直连',
+  stale: '清单待更新', waiting: '持有设备未上线', unknown: '清单待补全', missing: '无已知副本',
 };
 
 function copyStatus(file, repo, now = Date.now()) {
@@ -97,6 +97,18 @@ function coveragePercent(value, total) {
   return (Math.floor(value * 1000 / total) / 10) + '%';
 }
 
+function coverageMessage(stats) {
+  if (!stats.count) return '暂无文件';
+  if (stats.local === stats.count) return '文件全部在本地';
+  if (stats.direct === stats.count) return '可获取全部文件';
+  const remaining = stats.count - stats.direct;
+  if (remaining === stats.waiting) return remaining + ' 个文件的持有设备未上线';
+  if (remaining === stats.indirect) return remaining + ' 个文件尚未直连持有设备';
+  if (remaining === stats.stale) return remaining + ' 个文件的清单待更新';
+  if (remaining === stats.unknown + stats.missing) return remaining + ' 个文件暂无已知副本';
+  return remaining + ' 个文件暂未确认可获取';
+}
+
 function coverageStrip(stats) {
   return `<span><b>${stats.count.toLocaleString()} 个文件</b> · ${formatBytes(stats.bytes)}</span>
     <span>在线预计 <b>${coveragePercent(stats.online, stats.count)}</b></span>
@@ -141,8 +153,8 @@ function renderCoverage() {
     `${name(s.devices.get(id))}（+${gain}）`);
   const metrics = [['local', '本机已有'], ['direct', '本机 + 直连'], ['online', '在线设备合计'], ['known', '含离线记录']];
   const below = s.rows.filter(row => row.file.devices.length < goal).length;
-  const chips = [['waiting', '仅离线持有'], ['indirect', '在线未直连'], ['stale', '清单待更新'],
-    ['unknown', '清单不全'], ['missing', '无已知副本'], ['unique', '唯一副本'], ['below', '低于目标']];
+  const chips = [['waiting', '持有设备未上线'], ['indirect', '在线未直连'], ['stale', '清单待更新'],
+    ['unknown', '清单待补全'], ['missing', '无已知副本'], ['unique', '唯一副本'], ['below', '低于目标']];
   document.getElementById('coverageBody').innerHTML = `
     <div class="coverage-total"><button data-on-click="inspectCoverage('all')">${s.count.toLocaleString()} 个文件</button>
       · ${formatBytes(s.bytes)} · ${devices.length} 台设备</div>
@@ -152,20 +164,19 @@ function renderCoverage() {
         <i><i style="width:${s.count ? 100 * s[key] / s.count : 0}%"></i></i>
         ${s[key]} / ${s.count} 个
       </button>`).join('')}</div>
-    <p class="coverage-note">按当前索引路径计数，所有比例均含本机。在线估算采用近 60 秒的上报，未直连时需尝试连接。离线记录仅供参考，下载时校验内容。</p>
-    <h3>${!s.count ? '暂无文件' : s.direct === s.count ? '预计本机和直连设备可以凑齐' :
-      `本机和直连设备还差 ${s.count - s.direct} 个文件`}</h3>
-    ${steps.length ? `<p>建议依次连接 ${steps.join(' → ')}</p>` : ''}
+    <p class="coverage-note">按当前索引路径计数，所有比例均含本机。在线覆盖率按近 60 秒的上报估算，未直连时需先建立连接。离线记录仅供参考，下载时校验内容。</p>
+    <h3>${coverageMessage(s)}</h3>
+    ${steps.length ? `<p>建议依次让以下设备上线： ${steps.join(' → ')}</p>` : ''}
     ${s.indirect + s.stale ? `<p>另有 ${s.indirect + s.stale} 个文件需确认连接或更新清单。</p>` : ''}
-    ${s.count > s.known ? `<p>即使全部设备上线，仍有 ${s.count - s.known} 个文件没有已知来源。</p>` : ''}
+    ${s.count > s.known ? `<p>根据现有清单，仍有 ${s.count - s.known} 个文件没有已知来源。</p>` : ''}
     <div class="coverage-risks">${chips.map(([key, label]) =>
       `<button data-on-click="inspectCoverage('${key}')">${label} <b>${key === 'below' ? below : s[key]}</b></button>`).join('')}
       <label>提醒目标 <select data-on-change="changeCopyGoal(this.value)">${[1,2,3,4,5].map(n =>
         `<option value="${n}" ${n === goal ? 'selected' : ''}>${n} 份</option>`).join('')}</select></label>
     </div>
     <h3>设备分布</h3>
-    <p class="coverage-note">点击设备名查看文件，点击独有数量查看该设备丢失后可能受影响的文件。${all ? '连接与上报时间显示各仓库中的最佳状态和最近时间。' : ''}副本目标仅用于提醒。</p>
-    <table><thead><tr><th>设备</th><th>连接</th><th>持有</th><th>文件大小</th><th>独有 / 涉及大小</th><th>最近上报</th></tr></thead>
+    <p class="coverage-note">点击设备名查看文件，点击独占文件数量查看该设备丢失后可能受影响的文件。${all ? '连接与上报时间显示各仓库中的最佳状态和最近时间。' : ''}副本目标仅用于提醒。</p>
+    <table><thead><tr><th>设备</th><th>连接</th><th>持有</th><th>文件大小</th><th>独占文件/大小</th><th>最近上报</th></tr></thead>
     <tbody>${devices.map((d, index) => `<tr>
       <td><button title="${escapeText(d.id)}" data-on-click="inspectCoverage('device', ${index})">${name(d)}</button></td>
       <td>${connectionLabel(d)}</td><td>${d.count}</td><td>${formatBytes(d.bytes)}</td>
@@ -181,7 +192,7 @@ function inspectCoverage(key, index) {
   const device = devices[index];
   const names = { ...copyLabels, all: '全部文件', local: '本机已有', direct: '本机和直连', online: '在线设备合计',
     known: '含离线记录', unique: '唯一副本', below: '低于目标' };
-  coverage.title = device ? deviceLabel(device, devices) + (key === 'risk' ? ' · 独有文件' : ' · 持有文件') : names[key];
+  coverage.title = device ? deviceLabel(device, devices) + (key === 'risk' ? ' · 独占文件' : ' · 持有文件') : names[key];
   coverage.matches = stats.rows.filter(({ file, status }) => {
     switch (key) {
       case 'all': return true;

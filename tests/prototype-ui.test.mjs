@@ -137,6 +137,7 @@ function desktop(published, received = []) {
       showModal() { this.open = true; }, close() { this.open = false; },
       dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {} },
       addEventListener() {}, setCustomValidity() {}, querySelector() {}, querySelectorAll: () => [],
+      append(child) { (this.children ??= []).push(child); },
       replaceChildren(...children) { this.children = children; },
     };
   }
@@ -265,12 +266,12 @@ test('区分直连、间接在线和离线副本，连接变化会更新筛选�
     { path: 'remote', local: false, size: 1, holders: ['nas'] },
     { path: 'unknown', local: false, size: 1, holders: [] },
   ])]);
-  assert.match(ui.byId('repoHealthPill').innerHTML, /2 项待确认/);
+  assert.match(ui.byId('repoHealthPill').textContent, /2 个文件暂未确认可获取/);
   ui.setStatusFilter('unavailable');
   assert.deepEqual(ui.visible(), ['remote', 'unknown']);
   ui.state.fileView = 'grid';
   ui.renderFileTable();
-  assert.match(ui.byId('fileCardView').innerHTML, /仅离线持有/);
+  assert.match(ui.byId('fileCardView').innerHTML, /持有设备未上线/);
   ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
   assert.deepEqual(ui.visible(), ['unknown']);
   ui.setStatusFilter('cloud');
@@ -320,22 +321,22 @@ test('多选目录统计和批量下载递归去重，保留固定策略，跳�
   await ui.batchDownloadSelected();
   assert.deepEqual(ui.calls, [
     { command: 'download_file', id: 'A', path: 'dir/sub/a' },
-    { command: 'set_availability', id: 'A', path: 'dir/b', availability: 'pinned' },
+    { command: 'download_file', id: 'A', path: 'dir/b', pinned: true },
     { command: 'list_folders' },
   ]);
   assert.ok(ui.messages.some(text => text.includes('跳过 1 个')));
   assert.equal(ui.state.selectedIds.size, 0);
 });
 
-test('批量下载可以在设备重连后重试，单项失败不会中断后续文件或锁住队列', async () => {
+test('批量下载在设备重连后自动开始，单项失败不会中断后续文件或锁住队列', async () => {
   const entries = Array.from({ length: 5 }, (_, i) => ({ path: 'dir/' + i, size: 1, holders: ['nas'] }));
   const ui = desktop([share('A', entries)]);
   const id = ui.state.repos[0].files[0].id;
   ui.state.selectedIds.add(id);
   await ui.batchDownloadSelected();
   assert.equal(ui.calls.length, 0);
-  assert.ok(ui.state.selectedIds.has(id));
-  ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
+  assert.equal(ui.state.selectedIds.size, 0);
+  assert.ok(ui.messages.some(text => text.includes('持有设备上线后将自动开始下载')));
   const invoke = ui.core.invoke;
   let concurrent = 0, peak = 0;
   ui.core.invoke = async (command, args) => {
@@ -345,7 +346,7 @@ test('批量下载可以在设备重连后重试，单项失败不会中断后�
     concurrent--;
     if (args.path === 'dir/1') throw new Error('download interrupted');
   };
-  await ui.batchDownloadSelected();
+  await ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
   assert.equal(peak, 3);
   assert.equal(ui.calls.filter(c => c.command === 'download_file').length, 5);
   assert.ok(ui.messages.includes('已下载 4 个，失败 1 个'));
@@ -456,4 +457,113 @@ test('未报告的设备不计作持有者，空仓库和接近完整的仓库�
   assert.deepEqual([s.direct, s.known, s.unknown, s.missing], [0, 0, 1, 0]);
   assert.equal(ui.coveragePercent(0, 0), '—');
   assert.equal(ui.coveragePercent(99999, 100000), '99.9%');
+});
+
+test('等待上线不发起传输，状态轮询后仍可停止，取消与上线同时发生也不启动', async () => {
+  const ui = desktop([share('A', [{path: 'notes', holders: ['nas'], content_hash: 'v1'}])]);
+  const id = ui.getActiveRepo().files[0].id;
+  await ui.startDownload(id);
+  await ui.startDownload(id);
+  assert.equal(ui.calls.length, 0);
+  assert.equal(ui.state.activeDownloads[id].phase, 'waiting');
+  assert.match(ui.byId('fileTableBody').innerHTML, /等待持有设备上线/);
+  assert.match(ui.byId('inspectorContent').innerHTML, /上线后将自动开始下载/);
+  const invoke = ui.core.invoke;
+  ui.core.invoke = (cmd, args) => cmd === 'transfer_status'
+    ? { active: [], sent_bytes: 0, received_bytes: 0, synced_bytes: 0 } : invoke(cmd, args);
+  ui.state.transferDrawerOpen = true;
+  ui.state.transferTab = 'details';
+  await ui.sampleTransfers();
+  assert.equal(ui.state.activeDownloads[id].phase, 'waiting');
+  assert.match(ui.byId('transferDrawerContent').children[1].textContent, /等待持有设备上线/);
+  const stop = ui.cancelDownload(id);
+  const edges = [{ share: 'A', first: 'local', second: 'nas' }];
+  await ui.updateSharedConnections(edges);
+  await stop;
+  await ui.updateSharedConnections(edges);
+  assert.equal(ui.state.activeDownloads[id], undefined);
+  assert.deepEqual(ui.calls, [{command:'cancel_download', id:'A', path:'notes', queued:true}]);
+  await ui.startDownload(id);
+  assert.equal(ui.calls.filter(call => call.command === 'download_file').length, 1);
+});
+
+test('只在对应持有设备上线后发起一次下载，等待中的文件版本变化会移出任务', async () => {
+  const repo = share('A', [{path: 'x', holders: ['nas'], content_hash: 'v1'},
+    {path: 'y', holders: ['nas'], content_hash: 'v1'}]);
+  const ui = desktop([repo]);
+  const [x,y] = ui.getActiveRepo().files;
+  await ui.startDownload(x.id);
+  await ui.setEntryAvailability(y.id, 'pinned');
+  await ui.updateSharedConnections([{share:'A', first:'local', second:'other'}]);
+  assert.equal(ui.calls.length, 0);
+  repo.entries[0].content_hash = 'v2';
+  const edges = [{share:'A', first:'local', second:'nas'}];
+  await Promise.all([ui.updateSharedConnections(edges), ui.updateSharedConnections(edges)]);
+  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
+    [{command:'download_file', id:'A', path:'y', pinned:true}]);
+  assert.ok(ui.messages.some(m => m.includes('已变更或移除')));
+});
+
+test('进行中的下载发送停止命令，取消不报下载失败并且允许手动重启', async () => {
+  const ui = desktop([share('A', [{path:'a', holders:['nas']}])]);
+  const id = ui.getActiveRepo().files[0].id;
+  await ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+  let stop;
+  const invoke = ui.core.invoke;
+  ui.core.invoke = (cmd, args) => {
+    if (cmd === 'download_file') return new Promise((resolve,reject) => { stop = () => reject('下载已停止'); });
+    if (cmd === 'cancel_download') {
+      assert.equal(args.queued, false);
+      stop();
+      return true;
+    }
+    return invoke(cmd,args);
+  };
+  const running = ui.startDownload(id);
+  await ui.cancelDownload(id);
+  await running;
+  assert.equal(ui.state.activeDownloads[id], undefined);
+  assert.ok(ui.messages.includes('已停止下载 a'));
+  assert.ok(!ui.messages.some(m => m.includes('失败')));
+  ui.core.invoke = invoke;
+  await ui.startDownload(id);
+  assert.ok(ui.messages.includes('已下载 1 个文件'));
+});
+
+test('仓库状态区分本地、可获取、等待上线，分布页显示独占文件大小', () => {
+  const repo = share('A', [{path: 'x', holders: ['nas']}]);
+  const ui = desktop([repo]);
+  const pill = ui.byId('repoHealthPill');
+  assert.equal(pill.textContent, '1 个文件的持有设备未上线');
+  ui.openCoverage(false);
+  assert.match(ui.byId('coverageBody').innerHTML, /独占文件\/大小/);
+  ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+  assert.equal(pill.textContent, '可获取全部文件');
+  repo.entries[0].local = true;
+  ui.updateSharedConnections([]);
+  assert.equal(pill.textContent, '文件全部在本地');
+});
+
+test('三个下载槽占满时持有设备上线，空出槽位后仍能自动下载，可取消排队项', async () => {
+  const entries = ['wait', 'a', 'b', 'c', 'cancel'].map(path =>
+    ({ path, holders: [path === 'wait' ? 'nas' : 'other'] }));
+  const ui = desktop([share('A', entries)]);
+  const edges = [{share:'A', first:'local', second:'other'}];
+  await ui.updateSharedConnections(edges);
+  const invoke = ui.core.invoke;
+  const starts = [], finish = [];
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd !== 'download_file') return invoke(cmd, args);
+    starts.push(args.path);
+    if (args.path !== 'wait') await new Promise(resolve => finish.push(resolve));
+  };
+  for (const file of ui.getActiveRepo().files) ui.state.selectedIds.add(file.id);
+  const running = ui.batchDownloadSelected();
+  assert.deepEqual(starts, ['a', 'b', 'c']);
+  await ui.cancelDownload(ui.getActiveRepo().files[4].id);
+  await ui.updateSharedConnections([...edges, {share:'A', first:'local', second:'nas'}]);
+  assert.deepEqual(starts, ['a', 'b', 'c']);
+  for (const done of finish) done();
+  await running;
+  assert.deepEqual(starts, ['a', 'b', 'c', 'wait']);
 });

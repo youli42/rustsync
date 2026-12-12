@@ -49,8 +49,9 @@ let uploadSpeed = 0;
 let receiveModeEdited = false;
 let readingTransfers = false;
 let invitationRequest = 0;
-const manualDownloads = new Set();
-const queuedDownloads = new Set();
+const downloads = new Map();
+const readyDownloads = new Set();
+let runningDownloads = 0;
 const entryActions = new Set();
 let renaming;
 let localDeviceId;
@@ -141,6 +142,7 @@ function updateRepositories(preferred) {
   renderFileTable();
   renderInspector();
   updateFloatingBar();
+  return reconcileDownloads();
 }
 
 function updateSharedConnections(edges) {
@@ -153,7 +155,7 @@ function updateSharedConnections(edges) {
       members.get(id).add(neighbor);
     }
   }
-  updateRepositories();
+  return updateRepositories();
 }
 
 function updateDirectPeers(active) {
@@ -173,6 +175,7 @@ function updateDirectPeers(active) {
   renderSidebar();
   renderFileTable();
   renderInspector();
+  return reconcileDownloads();
 }
 
 const cardCache = new Map();
@@ -290,85 +293,169 @@ function redraw() {
   renderTransferBar();
 }
 
-function downloadEntry(repo, item) {
-  const args = { id: repo.backendId, path: item.path };
-  // download_file sets the policy to offline. Retrying a pinned file must keep its pin.
-  return item.alwaysOffline
-    ? invoke('set_availability', { ...args, availability: 'pinned' })
-    : invoke('download_file', args);
+// A waiting file never occupies a network slot. Resolve holder state against
+// the latest repository snapshot whenever topology or inventory changes.
+function hasOnlineHolder(repo, item) {
+  return item.devices.some(id => deviceInRepo(id, repo)?.online);
 }
 
-async function startDownload(id, event) {
-  event?.stopPropagation();
-  const found = findItemAcrossRepos(id);
-  if (!found || state.activeDownloads[id] || queuedDownloads.has(id)) return;
-  if (found.item.type === 'folder') return setEntryAvailability(id, 'offline');
-  if (found.item.availability === 'local') return openLocalFile(id);
-  const { repo, item } = found;
-  manualDownloads.add(id);
-  state.activeDownloads[id] = { size: item.size, progress: 0, speed: 0, eta: null, sources: [] };
-  redraw();
-  try {
-    await downloadEntry(repo, item);
-    await loadFolders();
-    toasts.success('已下载 ' + item.name);
-  } catch (error) {
-    notices.error('下载失败', error, { blocking: true });
-  } finally {
-    manualDownloads.delete(id);
-    delete state.activeDownloads[id];
-    redraw();
+function downloadState(job) {
+  return { phase: job.phase, progress: 0, speed: 0, eta: null, sources: [] };
+}
+
+function removeJob(job) {
+  if (downloads.get(job.id) !== job) return;
+  readyDownloads.delete(job);
+  downloads.delete(job.id);
+  delete state.activeDownloads[job.id];
+}
+
+function reconcileDownloads() {
+  if (!downloads.size) return;
+  const current = new Map();
+  for (const repo of state.repos) {
+    for (const item of collectAllFiles(repo.files)) {
+      if (downloads.has(item.id)) current.set(item.id, { repo, item });
+    }
   }
-}
-
-async function batchDownloadSelected() {
-  const queue = [];
-  let unavailable = 0;
-  for (const { repo, item } of selectedFiles()) {
-    if (item.availability !== 'cloud' || state.activeDownloads[item.id] || queuedDownloads.has(item.id)) continue;
-    // A connected member with an old report is still worth trying.
-    if (!item.devices.some(id => deviceInRepo(id, repo)?.online)) {
-      unavailable++;
+  let invalid = 0;
+  for (const job of downloads.values()) {
+    if (job.phase === 'running' || job.phase === 'stopping') continue;
+    const found = current.get(job.id);
+    if (!found || found.item.contentHash !== job.item.contentHash || found.item.availability === 'local') {
+      if (!found || found.item.availability !== 'local') invalid++;
+      removeJob(job);
       continue;
     }
-    queuedDownloads.add(item.id);
-    queue.push({ repo, item });
+    Object.assign(job, found);
+    job.phase = hasOnlineHolder(job.repo, job.item) ? 'queued' : 'waiting';
+    if (job.phase === 'queued') readyDownloads.add(job);
+    else readyDownloads.delete(job);
+    state.activeDownloads[job.id] = downloadState(job);
   }
-  if (unavailable) toasts.warn(`已跳过 ${unavailable} 个暂无连接副本的文件，可单独尝试下载`);
-  if (!queue.length) {
-    if (!unavailable) toasts.info('所选项目没有需要下载的文件');
+  if (invalid) toasts.warn(`${invalid} 个待下载文件已变更或移除，请重新选择`);
+  return runDownloads();
+}
+
+function enqueueDownloads(files, policy) {
+  let waiting = 0, added = 0, missing = 0;
+  for (const { repo, item } of files) {
+    if (item.availability !== 'cloud' || downloads.has(item.id) || state.activeDownloads[item.id]) continue;
+    if (!item.devices.length && policy !== 'inherit') { missing++; continue; }
+    const phase = hasOnlineHolder(repo, item) ? 'queued' : 'waiting';
+    if (phase === 'waiting') waiting++;
+    const job = { id: item.id, repo, item, phase, policy };
+    downloads.set(item.id, job);
+    if (phase === 'queued') readyDownloads.add(job);
+    state.activeDownloads[item.id] = downloadState(job);
+    added++;
+  }
+  if (missing) toasts.warn(`已跳过 ${missing} 个暂无已知副本的文件，请更新文件清单`);
+  if (!added) {
+    if (!missing) toasts.info('没有需要新增的下载任务');
     return;
   }
-  clearSelection();
-  toasts.info(`开始下载 ${queue.length} 个文件`);
-  let completed = 0;
+  if (waiting) toasts.info(`${waiting} 个文件正在等待，持有设备上线后将自动开始下载`);
+  return runDownloads();
+}
+
+async function runDownloads() {
+  let completed = 0, started = 0;
   const failures = [];
-  // Limit concurrent network requests. Refresh once at the end in addition to normal polling.
-  const jobs = queue.values();
-  async function run() {
-    for (const { repo, item } of jobs) {
-      if (state.activeDownloads[item.id]) {
-        queuedDownloads.delete(item.id);
-        continue;
-      }
+  async function worker() {
+    while (readyDownloads.size) {
+      const job = readyDownloads.values().next().value;
+      readyDownloads.delete(job);
+      if (job.phase !== 'queued') continue;
+      const { id, repo, item, policy } = job;
+      job.phase = 'running';
+      state.activeDownloads[id] = downloadState(job);
+      runningDownloads++;
+      started++;
       try {
-        manualDownloads.add(item.id);
-        await downloadEntry(repo, item);
+        const args = { id: repo.backendId, path: item.path };
+        if (policy === 'inherit') args.inherit = true;
+        else if (policy === 'pinned' || (!policy && item.alwaysOffline)) args.pinned = true;
+        await invoke('download_file', args);
         completed++;
       } catch (error) {
-        failures.push(`${repo.name}/${item.path} · ${error}`);
+        if (String(error) === '下载已停止') continue;
+        const latest = findItemAcrossRepos(id);
+        if (job.phase !== 'stopping' && latest?.item.contentHash === item.contentHash &&
+            latest?.item.devices.length && !hasOnlineHolder(latest.repo, latest.item)) {
+          job.phase = 'waiting';
+          state.activeDownloads[id] = downloadState(job);
+          toasts.info('连接已断开，持有设备上线后将自动开始下载');
+        } else {
+          failures.push(`${repo.name}/${item.path} · ${error}`);
+        }
       } finally {
-        queuedDownloads.delete(item.id);
-        manualDownloads.delete(item.id);
-        delete state.activeDownloads[item.id];
+        runningDownloads--;
+        if (job.phase !== 'waiting') removeJob(job);
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(3, queue.length) }, run));
+  const workers = Array.from({ length: Math.max(0, 3 - runningDownloads) }, worker);
+  redraw();
+  if (!started) return;
+  await Promise.all(workers);
   await loadFolders().catch(error => notices.error('刷新文件列表失败', error));
   redraw();
   if (failures.length) notices.error(`已下载 ${completed} 个，失败 ${failures.length} 个`, failures.join('\n'));
-  else toasts.success(`已下载 ${completed} 个文件`);
+  else if (completed) toasts.success(`已下载 ${completed} 个文件`);
+}
+
+function startDownload(id, event) {
+  event?.stopPropagation();
+  const found = findItemAcrossRepos(id);
+  if (!found || state.activeDownloads[id] || downloads.has(id)) return;
+  if (found.item.type === 'folder') return setEntryAvailability(id, 'offline');
+  if (found.item.availability === 'local') return openLocalFile(id);
+  return enqueueDownloads([found]);
+}
+
+function batchDownloadSelected() {
+  const files = [...selectedFiles()];
+  clearSelection();
+  return enqueueDownloads(files);
+}
+
+async function cancelDownload(id, event) {
+  event?.stopPropagation();
+  const found = findItemAcrossRepos(id);
+  const job = downloads.get(id);
+  const active = state.activeDownloads[id];
+  if (!found || !active || active.phase === 'stopping') return;
+  const phase = job?.phase;
+  const queued = phase === 'waiting' || phase === 'queued';
+  // Change phase synchronously so an online event cannot start a cancelled job.
+  if (job) {
+    readyDownloads.delete(job);
+    job.phase = 'stopping';
+  }
+  active.phase = 'stopping';
+  redraw();
+  try {
+    const stopped = await invoke('cancel_download', {
+      id: found.repo.backendId, path: found.item.path, queued,
+    });
+    if (stopped || queued) {
+      if (job) removeJob(job);
+      else if (state.activeDownloads[id] === active) delete state.activeDownloads[id];
+      toasts.info('已停止下载 ' + found.item.name);
+    } else {
+      toasts.info('下载已结束或正在保存文件');
+    }
+  } catch (error) {
+    if (job && downloads.get(id) === job) {
+      job.phase = phase;
+      active.phase = phase;
+      if (queued) void reconcileDownloads();
+    } else delete active.phase;
+    notices.error('停止下载失败', error);
+  } finally {
+    redraw();
+  }
 }
 
 function freeLocalSpace(id, event) {
@@ -379,6 +466,9 @@ function freeLocalSpace(id, event) {
 async function setEntryAvailability(id, availability) {
   const found = findItemAcrossRepos(id);
   if (!found) return;
+  if (found.item.type === 'file' && found.item.availability === 'cloud' && availability !== 'online') {
+    return enqueueDownloads([found], availability);
+  }
   return applyAvailability(found.repo, found.item.path, availability, id);
 }
 
@@ -392,7 +482,18 @@ async function applyAvailability(repo, path, availability, id) {
   if (entryActions.has(id)) return;
   entryActions.add(id);
   try {
-    await invoke('set_availability', { id: repo.backendId, path, availability });
+    const files = collectAllFiles(repo.files).filter(item => item.type === 'file' &&
+      (!path || item.path === path || item.path.startsWith(path + '/')));
+    if (availability === 'online') {
+      for (const item of files) {
+        if (state.activeDownloads[item.id]) await cancelDownload(item.id);
+      }
+    }
+    const deferDownloads = availability !== 'online' && files.some(item => item.availability === 'cloud');
+    await invoke('set_availability', { id: repo.backendId, path, availability, deferDownloads });
+    if (deferDownloads) {
+      await enqueueDownloads(files.map(item => ({ repo, item })), 'inherit');
+    }
     toasts.success(availability === 'online' ? '已释放本地空间' : '已更新可用性');
   } catch (error) {
     notices.error('更新可用性失败', error, { blocking: true });
@@ -495,7 +596,11 @@ function renderDownloadChart(drawer) {
 
 function renderTransferBar() {
   const count = transfers.active.length;
-  byId('transferStatusIndicator').textContent = count ? count + ' 项传输中' :
+  const pending = [...downloads.values()].filter(job => ['waiting', 'queued'].includes(job.phase));
+  const waiting = pending.filter(job => job.phase === 'waiting').length;
+  const labels = [count && count + ' 项传输中', waiting && waiting + ' 项等待上线',
+    pending.length > waiting && (pending.length - waiting) + ' 项排队中'].filter(Boolean);
+  byId('transferStatusIndicator').textContent = labels.length ? labels.join(' · ') :
     (connecting || syncing.size ? '检查同步' : '传输空闲');
   byId('totalDownloadSpeed').textContent = formatBytes(downloadSpeed) + '/s';
   byId('totalUploadSpeed').textContent = formatBytes(uploadSpeed) + '/s';
@@ -507,6 +612,13 @@ function renderTransferBar() {
   drawer.className = 'space-y-1 text-xs text-slate-500';
   const deviceName = peer => state.repos.flatMap(repo => repo.devices)
     .find(device => device.peerId === peer)?.name ?? peer.slice(0, 8);
+  function addStop(line, id) {
+    const stop = document.createElement('button');
+    stop.textContent = '停止下载';
+    stop.className = 'ml-2 text-rose-500';
+    stop.addEventListener('click', event => cancelDownload(id, event));
+    line.append(stop);
+  }
   const rows = transfers.active.map(transfer => {
     const line = document.createElement('div');
     const folder = state.repos.find(repo => repo.backendId === transfer.folder_id);
@@ -514,8 +626,19 @@ function renderTransferBar() {
     const progress = transfer.size ? Math.floor(100 * transfer.processed / transfer.size) : 0;
     line.textContent = status + ' · ' + transfer.path + ' · ' + progress + '%';
     line.className = 'break-all';
+    if (!transfer.upload && folder) {
+      const id = ids.get(folder.id + '/file:' + transfer.path);
+      if (id && state.activeDownloads[id]) addStop(line, id);
+    }
     return line;
   });
+  for (const job of pending) {
+    const line = document.createElement('div');
+    line.className = 'break-all';
+    line.textContent = downloadPhaseLabel(job) + ' · ' + job.repo.name + ' / ' + job.item.path;
+    addStop(line, job.id);
+    rows.push(line);
+  }
   const totals = document.createElement('div');
   totals.textContent = '本次运行实际传输  ↓ ' + formatBytes(transfers.received_bytes) +
     '  ↑ ' + formatBytes(transfers.sent_bytes);
@@ -540,7 +663,7 @@ async function sampleTransfers() {
   while (state.speedHistory[0].time < now - speedWindowMs) state.speedHistory.shift();
   const previous = new Map(transfers.active.map(transfer => [transfer.id, transfer]));
   const active = {};
-  for (const id of manualDownloads) active[id] = { progress: 0, speed: 0, eta: null, sources: [] };
+  for (const [id, job] of downloads) active[id] = downloadState(job);
   if (next.active.some(transfer => !transfer.upload)) {
     for (const repo of state.repos) {
       for (const item of collectAllFiles(repo.files)) {
@@ -552,6 +675,7 @@ async function sampleTransfers() {
         const logical = elapsed && old ? (download.processed - old.processed) / elapsed : 0;
         const speed = elapsed && old ? (download.bytes - old.bytes) / elapsed : 0;
         const name = repo.devices.find(device => device.peerId === download.peer)?.name ?? '共享节点';
+        if (active[item.id]?.phase === 'stopping') continue;
         active[item.id] = {
           progress: download.size ? 100 * download.processed / download.size : 0,
           speed, eta: logical > 0 ? Math.ceil((download.size - download.processed) / logical) : null,
@@ -953,7 +1077,7 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 const actions = {
   startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
   openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, showPending,
-  cancelDownload: (_id, event) => { event?.stopPropagation(); notices.pending('停止下载'); },
+  cancelDownload,
   batchPinSelected: () => notices.pending('批量设为始终可用'),
 };
 Object.assign(window, actions);
