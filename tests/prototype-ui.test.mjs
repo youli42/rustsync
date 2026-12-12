@@ -681,3 +681,22 @@ test('设置页打开期间后台索引发生变化时同时更新缩略图数�
   assert.match(ui.byId('indexCoverage').textContent, /已缓存 1 张/);
   assert.equal(ui.byId('indexThumbSizeText').textContent, '500 B');
 });
+
+test('下载文件夹保留子项的固定设置，整组停止后不会因上线重启', async () => {
+  const ui = desktop([share('A', [
+    {path:'dir/sub/a', holders:['nas'], pinned:true}, {path:'dir/b', holders:['nas']},
+    {path:'dir/c', local:true, pinned:true}, {path:'other', holders:['nas']},
+  ])]);
+  const dir = ui.getActiveRepo().files.find(item => item.path === 'dir');
+  await ui.startDownload(dir.id);
+  assert.equal(Object.keys(ui.state.activeDownloads).length, 2);
+  assert.match(ui.byId('fileTableBody').innerHTML, /停止文件夹下载/);
+  await ui.stopFolderDownloads(dir.id);
+  assert.equal(Object.keys(ui.state.activeDownloads).length, 0);
+  ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+  assert.equal(ui.calls.some(c => c.command === 'download_file'), false);
+  await ui.startDownload(dir.id);
+  assert.equal(ui.calls.some(c => c.command === 'set_availability'), false);
+  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file').map(c => [c.path,!!c.pinned]).sort(),
+    [['dir/b',false],['dir/sub/a',true]]);
+});

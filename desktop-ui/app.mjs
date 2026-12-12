@@ -410,7 +410,10 @@ function startDownload(id, event) {
   event?.stopPropagation();
   const found = findItemAcrossRepos(id);
   if (!found || state.activeDownloads[id] || downloads.has(id)) return;
-  if (found.item.type === 'folder') return setEntryAvailability(id, 'offline');
+  if (found.item.type === 'folder') {
+    const files = collectAllFiles(found.item.children).filter(item => item.type === 'file');
+    return enqueueDownloads(files.map(item => ({ repo: found.repo, item })));
+  }
   if (found.item.availability === 'local') return openLocalFile(id);
   return enqueueDownloads([found]);
 }
