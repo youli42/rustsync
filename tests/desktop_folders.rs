@@ -739,6 +739,12 @@ async fn additions_under_online_only_folders_survive_sync_and_restart() {
     share.expire().await.unwrap();
     assert_eq!(fs::read(target.join("sub/new")).unwrap(), b"keep me");
     assert_eq!(fs::read(source.join("sub/new")).unwrap(), b"keep me");
+    folder.set_policy("sub", Availability::Online).unwrap();
+    folder.release("sub/new").await.unwrap();
+    fs::write(target.join("sub/new"), b"keep me").unwrap();
+    folder.sync(&code, true, false).await.unwrap();
+    assert_eq!(fs::read(target.join("sub/new")).unwrap(), b"keep me");
+    assert!(folder.index().unwrap().unwrap().files[0].local);
     node.stop().await.unwrap();
 }
 

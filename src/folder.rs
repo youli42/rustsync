@@ -409,6 +409,7 @@ impl FolderReplica {
         peer: crate::network::Peer,
         entries: &[FileEntry],
         force: bool,
+        contributions: &mut Vec<FileEntry>,
     ) -> Result<bool> {
         if peer.share.is_none() {
             return Ok(false);
@@ -431,9 +432,11 @@ impl FolderReplica {
         for entry in local {
             let current = versions.get(entry.path.as_str()).copied();
             let baseline = manifest.get(&entry.path).map(String::as_str);
-            if current == Some(&entry.hash) && baseline.is_none() {
+            if current == Some(&entry.hash)
+                && (baseline != current || catalog.is_released(&entry)?)
+            {
                 // A local addition can already exist remotely after a lost upload reply.
-                catalog.accept_local_copy(&entry)?;
+                contributions.push(entry);
                 continue;
             }
             if current == Some(&entry.hash) || current != baseline {
@@ -453,7 +456,7 @@ impl FolderReplica {
             {
                 Ok(true) => {
                     staged.persist(cache.join(&entry.hash))?;
-                    catalog.accept_local_copy(&entry)?;
+                    contributions.push(entry);
                     uploaded = true;
                 }
                 Ok(false) => {}
@@ -558,7 +561,11 @@ impl FolderReplica {
     ) -> Result<FolderSyncReport> {
         let mode = self.sync_mode()?;
         let (peer, mut entries) = self.receiver.sync_connection(pairing, None, force).await?;
-        if self.upload_changes(peer, &entries, force).await? {
+        let mut contributions = Vec::new();
+        if self
+            .upload_changes(peer, &entries, force, &mut contributions)
+            .await?
+        {
             entries = self
                 .receiver
                 .sync_connection(&peer.to_string(), None, false)
@@ -567,6 +574,7 @@ impl FolderReplica {
         }
         let relative_paths: BTreeSet<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
         let mut catalog = Catalog::open(&self.receiver.state)?;
+        catalog.accept_local_copies(&contributions)?;
         let manifest = catalog.materialized_files()?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let guard = self.lock().await?;

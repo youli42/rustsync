@@ -1501,20 +1501,39 @@ impl Catalog {
     }
 
     /// A file contributed here has the same retention policy as a manual download.
-    pub fn accept_local_copy(&self, entry: &FileEntry) -> Result<()> {
-        use crate::storage::{Availability, Storage};
-        Storage::update(&self.1, |saved| {
+    pub fn accept_local_copies(&mut self, files: &[FileEntry]) -> Result<()> {
+        use crate::storage::Availability;
+        if files.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut saved = read_storage(&tx)?;
+        let now = crate::storage::now();
+        for entry in files {
+            // A stale peer may have returned an older directory after our upload.
+            // Never mark unconfirmed files as deletable members of that directory.
+            let (_, confirmed) = lookup(&tx, &entry.path).context("等待发布端确认新增文件")?;
+            ensure!(entry.hash == confirmed.hash, "等待发布端确认文件版本");
             if saved.policy(&entry.path) != Some(Availability::Pinned) {
-                saved.set_policy(&entry.path, Availability::Offline);
-            } else {
                 saved
-                    .accessed
-                    .insert(entry.path.clone(), crate::storage::now());
+                    .policies
+                    .insert(entry.path.clone(), Availability::Offline);
             }
-        })?;
-        self.0
-            .execute("DELETE FROM released_files WHERE path=?1", [&entry.path])?;
-        self.mark_materialized(entry)
+            saved.accessed.insert(entry.path.clone(), now);
+            tx.execute("DELETE FROM released_files WHERE path=?1", [&entry.path])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO materialized_files VALUES (?1, ?2)",
+                params![entry.path, entry.hash],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO storage_settings VALUES (1, ?1)",
+            [serde_json::to_string(&saved)?],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn mark_materialized(&self, entry: &FileEntry) -> Result<()> {
