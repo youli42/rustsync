@@ -490,10 +490,13 @@ async fn inventories_survive_reopening_and_only_count_the_indexed_version() {
     let share = owner.host_folder(&source).await.unwrap();
     let reopened = share.info().await.unwrap();
     assert_eq!(before.inventory_times, reopened.inventory_times);
-    assert_eq!(reopened.entries[0].holders, [member_id.clone()]);
+    assert_eq!(
+        reopened.entries[0].holders,
+        std::slice::from_ref(&member_id)
+    );
     let folder = FolderReplica::open(&member, &target).unwrap();
     let index = folder.index().unwrap().unwrap();
-    assert_eq!(index.files[0].holders, [owner_id.clone()]);
+    assert_eq!(index.files[0].holders, std::slice::from_ref(&owner_id));
     assert!(index.inventory_times[&owner_id] > 0);
     folder.release("data").await.unwrap();
     folder.sync(&index.peer, true, false).await.unwrap();
