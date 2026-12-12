@@ -727,7 +727,11 @@ async fn start_listener(
         .into_iter()
         .next()
         .context("no bound socket")?;
-    *direct_peers.listener.write().unwrap() = Some(endpoint.clone());
+    {
+        let mut slot = direct_peers.listener.write().unwrap();
+        ensure!(slot.is_none(), "a peer listener is already running");
+        *slot = Some(endpoint.clone());
+    }
     let mut local_hosts = Vec::new();
     let addr = if bound.ip().is_unspecified() {
         let mut addresses: Vec<_> = endpoint
@@ -1853,14 +1857,18 @@ async fn routed_dial(
     peers: &DirectPeers,
     scope: Option<ShareId>,
 ) -> Result<Connection> {
-    if let Some((mesh, addr)) = scope
-        .or(peer.share)
-        .and_then(|share| peers.presence.target(share, peer.id))
-    {
-        let conn = timeout(IO_TIMEOUT, mesh.connect(addr, presence::mesh::ALPN)).await??;
-        return select_share(conn, peer).await;
-    }
-    dial(endpoint, peer, hosts, peers).await
+    let Some(share) = scope.or(peer.share) else {
+        return dial(endpoint, peer, hosts, peers).await;
+    };
+    // A newly discovered route must be usable even while a UDP dial is pending.
+    // Once selected, the inner session survives subsequent next-hop changes.
+    let (mesh, addr) = tokio::select! {
+        biased;
+        ready=peers.presence.wait_target(share,peer.id)=>ready,
+        result=dial(endpoint,peer,hosts,peers)=>return result,
+    };
+    let conn = timeout(IO_TIMEOUT, mesh.connect(addr, presence::mesh::ALPN)).await??;
+    select_share(conn, peer).await
 }
 
 async fn dial(

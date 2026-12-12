@@ -94,6 +94,15 @@ async fn offline_creator_chain() {
                 .is_none()
         );
     }
+    // A fresh CLI process must be able to join via B without the creator.
+    nodes.pop().unwrap().stop().await.unwrap();
+    a.release("body").unwrap();
+    let cli = Receiver::open(&a.state).unwrap();
+    restrict(&cli, &[&b]);
+    let session = cli.join_saved_network().await.unwrap().unwrap();
+    wait_route(&cli, share, &d).await;
+    assert_eq!(fs::read(cli.get("body").await.unwrap()).unwrap(), bytes);
+    session.stop().await.unwrap();
     assert_eq!(fs::read(b.get("body").await.unwrap()).unwrap(), bytes);
     for node in nodes {
         node.stop().await.unwrap();

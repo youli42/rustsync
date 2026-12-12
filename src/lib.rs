@@ -48,7 +48,7 @@ pub struct PeerNode {
     running: Option<network::RunningShare>,
     peer: network::Peer,
     listener: Arc<Mutex<Option<peer::Addresses>>>,
-    announcements: tokio::task::JoinHandle<()>,
+    announcements: Option<tokio::task::JoinHandle<()>>,
     subscriptions: tokio::task::JoinHandle<()>,
 }
 
@@ -62,7 +62,9 @@ impl PeerNode {
     }
 
     pub async fn stop(mut self) -> Result<()> {
-        self.announcements.abort();
+        if let Some(task) = self.announcements.take() {
+            task.abort();
+        }
         self.subscriptions.abort();
         self.running.take().expect("running peer node").stop().await
     }
@@ -70,7 +72,9 @@ impl PeerNode {
 
 impl Drop for PeerNode {
     fn drop(&mut self) {
-        self.announcements.abort();
+        if let Some(task) = self.announcements.take() {
+            task.abort();
+        }
         self.subscriptions.abort();
         let mut listener = self
             .listener
@@ -862,6 +866,30 @@ impl Receiver {
         self.direct_peers.presence.events()
     }
 
+    /// Attach one-shot CLI operations to a saved network. Never publish an
+    /// ephemeral listening address or register folders on this client.
+    pub async fn join_saved_network(&self) -> Result<Option<PeerNode>> {
+        if Catalog::open(&self.state)?.replica_owner()?.is_none() {
+            return Ok(None);
+        }
+        let identity = Catalog::open(&self.identity_state)?.identity()?;
+        let running = network::start_replica(
+            identity,
+            "0.0.0.0:0".parse()?,
+            network::Router::default(),
+            self.direct_peers.clone(),
+        )
+        .await?;
+        let subscriptions = tokio::spawn(self.clone().subscribe_presence());
+        Ok(Some(PeerNode {
+            peer: running.peer,
+            running: Some(running),
+            listener: self.listener.clone(),
+            subscriptions,
+            announcements: None,
+        }))
+    }
+
     /// Serve the active share's signed index and locally cached files to its members.
     pub async fn start_peer(&self, bind: SocketAddr) -> Result<PeerNode> {
         let identity = Catalog::open(&self.identity_state)?.identity()?;
@@ -904,7 +932,7 @@ impl Receiver {
             running: Some(running),
             peer,
             listener: self.listener.clone(),
-            announcements,
+            announcements: Some(announcements),
             subscriptions,
         })
     }

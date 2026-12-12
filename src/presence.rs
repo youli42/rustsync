@@ -168,6 +168,7 @@ pub(crate) struct Hub {
     policy: mesh::Policy,
     snapshot: watch::Sender<BTreeSet<SharedConnection>>,
     events: broadcast::Sender<SharedConnectionEvent>,
+    routes_changed: watch::Sender<()>,
 }
 
 impl Default for Hub {
@@ -177,6 +178,7 @@ impl Default for Hub {
             policy: mesh::Policy::default(),
             snapshot: watch::Sender::default(),
             events: broadcast::channel(256).0,
+            routes_changed: watch::Sender::default(),
         }
     }
 }
@@ -242,6 +244,7 @@ impl Hub {
         for shared in groups.values() {
             shared.rebuild();
         }
+        self.routes_changed.send_replace(());
         let current: BTreeSet<_> = groups
             .iter()
             .flat_map(|(share, shared)| {

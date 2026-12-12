@@ -377,6 +377,9 @@ impl Hub {
                 .endpoint = Some(ep.clone());
             ready.push((id, ep));
         }
+        if !ready.is_empty() {
+            self.routes_changed.send_replace(());
+        }
         Ok(ready)
     }
     pub(crate) fn unbind_mesh(&self) {
@@ -384,6 +387,21 @@ impl Hub {
             s.mesh.endpoint = None;
         }
     }
+    pub(crate) async fn wait_target(
+        &self,
+        share: ShareId,
+        id: EndpointId,
+    ) -> (Endpoint, iroh::EndpointAddr) {
+        let mut updates = self.routes_changed.subscribe();
+        loop {
+            if let Some(target) = self.target(share, id) {
+                return target;
+            }
+            // The sender is owned by this hub.
+            updates.changed().await.expect("hub is alive");
+        }
+    }
+
     pub(crate) fn target(
         &self,
         share: ShareId,

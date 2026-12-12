@@ -76,6 +76,14 @@ enum Command {
 async fn main() -> Result<()> {
     let Cli { state, command } = Cli::parse();
     let receiver = Receiver::open(&state)?;
+    let _network = if matches!(command, Command::Sync { .. } | Command::Get { .. }) {
+        receiver.join_saved_network().await.unwrap_or_else(|err| {
+            eprintln!("Mesh unavailable: {err:#}");
+            None
+        })
+    } else {
+        None
+    };
     match command {
         Command::Share {
             directory,
