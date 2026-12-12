@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 import { indexTree, parseAttribute } from '../desktop-ui/prototype-bridge.mjs';
 
 const html = readFileSync(new URL('../desktop-ui/index.html', import.meta.url), 'utf8');
-const prototypeSource = readFileSync(new URL('../desktop-ui/prototype.js', import.meta.url), 'utf8');
+const prototypeSource = readFileSync(new URL('../desktop-ui/coverage.js', import.meta.url), 'utf8') + '\n' + readFileSync(new URL('../desktop-ui/prototype.js', import.meta.url), 'utf8');
 
 test('软件设置从侧栏进入，仓库设置从各自菜单进入', () => {
   assert.match(html, /data-on-click="openAddRepoModal\(\)"/);
@@ -134,6 +134,7 @@ function desktop(published, received = []) {
   const calls = [], messages = [], nodes = new Map();
   function element() {
     return {
+      showModal() { this.open = true; }, close() { this.open = false; },
       dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {} },
       addEventListener() {}, setCustomValidity() {}, querySelector() {}, querySelectorAll: () => [],
       replaceChildren(...children) { this.children = children; },
@@ -173,7 +174,8 @@ function desktop(published, received = []) {
 }
 
 function share(id, entries, names = {}) {
-  return { share_id: id, directory: id, entries, allowed: Object.keys(names), member_names: names };
+  const inventory_times = Object.fromEntries(entries.flatMap(e => e.holders || []).map(id => [id, Date.now()]));
+  return { share_id: id, directory: id, entries, inventory_times, allowed: Object.keys(names), member_names: names };
 }
 
 test('软件设置打开时左栏仍会刷新设备连接，不重置正在编辑的设置', () => {
@@ -257,18 +259,18 @@ test('从跨仓库搜索结果进入目录后退出搜索，目录被移除时�
   assert.equal(ui.state.cardDirectory, 'a');
 });
 
-test('无已连接副本时展示无法使用，连接变化会更新筛选、卡片及仓库状态', () => {
+test('区分直连、间接在线和离线副本，连接变化会更新筛选、卡片及仓库状态', () => {
   const ui = desktop([share('A', [
     { path: 'local', local: true, size: 1, holders: [] },
     { path: 'remote', local: false, size: 1, holders: ['nas'] },
     { path: 'unknown', local: false, size: 1, holders: [] },
   ])]);
-  assert.match(ui.byId('repoHealthPill').innerHTML, /2 项无法使用/);
+  assert.match(ui.byId('repoHealthPill').innerHTML, /2 项待确认/);
   ui.setStatusFilter('unavailable');
   assert.deepEqual(ui.visible(), ['remote', 'unknown']);
   ui.state.fileView = 'grid';
   ui.renderFileTable();
-  assert.match(ui.byId('fileCardView').innerHTML, /无法使用/);
+  assert.match(ui.byId('fileCardView').innerHTML, /仅离线持有/);
   ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
   assert.deepEqual(ui.visible(), ['unknown']);
   ui.setStatusFilter('cloud');
@@ -276,7 +278,8 @@ test('无已连接副本时展示无法使用，连接变化会更新筛选、�
   ui.updateSharedConnections([]);
   assert.deepEqual(ui.visible(), []);
   ui.updateSharedConnections([{ share: 'A', first: 'nas', second: 'another' }]);
-  assert.deepEqual(ui.visible(), ['remote']);
+  assert.deepEqual(ui.visible(), []);
+  assert.match(ui.byId('coverageSummary').innerHTML, /66.6%/);
   ui.setStatusFilter('local');
   assert.deepEqual(ui.visible(), ['local']);
 });
@@ -409,4 +412,48 @@ test('跨仓库同路径同哈希的传输只更新目标仓库', async () => {
   const [a, b] = ui.state.repos.map(repo => repo.files[0].id);
   assert.equal(ui.state.activeDownloads[a], undefined);
   assert.equal(ui.state.activeDownloads[b].progress, 30);
+});
+
+test('覆盖率按文件计数，区分历史和近期清单，上线建议只计算新增文件', () => {
+  const repo = share('A', [
+    { path: 'local', size: 1, local: true, holders: ['a'] },
+    { path: 'nested/direct', size: 2, holders: ['a', 'a', 'b'] },
+    { path: 'shared', size: 3, holders: ['b', 'c'] },
+    { path: 'onlyB', size: 4, holders: ['b'] },
+    { path: 'onlyC', size: 5, holders: ['c'] },
+    { path: 'lost', size: 6, holders: [] },
+    { path: 'old', size: 7, holders: ['old'] },
+  ], { a: 'NAS', b: '离线<B>', c: '笔记本', old: '历史' });
+  repo.inventory_times.old -= 120000;
+  const ui = desktop([repo, share('B', [{ path: 'local', local: true, size: 1 }])]);
+  ui.updateSharedConnections(['a', 'old'].map(second => ({ share: 'A', first: 'local', second })));
+  const s = ui.summarizeCopies([ui.getActiveRepo()], true);
+  assert.deepEqual([s.count, s.bytes, s.local, s.direct, s.online, s.known], [7, 28, 1, 2, 2, 6]);
+  assert.deepEqual([s.unique, s.missing, s.waiting, s.stale], [3, 1, 3, 1]);
+  assert.deepEqual(Array.from(ui.suggestedDevices(s), step => [step.id, step.gain]), [['b', 2], ['c', 1]]);
+  assert.equal(s.devices.get('b').atRisk, 4);
+  ui.openCoverage(false);
+  assert.match(ui.byId('coverageBody').innerHTML, /离线&lt;B&gt;（\+2）/);
+  ui.inspectCoverage('risk', 2);
+  assert.match(ui.byId('coverageFiles').innerHTML, /onlyB/);
+  assert.doesNotMatch(ui.byId('coverageFiles').innerHTML, /shared/);
+  ui.changeCopyGoal(3);
+  assert.match(ui.byId('coverageFiles').innerHTML, /低于目标 · 7 个文件/);
+  ui.openCoverage(true);
+  assert.match(ui.byId('coverageBody').innerHTML, /8 个文件/);
+  ui.inspectCoverage('direct');
+  ui.locateCopy(1);
+  assert.equal(ui.byId('coverageDialog').open, false);
+  assert.ok(ui.visible().includes('nested/direct'));
+});
+
+test('未报告的设备不计作持有者，空仓库和接近完整的仓库不会误报完整', () => {
+  const ui = desktop([], [{ id: 'in', directory: 'in', index: {
+    peer: 'owner@host', share_id: 'x', files: [{ path: 'remote', size: 1, holders: [] }],
+  } }]);
+  ui.updateSharedConnections([{ share: 'x', first: 'local', second: 'owner' }]);
+  const s = ui.summarizeCopies(ui.state.repos);
+  assert.deepEqual([s.direct, s.known, s.unknown, s.missing], [0, 0, 1, 0]);
+  assert.equal(ui.coveragePercent(0, 0), '—');
+  assert.equal(ui.coveragePercent(99999, 100000), '99.9%');
 });

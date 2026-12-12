@@ -146,8 +146,7 @@
     }
 
     function isFileUnavailable(item, repo) {
-      return item.availability === 'cloud'
-        && !item.devices?.some(id => deviceInRepo(id, repo)?.online);
+      return item.availability === 'cloud' && copyStatus(item, repo) !== 'direct';
     }
 
     function getFileIconName(ext) {
@@ -395,6 +394,8 @@
         titleEl.textContent = state.searchQuery.trim() ? `跨设备搜索: "${state.searchQuery.trim()}"` : repo.name;
       }
       document.getElementById('currentRepoDetails')?.classList.toggle('hidden', !repo.id);
+      const summary = document.getElementById('coverageSummary');
+      summary.hidden = !repo.id || Boolean(state.searchQuery.trim());
       if (!repo.id) return;
 
       const pillEl = document.getElementById('currentRepoBackendPill');
@@ -409,19 +410,12 @@
           : '端到端传输加密已默认开启';
       }
 
-      if (healthEl) {
-        const unavailableCount = collectAllFiles(repo.files).filter(f => f.type === 'file' && isFileUnavailable(f, repo)).length;
-        if (unavailableCount > 0) {
-          healthEl.className = 'inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 transition-colors';
-          healthEl.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span><span>${unavailableCount} 项无法使用</span>`;
-        } else if (repo.received) {
-          healthEl.className = 'inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400';
-          healthEl.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span><span>已同步索引</span>';
-        } else {
-          healthEl.className = 'inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 transition-colors';
-          healthEl.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span><span>可完整还原</span>`;
-        }
-      }
+      const stats = summarizeCopies([repo]);
+      if (!summary.hidden) summary.innerHTML = coverageStrip(stats);
+      const pending = stats.count - stats.direct;
+      healthEl.className = pending ? 'text-[11px] text-amber-600' : 'text-[11px] text-slate-500';
+      healthEl.innerHTML = pending ? pending + ' 项待确认' : stats.count ? '预计可凑齐' : '空仓库';
+      healthEl.hidden = Boolean(state.searchQuery.trim());
     }
 
     const rowColors = {
@@ -514,7 +508,7 @@
         </button>` : '';
         const download = state.activeDownloads[item.id];
         const cardStatus = folder ? item.filesCount + ' 个文件' : download ? Math.round(download.progress) + '% 下载中' :
-          isFileUnavailable(item, home) ? '无法使用' : item.availability === 'cloud' ? '在线' :
+          item.availability === 'cloud' ? copyLabels[copyStatus(item, home)] :
           item.alwaysOffline ? '始终离线' : '已下载';
         const info = folder
           ? [formatBytes(item.totalSize), item.localCount + ' 个已下载'].join(' · ')
@@ -604,13 +598,13 @@
             </span>
           `;
         } else if (unavailable) {
-          statusBadge = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 text-[10px] font-medium text-amber-600 dark:text-amber-400 shrink-0" title="暂无已连接的持有设备，仍可尝试下载"><i data-lucide="alert-circle" class="w-3 h-3"></i>无法使用</span>`;
+          statusBadge = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 text-[10px] font-medium text-amber-600 dark:text-amber-400 shrink-0" title="尚未确认直连来源，仍可尝试下载"><i data-lucide="alert-circle" class="w-3 h-3"></i>${copyLabels[copyStatus(item, targetRepo)]}</span>`;
         } else if (item.alwaysOffline && !isCloud) {
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0" title="始终可用"><i data-lucide="check-circle-2" class="w-3.5 h-3.5 fill-emerald-500/15"></i></span>`;
         } else if (item.availability === 'local') {
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-emerald-500 shrink-0" title="本地可用"><i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i></span>`;
         } else if (!folder) {
-          statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-sky-500 shrink-0" title="在线可用"><i data-lucide="cloud" class="w-3.5 h-3.5"></i></span>`;
+          statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-sky-500 shrink-0" title="近期有直连副本，预计可下载"><i data-lucide="cloud" class="w-3.5 h-3.5"></i></span>`;
         }
 
         const dotsHtml = (item.devices || []).map(id => {
@@ -1046,7 +1040,7 @@
           <!-- 持有节点 -->
           <div class="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3 space-y-1">
             <div class="text-[11px] font-medium text-slate-400 mb-1">持有节点</div>
-            ${unavailable ? '<span class="text-xs text-amber-600">暂无已连接的持有设备</span>' : ''}
+            ${unavailable ? `<span class="text-xs text-amber-600">${copyLabels[copyStatus(item, repo)]}</span>` : ''}
             ${devicesList}
           </div>
         </div>

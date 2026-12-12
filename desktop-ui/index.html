@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="prototype.css">
   <link rel="stylesheet" href="notifications.css">
   <script defer src="assets/lucide.min.js"></script>
+  <script defer src="coverage.js"></script>
   <script defer src="prototype.js"></script>
   <script type="module" src="app.mjs"></script>
 </head>
@@ -120,7 +121,7 @@
             <div id="currentRepoDetails" class="hidden flex items-center gap-2.5 shrink-0">
               <span id="currentRepoBackendPill" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 shrink-0"></span>
               <i id="currentRepoLockIcon" data-lucide="shield-check" class="w-3.5 h-3.5 text-emerald-500 shrink-0"></i>
-              <button id="repoHealthPill" data-on-click="toggleUnavailableFilter()" title="点击筛选无法使用的文件"></button>
+              <button id="repoHealthPill" data-on-click="toggleUnavailableFilter()" title="筛选当前没有近期直连副本的文件"></button>
             </div>
           </div>
 
@@ -179,9 +180,9 @@
                 <div class="flex flex-wrap gap-1.5" id="filterStatusGroup">
                   <button type="button" data-on-click="setStatusFilter('all')" data-filter="all" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900">全部</button>
                   <button type="button" data-on-click="setStatusFilter('local')" data-filter="local" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">本地可用</button>
-                  <button type="button" data-on-click="setStatusFilter('cloud')" data-filter="cloud" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">在线可用</button>
+                  <button type="button" data-on-click="setStatusFilter('cloud')" data-filter="cloud" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">预计可下载</button>
                   <button type="button" data-on-click="setStatusFilter('offline')" data-filter="offline" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">始终可用</button>
-                  <button type="button" data-on-click="setStatusFilter('unavailable')" data-filter="unavailable" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">无法使用</button>
+                  <button type="button" data-on-click="setStatusFilter('unavailable')" data-filter="unavailable" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">暂无直连副本</button>
                 </div>
               </div>
 
@@ -224,6 +225,7 @@
           </div>
         </div>
 
+        <button type="button" id="coverageSummary" hidden data-on-click="openCoverage(false)" aria-label="查看文件分布与覆盖率"></button>
         <!-- 文件列表滚动区域 -->
         <nav id="directoryTrail" aria-label="当前目录" hidden></nav>
         <div id="fileScrollArea" class="flex-1 overflow-y-auto relative">
@@ -492,6 +494,19 @@
   <div id="toastContainer" class="rs-toast-host" popover="manual" role="region" aria-label="通知" aria-live="polite" aria-relevant="additions text"></div>
 
   <!-- 全屏阻塞对话框：仅警告/错误与需要复制的关键结果 -->
+  <dialog id="coverageDialog" aria-labelledby="coverageTitle">
+    <div class="coverage-heading">
+      <div><h2 id="coverageTitle">文件分布</h2><p id="coverageScope"></p></div>
+      <div class="coverage-tools">
+        <button data-on-click="openCoverage(false)" id="scopeRepo">当前仓库</button>
+        <button data-on-click="openCoverage(true)" id="scopeAll">全部仓库</button>
+        <button data-on-click="refreshCoverage()">刷新</button>
+        <form method="dialog"><button aria-label="关闭文件分布">关闭</button></form>
+      </div>
+    </div>
+    <div id="coverageBody"></div>
+  </dialog>
+
   <dialog id="notice" data-tone="info" class="rs-notice w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 p-5 shadow-xl backdrop:bg-slate-950/60" aria-labelledby="notice-title" aria-describedby="notice-body">
     <form method="dialog" class="rs-notice__form">
       <div class="rs-notice__head">

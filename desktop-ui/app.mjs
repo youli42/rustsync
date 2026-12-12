@@ -8,6 +8,10 @@ const toasts = createToasts(byId('toastContainer'));
 const notices = createNotices(byId('notice'), toasts);
 // 原型脚本是经典脚本，通过 window 复用同一套 toast。
 window.toasts = toasts;
+byId('coverageDialog').addEventListener('close', () => {
+  coverage = null;
+  byId('coverageBody').replaceChildren();
+});
 const setup = byId('share-setup');
 const shareBrowse = byId('share-browse');
 const shareStart = byId('share-start');
@@ -24,6 +28,7 @@ const identify = (repo, path) => {
 
 let folders = [[], []];
 let foldersSignature = '';
+let lastInventoryCheck = 0;
 let refreshing = false;
 let foldersRequest = 0;
 let foldersApplied = 0;
@@ -64,7 +69,7 @@ function shareMembers(shareId, known, names = {}, origin) {
   return [...ids].map(peerId => ({ peerId, name: names[peerId] || '成员 ' + peerId.slice(0, 8) }));
 }
 
-function repository(backendId, directory, records, { peers = [], shareId, received = false, pairing, backupDeleted, publisherId, syncMode, directories } = {}) {
+function repository(backendId, directory, records, { peers = [], inventoryTimes = {}, shareId, received = false, pairing, backupDeleted, publisherId, syncMode, directories } = {}) {
   if (!repoIds.has(backendId)) repoIds.set(backendId, 'repo-' + (repoIds.size + 1));
   const id = repoIds.get(backendId);
   const name = directory.replace(/^\\\\\?\\/, '').split(/[\\/]/).filter(Boolean).at(-1) ?? directory;
@@ -85,9 +90,12 @@ function repository(backendId, directory, records, { peers = [], shareId, receiv
       if (!names.has(holder)) names.set(holder, '成员 ' + holder.slice(0, 8));
     }
   }
+  for (const id of Object.keys(inventoryTimes)) {
+    if (!names.has(id)) names.set(id, '成员 ' + id.slice(0, 8));
+  }
   names.delete(localDeviceId);
   for (const [peerId, name] of names) {
-    devices.push({ id: peerId, peerId, name, ...connectionState(shareId, peerId) });
+    devices.push({ id: peerId, peerId, name, reported: inventoryTimes[peerId], ...connectionState(shareId, peerId) });
   }
   return {
     id, backendId, name, pairing, received, backupDeleted, syncMode,
@@ -108,7 +116,7 @@ function updateRepositories(preferred) {
       const publisherName = index.publisher_name || '发布端';
       return repository(id, directory, index.files, {
         received: true, backupDeleted: backup_deleted, syncMode: sync_mode, directories: index.directories, pairing: index.peer, shareId: index.share_id,
-        publisherId: origin, peers: [
+        inventoryTimes: index.inventory_times, publisherId: origin, peers: [
           { peerId: origin, name: publisherName },
           ...shareMembers(index.share_id, index.peers ?? [], index.member_names, origin),
         ],
@@ -116,7 +124,7 @@ function updateRepositories(preferred) {
     }),
     ...published.map(share => repository(share.share_id, share.directory, share.entries, {
       shareId: share.share_id, pairing: share.pairing, syncMode: share.sync_mode, directories: share.directories,
-      peers: shareMembers(share.share_id, share.allowed, share.member_names),
+      inventoryTimes: share.inventory_times, peers: shareMembers(share.share_id, share.allowed, share.member_names),
     })),
   ];
   const preferredId = repoIds.get(preferred);
@@ -318,7 +326,8 @@ async function batchDownloadSelected() {
   let unavailable = 0;
   for (const { repo, item } of selectedFiles()) {
     if (item.availability !== 'cloud' || state.activeDownloads[item.id] || queuedDownloads.has(item.id)) continue;
-    if (isFileUnavailable(item, repo)) {
+    // A connected member with an old report is still worth trying.
+    if (!item.devices.some(id => deviceInRepo(id, repo)?.online)) {
       unavailable++;
       continue;
     }
@@ -565,7 +574,18 @@ async function loadFolders(preferred) {
   if (request < foldersApplied) return;
   foldersApplied = request;
   const signature = JSON.stringify(result);
-  if (signature === foldersSignature && !preferred) return;
+  if (signature === foldersSignature && !preferred) {
+    // Expiration can change the estimate even without a new topology event.
+    if (state.repos.some(repo => repo.devices.some(device =>
+      device.online && device.reported && device.reported + 60000 > lastInventoryCheck
+      && device.reported + 60000 <= Date.now()))) {
+      renderFileTable();
+      renderInspector();
+    }
+    lastInventoryCheck = Date.now();
+    return;
+  }
+  lastInventoryCheck = Date.now();
   folders = result;
   foldersSignature = signature;
   updateRepositories(preferred);
@@ -943,6 +963,7 @@ const layoutActions = new Set(`batchFreeSelected browseRepo clearSearch clearSel
   handleSearchInput openCardDirectory openContextMenu openIpConnectModal resetAllFilters
   setDeviceFilter setReplicaOp setReplicaValue setSortBy setSortOrder setStatusFilter setTransferTab
   toggleAlwaysOffline toggleFilterPopover toggleFolderExpand toggleLeftSidebar toggleRepoDevices toggleRightSidebar
+  openCoverage refreshCoverage inspectCoverage changeCopyGoal coveragePage locateCopy
   toggleTheme toggleTransferDrawer toggleUnavailableFilter setFileView`.split(/\s+/));
 
 function dispatch(event) {

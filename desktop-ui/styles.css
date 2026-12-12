@@ -217,3 +217,57 @@
 .speed-time {
   @apply col-start-2;
 }
+
+/* Repository summary and the device inventory snapshot. */
+#coverageSummary:not([hidden]) {
+  @apply flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-100 bg-slate-50/80 px-6 py-2 text-[11px] text-slate-500 hover:bg-rust-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400 dark:hover:bg-slate-800;
+  font-variant-numeric: tabular-nums;
+}
+#coverageSummary b { @apply font-semibold text-slate-700 dark:text-slate-200; }
+#coverageSummary strong { @apply ml-auto font-medium text-rust-600 dark:text-orange-400; }
+#coverageDialog {
+  @apply m-auto rounded-2xl border border-slate-200 bg-white text-xs text-slate-700 shadow-2xl backdrop:bg-slate-950/50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200;
+  width: min(850px, 94vw);
+  max-height: 90vh;
+  font-variant-numeric: tabular-nums;
+  scroll-padding-top: 85px;
+}
+.coverage-heading {
+  @apply sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-slate-200 bg-white px-6 py-4 dark:border-slate-700 dark:bg-slate-900;
+}
+.coverage-heading > div:first-child { min-width: 0; }
+.coverage-heading h2 { @apply text-base font-semibold; }
+#coverageScope { @apply truncate text-[11px] text-slate-500 dark:text-slate-400; }
+.coverage-tools, .coverage-risks { @apply flex items-center gap-2; }
+.coverage-tools { @apply shrink-0; }
+.coverage-tools button, .coverage-risks button, .coverage-risks select {
+  @apply rounded-md bg-slate-100 px-2.5 py-1.5 text-[11px] font-medium hover:bg-slate-200 disabled:opacity-40 dark:bg-slate-800 dark:hover:bg-slate-700;
+}
+.coverage-tools button[data-active=true] { @apply bg-rust-50 text-rust-600 dark:bg-rust-500/15 dark:text-orange-400; }
+#coverageBody { @apply px-6 pb-6 pt-4; }
+.coverage-total { @apply mb-3 font-medium; }
+.coverage-metrics { @apply grid grid-cols-4 gap-3; }
+.coverage-metrics button {
+  @apply rounded-xl border border-slate-200 px-3.5 py-3 text-left text-[11px] text-slate-500 hover:border-orange-400 dark:border-slate-700 dark:text-slate-400 dark:hover:border-orange-400;
+}
+.coverage-metrics b { @apply my-1 block text-xl font-semibold text-slate-900 dark:text-white; }
+.coverage-metrics i { @apply mb-2 block h-1 rounded-full bg-slate-100 dark:bg-slate-700; }
+.coverage-metrics i i { @apply bg-slate-400; }
+.coverage-metrics button:nth-child(2) i i { @apply bg-emerald-500; }
+.coverage-metrics button:nth-child(3) i i { @apply bg-sky-500; }
+.coverage-metrics button:nth-child(4) i i { @apply bg-orange-400; }
+#coverageBody h3 { @apply mb-2 mt-5 text-sm font-semibold; }
+#coverageBody p { @apply my-1 leading-5; overflow-wrap: anywhere; }
+#coverageBody .coverage-note { @apply mt-2 text-[11px] text-slate-500 dark:text-slate-400; }
+.coverage-risks { @apply mt-3 flex-wrap gap-1.5; }
+.coverage-risks b { @apply ml-1; }
+.coverage-risks label { @apply ml-auto text-[11px]; }
+#coverageBody table { @apply mt-3 w-full text-left text-[11px]; }
+#coverageBody th { @apply whitespace-nowrap bg-slate-50 font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400; }
+#coverageBody th, #coverageBody td { @apply px-2.5 py-2.5; }
+#coverageBody td { @apply border-b border-slate-100 dark:border-slate-800; overflow-wrap: anywhere; }
+#coverageBody td:first-child { width: 23%; }
+#coverageBody td:not(:first-child) { white-space: nowrap; }
+#coverageBody #coverageFiles td:first-child { width: 44%; }
+#coverageBody #coverageFiles td:nth-child(3) { white-space: normal; }
+#coverageBody td button, .coverage-total button { @apply text-left font-medium text-sky-700 hover:underline dark:text-sky-400; overflow-wrap: anywhere; }
