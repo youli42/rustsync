@@ -447,6 +447,14 @@ impl FolderReplica {
         Ok(())
     }
 
+    /// Join and publish the verified list immediately. The scheduler handles bodies and images.
+    pub async fn join_directory(&self, pairing: &str) -> Result<()> {
+        self.receiver
+            .read_directory(pairing, None, false, true)
+            .await?;
+        Ok(())
+    }
+
     /// Refresh the signed file list and enabled image details without materializing files.
     pub async fn sync_index_only(&self, pairing: &str) -> Result<()> {
         self.receiver.sync_connection(pairing, None, true).await?;

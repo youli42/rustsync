@@ -351,10 +351,9 @@ async fn join_share(
         return Err("该目录已用于接收另一个共享，请选择其他目录。".into());
     }
     folder.set_sync_mode(mode).map_err(message)?;
-    let backup_deleted = folder.backup_deleted().map_err(message)?;
-    let result = folder.sync(&pairing, backup_deleted, true).await;
+    folder.join_directory(&pairing).await.map_err(message)?;
     let Some(index) = folder.index().map_err(message)? else {
-        return result.map(|_| None).map_err(message);
+        return Err("无法读取已加入的文件夹。".into());
     };
     let config = IncomingConfig {
         directory,
@@ -368,8 +367,7 @@ async fn join_share(
         .lock()
         .await
         .insert(id, Arc::new(Incoming::new(folder, config)));
-    // Retain the verified pairing after a partial transfer so a retry needs no new code.
-    Ok(result.err().map(message))
+    Ok(None)
 }
 
 #[tauri::command]

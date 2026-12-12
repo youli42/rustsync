@@ -943,7 +943,8 @@ impl Receiver {
         if let Some(origin) = catalog.source()?
             && catalog.replica(origin)?.is_none()
         {
-            self.refresh_index(origin, true, None, None, false).await?;
+            self.refresh_index(origin, true, None, None, false, false)
+                .await?;
         }
         Ok(())
     }
@@ -1025,6 +1026,17 @@ impl Receiver {
         host_override: Option<&[String]>,
         force: bool,
     ) -> Result<(network::Peer, Vec<catalog::FileEntry>)> {
+        self.read_directory(connection, host_override, force, false)
+            .await
+    }
+
+    async fn read_directory(
+        &self,
+        connection: &str,
+        host_override: Option<&[String]>,
+        force: bool,
+        directory_only: bool,
+    ) -> Result<(network::Peer, Vec<catalog::FileEntry>)> {
         let connection = connection.trim();
         let (peer, mut hosts, token) = if let Some(code) = share_code::decode(connection)? {
             (code.peer, code.hosts, Some(code.token))
@@ -1045,6 +1057,7 @@ impl Receiver {
                 save_hosts.then_some(hosts.as_slice()),
                 token,
                 force,
+                directory_only,
             )
             .await?;
         Ok((peer, entries))
@@ -1069,6 +1082,7 @@ impl Receiver {
         host_override: Option<&[String]>,
         token: Option<[u8; 32]>,
         force: bool,
+        directory_only: bool,
     ) -> Result<Vec<catalog::FileEntry>> {
         // 串行化同一状态目录的索引同步，包括其他进程。缩略图从检查缓存到
         // 提交索引之间，不能被另一轮同步的垃圾回收删除。
@@ -1159,6 +1173,7 @@ impl Receiver {
             host_override,
             fetched.replica.as_ref(),
         )?;
+        fetched.finish_images(&self.state, directory_only).await;
         if let Err(error) = catalog.collect_garbage(&self.state) {
             eprintln!("Cache cleanup skipped: {error:#}");
         }
@@ -1176,7 +1191,8 @@ impl Receiver {
         let (peer, entry) = catalog.lookup(path)?;
         match self.get_once(&mut catalog, peer, &entry).await {
             Err(error) if error.downcast_ref::<network::StaleFile>().is_some() => {
-                self.refresh_index(peer, true, None, None, false).await?;
+                self.refresh_index(peer, true, None, None, false, false)
+                    .await?;
                 let (current, entry) = catalog.lookup(path)?;
                 ensure!(
                     current == peer,

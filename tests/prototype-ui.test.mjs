@@ -700,3 +700,25 @@ test('下载文件夹保留子项的固定设置，整组停止后不会因上�
   assert.deepEqual(ui.calls.filter(c => c.command === 'download_file').map(c => [c.path,!!c.pinned]).sort(),
     [['dir/b',false],['dir/sub/a',true]]);
 });
+
+test('接收成员上传时先展示新文件和下载进度，落盘后保留同一条目', async () => {
+  const repo = share('A', [], {nas:'NAS'});
+  const ui = desktop([repo]);
+  let active = [{folder_id:'A', id:1, peer:'nas', path:'new.bin', hash:'abc', upload:false, size:100, processed:42, bytes:42}];
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd,args) => cmd === 'transfer_status'
+    ? {active,received_bytes:42,sent_bytes:0,synced_bytes:0} : invoke(cmd,args);
+  await ui.sampleTransfers();
+  const row = ui.getActiveRepo().files[0];
+  assert.equal(row.availability, 'cloud');
+  assert.equal(ui.state.activeDownloads[row.id].progress, 42);
+  assert.match(ui.byId('fileTableBody').innerHTML, /正在下载/);
+  repo.entries.push({path:'new.bin', content_hash:'abc', size:100, local:true});
+  active = [];
+  await ui.sampleTransfers();
+  const files = ui.getActiveRepo().files;
+  assert.equal(files.length, 1);
+  assert.equal(files[0].id, row.id);
+  assert.equal(files[0].availability, 'local');
+  assert.equal(ui.state.activeDownloads[row.id], undefined);
+});

@@ -621,7 +621,7 @@
           const dlEtaSec = dl.eta == null ? '估算中' : formatEta(dl.eta);
           statusBadge = `
             <span class="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-sky-500/10 text-[10px] font-mono text-sky-600 dark:text-sky-400 shrink-0">
-              <span>${formatBytes(dlTotalSpeed)}/s</span>
+              <span>正在下载 ${formatBytes(dlTotalSpeed)}/s</span>
               <span class="opacity-50">·</span>
               <span>剩余 ${dlEtaSec}</span>
               <span class="opacity-50">·</span>
@@ -640,7 +640,7 @@
 
         const replicaCount = (item.devices || []).length;
 
-        const quickBtns = folder ? folderActions(item, busyFolders.has(item.id)) : dl ? `
+        const quickBtns = folder ? folderActions(item, busyFolders.has(item.id)) : item.receiving && !targetRepo.received ? '' : dl ? `
           <button data-on-click="cancelDownload('${item.id}', event)" class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white transition-colors" title="停止下载">
             <i data-lucide="square" class="w-3 h-3 fill-current"></i>
             <span>停止下载</span>

@@ -1622,6 +1622,24 @@ async fn request_within(
 pub(crate) struct FetchedIndex {
     pub entries: Vec<FileEntry>,
     pub replica: Option<Replica>,
+    images: Option<(Endpoint, Connection, bool)>,
+}
+
+impl FetchedIndex {
+    /// Persist the verified directory before waiting on any optional image work.
+    pub async fn finish_images(&mut self, state: &Path, directory_only: bool) {
+        if let Some((endpoint, conn, previews)) = self.images.take() {
+            if !directory_only {
+                if previews {
+                    cache_previews(&conn, &self.entries, state).await;
+                }
+                if self.replica.is_some() {
+                    image_index::sync(&conn, state, &self.entries).await;
+                }
+            }
+            endpoint.close().await;
+        }
+    }
 }
 
 pub(crate) struct IndexOptions {
@@ -1661,7 +1679,8 @@ pub(crate) async fn fetch_index(
             _ => bail!("expected a directory index"),
         }
         let entries = read_index(recv).await?;
-        if options.fetch_previews {
+        let desktop = state.file_name().is_some_and(|name| name == ".RustSync");
+        if options.fetch_previews && !desktop {
             cache_previews(&conn, &entries, state).await;
         }
         let announcement = listen
@@ -1692,15 +1711,17 @@ pub(crate) async fn fetch_index(
             // A rustsync/2 publisher predating peer support closes the registration stream.
             _ => None,
         };
-        // Ask only after enrollment: older publishers may close the connection on
-        // an unknown optional request. The signed directory stays usable either way.
-        if replica.is_some() {
-            image_index::sync(&conn, state, &entries).await;
-        }
-        Ok(FetchedIndex { entries, replica })
+        let images = desktop.then(|| (endpoint.clone(), conn, options.fetch_previews));
+        Ok(FetchedIndex {
+            entries,
+            replica,
+            images,
+        })
     }
     .await;
-    endpoint.close().await;
+    if result.as_ref().map_or(true, |index| index.images.is_none()) {
+        endpoint.close().await;
+    }
     result
 }
 
@@ -2154,11 +2175,8 @@ impl ReplicaClient<'_> {
             );
             let entries = read_index(recv).await?;
             stamp.verify(self.origin.id, self.replica.ticket.share, &entries)?;
-            if self.fetch_previews {
-                cache_previews(&conn, &entries, self.state).await;
-            }
-            image_index::sync(&conn, self.state, &entries).await;
             Ok(FetchedIndex {
+                images: Some((endpoint.clone(), conn, self.fetch_previews)),
                 entries,
                 replica: Some(Replica {
                     ticket: self.replica.ticket.clone(),
@@ -2167,7 +2185,9 @@ impl ReplicaClient<'_> {
             })
         }
         .await;
-        endpoint.close().await;
+        if result.is_err() {
+            endpoint.close().await;
+        }
         result
     }
 

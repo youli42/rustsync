@@ -84,6 +84,12 @@ function repository(backendId, directory, records, { peers = [], inventoryTimes 
     }
   };
   rememberExpansion(previous?.files ?? []);
+  // A member can be uploading a new file before the host has committed its directory entry.
+  for (const transfer of transfers.active) {
+    if (transfer.upload || transfer.folder_id !== backendId || records.some(row => row.path === transfer.path)) continue;
+    records = [...records, {path: transfer.path, size: transfer.size, content_hash: transfer.hash,
+      receiving: true, holders: [transfer.peer]}];
+  }
   const devices = [{ id: localDeviceId, name: network.name, local: true, online: true }];
   const names = new Map(peers.map(peer => [peer.peerId, peer.name]));
   // A holder report can arrive before the corresponding member announcement.
@@ -702,6 +708,13 @@ async function sampleTransfers() {
   state.speedHistory.push({ time: now, speed: downloadSpeed });
   while (state.speedHistory[0].time < now - speedWindowMs) state.speedHistory.shift();
   const previous = new Map(transfers.active.map(transfer => [transfer.id, transfer]));
+  const started = next.active.some(t => !t.upload && !previous.has(t.id));
+  const ended = transfers.active.some(t => !t.upload && !next.active.some(current => current.id === t.id));
+  transfers = next;
+  if (ended && state.repos.some(repo => collectAllFiles(repo.files).some(item => item.receiving))) {
+    await loadFolders().catch(console.error);
+  }
+  if (started || ended) updateRepositories();
   const active = {};
   for (const [id, job] of downloads) active[id] = downloadState(job);
   if (next.active.some(transfer => !transfer.upload)) {
@@ -726,7 +739,6 @@ async function sampleTransfers() {
   }
   const changed = JSON.stringify(active) !== JSON.stringify(state.activeDownloads);
   state.activeDownloads = active;
-  transfers = next;
   transferSampleTime = now;
   if (changed) redraw();
   else renderTransferBar();
@@ -775,7 +787,7 @@ async function submitIpConnect() {
     closeIpConnectModal();
     await loadFolders();
     if (partial) notices.error('已添加文件夹，部分文件待同步', partial, { blocking: true });
-    else toasts.success(mode === 'selective' ? '已同步文件列表' : '已连接并同步文件夹');
+    else toasts.success(mode === 'selective' ? '已同步文件列表' : '已载入文件列表，正在后台同步');
   } catch (error) {
     notices.error('建立连接失败', error, { blocking: true });
   } finally {
