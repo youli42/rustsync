@@ -32,7 +32,7 @@ fn addr(id: &Id) -> CustomAddr {
 }
 #[derive(Debug, Default)]
 struct Plane {
-    links: BTreeMap<EndpointId, BTreeMap<usize, Tx>>,
+    links: BTreeMap<EndpointId, BTreeMap<usize, (Tx, Connection, std::time::Instant)>>,
     routes: BTreeMap<Id, Vec<EndpointId>>,
     inbound: Option<Tx>,
     seen: std::collections::HashSet<blake3::Hash>,
@@ -43,7 +43,7 @@ struct Plane {
 impl Plane {
     fn sender(&self, dest: &Id) -> Option<Tx> {
         let next = self.routes.get(dest)?.first()?;
-        self.links.get(next)?.values().next().cloned()
+        self.links.get(next)?.values().next().map(|v| v.0.clone())
     }
     fn unique(&mut self, packet: &[u8]) -> bool {
         let key = blake3::hash(packet);
@@ -160,37 +160,140 @@ pub(super) struct Mesh {
     data: Data,
     endpoint: Option<Endpoint>,
 }
-impl Shared {
-    pub(super) fn rebuild(&self) {
-        let mut plane = self.mesh.data.lock().unwrap();
-        let mut routes = BTreeMap::new();
-        let mut queue = std::collections::VecDeque::new();
-        for &next in plane.links.keys() {
-            routes.insert(*next.as_bytes(), vec![next]);
-            queue.push_back(next);
+
+pub(super) type Policy = Arc<Mutex<Budget>>;
+pub(super) struct Budget {
+    enabled: bool,
+    kib: u32,
+    next: tokio::time::Instant,
+}
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            kib: 0,
+            next: tokio::time::Instant::now(),
         }
-        while let Some(v) = queue.pop_front() {
-            let Some(report) = self.reports.get(&v) else {
-                continue;
-            };
-            let path = routes[v.as_bytes()].clone();
-            if path.len() >= MAX_HOPS || !report.can_relay() {
+    }
+}
+impl Budget {
+    fn reserve(&mut self, size: usize) -> Option<tokio::time::Instant> {
+        if !self.enabled {
+            return None;
+        }
+        let at = self.next.max(tokio::time::Instant::now());
+        if self.kib > 0 {
+            self.next = at + Duration::from_secs_f64(size as f64 / (1024. * self.kib as f64));
+        }
+        Some(at)
+    }
+}
+#[derive(Serialize)]
+pub struct NetworkRoute {
+    pub share: String,
+    pub peer: String,
+    pub path: Vec<String>,
+    pub latency_ms: u32,
+}
+#[derive(Serialize)]
+pub struct NetworkStatus {
+    pub routes: Vec<NetworkRoute>,
+    pub forwarded: u64,
+}
+
+impl Shared {
+    pub(super) fn reachable(&self) -> Vec<EndpointId> {
+        self.mesh
+            .data
+            .lock()
+            .unwrap()
+            .routes
+            .values()
+            .filter_map(|v| v.last().copied())
+            .collect()
+    }
+    pub(super) fn stats(&self) -> Stats {
+        let data = self.mesh.data.lock().unwrap();
+        let links = data
+            .links
+            .iter()
+            .filter_map(|(id, channels)| {
+                let (_, conn, since) = channels.values().next()?;
+                let paths = conn.paths();
+                let selected = paths.iter().find(|p| p.is_selected());
+                let ms = selected
+                    .as_ref()
+                    .map_or(100, |p| p.rtt().as_millis().clamp(1, 65535) as u16);
+                let observed = selected.and_then(|p| match p.remote_addr() {
+                    TransportAddr::Ip(a) => Some(*a),
+                    _ => None,
+                });
+                Some((
+                    *id,
+                    Metric {
+                        ms,
+                        stable: since.elapsed().as_secs() >= 10,
+                        observed,
+                    },
+                ))
+            })
+            .collect();
+        let budget = self.policy.lock().unwrap();
+        Stats {
+            links,
+            relay: budget.enabled,
+            kib: budget.kib,
+        }
+    }
+    fn metric(&self, from: EndpointId, to: EndpointId) -> Option<&Metric> {
+        self.reports.get(&from)?.mesh.as_ref()?.stats.links.get(&to)
+    }
+    // Positive edge weights, reciprocal signed adjacency, pinned one-hop links.
+    // Charge a small switching cost to keep near-equal paths stable.
+    pub(super) fn rebuild(&self) {
+        use std::cmp::Reverse;
+        let mut plane = self.mesh.data.lock().unwrap();
+        let mut queue = std::collections::BinaryHeap::new();
+        let mut routes = BTreeMap::new();
+        for &v in plane.links.keys() {
+            let ms = self
+                .metric(self.ticket.member, v)
+                .map_or(100, |m| m.ms as u32);
+            queue.push(Reverse((ms, v, vec![v])));
+        }
+        while let Some(Reverse((cost, v, path))) = queue.pop() {
+            if routes.contains_key(v.as_bytes()) {
                 continue;
             }
-            for &next in &report.links() {
-                if next == self.ticket.member || routes.contains_key(next.as_bytes()) {
+            routes.insert(*v.as_bytes(), path.clone());
+            let Some(ad) = self.reports.get(&v).and_then(|r| r.mesh.as_ref()) else {
+                continue;
+            };
+            if path.len() >= MAX_HOPS || !ad.stats.relay {
+                continue;
+            }
+            let bandwidth = if ad.stats.kib == 0 {
+                0
+            } else {
+                16384 / ad.stats.kib
+            };
+            for (&next, link) in &ad.stats.links {
+                if next == self.ticket.member
+                    || plane.links.contains_key(&next)
+                    || routes.contains_key(next.as_bytes())
+                    || self.metric(next, v).is_none()
+                {
                     continue;
                 }
-                if self
-                    .reports
-                    .get(&next)
-                    .is_some_and(|r| r.links().contains(&v))
-                {
-                    let mut p = path.clone();
-                    p.push(next);
-                    routes.insert(*next.as_bytes(), p);
-                    queue.push_back(next);
-                }
+                let mut p = path.clone();
+                p.push(next);
+                let switch = if plane.routes.get(next.as_bytes()) == Some(&p) {
+                    0
+                } else {
+                    12
+                };
+                let weight = 40 + link.ms as u32 + bandwidth + if link.stable { 0 } else { 20 };
+                queue.push(Reverse((cost + weight + switch, next, p)));
             }
         }
         plane.routes = routes;
@@ -208,6 +311,44 @@ impl Shared {
 }
 
 impl Hub {
+    pub fn configure(&self, enabled: bool, kib: u32) {
+        *self.policy.lock().unwrap() = Budget {
+            enabled,
+            kib,
+            ..Default::default()
+        };
+        let mut groups = self.groups.lock().unwrap();
+        for group in groups.values_mut() {
+            group.publish(now());
+        }
+        self.update_view(&groups);
+    }
+    pub fn status(&self) -> NetworkStatus {
+        let mut status = NetworkStatus {
+            routes: vec![],
+            forwarded: 0,
+        };
+        for (share, s) in self.groups.lock().unwrap().iter() {
+            let plane = s.mesh.data.lock().unwrap();
+            status.forwarded += plane.forwarded;
+            for route in plane.routes.values() {
+                let mut prev = s.ticket.member;
+                let mut latency_ms = 0;
+                for &next in route {
+                    latency_ms += s.metric(prev, next).map_or(0, |m| m.ms as u32);
+                    prev = next;
+                }
+                status.routes.push(NetworkRoute {
+                    share: share_label(*share),
+                    peer: prev.to_string(),
+                    path: route.iter().map(ToString::to_string).collect(),
+                    latency_ms,
+                });
+            }
+        }
+        status
+    }
+
     pub(crate) async fn bind_mesh(&self) -> Result<Vec<(ShareId, Endpoint)>> {
         let pending: Vec<_> = self
             .groups
@@ -289,6 +430,27 @@ impl Drop for Link {
     }
 }
 impl Group {
+    pub fn candidates(&self) -> BTreeMap<EndpointId, BTreeSet<std::net::SocketAddr>> {
+        let groups = self.hub.groups.lock().unwrap();
+        let s = &groups[&self.share];
+        let mut targets = BTreeMap::new();
+        for dest in s.reachable() {
+            let addresses: BTreeSet<_> = s
+                .reports
+                .values()
+                .filter_map(|r| r.mesh.as_ref()?.stats.links.get(&dest)?.observed)
+                .filter(|addr| {
+                    addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
+                })
+                .take(8)
+                .collect();
+            if !addresses.is_empty() {
+                targets.insert(dest, addresses);
+            }
+        }
+        targets
+    }
+
     pub(crate) async fn forward(&self, conn: &Connection) -> Result<()> {
         let remote = conn.remote_id();
         let (tx, mut rx) = mpsc::channel(QUEUE);
@@ -302,7 +464,10 @@ impl Group {
                 .links
                 .entry(remote)
                 .or_default()
-                .insert(conn.stable_id(), tx);
+                .insert(
+                    conn.stable_id(),
+                    (tx, conn.clone(), std::time::Instant::now()),
+                );
             s.publish(now());
             let pair = (*s.ticket.member.as_bytes(), s.mesh.data.clone());
             self.hub.update_view(&groups);
@@ -348,6 +513,17 @@ impl Group {
                         p.sender(&dst)
                     }
                 };
+                if dst != local && sender.is_some() {
+                    let Some(at) = self.hub.policy.lock().unwrap().reserve(size) else {
+                        continue;
+                    };
+                    if at > tokio::time::Instant::now() {
+                        tokio::time::sleep_until(at).await;
+                    }
+                    if !self.hub.policy.lock().unwrap().enabled {
+                        continue;
+                    }
+                }
                 if let Some(sender) = sender
                     && sender.send(packet).await.is_ok()
                     && dst != local

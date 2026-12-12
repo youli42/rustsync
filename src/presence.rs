@@ -13,8 +13,8 @@ use crate::peer::{MAX_ROUTES, ShareId, Ticket};
 
 pub(crate) mod mesh;
 
-const LEASE_MS: i64 = 60_000;
-const RENEW_MS: i64 = 20_000;
+const LEASE_MS: i64 = 18_000;
+const RENEW_MS: i64 = 5_000;
 const CLOCK_SKEW_MS: i64 = 10_000;
 const MEMBER_LIMIT: usize = MAX_ROUTES + 1;
 
@@ -53,38 +53,40 @@ pub(crate) struct Report {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Advertisement {
-    links: BTreeSet<EndpointId>,
-    relay: bool,
+    stats: Stats,
     signature: Signature,
 }
-fn signed_links(
-    ticket: &Ticket,
-    version: i64,
-    links: &BTreeSet<EndpointId>,
+#[derive(Clone, Serialize, Deserialize)]
+struct Stats {
+    links: BTreeMap<EndpointId, Metric>,
     relay: bool,
-) -> Vec<u8> {
+    kib: u32,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Metric {
+    ms: u16,
+    stable: bool,
+    observed: Option<std::net::SocketAddr>,
+}
+fn signed_links(ticket: &Ticket, version: i64, stats: &Stats) -> Vec<u8> {
     serde_json::to_vec(&(
         "rustsync/links/1",
         ticket.share,
         ticket.member,
         version,
-        links,
-        relay,
+        stats,
     ))
     .unwrap()
 }
 impl Report {
-    fn can_relay(&self) -> bool {
-        self.mesh.as_ref().is_some_and(|m| m.relay)
-    }
+    #[cfg(test)]
     fn links(&self) -> BTreeSet<EndpointId> {
         self.mesh
             .as_ref()
-            .map(|m| m.links.clone())
+            .map(|m| m.stats.links.keys().copied().collect())
             .unwrap_or_default()
     }
 }
-
 fn payload(ticket: &Ticket, version: i64, neighbors: &BTreeSet<EndpointId>) -> Vec<u8> {
     serde_json::to_vec(&(
         "rustsync/presence/1",
@@ -106,11 +108,11 @@ impl Report {
         );
         if let Some(m) = &self.mesh {
             ensure!(
-                m.links.len() <= MEMBER_LIMIT && !m.links.contains(&member),
+                m.stats.links.len() <= MEMBER_LIMIT && !m.stats.links.contains_key(&member),
                 "invalid mesh neighbors"
             );
             member.verify(
-                &signed_links(&self.ticket, self.version, &m.links, m.relay),
+                &signed_links(&self.ticket, self.version, &m.stats),
                 &m.signature,
             )?;
         }
@@ -127,6 +129,7 @@ struct Shared {
     identity: SecretKey,
     ticket: Ticket,
     mesh: mesh::Mesh,
+    policy: mesh::Policy,
     last_version: i64,
     local: BTreeMap<EndpointId, usize>,
     reports: BTreeMap<EndpointId, Report>,
@@ -137,17 +140,15 @@ impl Shared {
     fn publish(&mut self, time: i64) {
         self.last_version = time.max(self.last_version + 1);
         let neighbors = self.local.keys().copied().take(MEMBER_LIMIT).collect();
-        let links = self.mesh_neighbors();
+        let stats = self.stats();
         let report = Report {
             mesh: Some(Advertisement {
                 signature: self.identity.sign(&signed_links(
                     &self.ticket,
                     self.last_version,
-                    &links,
-                    true,
+                    &stats,
                 )),
-                links,
-                relay: true,
+                stats,
             }),
             ticket: self.ticket.clone(),
             version: self.last_version,
@@ -164,6 +165,7 @@ impl Shared {
 #[derive(Clone)]
 pub(crate) struct Hub {
     groups: Arc<Mutex<BTreeMap<ShareId, Shared>>>,
+    policy: mesh::Policy,
     snapshot: watch::Sender<BTreeSet<SharedConnection>>,
     events: broadcast::Sender<SharedConnectionEvent>,
 }
@@ -172,6 +174,7 @@ impl Default for Hub {
     fn default() -> Self {
         Self {
             groups: Arc::default(),
+            policy: mesh::Policy::default(),
             snapshot: watch::Sender::default(),
             events: broadcast::channel(256).0,
         }
@@ -191,6 +194,7 @@ impl Hub {
                 identity,
                 ticket,
                 mesh: Default::default(),
+                policy: self.policy.clone(),
                 last_version: 0,
                 local: BTreeMap::new(),
                 reports: BTreeMap::new(),
@@ -219,6 +223,7 @@ impl Hub {
                 && shared.last_version <= time - RENEW_MS
             {
                 shared.publish(time);
+                changed = true;
             }
             let before = shared.reports.len();
             shared
@@ -293,7 +298,8 @@ impl Group {
             .groups
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        groups[&self.share].local.keys().copied().collect()
+        let s = &groups[&self.share];
+        s.local.keys().copied().chain(s.reachable()).collect()
     }
 
     pub fn track(&self, remote: EndpointId) -> Tracking {

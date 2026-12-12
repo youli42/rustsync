@@ -28,6 +28,7 @@ use anyhow::{Context, Result, ensure};
 use catalog::{Catalog, Share};
 pub use folder::{FolderReplica, SyncMode};
 use iroh::EndpointId;
+pub use presence::mesh::{NetworkRoute, NetworkStatus};
 pub use presence::{SharedConnection, SharedConnectionEvent};
 use serde::Serialize;
 pub use share_code::ShareCodeKind;
@@ -686,6 +687,12 @@ impl Receiver {
         ))
     }
 
+    pub fn network_status(&self) -> NetworkStatus {
+        self.direct_peers.presence.status()
+    }
+    pub fn configure_relay(&self, enabled: bool, kib: u32) {
+        self.direct_peers.presence.configure(enabled, kib)
+    }
     pub fn set_device_name(&self, name: String) {
         *self.direct_peers.device_name.write().unwrap() = Some(name);
         self.direct_peers

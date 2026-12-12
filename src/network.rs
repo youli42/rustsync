@@ -62,6 +62,7 @@ pub(crate) struct DirectPeers {
     pub device_name: Arc<RwLock<Option<String>>>,
     pub persistent_tracking: Arc<std::sync::atomic::AtomicBool>,
     reverse: Arc<ReverseLinks>,
+    listener: Arc<RwLock<Option<Endpoint>>>,
     #[cfg(test)]
     allowed: Arc<RwLock<Option<BTreeSet<EndpointId>>>>,
 }
@@ -375,6 +376,12 @@ async fn endpoint(identity: SecretKey, bind: Option<SocketAddr>) -> Result<Endpo
             .clear_ip_transports()
             .bind_addr(addr)?
             .alpns(vec![PROTOCOL.to_vec()]);
+        if addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+            builder = builder.bind_addr_with_opts(
+                SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), addr.port()),
+                iroh::endpoint::BindOpts::default().set_is_required(false),
+            )?;
+        }
     }
     builder.bind().await.context("bind RustSync endpoint")
 }
@@ -716,6 +723,7 @@ async fn start_listener(
         .into_iter()
         .next()
         .context("no bound socket")?;
+    *direct_peers.listener.write().unwrap() = Some(endpoint.clone());
     let mut local_hosts = Vec::new();
     let addr = if bound.ip().is_unspecified() {
         let mut addresses: Vec<_> = endpoint
@@ -833,6 +841,7 @@ async fn accept_requests(
             }
         }
     }
+    direct_peers.listener.write().unwrap().take();
     mesh.shutdown().await;
     direct_peers.presence.unbind_mesh();
     endpoint.close().await;
@@ -1460,19 +1469,19 @@ async fn exchange_presence(
     let (snapshot, mut changes) = group.subscribe();
     let outgoing = async {
         for report in snapshot {
-            write_frame(&mut send, &encode(&report, REQUEST_LIMIT)?).await?;
+            write_frame(&mut send, &encode(&report, 64 * 1024)?).await?;
         }
         let mut keepalive = tokio::time::interval(heartbeat);
         loop {
             tokio::select! {
                 _ = keepalive.tick() => write_frame(&mut send, b"null").await?,
                 report = changes.recv() => match report {
-                    Ok(report) => write_frame(&mut send, &encode(&report, REQUEST_LIMIT)?).await?,
+                    Ok(report) => write_frame(&mut send, &encode(&report, 64 * 1024)?).await?,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let (latest, subscription) = group.subscribe();
                         changes = subscription;
                         for report in latest {
-                            write_frame(&mut send, &encode(&report, REQUEST_LIMIT)?).await?;
+                            write_frame(&mut send, &encode(&report, 64 * 1024)?).await?;
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -1483,7 +1492,7 @@ async fn exchange_presence(
     let incoming = async {
         loop {
             let report: Option<Report> =
-                read_frame_within(&mut recv, REQUEST_LIMIT, heartbeat * 3).await?;
+                read_frame_within(&mut recv, 64 * 1024, heartbeat * 3).await?;
             if let Some(report) = report {
                 group.receive(report)?;
             }
@@ -1776,14 +1785,19 @@ pub(crate) async fn follow_presence(
     direct_peers: DirectPeers,
     reverse_state: Option<PathBuf>,
 ) -> Result<()> {
-    let endpoint = endpoint(identity, None).await?;
+    let listener = direct_peers.listener.read().unwrap().clone();
+    let enabled = listener.is_some();
+    let endpoint = match listener {
+        Some(ep) => ep,
+        None => endpoint(identity, None).await?,
+    };
     let result = async {
         let conn = dial(&endpoint, peer, &hosts,&direct_peers).await?;
         let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
         let share = ticket.share;
         let request = Request::WatchPresence {
             ticket,
-            fast_heartbeat: true, mesh:true,
+            fast_heartbeat: true, mesh:enabled,
             reverse: reverse_state.is_some(),
         };
         write_frame(&mut send, &encode(&request, REQUEST_LIMIT)?).await?;
@@ -1806,7 +1820,9 @@ pub(crate) async fn follow_presence(
         }
     }
     .await;
-    endpoint.close().await;
+    if !enabled {
+        endpoint.close().await;
+    }
     result
 }
 
@@ -2021,7 +2037,7 @@ pub(crate) struct ReplicaClient<'a> {
 
 impl ReplicaClient<'_> {
     pub fn candidates(&self) -> Result<Vec<Peer>> {
-        Ok(Catalog::open(self.state)?
+        let mut peers: Vec<_> = Catalog::open(self.state)?
             .routes(self.replica.ticket.share)?
             .into_iter()
             .filter(|route| {
@@ -2036,7 +2052,23 @@ impl ReplicaClient<'_> {
                 addr: route.announcement.addresses.address,
                 share: None,
             })
-            .collect())
+            .collect();
+        let group = self.group()?;
+        let active = group.connected();
+        for (id, addrs) in group.candidates() {
+            if id != self.origin.id
+                && id != self.identity.public()
+                && !peers.iter().any(|p| p.id == id)
+            {
+                peers.push(Peer {
+                    id,
+                    addr: *addrs.first().unwrap(),
+                    share: None,
+                });
+            }
+        }
+        peers.sort_by_key(|p| !active.contains(&p.id));
+        Ok(peers)
     }
 
     fn alternatives(&self, peer: Peer) -> Result<Vec<String>> {
@@ -2058,6 +2090,12 @@ impl ReplicaClient<'_> {
         let mut targets = vec![(self.origin, hosts)];
         for peer in peers {
             targets.push((peer, self.alternatives(peer)?));
+        }
+        let observed = self.group()?.candidates();
+        for (peer, hosts) in &mut targets {
+            if let Some(addrs) = observed.get(&peer.id) {
+                hosts.extend(addrs.iter().map(ToString::to_string));
+            }
         }
         Ok(targets)
     }
