@@ -312,6 +312,7 @@ async fn member_changes_are_published_and_the_source_can_offload_and_restore_a_v
             idle_days: 7,
             thumbnails: true,
             metadata: true,
+            ..Default::default()
         })
         .unwrap();
     let replica = FolderReplica::open(&member, &target).unwrap();
@@ -319,6 +320,7 @@ async fn member_changes_are_published_and_the_source_can_offload_and_restore_a_v
         idle_days: 7,
         thumbnails: true,
         metadata: true,
+        ..Default::default()
     };
     replica.set_storage_options(options).unwrap();
     let registration = replica.serve();
@@ -601,4 +603,84 @@ async fn stopping_a_live_download_skips_periodic_retry_until_manual_restart() {
     assert!(!target.join(path).exists());
     folder.download(path).await.unwrap();
     assert_eq!(fs::read(target.join(path)).unwrap(), data);
+}
+
+#[tokio::test]
+async fn selective_sync_fetches_existing_image_index_and_respects_remote_generation() {
+    use rustsync::{StorageOptions, SyncMode};
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    image::RgbImage::from_pixel(32, 13, image::Rgb([0, 140, 90]))
+        .save(source.join("sample.png"))
+        .unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let node = owner
+        .start_peer("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let share = owner.host_folder(&source).await.unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let options = StorageOptions {
+        thumbnails: true,
+        metadata: true,
+        ..Default::default()
+    };
+    assert!(!share.storage_options().unwrap().generate_for_peers);
+    for mode in ["denied", "generated", "cached"] {
+        let target = temp.path().join(mode);
+        fs::create_dir(&target).unwrap();
+        let client = Receiver::open(&temp.path().join(format!("client-{mode}"))).unwrap();
+        let folder = FolderReplica::open(&client, &target).unwrap();
+        folder.set_sync_mode(SyncMode::Selective).unwrap();
+        folder.set_storage_options(options).unwrap();
+        share
+            .set_storage_options(match mode {
+                "generated" => StorageOptions {
+                    generate_for_peers: true,
+                    ..Default::default()
+                },
+                "cached" => options,
+                _ => StorageOptions::default(),
+            })
+            .unwrap();
+        share.refresh(true).await.unwrap();
+        let result = folder.sync(&code, true, true).await.unwrap();
+        assert_eq!(result.downloaded_bytes, 0);
+        drop(folder);
+        let folder = FolderReplica::open(&client, &target).unwrap();
+        let index = folder.index().unwrap().unwrap();
+        let file = &index.files[0];
+        assert!(!file.local && !target.join("sample.png").exists());
+        assert_eq!(file.has_preview, mode != "denied", "{mode}");
+        assert_eq!(
+            file.dimensions,
+            (mode != "denied").then_some([32, 13]),
+            "{mode}"
+        );
+        assert_eq!(
+            folder.offline_preview("sample.png").is_ok(),
+            mode != "denied"
+        );
+        assert_eq!(client.transfer_status().received_bytes, 0);
+        if mode == "denied" {
+            share
+                .set_storage_options(StorageOptions {
+                    generate_for_peers: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            folder.sync_index_only(&index.peer).await.unwrap();
+            let refreshed = folder.index().unwrap().unwrap();
+            assert!(refreshed.files[0].has_preview);
+            assert!(!refreshed.files[0].local);
+            assert!(!target.join("sample.png").exists());
+        }
+        if mode == "generated" {
+            let status = share.info().await.unwrap();
+            assert!(!status.entries[0].has_preview);
+            assert!(status.entries[0].dimensions.is_none());
+        }
+    }
+    node.stop().await.unwrap();
 }

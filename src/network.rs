@@ -33,6 +33,8 @@ use crate::{
 };
 use tokio_stream::StreamExt;
 
+mod image_index;
+
 const PROTOCOL: &[u8] = b"rustsync/2";
 const REQUEST_LIMIT: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
@@ -260,6 +262,7 @@ enum Request {
         delta: bool,
     },
     Previews(Vec<String>),
+    ImageIndex(Vec<image_index::Query>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -289,6 +292,7 @@ enum Response {
     File,
     Delta,
     Previews,
+    ImageIndex(Vec<image_index::Details>),
     /// 请求的版本已经不在发布端索引里，接收端应刷新索引后重试。
     Stale,
     Error(String),
@@ -988,6 +992,11 @@ async fn handle_origin(
                     announcement,
                 )?)
             }
+            Request::ImageIndex(batch) if authorized => {
+                image_index::serve(send, image_index::Source::Publisher(origin.clone()), batch)
+                    .await?;
+                continue;
+            }
             request @ (Request::File { .. } | Request::Previews(_)) if authorized => {
                 tracked.get_or_insert_with(|| {
                     (direct_peers.track(device), origin.presence.track(device))
@@ -1165,6 +1174,14 @@ async fn handle_replica(
                 })
                 .await??;
                 send_index(send, &entries, Some(replica.stamp)).await?;
+            }
+            Request::ImageIndex(batch) => {
+                image_index::serve(
+                    send,
+                    image_index::Source::Member(state.to_owned(), share),
+                    batch,
+                )
+                .await?;
             }
             request @ (Request::File { .. } | Request::Previews(_)) => {
                 tracked.get_or_insert_with(|| (direct_peers.track(device), group.track(device)));
@@ -1675,6 +1692,11 @@ pub(crate) async fn fetch_index(
             // A rustsync/2 publisher predating peer support closes the registration stream.
             _ => None,
         };
+        // Ask only after enrollment: older publishers may close the connection on
+        // an unknown optional request. The signed directory stays usable either way.
+        if replica.is_some() {
+            image_index::sync(&conn, state, &entries).await;
+        }
         Ok(FetchedIndex { entries, replica })
     }
     .await;
@@ -2135,6 +2157,7 @@ impl ReplicaClient<'_> {
             if self.fetch_previews {
                 cache_previews(&conn, &entries, self.state).await;
             }
+            image_index::sync(&conn, self.state, &entries).await;
             Ok(FetchedIndex {
                 entries,
                 replica: Some(Replica {

@@ -24,6 +24,7 @@ pub struct StorageOptions {
     pub idle_days: u32,
     pub thumbnails: bool,
     pub metadata: bool,
+    pub generate_for_peers: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]

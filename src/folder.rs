@@ -168,21 +168,21 @@ impl FolderReplica {
     }
 
     fn remember_index(&self, root: &Dir, entry: &FileEntry) -> Result<()> {
-        let directory = self.receiver.state.join("offline-previews");
-        let path = directory.join(format!("{}.jpg", entry.hash));
+        let path = crate::thumbnail::offline_path(&self.receiver.state, entry);
         let options = self.storage_options()?;
         if options.metadata {
             Catalog::open(&self.receiver.state)?.index_image(root, entry)?;
         }
-        if !options.thumbnails || path.is_file() {
+        if !options.thumbnails
+            || path.is_file()
+            || entry.preview_hash.as_ref().is_some_and(|hash| {
+                crate::thumbnail::path(&self.receiver.state, hash).is_ok_and(|p| p.is_file())
+            })
+        {
             return Ok(());
         }
         if let Some(bytes) = crate::thumbnail::generate(root, entry) {
-            fs::create_dir_all(&directory)?;
-            let mut temp = NamedTempFile::new_in(&directory)?;
-            use std::io::Write;
-            temp.write_all(&bytes)?;
-            temp.persist(path)?;
+            crate::thumbnail::store_offline(&self.receiver.state, entry, &bytes)?;
         }
         Ok(())
     }
@@ -439,6 +439,12 @@ impl FolderReplica {
             root.rename(path, &root, destination)?;
             catalog.rename_materialized(path, destination)?;
         }
+        Ok(())
+    }
+
+    /// Refresh the signed file list and enabled image details without materializing files.
+    pub async fn sync_index_only(&self, pairing: &str) -> Result<()> {
+        self.receiver.sync_connection(pairing, None, true).await?;
         Ok(())
     }
 

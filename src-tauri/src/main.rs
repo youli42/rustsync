@@ -590,6 +590,20 @@ async fn set_availability(
 }
 
 #[tauri::command]
+async fn refresh_index_only(desktop: State<'_, Desktop>, id: String) -> Result<(), String> {
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    if let Some(share) = hosted {
+        return share.refresh(true).await.map_err(message);
+    }
+    let repo = desktop.incoming(&id).await?;
+    let _guard = repo.sync.lock().await;
+    repo.folder
+        .sync_index_only(&repo.config.pairing)
+        .await
+        .map_err(message)
+}
+
+#[tauri::command]
 async fn storage_options(
     desktop: State<'_, Desktop>,
     id: String,
@@ -972,6 +986,7 @@ fn main() {
             download_file,
             cancel_download,
             set_availability,
+            refresh_index_only,
             storage_options,
             save_storage_options,
             rename_entry,

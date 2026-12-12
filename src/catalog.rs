@@ -208,6 +208,13 @@ impl Share {
             {
                 entry.preview_hash = old.preview_hash.clone();
             }
+            if entry
+                .preview_hash
+                .as_ref()
+                .is_some_and(|hash| !preview_directory.join(format!("{hash}.jpg")).is_file())
+            {
+                entry.preview_hash = None;
+            }
             if entry.preview_hash.is_none()
                 && let Some(data) = thumbnail::generate(&self.root, entry)
             {
@@ -1184,11 +1191,17 @@ impl Catalog {
         if self.dimensions(&file.hash)?.is_none()
             && let Some((width, height)) = thumbnail::dimensions(root, file)
         {
-            self.0.execute(
-                "INSERT OR IGNORE INTO image_metadata VALUES (?1, ?2, ?3)",
-                params![file.hash, width, height],
-            )?;
+            self.save_dimensions(&file.hash, [width, height])?;
         }
+        Ok(())
+    }
+
+    pub fn save_dimensions(&self, hash: &str, [width, height]: [u32; 2]) -> Result<()> {
+        ensure!(width > 0 && height > 0, "invalid image dimensions");
+        self.0.execute(
+            "INSERT OR IGNORE INTO image_metadata VALUES (?1, ?2, ?3)",
+            params![hash, width, height],
+        )?;
         Ok(())
     }
 

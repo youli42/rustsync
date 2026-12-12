@@ -42,6 +42,60 @@ pub(crate) fn generate(root: &Dir, entry: &FileEntry) -> Option<Vec<u8>> {
     encode(&input, format)
 }
 
+pub(crate) fn supported(path: &str) -> bool {
+    matches!(
+        ImageFormat::from_path(path),
+        Ok(ImageFormat::Jpeg | ImageFormat::Png)
+    )
+}
+
+// Only derive optional data from the exact content named in the current index.
+pub(crate) fn derive(
+    file: File,
+    entry: &FileEntry,
+    preview: bool,
+) -> Option<([u32; 2], Option<Vec<u8>>)> {
+    if !supported(&entry.path) || entry.size > MAX_INPUT_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(entry.size + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != entry.size || blake3::hash(&bytes).to_hex().as_str() != entry.hash {
+        return None;
+    }
+    let format = ImageFormat::from_path(&entry.path).ok()?;
+    let (width, height) = ImageReader::with_format(Cursor::new(&bytes), format)
+        .into_dimensions()
+        .ok()?;
+    Some((
+        [width, height],
+        if preview {
+            encode(&bytes, format)
+        } else {
+            None
+        },
+    ))
+}
+
+pub(crate) fn offline_path(state: &Path, entry: &FileEntry) -> PathBuf {
+    state
+        .join("offline-previews")
+        .join(format!("{}.jpg", entry.hash))
+}
+
+pub(crate) fn store_offline(state: &Path, entry: &FileEntry, bytes: &[u8]) -> Result<()> {
+    let directory = state.join("offline-previews");
+    fs::create_dir_all(&directory)?;
+    ensure!(
+        directory.canonicalize()? == directory,
+        "invalid thumbnail directory"
+    );
+    let mut temp = NamedTempFile::new_in(&directory)?;
+    temp.write_all(bytes)?;
+    temp.persist(offline_path(state, entry))?;
+    Ok(())
+}
+
 pub fn browser_thumbnail(path: &Path) -> Option<Vec<u8>> {
     let format = ImageFormat::from_path(path).ok()?;
     if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png) {
@@ -126,7 +180,7 @@ pub(crate) fn store_in(directory: &Path, hash: &str, data: &[u8]) -> Result<()> 
     Ok(())
 }
 
-fn verify(hash: &str, data: &[u8]) -> Result<()> {
+pub(crate) fn verify(hash: &str, data: &[u8]) -> Result<()> {
     ensure!(
         data.len() <= MAX_BYTES && data.starts_with(&[0xff, 0xd8, 0xff]),
         "invalid JPEG thumbnail"
