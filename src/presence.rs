@@ -11,6 +11,8 @@ use tokio::sync::{broadcast, watch};
 
 use crate::peer::{MAX_ROUTES, ShareId, Ticket};
 
+pub(crate) mod mesh;
+
 const LEASE_MS: i64 = 60_000;
 const RENEW_MS: i64 = 20_000;
 const CLOCK_SKEW_MS: i64 = 10_000;
@@ -46,6 +48,41 @@ pub(crate) struct Report {
     version: i64,
     neighbors: BTreeSet<EndpointId>,
     signature: Signature,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mesh: Option<Advertisement>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Advertisement {
+    links: BTreeSet<EndpointId>,
+    relay: bool,
+    signature: Signature,
+}
+fn signed_links(
+    ticket: &Ticket,
+    version: i64,
+    links: &BTreeSet<EndpointId>,
+    relay: bool,
+) -> Vec<u8> {
+    serde_json::to_vec(&(
+        "rustsync/links/1",
+        ticket.share,
+        ticket.member,
+        version,
+        links,
+        relay,
+    ))
+    .unwrap()
+}
+impl Report {
+    fn can_relay(&self) -> bool {
+        self.mesh.as_ref().is_some_and(|m| m.relay)
+    }
+    fn links(&self) -> BTreeSet<EndpointId> {
+        self.mesh
+            .as_ref()
+            .map(|m| m.links.clone())
+            .unwrap_or_default()
+    }
 }
 
 fn payload(ticket: &Ticket, version: i64, neighbors: &BTreeSet<EndpointId>) -> Vec<u8> {
@@ -67,6 +104,16 @@ impl Report {
             self.neighbors.len() <= MEMBER_LIMIT && !self.neighbors.contains(&member),
             "invalid presence neighbors"
         );
+        if let Some(m) = &self.mesh {
+            ensure!(
+                m.links.len() <= MEMBER_LIMIT && !m.links.contains(&member),
+                "invalid mesh neighbors"
+            );
+            member.verify(
+                &signed_links(&self.ticket, self.version, &m.links, m.relay),
+                &m.signature,
+            )?;
+        }
         member.verify(
             &payload(&self.ticket, self.version, &self.neighbors),
             &self.signature,
@@ -79,6 +126,7 @@ struct Shared {
     origin: EndpointId,
     identity: SecretKey,
     ticket: Ticket,
+    mesh: mesh::Mesh,
     last_version: i64,
     local: BTreeMap<EndpointId, usize>,
     reports: BTreeMap<EndpointId, Report>,
@@ -89,7 +137,18 @@ impl Shared {
     fn publish(&mut self, time: i64) {
         self.last_version = time.max(self.last_version + 1);
         let neighbors = self.local.keys().copied().take(MEMBER_LIMIT).collect();
+        let links = self.mesh_neighbors();
         let report = Report {
+            mesh: Some(Advertisement {
+                signature: self.identity.sign(&signed_links(
+                    &self.ticket,
+                    self.last_version,
+                    &links,
+                    true,
+                )),
+                links,
+                relay: true,
+            }),
             ticket: self.ticket.clone(),
             version: self.last_version,
             signature: self
@@ -131,6 +190,7 @@ impl Hub {
                 origin,
                 identity,
                 ticket,
+                mesh: Default::default(),
                 last_version: 0,
                 local: BTreeMap::new(),
                 reports: BTreeMap::new(),
@@ -155,7 +215,9 @@ impl Hub {
         let time = now();
         let mut changed = false;
         for shared in groups.values_mut() {
-            if !shared.local.is_empty() && shared.last_version <= time - RENEW_MS {
+            if (!shared.local.is_empty() || !shared.mesh_neighbors().is_empty())
+                && shared.last_version <= time - RENEW_MS
+            {
                 shared.publish(time);
             }
             let before = shared.reports.len();
@@ -170,6 +232,9 @@ impl Hub {
     }
 
     fn update_view(&self, groups: &BTreeMap<ShareId, Shared>) {
+        for shared in groups.values() {
+            shared.rebuild();
+        }
         let current: BTreeSet<_> = groups
             .iter()
             .flat_map(|(share, shared)| {

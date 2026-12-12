@@ -1,0 +1,472 @@
+//! Per-share virtual datagram transport. Only iroh sees application streams.
+//! The outer, authenticated subscription carries opaque inner QUIC packets.
+use super::*;
+use iroh::{
+    Endpoint, TransportAddr,
+    endpoint::{
+        Connection, presets,
+        transports::{CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit},
+    },
+};
+use iroh_base::CustomAddr;
+use std::{
+    io,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+};
+
+pub(crate) const ALPN: &[u8] = b"rustsync/mesh/1";
+const KIND: u64 = 0x5253594e43;
+const MAX_HOPS: usize = 8;
+const MAX_FRAME: usize = 2048;
+const QUEUE: usize = 128;
+type Id = [u8; 32];
+type Tx = mpsc::Sender<Vec<u8>>;
+
+fn addr(id: &Id) -> CustomAddr {
+    CustomAddr::from_parts(KIND, id)
+}
+#[derive(Debug, Default)]
+struct Plane {
+    links: BTreeMap<EndpointId, BTreeMap<usize, Tx>>,
+    routes: BTreeMap<Id, Vec<EndpointId>>,
+    inbound: Option<Tx>,
+    seen: std::collections::HashSet<blake3::Hash>,
+    recent: std::collections::VecDeque<blake3::Hash>,
+    forwarded: u64,
+}
+
+impl Plane {
+    fn sender(&self, dest: &Id) -> Option<Tx> {
+        let next = self.routes.get(dest)?.first()?;
+        self.links.get(next)?.values().next().cloned()
+    }
+    fn unique(&mut self, packet: &[u8]) -> bool {
+        let key = blake3::hash(packet);
+        if !self.seen.insert(key) {
+            return false;
+        }
+        self.recent.push_back(key);
+        if self.recent.len() > 8192 {
+            self.seen.remove(&self.recent.pop_front().unwrap());
+        }
+        true
+    }
+}
+
+type Data = Arc<Mutex<Plane>>;
+#[derive(Debug, Clone)]
+struct Port {
+    local: Id,
+    data: Data,
+}
+#[derive(Debug)]
+struct Socket {
+    port: Port,
+    input: mpsc::Receiver<Vec<u8>>,
+    addresses: n0_watcher::Watchable<Vec<CustomAddr>>,
+}
+impl CustomTransport for Port {
+    fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
+        let (tx, input) = mpsc::channel(QUEUE);
+        self.data.lock().unwrap().inbound = Some(tx);
+        Ok(Box::new(Socket {
+            port: self.clone(),
+            input,
+            addresses: n0_watcher::Watchable::new(vec![addr(&self.local)]),
+        }))
+    }
+}
+impl CustomEndpoint for Socket {
+    fn watch_local_addrs(&self) -> n0_watcher::Direct<Vec<CustomAddr>> {
+        self.addresses.watch()
+    }
+    fn create_sender(&self) -> Arc<dyn CustomSender> {
+        Arc::new(self.port.clone())
+    }
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        metas: &mut [noq_udp::RecvMeta],
+        info: &mut [RecvInfo],
+    ) -> Poll<io::Result<usize>> {
+        let mut n = 0;
+        while n < bufs.len() {
+            let Poll::Ready(Some(packet)) = self.input.poll_recv(cx) else {
+                break;
+            };
+            let body = &packet[65..];
+            if body.len() > bufs[n].len() {
+                continue;
+            }
+            bufs[n][..body.len()].copy_from_slice(body);
+            metas[n].len = body.len();
+            metas[n].stride = body.len();
+            info[n] = RecvInfo::new(
+                CustomAddr::from_parts(KIND, &packet[1..33]),
+                Some(addr(&self.port.local)),
+            );
+            n += 1;
+        }
+        if n > 0 {
+            Poll::Ready(Ok(n))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+impl CustomSender for Port {
+    fn is_valid_send_addr(&self, dst: &CustomAddr) -> bool {
+        dst.id() == KIND && dst.data().len() == 32
+    }
+    fn poll_send(
+        &self,
+        _: &mut Context<'_>,
+        dst: &CustomAddr,
+        _: Option<&CustomAddr>,
+        tx: &Transmit<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Ok(id) = <&Id>::try_from(dst.data()) else {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        };
+        if let Some(sender) = self.data.lock().unwrap().sender(id) {
+            for body in tx
+                .contents
+                .chunks(tx.segment_size.unwrap_or(tx.contents.len()).max(1))
+            {
+                if body.len() + 65 > MAX_FRAME {
+                    continue;
+                }
+                let mut packet = Vec::with_capacity(body.len() + 65);
+                packet.push(MAX_HOPS as u8);
+                packet.extend(self.local);
+                packet.extend(id);
+                packet.extend(body);
+                // As with UDP, signal congestion by loss, never grow an unbounded backlog.
+                let _ = sender.try_send(packet);
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Mesh {
+    data: Data,
+    endpoint: Option<Endpoint>,
+}
+impl Shared {
+    pub(super) fn rebuild(&self) {
+        let mut plane = self.mesh.data.lock().unwrap();
+        let mut routes = BTreeMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        for &next in plane.links.keys() {
+            routes.insert(*next.as_bytes(), vec![next]);
+            queue.push_back(next);
+        }
+        while let Some(v) = queue.pop_front() {
+            let Some(report) = self.reports.get(&v) else {
+                continue;
+            };
+            let path = routes[v.as_bytes()].clone();
+            if path.len() >= MAX_HOPS || !report.can_relay() {
+                continue;
+            }
+            for &next in &report.links() {
+                if next == self.ticket.member || routes.contains_key(next.as_bytes()) {
+                    continue;
+                }
+                if self
+                    .reports
+                    .get(&next)
+                    .is_some_and(|r| r.links().contains(&v))
+                {
+                    let mut p = path.clone();
+                    p.push(next);
+                    routes.insert(*next.as_bytes(), p);
+                    queue.push_back(next);
+                }
+            }
+        }
+        plane.routes = routes;
+    }
+    pub(super) fn mesh_neighbors(&self) -> BTreeSet<EndpointId> {
+        self.mesh
+            .data
+            .lock()
+            .unwrap()
+            .links
+            .keys()
+            .copied()
+            .collect()
+    }
+}
+
+impl Hub {
+    pub(crate) async fn bind_mesh(&self) -> Result<Vec<(ShareId, Endpoint)>> {
+        let pending: Vec<_> = self
+            .groups
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| s.mesh.endpoint.is_none() && !s.mesh_neighbors().is_empty())
+            .map(|(id, s)| (*id, s.identity.clone(), s.mesh.data.clone()))
+            .collect();
+        let mut ready = vec![];
+        for (id, key, data) in pending {
+            let port = Port {
+                local: *key.public().as_bytes(),
+                data,
+            };
+            let ep = Endpoint::builder(presets::Minimal)
+                .clear_ip_transports()
+                .clear_relay_transports()
+                .secret_key(key)
+                .alpns(vec![ALPN.to_vec()])
+                .add_custom_transport(Arc::new(port))
+                .bind()
+                .await?;
+            self.groups
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .mesh
+                .endpoint = Some(ep.clone());
+            ready.push((id, ep));
+        }
+        Ok(ready)
+    }
+    pub(crate) fn unbind_mesh(&self) {
+        for s in self.groups.lock().unwrap().values_mut() {
+            s.mesh.endpoint = None;
+        }
+    }
+    pub(crate) fn target(
+        &self,
+        share: ShareId,
+        id: EndpointId,
+    ) -> Option<(Endpoint, iroh::EndpointAddr)> {
+        let groups = self.groups.lock().unwrap();
+        let group = groups.get(&share)?;
+        let ep = group.mesh.endpoint.clone()?;
+        if !group
+            .mesh
+            .data
+            .lock()
+            .unwrap()
+            .routes
+            .contains_key(id.as_bytes())
+        {
+            return None;
+        }
+        Some((
+            ep,
+            iroh::EndpointAddr::from_parts(id, [TransportAddr::Custom(addr(id.as_bytes()))]),
+        ))
+    }
+}
+struct Link(Group, EndpointId, usize);
+impl Drop for Link {
+    fn drop(&mut self) {
+        let mut groups = self.0.hub.groups.lock().unwrap();
+        let s = groups.get_mut(&self.0.share).unwrap();
+        let mut plane = s.mesh.data.lock().unwrap();
+        if let Some(links) = plane.links.get_mut(&self.1) {
+            links.remove(&self.2);
+            if links.is_empty() {
+                plane.links.remove(&self.1);
+            }
+        }
+        drop(plane);
+        s.publish(now());
+        self.0.hub.update_view(&groups);
+    }
+}
+impl Group {
+    pub(crate) async fn forward(&self, conn: &Connection) -> Result<()> {
+        let remote = conn.remote_id();
+        let (tx, mut rx) = mpsc::channel(QUEUE);
+        let (local, data) = {
+            let mut groups = self.hub.groups.lock().unwrap();
+            let s = groups.get_mut(&self.share).unwrap();
+            s.mesh
+                .data
+                .lock()
+                .unwrap()
+                .links
+                .entry(remote)
+                .or_default()
+                .insert(conn.stable_id(), tx);
+            s.publish(now());
+            let pair = (*s.ticket.member.as_bytes(), s.mesh.data.clone());
+            self.hub.update_view(&groups);
+            pair
+        };
+        let _link = Link(self.clone(), remote, conn.stable_id());
+        let write = async {
+            let mut out = conn.open_uni().await?;
+            while let Some(pkt) = rx.recv().await {
+                out.write_u16(pkt.len() as u16).await?;
+                out.write_all(&pkt).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let read = async {
+            let mut input = conn.accept_uni().await?;
+            loop {
+                let size = input.read_u16().await? as usize;
+                ensure!((66..=MAX_FRAME).contains(&size), "invalid mesh frame");
+                let mut packet = vec![0; size];
+                tokio::time::timeout(Duration::from_secs(10), input.read_exact(&mut packet))
+                    .await??;
+                let src: Id = packet[1..33].try_into().unwrap();
+                let dst: Id = packet[33..65].try_into().unwrap();
+                let sender = {
+                    let mut p = data.lock().unwrap();
+                    if src == local
+                        || src == dst
+                        || !p.routes.contains_key(&src)
+                        || !p.unique(&packet[1..])
+                    {
+                        continue;
+                    }
+                    if dst == local {
+                        p.inbound.clone()
+                    } else {
+                        if !(2..=MAX_HOPS as u8).contains(&packet[0])
+                            || p.routes.get(&dst).and_then(|v| v.first()) == Some(&remote)
+                        {
+                            continue;
+                        }
+                        packet[0] -= 1;
+                        p.sender(&dst)
+                    }
+                };
+                if let Some(sender) = sender
+                    && sender.send(packet).await.is_ok()
+                    && dst != local
+                {
+                    data.lock().unwrap().forwarded += size as u64;
+                }
+            }
+        };
+        tokio::select! { r=write=>r,r=read=>r }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::task::JoinSet;
+    struct Node {
+        key: SecretKey,
+        group: Group,
+        outer: Endpoint,
+    }
+    impl Node {
+        fn id(&self) -> EndpointId {
+            self.key.public()
+        }
+        async fn new(root: &SecretKey, share: ShareId) -> Self {
+            let key = SecretKey::generate();
+            let group = Hub::default()
+                .group(
+                    root.public(),
+                    key.clone(),
+                    Ticket::issue(root, share, key.public()).unwrap(),
+                )
+                .unwrap();
+            let outer = Endpoint::builder(presets::Minimal)
+                .secret_key(key.clone())
+                .alpns(vec![ALPN.to_vec()])
+                .clear_relay_transports()
+                .bind()
+                .await
+                .unwrap();
+            Self { key, group, outer }
+        }
+        async fn link(&self, b: &Self, tasks: &mut JoinSet<()>) {
+            let (out, inc) = tokio::join!(self.outer.connect(b.outer.addr(), ALPN), async {
+                b.outer.accept().await.unwrap().await
+            });
+            for (conn, group) in [
+                (out.unwrap(), self.group.clone()),
+                (inc.unwrap(), b.group.clone()),
+            ] {
+                tasks.spawn(async move {
+                    let _ = group.forward(&conn).await;
+                });
+            }
+        }
+    }
+    #[tokio::test]
+    async fn encrypted_three_node_stream() {
+        let root = SecretKey::generate();
+        let (a, b, c) = tokio::join!(
+            Node::new(&root, [1; 32]),
+            Node::new(&root, [1; 32]),
+            Node::new(&root, [1; 32])
+        );
+        let mut tasks = JoinSet::new();
+        a.link(&b, &mut tasks).await;
+        b.link(&c, &mut tasks).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while b
+                .group
+                .subscribe()
+                .0
+                .first()
+                .is_none_or(|r| r.links().len() != 2)
+                || a.group.subscribe().0.is_empty()
+                || c.group.subscribe().0.is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+            for node in [&a, &b, &c] {
+                node.group.hub.bind_mesh().await.unwrap();
+                for peer in [&a, &b, &c] {
+                    for report in peer.group.subscribe().0 {
+                        node.group.receive(report).unwrap();
+                    }
+                }
+            }
+            let (client, addr) = a.group.hub.target([1; 32], c.id()).unwrap();
+            let (server, _) = c.group.hub.target([1; 32], a.id()).unwrap();
+            assert!(client.bound_sockets().is_empty() && server.bound_sockets().is_empty());
+            let (out, inc) = tokio::join!(client.connect(addr, ALPN), async {
+                server.accept().await.unwrap().await
+            });
+            let (out, inc) = (out.unwrap(), inc.unwrap());
+            assert_eq!(inc.remote_id(), a.id());
+            let mut stream = out.open_uni().await.unwrap();
+            stream.write_all(&[37; 32768]).await.unwrap();
+            stream.finish().unwrap();
+            assert_eq!(
+                inc.accept_uni()
+                    .await
+                    .unwrap()
+                    .read_to_end(65536)
+                    .await
+                    .unwrap(),
+                vec![37; 32768]
+            );
+            assert!(
+                b.group.hub.groups.lock().unwrap()[&[1; 32]]
+                    .mesh
+                    .data
+                    .lock()
+                    .unwrap()
+                    .forwarded
+                    > 32768
+            );
+        })
+        .await
+        .unwrap();
+    }
+}

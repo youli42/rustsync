@@ -249,6 +249,8 @@ enum Request {
         announcement: Option<Announcement>,
     },
     WatchPresence {
+        #[serde(default)]
+        mesh: bool,
         ticket: Ticket,
         #[serde(default)]
         fast_heartbeat: bool,
@@ -293,6 +295,7 @@ enum Response {
     Members(Vec<Route>),
     PresenceReady,
     FastPresenceReady,
+    MeshReady,
     File,
     Delta,
     Previews,
@@ -1011,6 +1014,7 @@ async fn handle_origin(
             Request::WatchPresence {
                 ticket,
                 reverse,
+                mesh,
                 fast_heartbeat,
             } if authorized => {
                 ticket.verify(origin.identity.public(), origin.namespace, device)?;
@@ -1020,8 +1024,9 @@ async fn handle_origin(
                     recv,
                     &origin.presence,
                     direct_peers,
-                    device,
+                    &conn,
                     fast_heartbeat,
+                    mesh,
                 )
                 .await;
                 // A stalled presence stream also invalidates pending reverse requests.
@@ -1224,8 +1229,22 @@ async fn handle_replica(
             return Ok(());
         }
     };
-    if let Request::WatchPresence { fast_heartbeat, .. } = request {
-        return serve_presence(send, recv, &group, direct_peers, device, fast_heartbeat).await;
+    if let Request::WatchPresence {
+        fast_heartbeat,
+        mesh,
+        ..
+    } = request
+    {
+        return serve_presence(
+            send,
+            recv,
+            &group,
+            direct_peers,
+            &conn,
+            fast_heartbeat,
+            mesh,
+        )
+        .await;
     }
     let Request::PeerHello {
         ticket,
@@ -1348,17 +1367,24 @@ async fn serve_presence(
     recv: RecvStream,
     group: &Group,
     direct_peers: &DirectPeers,
-    remote: EndpointId,
+    conn: &Connection,
     fast: bool,
+    mesh: bool,
 ) -> Result<()> {
-    let _presence = direct_peers.track_presence(group, remote);
-    let ready = if fast {
+    let _presence = direct_peers.track_presence(group, conn.remote_id());
+    let ready = if mesh {
+        Response::MeshReady
+    } else if fast {
         Response::FastPresenceReady
     } else {
         Response::PresenceReady
     };
     write_frame(&mut send, &encode(&ready, REQUEST_LIMIT)?).await?;
-    let _ = exchange_presence(send, recv, group, fast).await;
+    if mesh {
+        tokio::select! { r=group.forward(conn)=>r, r=exchange_presence(send,recv,group,fast)=>r }?;
+    } else {
+        exchange_presence(send, recv, group, fast).await?;
+    }
     Ok(())
 }
 
@@ -1659,23 +1685,26 @@ pub(crate) async fn follow_presence(
         let share = ticket.share;
         let request = Request::WatchPresence {
             ticket,
-            fast_heartbeat: true,
+            fast_heartbeat: true, mesh:true,
             reverse: reverse_state.is_some(),
         };
         write_frame(&mut send, &encode(&request, REQUEST_LIMIT)?).await?;
-        let fast = match read_frame::<Response>(&mut recv, REQUEST_LIMIT).await? {
-            Response::FastPresenceReady => true,
-            Response::PresenceReady => false,
+        let (fast,mesh) = match read_frame::<Response>(&mut recv, REQUEST_LIMIT).await? {
+            Response::MeshReady=>(true,true),Response::FastPresenceReady => (true,false),
+            Response::PresenceReady => (false,false),
             _ => bail!("peer did not accept presence subscription"),
         };
         let _presence = direct_peers.track_presence(&group, peer.id);
+        let exchange=async {
+            tokio::select!{r=exchange_presence(send,recv,&group,fast)=>r,r=group.forward(&conn),if mesh=>r}
+        };
         if let Some(state) = &reverse_state {
             tokio::select! {
-                result = exchange_presence(send, recv, &group, fast) => result,
+                result = exchange => result,
                 result = accept_reverse_requests(&conn, state, share, &direct_peers) => result,
             }
         } else {
-            exchange_presence(send, recv, &group, fast).await
+            exchange.await
         }
     }
     .await;
