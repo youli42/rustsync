@@ -2445,7 +2445,14 @@ mod tests {
         let active = transfers.snapshot().active;
         assert_eq!(active[0].folder_id, presence::share_label([1; 32]));
         assert_eq!(active[1].folder_id, presence::share_label([2; 32]));
+        first.progress(1, 7);
         first.complete();
+        let upload = transfers.start(&peer.folder_id(), peer.id, &entry, true);
+        upload.progress(1, 11);
+        upload.complete();
+        let totals = serde_json::to_value(transfers.snapshot()).unwrap();
+        assert_eq!(totals["peers"][peer.id.to_string()]["sent"], 11);
+        assert_eq!(totals["peers"][peer.id.to_string()]["received"], 7);
         assert_eq!(transfers.snapshot().active[0].folder_id, peer.folder_id());
     }
 

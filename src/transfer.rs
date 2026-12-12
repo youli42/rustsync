@@ -20,17 +20,25 @@ pub struct ActiveTransfer {
     pub processed: u64,
 }
 
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct PeerBytes {
+    received: u64,
+    sent: u64,
+}
+
 #[derive(Serialize)]
 pub struct TransferSnapshot {
     pub synced_bytes: u64,
     pub received_bytes: u64,
     pub sent_bytes: u64,
     pub active: Vec<ActiveTransfer>,
+    pub peers: BTreeMap<String, PeerBytes>,
 }
 
 #[derive(Default)]
 struct State {
     next_id: u64,
+    peers: BTreeMap<EndpointId, PeerBytes>,
     synced_bytes: u64,
     received_bytes: u64,
     sent_bytes: u64,
@@ -47,6 +55,11 @@ impl Transfers {
             synced_bytes: state.synced_bytes,
             received_bytes: state.received_bytes,
             sent_bytes: state.sent_bytes,
+            peers: state
+                .peers
+                .iter()
+                .map(|(id, totals)| (id.to_string(), *totals))
+                .collect(),
             active: state.active.values().cloned().collect(),
         }
     }
@@ -77,6 +90,7 @@ impl Transfers {
         );
         Transfer {
             transfers: self.clone(),
+            peer,
             id,
             upload,
         }
@@ -85,6 +99,7 @@ impl Transfers {
 
 pub(crate) struct Transfer {
     transfers: Transfers,
+    peer: EndpointId,
     id: u64,
     upload: bool,
 }
@@ -99,6 +114,14 @@ impl Transfer {
                 .saturating_add(processed as u64)
                 .min(item.size);
         }
+        // Persist per-peer totals across samples, including short finished transfers.
+        let totals = state.peers.entry(self.peer).or_default();
+        let peer_bytes = if self.upload {
+            &mut totals.sent
+        } else {
+            &mut totals.received
+        };
+        *peer_bytes = peer_bytes.saturating_add(transferred as u64);
         let bytes = if self.upload {
             &mut state.sent_bytes
         } else {

@@ -278,3 +278,12 @@
 th[aria-sort="ascending"] .sort-heading::after { content: "↑"; }
 th[aria-sort="descending"] .sort-heading::after { content: "↓"; }
 th[aria-sort]:not([aria-sort="none"]) .sort-heading { @apply text-rust-600 dark:text-orange-400; }
+
+.node-rate {
+  @apply grid items-center gap-2 rounded-md bg-slate-50 px-3 py-2 text-[11px] text-slate-700 dark:bg-slate-900 dark:text-slate-300;
+  grid-template-columns: minmax(0,1fr) repeat(2, minmax(105px, 26%));
+  font-variant-numeric: tabular-nums;
+}
+.node-rate > span:first-child { @apply truncate font-medium; }
+.node-rate small { @apply ml-1 text-slate-400; }
+.node-rate > span:not(:first-child) { @apply text-right whitespace-nowrap; }

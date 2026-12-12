@@ -46,6 +46,7 @@ let transferSampleTime = null;
 const speedWindowMs = 60_000;
 let downloadSpeed = 0;
 let uploadSpeed = 0;
+const peerRates = new Map();
 let receiveModeEdited = false;
 let readingTransfers = false;
 let invitationRequest = 0;
@@ -653,11 +654,30 @@ function renderTransferBar() {
   totals.textContent = '本次运行实际传输  ↓ ' + formatBytes(transfers.received_bytes) +
     '  ↑ ' + formatBytes(transfers.sent_bytes);
   rows.unshift(totals);
-  if (directPeers.size) {
-    const links = document.createElement('div');
-    links.textContent = '已连接 · ' + [...directPeers].map(deviceName).join('、');
-    rows.push(links);
+  const devices = new Map();
+  for (const repo of state.repos) {
+    for (const d of repo.devices) {
+      if (d.local) continue;
+      const previous = devices.get(d.id);
+      if (!previous || d.direct || (!previous.online && d.online)) devices.set(d.id, d);
+    }
   }
+  const peers = new Set([...devices.keys(), ...directPeers, ...transfers.active.map(t => t.peer), ...peerRates.keys()]);
+  const names = [...devices.values()];
+  const rates = [];
+  for (const id of peers) {
+    const d = devices.get(id);
+    const speed = peerRates.get(id);
+    const online = d?.online || directPeers.has(id);
+    if (!d && !online && !speed && !transfers.active.some(t => t.peer === id)) continue;
+    const line = document.createElement('div');
+    line.className = 'node-rate';
+    const name = d ? deviceLabel(d, names) : id.slice(0, 8);
+    line.innerHTML = `<span title="${escapeText(id)}">${escapeText(name)} <small>${online ? '在线' : '未连接'}</small></span>
+      <span>↓ 下载 ${formatBytes(speed?.down)}/s</span><span>↑ 上传 ${formatBytes(speed?.up)}/s</span>`;
+    rates.push(line);
+  }
+  rows.splice(1, 0, ...rates);
   drawer.replaceChildren(...rows);
 }
 
@@ -668,6 +688,13 @@ async function sampleTransfers() {
   if (elapsed) {
     downloadSpeed = Math.max(0, next.received_bytes - transfers.received_bytes) / elapsed;
     uploadSpeed = Math.max(0, next.sent_bytes - transfers.sent_bytes) / elapsed;
+  }
+  peerRates.clear();
+  for (const [id, total] of Object.entries(next.peers ?? {})) {
+    const before = transfers.peers?.[id];
+    const down = elapsed ? Math.max(0, total.received - (before?.received ?? 0)) / elapsed : 0;
+    const up = elapsed ? Math.max(0, total.sent - (before?.sent ?? 0)) / elapsed : 0;
+    if (down || up) peerRates.set(id, { down, up });
   }
   state.speedHistory.push({ time: now, speed: downloadSpeed });
   while (state.speedHistory[0].time < now - speedWindowMs) state.speedHistory.shift();

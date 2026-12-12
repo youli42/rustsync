@@ -211,7 +211,7 @@ test('总览按实际收取字节和经过时间绘制最近一分钟的下载�
   assert.doesNotMatch(drawer.innerHTML, /sample.txt/);
   ui.setTransferTab('nodes');
   assert.match(drawer.children[0].textContent, /实际传输/);
-  assert.match(drawer.children[1].textContent, /sample.txt/);
+  assert.match(drawer.children[2].textContent, /sample.txt/);
   now = 62000;
   await ui.sampleTransfers();
   assert.equal(ui.state.speedHistory.length, 1);
@@ -475,7 +475,7 @@ test('等待上线不发起传输，状态轮询后仍可停止，取消与上�
   ui.state.transferTab = 'details';
   await ui.sampleTransfers();
   assert.equal(ui.state.activeDownloads[id].phase, 'waiting');
-  assert.match(ui.byId('transferDrawerContent').children[1].textContent, /等待持有设备上线/);
+  assert.match(ui.byId('transferDrawerContent').children.at(-1).textContent, /等待持有设备上线/);
   const stop = ui.cancelDownload(id);
   const edges = [{ share: 'A', first: 'local', second: 'nas' }];
   await ui.updateSharedConnections(edges);
@@ -592,4 +592,23 @@ test('表头切换同层排序，文件夹保留操作，副本数量只算持�
   assert.deepEqual(ui.visible(), ['dir','dir/a','dir/b','z']);
   ui.sortColumn('name');
   assert.deepEqual(ui.visible(), ['dir','dir/a','dir/b','z']);
+});
+
+test('细节视图按设备合并跨仓库的上行和下行，已结束的小文件也计入采样', async () => {
+  const ui = desktop([share('A', [], { nas: 'NAS', other: 'PC' }),share('B', [], { nas: 'NAS' })]);
+  let now = 0;
+  ui.performance.now = () => now;
+  ui.core.invoke = async () => ({ received_bytes: now, sent_bytes: now, synced_bytes: 0, active: [],
+    peers: { nas: { received: now ? 1024 : 0, sent: now ? 2048 : 0 } } });
+  await ui.sampleTransfers();
+  now = 1000;
+  await ui.sampleTransfers();
+  ui.setTransferTab('nodes');
+  const drawer = ui.byId('transferDrawerContent');
+  assert.equal(drawer.children.length, 3);
+  assert.match(drawer.children[1].innerHTML, /NAS.*下载 1.0 KB\/s.*上传 2.0 KB\/s/s);
+  assert.match(drawer.children[2].innerHTML, /PC.*下载 0 B\/s.*上传 0 B\/s/s);
+  now = 2000;
+  await ui.sampleTransfers();
+  assert.match(drawer.children[1].innerHTML, /上传 0 B\/s/);
 });
