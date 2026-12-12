@@ -24,7 +24,7 @@ use tokio::{
 
 use crate::{
     ShareCodeKind, SyncMode,
-    catalog::{Catalog, FileEntry, Share},
+    catalog::{Catalog, Copies, FileEntry, Reports, Share},
     delta, hosts,
     peer::{self, Addresses, Announcement, Replica, Route, ShareId, Stamp, Ticket},
     presence::{self, Group, Report},
@@ -267,7 +267,8 @@ enum Response {
     Selected,
     Joined,
     Stored,
-    Copies(BTreeMap<String, BTreeMap<String, String>>),
+    Copies(Copies),
+    CopyChunks(usize),
     Conflict,
     Invitation {
         token: [u8; 32],
@@ -851,26 +852,45 @@ async fn handle_origin(
                     .into_iter()
                     .map(|file| (file.path, file.hash))
                     .collect();
+                let share = presence::share_label(origin.namespace);
+                let catalog = Catalog::open(&origin.state)?;
+                let member = device.to_string();
+                let report = Reports {
+                    copies: BTreeMap::from([(member.clone(), files)]),
+                    times: BTreeMap::from([(member, crate::storage::now())]),
+                };
+                catalog.save_reports(&share, &report)?;
+                // Keep the short live lease separate from the offline history used by the UI.
                 origin.inventories.lock().unwrap().insert(
                     device,
                     Inventory {
                         updated: std::time::Instant::now(),
-                        files,
+                        files: report.copies.into_values().next().unwrap(),
                     },
                 );
-                let mut copies = origin.copies();
-                let evicted = Catalog::open(&origin.state)?.evicted()?;
-                copies.insert(
-                    origin.identity.public().to_string(),
-                    origin
-                        .share
-                        .snapshot()
+                let mut reports = catalog.reports(&share)?;
+                let evicted = catalog.evicted()?;
+                let owner = origin.identity.public().to_string();
+                reports.times.insert(owner.clone(), crate::storage::now());
+                let current: BTreeMap<_, _> = origin
+                    .share
+                    .snapshot()
+                    .into_iter()
+                    .map(|file| (file.path, file.hash))
+                    .collect();
+                // Historical reports can contain deleted paths. Only disclose this index.
+                for files in reports.copies.values_mut() {
+                    files.retain(|path, hash| current.get(path) == Some(hash));
+                }
+                reports.copies.insert(
+                    owner,
+                    current
                         .into_iter()
-                        .filter(|file| !evicted.contains_key(&file.path))
-                        .map(|file| (file.path, file.hash))
+                        .filter(|(path, _)| !evicted.contains_key(path))
                         .collect(),
                 );
-                Response::Copies(copies)
+                send_reports(&mut send, reports).await?;
+                continue;
             }
             Request::Upload { entry, expected } if authorized => {
                 match store_upload(
@@ -989,6 +1009,48 @@ async fn handle_origin(
         send.finish()?;
     }
     Ok(())
+}
+
+// Keep the original first frame for older readers. The timestamp trailer records
+// when each member reported, not when a receiver retrieved its history.
+async fn send_reports(send: &mut SendStream, reports: Reports) -> Result<()> {
+    let payload = encode(&Response::Copies(reports.copies), INDEX_MAX_BYTES)?;
+    if payload.len() > RESPONSE_LIMIT {
+        write_frame(
+            send,
+            &encode(&Response::CopyChunks(payload.len()), RESPONSE_LIMIT)?,
+        )
+        .await?;
+    }
+    for batch in payload.chunks(RESPONSE_LIMIT) {
+        write_frame(send, batch).await?;
+    }
+    write_frame(send, &encode(&reports.times, RESPONSE_LIMIT)?).await?;
+    send.finish()?;
+    Ok(())
+}
+
+async fn read_reports(recv: &mut RecvStream) -> Result<Reports> {
+    let mut response = read_frame(recv, RESPONSE_LIMIT).await?;
+    if let Response::CopyChunks(size) = response {
+        ensure!(
+            (RESPONSE_LIMIT + 1..=INDEX_MAX_BYTES).contains(&size),
+            "invalid report size"
+        );
+        let mut payload = Vec::new();
+        while payload.len() < size {
+            let batch = read_payload(recv, RESPONSE_LIMIT.min(size - payload.len())).await?;
+            ensure!(!batch.is_empty(), "empty inventory batch");
+            payload.extend(batch);
+        }
+        response = serde_json::from_slice(&payload)?;
+    }
+    let Response::Copies(copies) = response else {
+        bail!("this peer does not support copy inventories")
+    };
+    // Legacy publishers end the stream immediately after Copies.
+    let times = read_frame(recv, RESPONSE_LIMIT).await.unwrap_or_default();
+    Ok(Reports { copies, times })
 }
 
 fn register(
@@ -1787,11 +1849,7 @@ impl ReplicaClient<'_> {
         Ok(conn)
     }
 
-    pub async fn inventory(
-        &self,
-        hosts: &[String],
-        files: &[FileEntry],
-    ) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    pub async fn inventory(&self, hosts: &[String], files: &[FileEntry]) -> Result<Reports> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
         let result = async {
             let conn = dial(&endpoint, self.origin, hosts).await?;
@@ -1801,10 +1859,7 @@ impl ReplicaClient<'_> {
                 write_frame(&mut send, &frame).await?;
             }
             send.finish()?;
-            match read_frame(&mut recv, RESPONSE_LIMIT).await? {
-                Response::Copies(copies) => Ok(copies),
-                _ => bail!("this peer does not support copy inventories"),
-            }
+            read_reports(&mut recv).await
         }
         .await;
         endpoint.close().await;

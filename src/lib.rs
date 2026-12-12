@@ -90,6 +90,7 @@ pub struct IndexSnapshot {
     pub predefined_hosts: Vec<String>,
     pub peers: Vec<String>,
     pub member_names: BTreeMap<String, String>,
+    pub inventory_times: BTreeMap<String, u64>,
     pub share_id: Option<String>,
     pub publisher_name: Option<String>,
 }
@@ -131,6 +132,7 @@ pub struct ShareInfo {
     pub directories: Vec<String>,
     pub allowed: Vec<String>,
     pub member_names: BTreeMap<String, String>,
+    pub inventory_times: BTreeMap<String, u64>,
     pub predefined_hosts: Vec<String>,
     pub share_id: String,
     pub sync_mode: SyncMode,
@@ -271,7 +273,7 @@ impl HostedShare {
             let catalog = Catalog::open(&state)?;
             let offline = catalog.evicted()?;
             let policy = catalog.load_storage()?;
-            let copies = origin.copies();
+            let reports = catalog.reports(&share_id)?;
             let entries: Vec<_> = origin
                 .share
                 .snapshot()
@@ -284,11 +286,19 @@ impl HostedShare {
                     };
                     let local =
                         !offline.contains_key(&entry.path) || origin.share.open(&entry).is_ok();
-                    let holds = copies
+                    let mut holds: Vec<_> = reports
+                        .copies
                         .iter()
                         .filter(|(_, files)| files.get(&entry.path) == Some(&entry.hash))
                         .map(|(id, _)| id.clone())
                         .collect();
+                    // A reserved copy is known even before its next inventory arrives.
+                    if let Some((held, device)) = offline.get(&entry.path)
+                        && held.hash == entry.hash
+                        && !holds.contains(&device.to_string())
+                    {
+                        holds.push(device.to_string());
+                    }
                     Ok(FileStatus {
                         dimensions,
                         pinned: policy.policy(&entry.path) == Some(Availability::Pinned),
@@ -330,6 +340,7 @@ impl HostedShare {
                 directories,
                 allowed,
                 member_names,
+                inventory_times: reports.times,
                 sync_mode: catalog.sync_mode()?,
                 predefined_hosts: Vec::new(),
             })
@@ -1351,6 +1362,7 @@ impl Receiver {
             directories: Vec::new(),
             sync_mode: SyncMode::Full,
             member_names: BTreeMap::new(),
+            inventory_times: BTreeMap::new(),
             predefined_hosts,
             share_id: presence::share_label(namespace),
         };

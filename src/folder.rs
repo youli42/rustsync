@@ -75,7 +75,6 @@ pub struct FolderReplica {
     pub directory: PathBuf,
     receiver: Receiver,
     local_index: Mutex<BTreeMap<String, FileEntry>>,
-    copies: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 impl FolderReplica {
@@ -86,7 +85,6 @@ impl FolderReplica {
             directory,
             receiver,
             local_index: Mutex::default(),
-            copies: Mutex::default(),
         })
     }
 
@@ -99,7 +97,11 @@ impl FolderReplica {
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let storage = catalog.load_storage()?;
         index.directories = directories(&root)?;
-        let copies = self.copies.lock().unwrap();
+        let mut reports = catalog.reports(index.share_id.as_deref().unwrap_or(&index.peer))?;
+        let local = self.receiver.device_id()?;
+        reports.copies.remove(&local);
+        reports.times.remove(&local);
+        index.inventory_times = reports.times;
         for entry in &mut index.files {
             entry.local = materialized.get(&entry.path) == Some(&entry.content_hash)
                 && root
@@ -123,16 +125,12 @@ impl FolderReplica {
                         .join("offline-previews")
                         .join(format!("{}.jpg", entry.content_hash))
                         .is_file());
-            entry.holders = copies
+            entry.holders = reports
+                .copies
                 .iter()
                 .filter(|(_, files)| files.get(&entry.path) == Some(&entry.content_hash))
                 .map(|(peer, _)| peer.clone())
                 .collect();
-            if copies.is_empty() {
-                entry
-                    .holders
-                    .extend(index.peer.split_once('@').map(|(peer, _)| peer.to_owned()));
-            }
         }
         Ok(Some(index))
     }
@@ -217,13 +215,13 @@ impl FolderReplica {
             }
         }
         let hosts = self.receiver.received_hosts(&catalog, peer)?;
-        let copies = self
+        let share = crate::presence::share_label(replica.ticket.share);
+        let reports = self
             .receiver
             .replica_client(peer, replica)?
             .inventory(&hosts, &available)
             .await?;
-        *self.copies.lock().unwrap() = copies;
-        Ok(())
+        catalog.save_reports(&share, &reports)
     }
 
     pub fn sync_mode(&self) -> Result<SyncMode> {
@@ -550,7 +548,9 @@ impl FolderReplica {
                 catalog.mark_materialized(entry)?;
             }
         }
-        let _ = self.report_inventory(peer, &entries).await;
+        if let Err(error) = self.report_inventory(peer, &entries).await {
+            eprintln!("inventory refresh failed, keeping previous reports: {error:#}");
+        }
         Ok(FolderSyncReport {
             files: entries.len(),
             downloaded_bytes,

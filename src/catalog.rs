@@ -399,6 +399,14 @@ fn keep_previous(
 
 pub(crate) struct Catalog(Connection, PathBuf);
 
+pub(crate) type Copies = BTreeMap<String, BTreeMap<String, String>>;
+
+#[derive(Default)]
+pub(crate) struct Reports {
+    pub copies: Copies,
+    pub times: BTreeMap<String, u64>,
+}
+
 impl Catalog {
     pub fn lock_replication(state: &Path) -> Result<File> {
         Self::lock_file(state, "replication.lock")
@@ -443,6 +451,18 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS storage_settings (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS device_inventory (
+                share TEXT NOT NULL,
+                device TEXT NOT NULL,
+                files TEXT NOT NULL,
+                PRIMARY KEY (share, device)
+            );
+            CREATE TABLE IF NOT EXISTS inventory_times (
+                share TEXT NOT NULL,
+                device TEXT NOT NULL,
+                reported_ms INTEGER NOT NULL,
+                PRIMARY KEY (share, device)
             );
             CREATE TABLE IF NOT EXISTS origin_evicted (
                 path TEXT PRIMARY KEY,
@@ -759,6 +779,7 @@ impl Catalog {
             predefined_hosts,
             peers,
             member_names: names,
+            inventory_times: BTreeMap::new(),
             share_id,
             publisher_name: self
                 .0
@@ -1206,6 +1227,49 @@ impl Catalog {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    // Replace the full path/hash set, including an explicitly empty report.
+    // A missed poll must never erase another member's last known inventory.
+    pub fn save_reports(&self, share: &str, reports: &Reports) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        for (device, files) in &reports.copies {
+            let time = reports.times.get(device).copied().unwrap_or_default();
+            let payload = serde_json::to_string(files)?;
+            tx.execute(
+                "INSERT INTO device_inventory VALUES (?1, ?2, ?3)
+                 ON CONFLICT(share, device) DO UPDATE SET files = excluded.files
+                 WHERE files <> excluded.files",
+                params![share, device, payload],
+            )?;
+            // Heartbeats should not rewrite large JSON payloads.
+            tx.execute(
+                "INSERT INTO inventory_times VALUES (?1, ?2, ?3)
+                 ON CONFLICT(share, device) DO UPDATE SET reported_ms = excluded.reported_ms
+                 WHERE reported_ms <> excluded.reported_ms",
+                params![share, device, i64::try_from(time)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn reports(&self, share: &str) -> Result<Reports> {
+        let mut reports = Reports::default();
+        let mut statement = self
+            .0
+            .prepare("SELECT device, reported_ms, files FROM device_inventory JOIN inventory_times USING (share, device) WHERE share = ?1")?;
+        let mut rows = statement.query([share])?;
+        while let Some(row) = rows.next()? {
+            let device: String = row.get(0)?;
+            reports
+                .times
+                .insert(device.clone(), u64::try_from(row.get::<_, i64>(1)?)?);
+            reports
+                .copies
+                .insert(device, serde_json::from_str(&row.get::<_, String>(2)?)?);
+        }
+        Ok(reports)
     }
 
     pub fn evicted(&self) -> Result<BTreeMap<String, (FileEntry, EndpointId)>> {

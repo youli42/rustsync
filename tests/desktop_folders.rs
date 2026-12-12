@@ -462,3 +462,47 @@ async fn source_can_offload_to_an_outbound_only_replica_and_restore_over_the_sam
     assert_eq!(fs::read(source.join("report.txt")).unwrap(), contents);
     listener.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn inventories_survive_reopening_and_only_count_the_indexed_version() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("data"), "one").unwrap();
+    let owner = Receiver::open(&temp.path().join("owner")).unwrap();
+    let member = Receiver::open(&temp.path().join("member")).unwrap();
+    let node = owner
+        .start_peer("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let share = owner.host_folder(&source).await.unwrap();
+    let code = share.share_code(ShareCodeKind::Permanent).await.unwrap();
+    let folder = FolderReplica::open(&member, &target).unwrap();
+    folder.sync(&code, true, true).await.unwrap();
+    let member_id = member.device_id().unwrap();
+    let owner_id = owner.device_id().unwrap();
+    let before = share.info().await.unwrap();
+    assert!(before.inventory_times[&member_id] > 0);
+    drop(folder);
+    drop(share);
+    let share = owner.host_folder(&source).await.unwrap();
+    let reopened = share.info().await.unwrap();
+    assert_eq!(before.inventory_times, reopened.inventory_times);
+    assert_eq!(reopened.entries[0].holders, [member_id.clone()]);
+    let folder = FolderReplica::open(&member, &target).unwrap();
+    let index = folder.index().unwrap().unwrap();
+    assert_eq!(index.files[0].holders, [owner_id.clone()]);
+    assert!(index.inventory_times[&owner_id] > 0);
+    folder.release("data").await.unwrap();
+    folder.sync(&index.peer, true, false).await.unwrap();
+    assert!(share.info().await.unwrap().entries[0].holders.is_empty());
+    folder.download("data").await.unwrap();
+    folder.sync(&index.peer, true, false).await.unwrap();
+    assert_eq!(share.info().await.unwrap().entries[0].holders, [member_id]);
+    fs::write(source.join("data"), "version two").unwrap();
+    share.refresh(true).await.unwrap();
+    assert!(share.info().await.unwrap().entries[0].holders.is_empty());
+    node.stop().await.unwrap();
+}
