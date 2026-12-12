@@ -14,6 +14,6 @@
 | 去重仓库 | [Seafile Server](../seafile-server/) · [Seafile 同步客户端](../seafile/) · [FastCDC](../fastcdc-rs/) · [BLAKE3](../BLAKE3/) | Seafile 的 `common/cdc/` 和 `common/block-backend-fs.c`，以及 Rust 切块和校验实现 |
 | 设备互联 | [iroh](../iroh/) · [iroh-blobs](../iroh-blobs/) | 设备身份、加密 QUIC、自托管 `iroh-relay`、按哈希传输数据 |
 | 网络备选 | [rust-libp2p](../rust-libp2p/) · [Syncthing](../syncthing/) | 局域网发现、打洞、中继和索引交换设计 |
-| 跨网测试 | [Tailscale](../tailscale/) · [Headscale](../headscale/) | 个人设备与 NAS 的虚拟组网 |
+| 跨网测试 | [EasyTier](../easytier/) | 个人设备与 NAS 的虚拟组网 |
 
 复制或移植上游源码时查所用文件的许可。rsync 的 `match.c` 和 `checksum.c` 为 GPL-3.0-or-later，Seafile Server 核心为 AGPLv3，Seafile 同步客户端仓库标明 GPLv2。发布前核对许可兼容性和源码义务。
