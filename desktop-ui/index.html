@@ -367,6 +367,9 @@
                 <form id="deviceSettingsForm" class="space-y-3 border-t border-slate-100 dark:border-slate-800 px-4 py-3 text-xs">
                   <label for="deviceNameInput" class="block font-medium">设备名称</label>
                   <input id="deviceNameInput" maxlength="80" placeholder="默认使用系统设备名称" class="field-input" />
+                  <label class="flex items-center gap-2"><input id="relayEnabled" type="checkbox" checked /> 为同一共享的授权设备中继数据</label>
+                  <label for="relayLimit" class="block font-medium">中继总带宽上限（KiB/s，0 表示不限速）</label>
+                  <input id="relayLimit" type="number" min="0" step="1" max="4294967295" class="field-input" value="0" />
                   <label for="predefinedHostsInput" class="block font-medium">预定义主机</label>
                   <textarea id="predefinedHostsInput" rows="3" spellcheck="false" aria-describedby="predefinedHostsHint" placeholder="192.168.1.20:48222&#10;[fd00::20]:48222" class="field-input font-mono"></textarea>
                   <p id="predefinedHostsHint" class="text-slate-500">每行填写一台设备的 IP 和监听端口，以便直接连接。</p>

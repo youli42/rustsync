@@ -842,7 +842,7 @@ impl Receiver {
 
     /// Read active transfers and this instance's cumulative file and wire bytes.
     pub fn transfer_status(&self) -> TransferSnapshot {
-        self.direct_peers.transfers.snapshot()
+        self.direct_peers.transfers.snapshot(self.network_status())
     }
 
     /// Observe device IDs with active direct sessions on this instance.

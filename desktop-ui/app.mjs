@@ -59,6 +59,11 @@ let localDeviceId;
 let sharedConnections = new Map();
 
 function connectionState(shareId, peerId) {
+  if (shareId && transfers.network) {
+    const route = transfers.network.routes.find(r => r.share === shareId && r.peer === peerId);
+    const direct = route?.path.length === 1 || sharedConnections.get(shareId)?.get(peerId)?.has(localDeviceId) === true;
+    return { direct, online: direct || Boolean(route) };
+  }
   const neighbors = sharedConnections.get(shareId)?.get(peerId);
   const direct = shareId ? neighbors?.has(localDeviceId) === true : directPeers.has(peerId);
   return { direct, online: direct || Boolean(neighbors?.size) };
@@ -66,6 +71,7 @@ function connectionState(shareId, peerId) {
 
 function shareMembers(shareId, known, names = {}, origin) {
   const ids = new Set([...known, ...(sharedConnections.get(shareId)?.keys() ?? [])]);
+  for (const route of transfers.network?.routes ?? []) if (route.share === shareId) ids.add(route.peer);
   ids.delete(localDeviceId);
   ids.delete(origin);
   return [...ids].map(peerId => ({ peerId, name: names[peerId] || '成员 ' + peerId.slice(0, 8) }));
@@ -748,6 +754,7 @@ function renderTransferBar() {
   const totals = document.createElement('div');
   totals.textContent = '本次运行实际传输  ↓ ' + formatBytes(transfers.received_bytes) +
     '  ↑ ' + formatBytes(transfers.sent_bytes);
+  if (transfers.network) totals.textContent += '  ·  已中继 ' + formatBytes(transfers.network.forwarded);
   rows.unshift(totals);
   const devices = new Map();
   for (const repo of state.repos) {
@@ -771,6 +778,17 @@ function renderTransferBar() {
     line.innerHTML = `<span title="${escapeText(id)}">${escapeText(name)} <small>${online ? '在线' : '未连接'}</small></span>
       <span>↓ 下载 ${formatBytes(speed?.down)}/s</span><span>↑ 上传 ${formatBytes(speed?.up)}/s</span>`;
     rates.push(line);
+    for (const route of transfers.network?.routes ?? []) {
+      if (route.peer !== id) continue;
+      const detail = document.createElement('div');
+      const repo = state.repos.find(r => r.shareId === route.share);
+      const path = route.path.map(peer => devices.get(peer)?.name || peer.slice(0, 8));
+      const mode = route.path.length === 1 ? '直连' : '成员中继';
+      detail.textContent = [repo?.name, mode, route.path.length + ' 跳', '约 ' + route.latency_ms + ' ms', '本机 → ' + path.join(' → ')].filter(Boolean).join(' · ');
+      detail.title = route.path.join(' → ');
+      detail.style.overflowWrap = 'anywhere';
+      rates.push(detail);
+    }
   }
   rows.splice(1, 0, ...tasks.map(indexTaskRow), ...rates);
   drawer.replaceChildren(...rows);
@@ -796,11 +814,13 @@ async function sampleTransfers() {
   const previous = new Map(transfers.active.map(transfer => [transfer.id, transfer]));
   const started = next.active.some(t => !t.upload && !previous.has(t.id));
   const ended = transfers.active.some(t => !t.upload && !next.active.some(current => current.id === t.id));
+  const paths = snapshot => JSON.stringify(snapshot.network?.routes.map(r => [r.share, r.path]));
+  const changedPaths = paths(next) !== paths(transfers);
   transfers = next;
   if (ended && state.repos.some(repo => collectAllFiles(repo.files).some(item => item.receiving))) {
     await loadFolders().catch(console.error);
   }
-  if (started || ended) updateRepositories();
+  if (started || ended || changedPaths) updateRepositories();
   const active = {};
   for (const [id, job] of downloads) active[id] = downloadState(job);
   if (next.active.some(transfer => !transfer.upload)) {
@@ -983,6 +1003,8 @@ function openAppSettings() {
   listenPortInput.value = port;
   byId('predefinedHostsInput').value = network.hosts.join('\n');
   byId('deviceNameInput').value = network.name;
+  byId('relayEnabled').checked = network.relay !== false;
+  byId('relayLimit').value = network.relay_kib ?? 0;
   showSettings('app');
 }
 
@@ -992,10 +1014,14 @@ byId('deviceSettingsForm').addEventListener('submit', async (event) => {
   save.disabled = true;
   try {
     const hosts = [...new Set(byId('predefinedHostsInput').value.split(/\r?\n/).map(line => line.trim()).filter(Boolean))];
-    await invoke('save_device', { name: byId('deviceNameInput').value, hosts });
+    const relayKib = Number(byId('relayLimit').value);
+    if (!Number.isInteger(relayKib) || relayKib < 0 || relayKib > 4294967295) throw new Error('请输入有效的中继带宽上限');
+    await invoke('save_device', { name: byId('deviceNameInput').value, hosts, relay: byId('relayEnabled').checked, relayKib });
     await loadNetwork();
     byId('predefinedHostsInput').value = network.hosts.join('\n');
     byId('deviceNameInput').value = network.name;
+  byId('relayEnabled').checked = network.relay !== false;
+  byId('relayLimit').value = network.relay_kib ?? 0;
     updateRepositories();
     toasts.success('已保存设备设置');
   } catch (error) {
