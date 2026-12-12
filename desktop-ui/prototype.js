@@ -20,6 +20,7 @@
       deviceFilter: 'all',
       sortBy: 'default',
       sortOrder: 'asc',
+      fileView: 'list',
       filterPopoverOpen: false,
       searchQuery: '',
       settingsScope: null,
@@ -27,7 +28,6 @@
       rightCollapsed: false,
       transferDrawerOpen: false,
       transferTab: 'overview',
-      totalSyncedBytes: 0,
       speedHistory: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
       activeDownloads: {},
       repos: []
@@ -181,6 +181,7 @@
       if (hasReplicaFilter) {
         const targetN = Number(state.replicaValue);
         rows = rows.filter(item => {
+          if (item.type === 'folder') return false;
           const count = (item.devices || []).length;
           if (state.replicaOp === 'eq') return count === targetN;
           if (state.replicaOp === 'gt') return count > targetN;
@@ -306,9 +307,15 @@
                   <i data-lucide="ellipsis" class="w-4 h-4"></i>
                 </summary>
                 <div class="absolute right-0 top-full z-20 mt-1 w-32 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1 shadow-lg">
-                  ${repo.received ? '' : `<button type="button" data-on-click="openShareDialog('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <button type="button" data-on-click="openShareDialog('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="share-2" class="w-3.5 h-3.5"></i>分享
-                  </button>`}
+                  </button>
+                  <button type="button" data-on-click="setRepoAvailability('${repo.id}', 'pinned')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                    <i data-lucide="pin" class="w-3.5 h-3.5"></i>始终离线
+                  </button>
+                  <button type="button" data-on-click="setRepoAvailability('${repo.id}', 'online')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                    <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>释放本地空间
+                  </button>
                   <button type="button" data-on-click="forceSync('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>强制同步
                   </button>
@@ -393,17 +400,88 @@
       }
     }
 
+    const rowColors = {
+      selected: 'bg-rust-500/8 dark:bg-rust-500/15',
+      inspected: 'bg-slate-100/80 dark:bg-slate-800/60',
+      idle: 'hover:bg-slate-50 dark:hover:bg-slate-900/50',
+    };
+
+    function rowColor(id) {
+      return state.selectedIds.has(id) ? rowColors.selected :
+        state.inspectedId === id ? rowColors.inspected : rowColors.idle;
+    }
+
+    function updateRowColors() {
+      const colors = Object.values(rowColors).flatMap(value => value.split(' '));
+      for (const row of document.querySelectorAll('#fileTableBody [data-entry-id], #fileCardView [data-entry-id]')) {
+        row.classList.remove(...colors);
+        row.classList.add(...rowColor(row.dataset.entryId).split(' '));
+      }
+    }
+
+    function setFileView(view) {
+      if (!['list', 'tiles', 'grid'].includes(view)) return;
+      state.fileView = view;
+      localStorage.setItem('rustsync-file-view', view);
+      renderFileTable();
+    }
+
+    function renderFileCards(container, rows, repo) {
+      const tiles = state.fileView === 'tiles';
+      container.dataset.layout = state.fileView;
+      container.innerHTML = rows.map(item => {
+        const home = item._repo || repo;
+        const folder = item.type === 'folder';
+        const icon = folder ? (item.expanded ? 'folder-open' : 'folder') : getFileIconName(item.ext);
+        const thumb = item.previewType ? `<img data-card-thumbnail="${item.id}" alt="" hidden>` : '';
+        const toggle = folder ? `<button type="button" class="file-card-toggle" title="${item.expanded ? '折叠' : '展开'}文件夹"
+          data-on-click="toggleFolderExpand('${item.id}', '${home.id}', event)">
+          <i data-lucide="${item.expanded ? 'chevron-down' : 'chevron-right'}" aria-hidden="true"></i>
+        </button>` : '';
+        const download = state.activeDownloads[item.id];
+        const cardStatus = folder ? item.filesCount + ' 个文件' : download ? Math.round(download.progress) + '% 下载中' :
+          item.alwaysOffline ? '始终离线' : item.availability === 'local' ? '已下载' : '在线';
+        const info = folder
+          ? [formatBytes(item.totalSize), item.localCount + ' 个已下载'].join(' · ')
+          : [formatBytes(item.size), (item.devices?.length ?? 0) + ' 副本'].join(' · ');
+        const details = tiles ? [info, item.modified].filter(Boolean)
+          .map(line => `<span class="file-card-details" title="${escapeText(line)}">${escapeText(line)}</span>`).join('') : '';
+        const parent = item.path.includes('/') ? item.path.slice(0, item.path.lastIndexOf('/')) : '';
+        const location = [item._repo?.name, parent].filter(Boolean).join(' / ');
+        return `<article class="file-card ${rowColor(item.id)}" data-entry-id="${item.id}" tabindex="0"
+          data-on-click="handleRowClick('${item.id}', '${home.id}', event)"
+          data-on-dblclick="handleRowDblClick('${item.id}', '${home.id}', event)"
+          data-on-contextmenu="openContextMenu('${item.id}', '${home.id}', event)">
+          <div class="file-card-image ${folder ? 'file-card-folder' : ''}"><i data-lucide="${icon}" aria-hidden="true"></i>${thumb}${toggle}</div>
+          <div class="file-card-text">
+            <div class="file-card-name" title="${escapeText(item.name)}">${escapeText(item.name)}</div>
+            <div class="file-card-details">${escapeText(cardStatus)}</div>${details}
+            ${location ? `<div class="file-card-path" title="${escapeText(location)}">${escapeText(location)}</div>` : ''}
+          </div>
+        </article>`;
+      }).join('');
+    }
+
     function renderFileTable() {
       renderRepoHeader();
       const tbody = document.getElementById('fileTableBody');
       const emptyState = document.getElementById('emptyState');
-      if (!tbody || !emptyState) return;
+      const cards = document.getElementById('fileCardView');
+      if (!tbody || !emptyState || !cards) return;
+      const list = state.fileView === 'list';
+      document.getElementById('fileListView').hidden = !list;
+      cards.hidden = list;
+      document.querySelectorAll('[data-view]').forEach(button => {
+        button.setAttribute('aria-pressed', String(button.dataset.view === state.fileView));
+      });
 
       const repo = getActiveRepo();
       const rows = getVisibleFiles();
 
       if (rows.length === 0) {
         tbody.innerHTML = '';
+        cards.replaceChildren();
+        window.observeCardThumbnails?.(cards);
         document.getElementById('emptyStateMessage').textContent = repo.id
           ? '未找到匹配的文件或目录'
           : '尚未添加同步文件夹';
@@ -416,25 +494,35 @@
       emptyState.classList.add('hidden');
       emptyState.classList.remove('flex');
 
+      if (!list) {
+        tbody.replaceChildren();
+        renderFileCards(cards, rows, repo);
+        window.observeCardThumbnails?.(cards);
+        lucide.createIcons();
+        return;
+      }
+      if (cards.childElementCount) {
+        cards.replaceChildren();
+        window.observeCardThumbnails?.(cards);
+      }
+
       tbody.innerHTML = rows.map(item => {
         const targetRepo = item._repo || repo;
         const dl = state.activeDownloads[item.id];
         const unavailable = isFileUnavailable(item, targetRepo);
         const isCloud = item.availability === 'cloud' && !dl;
-        const isSelected = state.selectedIds.has(item.id);
-        const isInspected = state.inspectedId === item.id;
         const indentPx = (item._depth || 0) * 18;
 
+        const folder = item.type === 'folder';
         let statusBadge = '';
-        if (dl) {
-          const dlTotalSpeed = dl.sources.reduce((sum, s) => sum + s.speed, 0);
-          const remBytes = Math.max(0, (item.size || 0) * (1 - dl.progress / 100));
-          const dlEtaSec = dlTotalSpeed > 0 ? Math.ceil(remBytes / dlTotalSpeed) : 0;
+        if (!folder && dl) {
+          const dlTotalSpeed = dl.speed ?? 0;
+          const dlEtaSec = dl.eta == null ? '估算中' : formatEta(dl.eta);
           statusBadge = `
             <span class="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-sky-500/10 text-[10px] font-mono text-sky-600 dark:text-sky-400 shrink-0">
               <span>${formatBytes(dlTotalSpeed)}/s</span>
               <span class="opacity-50">·</span>
-              <span>剩余 ${formatEta(dlEtaSec)}</span>
+              <span>剩余 ${dlEtaSec}</span>
               <span class="opacity-50">·</span>
               <span class="font-semibold">${Math.round(dl.progress)}%</span>
             </span>
@@ -445,7 +533,7 @@
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0" title="始终可用"><i data-lucide="check-circle-2" class="w-3.5 h-3.5 fill-emerald-500/15"></i></span>`;
         } else if (item.availability === 'local') {
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-emerald-500 shrink-0" title="本地可用"><i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i></span>`;
-        } else {
+        } else if (!folder) {
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-sky-500 shrink-0" title="在线可用"><i data-lucide="cloud" class="w-3.5 h-3.5"></i></span>`;
         }
 
@@ -457,7 +545,7 @@
         }).join('');
         const replicaCount = (item.devices || []).length;
 
-        const quickBtns = dl ? `
+        const quickBtns = folder ? '' : dl ? `
           <button data-on-click="cancelDownload('${item.id}', event)" class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white transition-colors" title="停止下载">
             <i data-lucide="square" class="w-3 h-3 fill-current"></i>
             <span>停止</span>
@@ -481,11 +569,7 @@
           ` : ''}
         `;
 
-        const rowBg = isSelected
-          ? 'bg-rust-500/8 dark:bg-rust-500/15'
-          : isInspected
-            ? 'bg-slate-100/80 dark:bg-slate-800/60'
-            : 'hover:bg-slate-50 dark:hover:bg-slate-900/50';
+        const rowBg = rowColor(item.id);
 
         const iconName = item.type === 'folder' ? (item.expanded ? 'folder-open' : 'folder') : getFileIconName(item.ext);
         const iconColor = item.type === 'folder'
@@ -496,6 +580,7 @@
 
         return `
           <tr
+            data-entry-id="${item.id}"
             data-on-click="handleRowClick('${item.id}', '${targetRepo.id}', event)"
             data-on-dblclick="handleRowDblClick('${item.id}', '${targetRepo.id}', event)"
             data-on-contextmenu="openContextMenu('${item.id}', '${targetRepo.id}', event)"
@@ -520,13 +605,13 @@
               ` : ''}
             </td>
             <td class="py-2.5 px-3 w-24 text-right font-mono text-[11px] text-slate-500 dark:text-slate-400">
-              ${formatBytes(item.size)}
+              ${folder ? '' : formatBytes(item.size)}
             </td>
             <td class="py-2.5 px-3 w-36">
-              <div class="flex items-center gap-2">
+              ${folder ? '' : `<div class="flex items-center gap-2">
                 <span class="text-[10px] font-mono px-1.5 py-0.2 rounded ${replicaCount <= 1 ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400' : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'}">${replicaCount} 副本</span>
                 <div class="flex items-center gap-1">${dotsHtml}</div>
-              </div>
+              </div>`}
             </td>
             <td class="py-2.5 pl-3 pr-6 w-28 text-right" data-on-click="event.stopPropagation()">
               <div class="inline-flex items-center gap-0.5 ${dl ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'} transition-opacity">
@@ -571,7 +656,7 @@
 
       state.inspectedId = id;
       updateFloatingBar();
-      renderFileTable();
+      updateRowColors();
       renderInspector();
     }
 
@@ -582,8 +667,7 @@
       const { item, repo } = found;
 
       if (item.type === 'folder') {
-        item.expanded = !item.expanded;
-        renderFileTable();
+        toggleFolderExpand(id, repoId, event);
         return;
       }
 
@@ -694,6 +778,32 @@
     // ==========================================
     // 右侧属性与预览检视器 (Inspector)
     // ==========================================
+    function availabilityControl(item) {
+      const directory = item.type === 'folder';
+      const local = directory ? item.localCount === item.filesCount : item.availability === 'local';
+      const selected = item.alwaysOffline ? 'pinned' : local ? 'offline' :
+        directory && item.localCount ? '' : 'online';
+      const options = [
+        ['online', '在线', '释放本机正文，需要时从持有副本的设备下载。'],
+        ['offline', '离线', '保留本地正文，可按文件夹的闲置期限释放空间。'],
+        ['pinned', '始终离线', '保留本地正文，跳过自动释放。'],
+      ];
+      const deadline = Number.isFinite(item.expiresMs)
+        ? Math.max(0, Math.ceil((item.expiresMs - Date.now()) / 86400000)) : null;
+      const retention = selected === 'offline' && deadline !== null
+        ? '<p class="mt-2 text-[11px] text-slate-500">还有 ' + deadline + ' 天自动释放</p>' : '';
+      return `<div class="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs text-slate-500">可用性</span>
+          <div class="inline-flex gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
+            ${options.map(([value, label, tooltip]) => `<button type="button" aria-pressed="${selected === value}"
+              title="${tooltip}" data-on-click="setEntryAvailability('${item.id}', '${value}')"
+              class="px-2 py-1 rounded-md text-[11px] whitespace-nowrap ${selected === value ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400' : 'text-slate-500 dark:text-slate-400'}">${label}</button>`).join('')}
+          </div>
+        </div>${retention}
+      </div>`;
+    }
+
     function renderInspector() {
       const container = document.getElementById('inspectorContent');
       if (!container) return;
@@ -717,25 +827,28 @@
 
       let previewBox = '';
       if (item.type === 'folder') {
-        const count = (item.children || []).length;
-        previewBox = `
-          <div class="rounded-xl bg-amber-500/8 border border-amber-500/20 p-5 flex flex-col items-center justify-center text-center">
-            <i data-lucide="folder-open" class="w-10 h-10 text-amber-500 mb-2"></i>
-            <span class="text-xs font-medium text-slate-700 dark:text-slate-200">${count} 个子项目</span>
+        container.innerHTML = `<div class="rounded-xl bg-amber-500/8 border border-amber-500/20 p-5 flex flex-col items-center text-center">
+          <i data-lucide="folder-open" class="w-10 h-10 text-amber-500 mb-2"></i>
+          <span class="text-sm font-semibold break-all">${escapeText(item.name)}</span>
+          <span class="mt-1 text-xs text-slate-500">${item.children.length} 个子项目</span>
+        </div>
+        <div class="mt-4 space-y-3">
+          ${availabilityControl(item)}
+          <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-1 text-xs">
+            <div class="break-all">${escapeText(item.path)}</div>
+            <div class="text-slate-500">${item.filesCount} 个文件 · ${formatBytes(item.totalSize)}</div>
+            <div class="text-slate-500">本地已保存 ${item.localCount} 个文件</div>
           </div>
-        `;
-      } else if (item.previewImage) {
-        previewBox = `
-          <div class="relative rounded-xl overflow-hidden border border-slate-200/80 dark:border-slate-800 bg-slate-100 dark:bg-slate-900">
-            <img src="${item.previewImage}" alt="${escapeText(item.name)}" class="w-full h-36 object-cover ${isCloud ? 'opacity-75' : ''}" />
-            ${isCloud ? `
-              <div class="absolute bottom-2 left-2 right-2 flex items-center justify-between px-2.5 py-1 rounded-lg bg-slate-950/75 backdrop-blur-xs text-[10px] text-slate-200">
-                <span>离线低清索引缩略图</span>
-                <span class="font-mono text-sky-400">JPEG</span>
-              </div>
-            ` : ''}
-          </div>
-        `;
+        </div>`;
+        lucide.createIcons();
+        return;
+      }
+      if (item.previewImage) {
+        previewBox = `<div class="rounded-xl overflow-hidden border border-slate-200/80 dark:border-slate-800 bg-slate-100 dark:bg-slate-900">
+          <img src="${item.previewImage}" alt="${escapeText(item.name)}" class="w-full max-h-64 object-contain" />
+        </div>`;
+      } else if (item.previewAfterDownload) {
+        previewBox = `<div class="rounded-xl bg-slate-100 dark:bg-slate-800 p-5 text-center text-xs text-slate-500">下载原图后可预览</div>`;
       } else if (item.previewAudio) {
         previewBox = `
           <div class="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 p-3.5 space-y-2">
@@ -774,9 +887,8 @@
 
       let activeDlSection = '';
       if (dl) {
-        const dlSpeed = dl.sources.reduce((sum, s) => sum + s.speed, 0);
-        const remBytes = Math.max(0, (item.size || 0) * (1 - dl.progress / 100));
-        const etaSec = dlSpeed > 0 ? Math.ceil(remBytes / dlSpeed) : 0;
+        const dlSpeed = dl.speed ?? 0;
+        const eta = dl.eta == null ? '估算中' : formatEta(dl.eta);
         activeDlSection = `
           <div class="rounded-xl bg-sky-500/5 border border-sky-500/20 p-3 space-y-2.5">
             <div class="flex items-center justify-between text-xs gap-2">
@@ -784,7 +896,7 @@
               <div class="flex items-center gap-1.5 font-mono text-[11px] text-sky-600 dark:text-sky-400 shrink-0">
                 <span>${formatBytes(dlSpeed)}/s</span>
                 <span class="opacity-50">·</span>
-                <span>剩余 ${formatEta(etaSec)}</span>
+                <span>剩余 ${eta}</span>
                 <span class="opacity-50">·</span>
                 <span class="font-semibold">${Math.round(dl.progress)}%</span>
               </div>
@@ -797,7 +909,7 @@
                 <div class="flex items-center justify-between text-[11px]">
                   <div class="flex items-center gap-1.5">
                     <span class="w-2 h-2 rounded-full ${DEVICE_COLORS[src.name] || 'bg-sky-500'}"></span>
-                    <span class="text-slate-600 dark:text-slate-300">${src.name}</span>
+                    <span class="text-slate-600 dark:text-slate-300">${escapeText(src.name)}</span>
                   </div>
                   <span class="font-mono text-slate-500">${formatBytes(src.speed)}/s</span>
                 </div>
@@ -828,7 +940,7 @@
           <div class="flex items-center justify-between text-xs py-1">
             <div class="flex items-center gap-2">
               <span class="w-2 h-2 rounded-full ${online ? (DEVICE_COLORS[devName] || 'bg-sky-500') : 'bg-slate-300 dark:bg-slate-700'}"></span>
-              <span class="${online ? 'text-slate-700 dark:text-slate-200' : 'text-slate-400'}">${devName}</span>
+              <span class="${online ? 'text-slate-700 dark:text-slate-200' : 'text-slate-400'}">${escapeText(devName)}</span>
             </div>
             <span class="text-[11px] ${device?.peerId && online ? 'text-emerald-500' : 'text-slate-400'}">${device?.peerId ? connectionLabel(device) : ''}</span>
           </div>
@@ -846,60 +958,7 @@
 
           ${activeDlSection}
 
-          <!-- 可用性与始终可用策略 -->
-          <div class="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3 space-y-3">
-            <div class="flex items-center justify-between">
-              <span class="text-xs text-slate-500 dark:text-slate-400">可用性</span>
-              <div class="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
-                <button
-                  type="button"
-                  data-on-click="freeLocalSpace('${item.id}', event)"
-                  ${item.alwaysOffline || isCloud ? 'disabled' : ''}
-                  class="px-2.5 py-1 rounded-md text-[11px] font-medium transition-all ${isCloud ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400 shadow-2xs' : 'text-slate-500 dark:text-slate-400 disabled:opacity-40'}"
-                >在线可用</button>
-                <button
-                  type="button"
-                  data-on-click="startDownload('${item.id}', event)"
-                  ${unavailable || !isCloud ? 'disabled' : ''}
-                  class="px-2.5 py-1 rounded-md text-[11px] font-medium transition-all ${!isCloud ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-2xs' : 'text-slate-500 dark:text-slate-400 disabled:opacity-40'}"
-                >本地可用</button>
-              </div>
-            </div>
-
-            ${isCloud && !unavailable ? `
-              <button
-                type="button"
-                data-on-click="startDownload('${item.id}', event)"
-                class="w-full py-2 px-3 rounded-lg bg-sky-500 hover:bg-sky-600 text-white text-xs font-medium flex items-center justify-center gap-1.5 transition-colors shadow-xs"
-              >
-                <i data-lucide="download" class="w-3.5 h-3.5"></i>
-                <span>下载到本地 (${formatBytes(item.size)})</span>
-              </button>
-            ` : ''}
-
-            ${unavailable ? `
-              <div class="flex items-center gap-2 px-2.5 py-2 rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 text-[11px]">
-                <i data-lucide="wifi-off" class="w-3.5 h-3.5 shrink-0"></i>
-                <span>持有设备均离线，暂无法下载</span>
-              </div>
-            ` : ''}
-
-            <div class="h-px bg-slate-100 dark:bg-slate-800"></div>
-
-            <div class="flex items-center justify-between">
-              <span class="text-xs text-slate-700 dark:text-slate-200 font-medium">始终可用</span>
-              <label class="relative inline-flex items-center cursor-pointer">
-                <input
-                  type="checkbox"
-                  ${item.alwaysOffline ? 'checked' : ''}
-                  ${unavailable ? 'disabled' : ''}
-                  data-on-change="setAlwaysOffline('${item.id}', this.checked)"
-                  class="sr-only peer"
-                />
-                <div class="w-8 h-4.5 bg-slate-200 dark:bg-slate-700 rounded-full peer peer-checked:bg-indigo-500 peer-disabled:opacity-40 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-3.5 after:w-3.5 after:transition-all peer-checked:after:translate-x-3.5"></div>
-              </label>
-            </div>
-          </div>
+          ${availabilityControl(item)}
 
           <!-- 属性明细 -->
           <div class="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3 divide-y divide-slate-100 dark:divide-slate-800/80">
@@ -936,33 +995,19 @@
 
       const { item, repo } = found;
       const menu = document.getElementById('contextMenu');
-      const unavailable = isFileUnavailable(item, repo);
-      const isCloud = item.availability === 'cloud';
-
-      menu.innerHTML = `
-        ${repo.backend === 'local' ? `
-          <button data-on-click="openLocalFile('${item.id}'); closeContextMenu()" class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-700 dark:text-slate-200">
-            <i data-lucide="external-link" class="w-3.5 h-3.5 text-slate-400"></i>在资源管理器中打开
-          </button>
-          <div class="my-1 h-px bg-slate-100 dark:bg-slate-800"></div>
-        ` : ''}
-        ${isCloud ? `
-          <button ${unavailable ? 'disabled' : ''} data-on-click="startDownload('${item.id}'); closeContextMenu()" class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-sky-600 dark:text-sky-400 disabled:opacity-40">
-            <i data-lucide="download" class="w-3.5 h-3.5"></i>下载到本地
-          </button>
-        ` : `
-          <button ${item.alwaysOffline ? 'disabled' : ''} data-on-click="freeLocalSpace('${item.id}'); closeContextMenu()" class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-700 dark:text-slate-200 disabled:opacity-40">
-            <i data-lucide="cloud-off" class="w-3.5 h-3.5 text-slate-400"></i>释放本地空间
-          </button>
-        `}
-        <button ${unavailable ? 'disabled' : ''} data-on-click="setAlwaysOffline('${item.id}', ${!item.alwaysOffline}); closeContextMenu()" class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between text-slate-700 dark:text-slate-200 disabled:opacity-40">
-          <span class="flex items-center gap-2"><i data-lucide="pin" class="w-3.5 h-3.5 text-indigo-500"></i>始终可用</span>
-          ${item.alwaysOffline ? '<i data-lucide="check" class="w-3.5 h-3.5 text-indigo-500"></i>' : ''}
-        </button>
-      `;
-
+      const action = (label, icon, expression) => `<button type="button" data-on-click="${expression}; closeContextMenu()"
+        class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2">
+        <i data-lucide="${icon}" class="w-3.5 h-3.5"></i>${label}</button>`;
+      menu.innerHTML = [
+        action('在资源管理器中显示', 'folder-open', `revealEntry('${item.id}')`),
+        action('重命名', 'pencil', `openRename('${item.id}')`),
+        action('释放本地空间', 'cloud-off', `setEntryAvailability('${item.id}', 'online')`),
+        action('离线', 'download', `setEntryAvailability('${item.id}', 'offline')`),
+        action('始终离线', 'pin', `setEntryAvailability('${item.id}', 'pinned')`),
+        action('属性', 'info', `showEntryProperties('${item.id}')`),
+      ].join('');
       menu.style.left = `${Math.min(event.clientX, window.innerWidth - 220)}px`;
-      menu.style.top = `${Math.min(event.clientY, window.innerHeight - 160)}px`;
+      menu.style.top = `${Math.min(event.clientY, window.innerHeight - 220)}px`;
       menu.classList.remove('hidden');
       lucide.createIcons();
     }

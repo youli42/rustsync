@@ -10,8 +10,9 @@ use std::{
 };
 
 use rustsync::{
-    FolderReplica, FolderSyncReport, HostedShare, IndexSnapshot, PeerNode, Receiver,
-    ReplicaRegistration, ShareCodeKind, ShareInfo, SharedConnection,
+    Availability, FolderReplica, FolderSyncReport, HostedShare, IndexSnapshot, PeerNode, Receiver,
+    ReplicaRegistration, ShareCodeKind, ShareInfo, SharedConnection, StorageOptions, SyncMode,
+    TransferSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -88,7 +89,7 @@ struct Desktop {
     settings_path: PathBuf,
     preferences: Mutex<Preferences>,
     listener: async_runtime::Mutex<Option<PeerNode>>,
-    published: async_runtime::Mutex<BTreeMap<String, HostedShare>>,
+    published: async_runtime::Mutex<BTreeMap<String, Arc<HostedShare>>>,
     received: async_runtime::Mutex<BTreeMap<String, Arc<Incoming>>>,
     folder_changes: async_runtime::Mutex<()>,
 }
@@ -268,11 +269,22 @@ fn device_id(receiver: State<'_, Receiver>) -> Result<String, String> {
     receiver.device_id().map_err(message)
 }
 
+#[tauri::command]
+fn transfer_status(receiver: State<'_, Receiver>) -> TransferSnapshot {
+    receiver.transfer_status()
+}
+
+#[tauri::command]
+fn invitation_mode(pairing: String) -> Result<Option<SyncMode>, String> {
+    Receiver::invitation_mode(&pairing).map_err(message)
+}
+
 #[derive(Serialize)]
 struct ReceivedInfo {
     id: String,
     directory: PathBuf,
     backup_deleted: bool,
+    sync_mode: SyncMode,
     index: IndexSnapshot,
 }
 
@@ -294,6 +306,7 @@ async fn list_folders(
                 id: id.clone(),
                 directory: repo.config.directory.clone(),
                 backup_deleted: repo.folder.backup_deleted().map_err(message)?,
+                sync_mode: repo.folder.sync_mode().map_err(message)?,
                 index,
             });
         }
@@ -322,6 +335,7 @@ async fn join_share(
     receiver: State<'_, Receiver>,
     pairing: String,
     directory: PathBuf,
+    mode: SyncMode,
 ) -> Result<Option<String>, String> {
     let _guard = desktop.folder_changes.lock().await;
     let directory = directory.canonicalize().map_err(message)?;
@@ -336,6 +350,7 @@ async fn join_share(
     {
         return Err("该目录已用于接收另一个共享，请选择其他目录。".into());
     }
+    folder.set_sync_mode(mode).map_err(message)?;
     let backup_deleted = folder.backup_deleted().map_err(message)?;
     let result = folder.sync(&pairing, backup_deleted, true).await;
     let Some(index) = folder.index().map_err(message)? else {
@@ -368,18 +383,83 @@ async fn set_backup_deleted(
 }
 
 #[tauri::command]
+async fn set_sync_mode(
+    desktop: State<'_, Desktop>,
+    id: String,
+    mode: SyncMode,
+) -> Result<(), String> {
+    {
+        let published = desktop.published.lock().await;
+        if let Some(share) = published.get(&id) {
+            return share.set_sync_mode(mode).map_err(message);
+        }
+    }
+    let incoming = desktop.incoming(&id).await?;
+    let _guard = incoming.sync.lock().await;
+    incoming.folder.set_sync_mode(mode).map_err(message)
+}
+
+async fn cached_preview(desktop: &Desktop, id: &str, path: &str) -> Result<Response, String> {
+    let hosted = desktop.published.lock().await.get(id).cloned();
+    let data = if let Some(share) = hosted {
+        share.offline_preview(path)
+    } else {
+        desktop.incoming(id).await?.folder.offline_preview(path)
+    };
+    data.map(Response::new).map_err(message)
+}
+
+#[tauri::command]
+async fn card_thumbnail(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+) -> Result<Response, String> {
+    if let Ok(local) = local_file(&desktop, &id, &path).await
+        && let Some(bytes) =
+            async_runtime::spawn_blocking(move || rustsync::browser_thumbnail(&local))
+                .await
+                .map_err(message)?
+    {
+        return Ok(Response::new(bytes));
+    }
+    cached_preview(&desktop, &id, &path).await
+}
+
+#[tauri::command]
 async fn preview_file(
     desktop: State<'_, Desktop>,
     id: String,
     path: String,
 ) -> Result<Response, String> {
-    let incoming = desktop.incoming(&id).await?;
+    let path = match local_file(&desktop, &id, &path).await {
+        Ok(local) => local,
+        Err(_) => return cached_preview(&desktop, &id, &path).await,
+    };
     async_runtime::spawn_blocking(move || {
-        incoming
-            .folder
-            .preview(&path)
-            .map(|preview| Response::new(preview.jpeg))
-            .map_err(message)
+        use std::io::Read;
+        const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(
+            extension.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" | "ico"
+        ) {
+            return Err("当前文件格式无法预览。".into());
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .map_err(message)?
+            .take(MAX_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(message)?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err("图片超过预览大小上限。".into());
+        }
+        Ok(Response::new(bytes))
     })
     .await
     .map_err(message)?
@@ -391,45 +471,237 @@ async fn download_file(
     id: String,
     path: String,
 ) -> Result<u64, String> {
-    let incoming = desktop.incoming(&id).await?;
-    let _guard = incoming.sync.lock().await;
-    incoming.folder.download(&path).await.map_err(message)
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    if let Some(share) = hosted {
+        share
+            .set_policy(&path, Availability::Offline)
+            .map_err(message)?;
+        return share.download(&path).await.map_err(message);
+    }
+    let repo = desktop.incoming(&id).await?;
+    repo.folder
+        .set_policy(&path, Availability::Offline)
+        .map_err(message)?;
+    repo.folder.download(&path).await.map_err(message)
 }
 
 #[tauri::command]
-async fn release_file(
+async fn set_availability(
     desktop: State<'_, Desktop>,
     id: String,
     path: String,
-) -> Result<u64, String> {
-    let incoming = desktop.incoming(&id).await?;
-    let _guard = incoming.sync.lock().await;
-    incoming.folder.release(&path).await.map_err(message)
+    availability: Availability,
+) -> Result<(), String> {
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    let incoming = if hosted.is_none() {
+        Some(desktop.incoming(&id).await?)
+    } else {
+        None
+    };
+    let prefix = format!("{path}/");
+    let files = if let Some(share) = &hosted {
+        share.set_policy(&path, availability).map_err(message)?;
+        share.info().await.map_err(message)?.entries
+    } else if let Some(repo) = &incoming {
+        repo.folder
+            .set_policy(&path, availability)
+            .map_err(message)?;
+        repo.folder
+            .index()
+            .map_err(message)?
+            .map_or_else(Vec::new, |index| index.files)
+    } else {
+        return Err("文件夹已停止。".into());
+    };
+    let mut error = None;
+    for file in files
+        .into_iter()
+        .filter(|file| path.is_empty() || file.path == path || file.path.starts_with(&prefix))
+    {
+        if file.local == (availability != Availability::Online) {
+            if file.local {
+                let result = if let Some(share) = &hosted {
+                    share.touch(&file.path)
+                } else {
+                    incoming.as_ref().unwrap().folder.touch(&file.path)
+                };
+                if let Err(failure) = result {
+                    error = Some(message(failure));
+                }
+            }
+            continue;
+        }
+        let result = match (&hosted, &incoming, availability) {
+            (Some(share), _, Availability::Online) => share.release(&file.path).await,
+            (Some(share), _, _) => share.download(&file.path).await,
+            (_, Some(repo), Availability::Online) => repo.folder.release(&file.path).await,
+            (_, Some(repo), _) => repo.folder.download(&file.path).await,
+            _ => unreachable!(),
+        };
+        if let Err(failure) = result {
+            error = Some(message(failure));
+        }
+    }
+    error.map_or(Ok(()), Err)
 }
 
 #[tauri::command]
-async fn open_file(desktop: State<'_, Desktop>, id: String, path: String) -> Result<(), String> {
+async fn storage_options(
+    desktop: State<'_, Desktop>,
+    id: String,
+) -> Result<StorageOptions, String> {
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    if let Some(share) = hosted {
+        return share.storage_options().map_err(message);
+    }
+    desktop
+        .incoming(&id)
+        .await?
+        .folder
+        .storage_options()
+        .map_err(message)
+}
+
+#[tauri::command]
+async fn save_storage_options(
+    desktop: State<'_, Desktop>,
+    id: String,
+    options: StorageOptions,
+) -> Result<(), String> {
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    if let Some(share) = hosted {
+        return share.set_storage_options(options).map_err(message);
+    }
+    desktop
+        .incoming(&id)
+        .await?
+        .folder
+        .set_storage_options(options)
+        .map_err(message)
+}
+
+#[tauri::command]
+async fn rename_entry(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    name: String,
+) -> Result<(), String> {
+    if name.is_empty() || name.contains(['/', '\\']) {
+        return Err("请输入单个有效名称。".into());
+    }
+    let destination = path
+        .rsplit_once('/')
+        .map_or_else(|| name.to_owned(), |(parent, _)| format!("{parent}/{name}"));
+    if destination == path {
+        return Ok(());
+    }
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    if let Some(share) = hosted {
+        return share.rename(&path, &destination).await.map_err(message);
+    }
+    let incoming = desktop.incoming(&id).await?;
+    let _sync = incoming.sync.lock().await;
+    incoming
+        .folder
+        .rename(&path, &destination)
+        .await
+        .map_err(message)
+}
+
+fn reveal_directory(root: &Path, relative: &str, folder: bool) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let relative = Path::new(relative);
+    if relative.components().any(
+        |part| !matches!(part, Component::Normal(name) if !name.eq_ignore_ascii_case(".RustSync")),
+    ) {
+        return Err("目录路径无效。".into());
+    }
+    let target = root.join(relative);
+    let mut directory = if folder {
+        target.as_path()
+    } else {
+        target.parent().unwrap_or(root)
+    };
+    loop {
+        match directory.canonicalize() {
+            Ok(full) if full.starts_with(root) && full.is_dir() => return Ok(full),
+            Ok(full) if !full.starts_with(root) => return Err("目录路径超出共享文件夹。".into()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(message(error)),
+        }
+        directory = directory
+            .parent()
+            .filter(|parent| parent.starts_with(root))
+            .ok_or_else(|| "未找到本机目录。".to_owned())?;
+    }
+}
+
+#[tauri::command]
+async fn reveal_entry(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    folder: bool,
+) -> Result<(), String> {
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    let root = if let Some(share) = hosted {
+        share.directory().to_owned()
+    } else {
+        desktop.incoming(&id).await?.folder.directory.clone()
+    };
+    async_runtime::spawn_blocking(move || {
+        let directory = reveal_directory(&root, &path, folder)?;
+        open::that_detached(directory).map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+async fn local_file(desktop: &Desktop, id: &str, path: &str) -> Result<PathBuf, String> {
     let directory = desktop
         .published
         .lock()
         .await
-        .get(&id)
+        .get(id)
         .map(|share| share.directory().to_owned());
-    let path = if let Some(directory) = directory {
+    if let Some(directory) = directory {
         let full = directory.join(path).canonicalize().map_err(message)?;
-        if !full.starts_with(&directory) || !full.is_file() {
+        let valid = full.strip_prefix(&directory).ok().is_some_and(|relative| {
+            relative
+                .components()
+                .all(|part| !part.as_os_str().eq_ignore_ascii_case(".RustSync"))
+        });
+        if !valid || !full.is_file() {
             return Err("文件路径无效。".into());
         }
-        full
+        Ok(full)
+    } else {
+        desktop
+            .incoming(id)
+            .await?
+            .folder
+            .local_path(path)
+            .map_err(message)
+    }
+}
+
+#[tauri::command]
+async fn open_file(desktop: State<'_, Desktop>, id: String, path: String) -> Result<(), String> {
+    let local = local_file(&desktop, &id, &path).await?;
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    if let Some(share) = hosted {
+        share.touch(&path).map_err(message)?;
     } else {
         desktop
             .incoming(&id)
             .await?
             .folder
-            .local_path(&path)
-            .map_err(message)?
-    };
-    open::that_detached(path).map_err(message)
+            .touch(&path)
+            .map_err(message)?;
+    }
+    open::that_detached(local).map_err(message)
 }
 
 #[tauri::command]
@@ -443,7 +715,7 @@ async fn index_sizes(desktop: State<'_, Desktop>, id: String) -> Result<[u64; 2]
     };
     let state = directory.join(".RustSync");
     let metadata = fs::metadata(state.join("index.sqlite3")).map_or(0, |stat| stat.len());
-    let previews = ["previews", "share-previews"]
+    let previews = ["previews", "share-previews", "offline-previews"]
         .iter()
         .map(|subdir| {
             fs::read_dir(state.join(subdir))
@@ -480,14 +752,20 @@ async fn start_share(
     desktop: State<'_, Desktop>,
     receiver: State<'_, Receiver>,
     directory: PathBuf,
+    mode: SyncMode,
 ) -> Result<String, String> {
     let _guard = desktop.folder_changes.lock().await;
     let directory = directory.canonicalize().map_err(message)?;
     desktop.check_overlap(&directory)?;
     let share = receiver.host_folder(&directory).await.map_err(message)?;
+    share.set_sync_mode(mode).map_err(message)?;
     let id = share.id();
     desktop.save(|prefs| prefs.published.push(directory))?;
-    desktop.published.lock().await.insert(id.clone(), share);
+    desktop
+        .published
+        .lock()
+        .await
+        .insert(id.clone(), Arc::new(share));
     Ok(id)
 }
 
@@ -497,10 +775,16 @@ async fn get_share_code(
     id: String,
     kind: ShareCodeKind,
 ) -> Result<String, String> {
-    let published = desktop.published.lock().await;
-    published
-        .get(&id)
-        .ok_or_else(|| "共享文件夹已停止。".to_owned())?
+    {
+        let published = desktop.published.lock().await;
+        if let Some(share) = published.get(&id) {
+            return share.share_code(kind).await.map_err(message);
+        }
+    }
+    desktop
+        .incoming(&id)
+        .await?
+        .folder
         .share_code(kind)
         .await
         .map_err(message)
@@ -526,7 +810,11 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
     for directory in prefs.published {
         match receiver.host_folder(&directory).await {
             Ok(share) => {
-                desktop.published.lock().await.insert(share.id(), share);
+                desktop
+                    .published
+                    .lock()
+                    .await
+                    .insert(share.id(), Arc::new(share));
             }
             Err(error) => eprintln!("Restore {}: {error:#}", directory.display()),
         }
@@ -552,12 +840,13 @@ async fn run_scheduler(handle: tauri::AppHandle) {
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         interval.tick().await;
-        {
-            let published = desktop.published.lock().await;
-            for share in published.values() {
-                if let Err(error) = share.refresh(false).await {
-                    eprintln!("Scan {}: {error:#}", share.directory().display());
-                }
+        let shares: Vec<_> = desktop.published.lock().await.values().cloned().collect();
+        for share in shares {
+            if let Err(error) = share.refresh(false).await {
+                eprintln!("Scan {}: {error:#}", share.directory().display());
+            }
+            if let Err(error) = share.expire().await {
+                eprintln!("Expire {}: {error:#}", share.directory().display());
             }
         }
         while tasks.try_join_next().is_some() {}
@@ -628,12 +917,20 @@ fn main() {
             configure_listener,
             save_device,
             list_folders,
+            transfer_status,
+            invitation_mode,
+            set_sync_mode,
             sync_folder,
             join_share,
             set_backup_deleted,
             preview_file,
+            card_thumbnail,
             download_file,
-            release_file,
+            set_availability,
+            storage_options,
+            save_storage_options,
+            rename_entry,
+            reveal_entry,
             open_file,
             index_sizes,
             choose_folder,
@@ -643,4 +940,32 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("start RustSync desktop");
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+
+    #[test]
+    fn file_location_preserves_spaces_commas_and_falls_back_for_missing_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let directory = root.join("资料, 2026");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("检查 1.png"), b"test").unwrap();
+
+        assert_eq!(
+            reveal_directory(&root, "资料, 2026/检查 1.png", false).unwrap(),
+            directory
+        );
+        assert_eq!(
+            reveal_directory(&root, "资料, 2026", true).unwrap(),
+            directory
+        );
+        assert_eq!(
+            reveal_directory(&root, "资料, 2026/不存在/检查 2.png", false).unwrap(),
+            directory
+        );
+        assert!(reveal_directory(&root, "../other.txt", false).is_err());
+    }
 }

@@ -61,3 +61,91 @@
 #settingsScrollContainer section {
   scroll-margin-top: 1.5rem;
 }
+
+.file-view-controls {
+  @apply inline-flex gap-0.5 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-900;
+}
+
+.file-view-controls button {
+  @apply flex items-center gap-1 rounded-md px-2 py-1.5 text-[11px] text-slate-500 dark:text-slate-400;
+}
+
+.file-view-controls button[aria-pressed="true"] {
+  @apply bg-white text-slate-800 shadow-sm dark:bg-slate-700 dark:text-slate-100;
+}
+
+.file-view-controls svg {
+  @apply h-3.5 w-3.5;
+}
+
+#fileCardView:not([hidden]) {
+  display: grid;
+  gap: 0.75rem;
+  padding: 1rem 1.5rem;
+}
+
+#fileCardView[data-layout="grid"] {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 9.25rem), 1fr));
+}
+
+#fileCardView[data-layout="tiles"] {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+}
+
+.file-card {
+  @apply min-w-0 cursor-pointer overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800;
+}
+
+.file-card-image {
+  @apply relative grid place-items-center overflow-hidden bg-slate-100 text-slate-400 dark:bg-slate-800/60;
+  aspect-ratio: 1;
+}
+
+.file-card-image > svg {
+  @apply h-10 w-10;
+}
+
+/* Keep both clicks on the same element when the icon is refreshed or the image loads. */
+.file-card-image > svg, .file-card-image > img, #fileTableBody svg {
+  pointer-events: none;
+}
+
+.file-card-image > img:not([hidden]) {
+  @apply absolute inset-0 h-full w-full object-contain;
+}
+
+.file-card-folder {
+  @apply bg-amber-50 text-amber-600 dark:bg-amber-950/30 dark:text-amber-400;
+}
+
+.file-card-toggle {
+  @apply absolute right-1 top-1 rounded bg-white/90 p-1 text-slate-700 hover:bg-white dark:bg-slate-950/90 dark:text-slate-200;
+}
+
+.file-card-toggle svg {
+  @apply h-3 w-3;
+}
+
+.file-card-text {
+  @apply min-w-0 space-y-0.5 p-2.5;
+}
+
+.file-card-name {
+  @apply truncate text-xs font-semibold;
+}
+
+.file-card-details, .file-card-path {
+  @apply block truncate text-[11px] text-slate-500 dark:text-slate-400;
+}
+
+#fileCardView[data-layout="tiles"] .file-card {
+  @apply flex min-h-24 items-center;
+}
+
+#fileCardView[data-layout="tiles"] .file-card-image {
+  @apply ml-2 h-16 w-16 shrink-0 rounded-lg;
+}
+
+#fileCardView[data-layout="tiles"] .file-card-image > svg {
+  @apply h-7 w-7;
+}

@@ -17,31 +17,66 @@ export function parseAttribute(source, event, element) {
   });
 }
 
-export function indexTree(records, repoId, identify, expanded, published = false, deviceName = '本机', publisherName = '发布端') {
+const IMAGE_PREVIEWS = new Map([
+  ['png', 'image/png'], ['jpg', 'image/jpeg'], ['jpeg', 'image/jpeg'],
+  ['gif', 'image/gif'], ['webp', 'image/webp'], ['bmp', 'image/bmp'],
+  ['avif', 'image/avif'], ['ico', 'image/x-icon'],
+]);
+
+function dateLabel(ms) {
+  if (ms == null || !Number.isFinite(ms)) return undefined;
+  const date = new Date(ms);
+  return Number.isNaN(date.valueOf()) ? undefined : date.toLocaleString();
+}
+
+export function indexTree(records, repoId, identify, expanded, published = false, deviceName = '本机', publisherName = '发布端', deviceLabels = new Map(), directoryPaths = []) {
   const root = { children: [] };
   const folders = new Map();
-  for (const record of records) {
-    const parts = record.path.split('/');
-    const name = parts.pop();
+  function directory(parts) {
     let parent = root;
     let path = '';
     for (const part of parts) {
-      path = path ? `${path}/${part}` : part;
+      path = path ? path + '/' + part : part;
       if (!folders.has(path)) {
-        const id = identify(repoId, `dir:${path}`);
-        const folder = { id, name: part, type: 'folder', children: [], expanded: expanded.has(id), devices: [] };
+        const id = identify(repoId, 'dir:' + path);
+        const folder = { id, name: part, path, type: 'folder', children: [], expanded: expanded.has(id), devices: [] };
         folders.set(path, folder);
         parent.children.push(folder);
       }
       parent = folders.get(path);
     }
-    const local = record.local || published;
+    return parent;
+  }
+  for (const path of directoryPaths) directory(path.split('/'));
+  for (const record of records) {
+    const parts = record.path.split('/');
+    const name = parts.pop();
+    const parent = directory(parts);
+    const local = Boolean(record.local);
+    const ext = name.includes('.') ? name.split('.').at(-1).toLowerCase() : '';
+    const previewType = IMAGE_PREVIEWS.get(ext);
+    const modified = dateLabel(record.modified_ms);
+    const created = dateLabel(record.created_ms);
     parent.children.push({
       id: identify(repoId, `file:${record.path}`), name, path: record.path, type: 'file',
-      ext: name.includes('.') ? name.split('.').at(-1).toLowerCase() : '',
-      size: record.size, hasPreview: record.has_preview && !published, availability: local ? 'local' : 'cloud',
-      devices: published ? [deviceName] : local ? [deviceName, publisherName] : [publisherName],
+      ext, size: record.size, contentHash: record.content_hash, modified,
+      meta: { ...(created ? { '创建时间': created } : {}), ...(record.dimensions ? { '图片分辨率': record.dimensions.join(' × ') } : {}) },
+      previewType: local && record.size <= 64 * 1024 * 1024 ? previewType : record.has_preview ? 'image/jpeg' : undefined,
+      previewAfterDownload: !local && !record.has_preview && Boolean(previewType),
+      availability: local ? 'local' : 'cloud', alwaysOffline: record.pinned, expiresMs: record.expires_ms,
+      devices: [...new Set([
+        ...(local ? [deviceName] : []),
+        ...(record.holders ? record.holders.map(peer => deviceLabels.get(peer)).filter(Boolean) : published ? [] : [publisherName]),
+      ])],
     });
+  }
+  for (const folder of [...folders.values()].reverse()) {
+    folder.filesCount = folder.children.reduce((sum, item) => sum + (item.filesCount ?? 1), 0);
+    folder.totalSize = folder.children.reduce((sum, item) => sum + (item.totalSize ?? item.size ?? 0), 0);
+    folder.localCount = folder.children.reduce((sum, item) => sum + (item.localCount ?? Number(item.availability === 'local')), 0);
+    folder.alwaysOffline = folder.children.length > 0 && folder.children.every(item => item.alwaysOffline);
+    const deadlines = folder.children.map(item => item.expiresMs).filter(Number.isFinite);
+    folder.expiresMs = deadlines.length ? Math.min(...deadlines) : undefined;
   }
   return root.children;
 }

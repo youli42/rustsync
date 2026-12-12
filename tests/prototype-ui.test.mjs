@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 import { indexTree, parseAttribute } from '../desktop-ui/prototype-bridge.mjs';
 
@@ -35,7 +36,7 @@ const appSource = readFileSync(new URL('../desktop-ui/app.mjs', import.meta.url)
 const toastSource = readFileSync(new URL('../desktop-ui/toast.mjs', import.meta.url), 'utf8');
 const noticesSource = readFileSync(new URL('../desktop-ui/notices.mjs', import.meta.url), 'utf8');
 
-test('创建只选目录，分享时选择共享码类型，接收时选择存放位置', () => {
+test('创建和接收时选择同步类型，分享时才选择共享码类型', () => {
   const settings = html.match(/<form id="listenSettingsForm"[\s\S]*?<\/form>/)?.[0];
   const wizard = html.match(/<form id="share-setup-form"[\s\S]*?<\/form>/)?.[0];
   assert.match(settings, /id="configuredListenAddress"/);
@@ -44,7 +45,9 @@ test('创建只选目录，分享时选择共享码类型，接收时选择存�
     'newRepoPathInput',
   ]);
   assert.doesNotMatch(wizard, /共享码|data-share-code/);
-  assert.match(appSource, /invoke\('start_share', \{ directory \}\)/);
+  assert.match(wizard, /id="publishedMode"[\s\S]*value="selective"/);
+  assert.match(html, /id="receiveMode"[\s\S]*value="selective"/);
+  assert.match(appSource, /invoke\('start_share', \{ directory, mode:/);
   assert.match(appSource, /invoke\('configure_listener'/);
   assert.match(html, /id="ipConnectModal"[\s\S]*id="receivePath"/);
   assert.match(html, /id="share-options"[\s\S]*data-share-code="temporary"[\s\S]*data-share-code="permanent"/);
@@ -83,5 +86,38 @@ test('实际索引映射为原型的目录树并保留展开状态', () => {
   assert.equal(folder.children[0].availability, 'local');
   assert.deepEqual(folder.children[0].devices, ['本机', '发布端']);
   assert.equal(folder.children[1].availability, 'cloud');
-  assert.equal(folder.children[1].hasPreview, true);
+  assert.equal(folder.size, undefined);
+  assert.equal(folder.availability, undefined);
+  assert.equal(folder.children[0].previewType, 'image/png');
+  assert.equal(folder.children[1].previewType, 'image/jpeg');
+  assert.equal(folder.children[1].previewAfterDownload, false);
+});
+
+test('网格和平铺共用展开后的目录树，只为可预览的图片生成缩略图', () => {
+  const { state, renderFileCards, flattenFiles } = runInNewContext(
+    prototypeSource + '\n({ state, renderFileCards, flattenFiles })',
+    { document: { addEventListener() {} } },
+  );
+  const entries = [
+    { path: 'Album, 2026/A&B.png', local: true, size: 1024, modified_ms: 1700000000000 },
+    { path: 'Album, 2026/未下载.jpg', local: false, size: 800 },
+    { path: '离线预览.jpg', local: false, size: 4096, has_preview: true },
+  ];
+  let sequence = 0;
+  const files = indexTree(entries, 'repo-1', () => 'entry-' + ++sequence, new Set(['entry-1']));
+  const container = { dataset: {} };
+  for (const view of ['grid', 'tiles']) {
+    state.fileView = view;
+    renderFileCards(container, flattenFiles(files), { id: 'repo-1' });
+    assert.equal(container.dataset.layout, view);
+    assert.equal(container.innerHTML.match(/<article /g).length, 4);
+    assert.deepEqual([...container.innerHTML.matchAll(/data-card-thumbnail="([^"]+)"/g)].map(m => m[1]),
+      ['entry-2', 'entry-4']);
+    assert.match(container.innerHTML, /A&amp;B.png/);
+    assert.match(container.innerHTML, /class="file-card-path" title="Album, 2026"/);
+    assert.match(container.innerHTML, /handleRowDblClick\('entry-1', 'repo-1', event\)/);
+    assert.match(container.innerHTML, /openContextMenu\('entry-2', 'repo-1', event\)/);
+    assert.equal(container.innerHTML.includes('1.0 KB · 2 副本'), view === 'tiles');
+    assert.equal(container.innerHTML.includes(files[0].children[0].modified), view === 'tiles');
+  }
 });
