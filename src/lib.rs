@@ -1443,9 +1443,7 @@ impl Receiver {
         }
         let (body, received) = match cached {
             Some(body) => body,
-            None if peer.is_repository() => {
-                anyhow::bail!("目前没有可用的文件副本，请等待持有该版本的设备上线")
-            }
+            None if peer.is_repository() => return Err(folder::MissingBody.into()),
             None => {
                 network::fetch_file(
                     Catalog::open(&self.identity_state)?.identity()?,

@@ -10,6 +10,41 @@ fn device(root: &Path, name: &str) -> (Receiver, FolderReplica) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unavailable_file_does_not_block_other_members_files() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let addr = "127.0.0.1:0".parse()?;
+    let (a, fa) = device(root, "a");
+    let (b, fb) = device(root, "b");
+    let (_c, fc) = device(root, "c");
+    let node = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    fs::write(fa.directory.join("a-offline"), "only on a")?;
+    let pairing = fa.create_repository().await?;
+    let served = fa.serve();
+    fb.set_sync_mode(rustsync::SyncMode::Selective)?;
+    fb.join_repository(&fa.share_code(ShareCodeKind::Temporary).await?)
+        .await?;
+    drop(served);
+    node.stop().await?;
+    let _bs = fb.serve();
+    fs::write(fb.directory.join("z-available"), "from b")?;
+    fb.sync(&pairing, true, false).await?;
+    fc.join_repository(&fb.share_code(ShareCodeKind::Temporary).await?)
+        .await?;
+    let result = fc.sync(&pairing, true, false).await;
+    assert!(
+        result
+            .err()
+            .is_some_and(|error| error.to_string().contains("1 个文件等待重试"))
+    );
+    assert_eq!(fs::read(fc.directory.join("z-available"))?, b"from b");
+    assert!(!fc.directory.join("a-offline").exists());
+    assert_eq!(fc.create_repository().await?, pairing);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn independent_members_survive_loss_of_first_device() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

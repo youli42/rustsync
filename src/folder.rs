@@ -19,6 +19,17 @@ use crate::{
 
 const METADATA: &str = ".RustSync";
 
+#[derive(Debug)]
+pub(crate) struct MissingBody;
+
+impl std::fmt::Display for MissingBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("目前没有可用的文件副本，请等待持有该版本的设备上线")
+    }
+}
+
+impl std::error::Error for MissingBody {}
+
 pub(crate) fn metadata_directory(directory: &Path) -> Result<PathBuf> {
     let directory = directory.canonicalize().context("resolve sync folder")?;
     let state = directory.join(METADATA);
@@ -103,8 +114,19 @@ impl FolderReplica {
             match Catalog::open(&self.receiver.state)?.source()? {
                 Some(peer) => {
                     ensure!(peer.is_repository(), "该目录已有旧版同步关系");
-                    Catalog::open(&self.receiver.identity_state)?.repository_key(peer, None)?;
-                    peer.to_string()
+                    let device = Catalog::open(&self.receiver.identity_state)?;
+                    device.repository_key(peer, None)?;
+                    let replica = Catalog::open(&self.receiver.state)?
+                        .replica(peer)?
+                        .context("缺少仓库成员凭证")?;
+                    replica.ticket.verify(
+                        peer.id,
+                        peer.share.context("缺少仓库 ID")?,
+                        device.identity()?.public(),
+                    )?;
+                    // Start serving before requesting missing bodies. Two peers
+                    // restarting together may each have files the other needs.
+                    return Ok(peer.to_string());
                 }
                 None => {
                     let key = iroh::SecretKey::generate();
@@ -820,6 +842,7 @@ impl FolderReplica {
             })?;
         }
         let mut downloaded_bytes = 0_u64;
+        let mut unavailable = 0usize;
         for entry in &entries {
             let availability = policy.policy(&entry.path);
             if availability == Some(Availability::Online)
@@ -866,14 +889,20 @@ impl FolderReplica {
                 let Some(job) = self.downloads.begin(&entry.path, false) else {
                     continue;
                 };
-                let Some(((cached, received), _guard)) = job
+                let result = job
                     .fetch(async {
                         let body = self.receiver.get_once(&mut catalog, peer, entry).await?;
                         Ok((body, self.lock().await?))
                     })
-                    .await?
-                else {
-                    continue;
+                    .await;
+                let ((cached, received), _guard) = match result {
+                    Ok(Some(download)) => download,
+                    Ok(None) => continue,
+                    Err(error) if error.is::<MissingBody>() => {
+                        unavailable += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 };
                 downloaded_bytes = downloaded_bytes.saturating_add(received);
                 if Storage::load(&self.receiver.state)?.policy(&entry.path)
@@ -893,6 +922,10 @@ impl FolderReplica {
         self.index_local(&entries).await?;
         if let Err(error) = self.report_inventory(peer, &entries).await {
             eprintln!("inventory refresh failed, keeping previous reports: {error:#}");
+        }
+        if unavailable > 0 {
+            return Err(anyhow::Error::new(MissingBody)
+                .context(format!("已同步可用内容，另有 {unavailable} 个文件等待重试")));
         }
         Ok(FolderSyncReport {
             files: entries.len(),
