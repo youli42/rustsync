@@ -171,7 +171,7 @@ function desktop(folders) {
     localDeviceId = 'local';
     folders = __TAURI__.folders;
     updateRepositories();
-    return { updateSharedConnections, sampleTransfers, loadFolders, configureAndroid };
+    return { updateSharedConnections, sampleTransfers, loadFolders, configureAndroid, reportStartupIssues };
   })()`, window);
   return { ...window, ...api, state, byId, calls, messages, core,
     visible: () => Array.from(window.getVisibleFiles(), row => row.path) };
@@ -1349,4 +1349,17 @@ test('文件菜单按仓库和文件浏览历史，翻页保持筛选，副本�
   await el('showHistory').listeners.click();
   assert.deepEqual(actions[3], {id:'B',action:'list',version:null});
   assert.match(el('historyStats').textContent,/块数据/);
+});
+
+test('启动时仅提示未能打开的仓库，其他仓库仍可浏览', async () => {
+  const ui = desktop([share('A', [{path:'file.txt',local:true}])]);
+  let issues = [];
+  const invoke = ui.core.invoke;
+  ui.core.invoke = (command,args) => command === 'startup_issues' ? Promise.resolve(issues) : invoke(command,args);
+  await ui.reportStartupIssues();
+  assert.deepEqual(ui.messages,[]);
+  issues = ['改名中断，请核对原文件', '另一个目录暂时无法访问'];
+  await ui.reportStartupIssues();
+  assert.deepEqual(ui.messages,['部分同步文件夹未能打开']);
+  assert.deepEqual(ui.visible(),['file.txt']);
 });

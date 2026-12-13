@@ -1855,6 +1855,18 @@ function configureAndroid() {
   }
 }
 
+async function reportStartupIssues() {
+  try {
+    const issues = await invoke('startup_issues');
+    if (issues?.length) {
+      notices.error('部分同步文件夹未能打开', issues.join('\n\n') +
+        '\n\n这些文件夹的设置已保留。请核对文件和路径，解决问题后重新启动应用。', { blocking: true });
+    }
+  } catch (error) {
+    notices.error('无法读取启动检查结果', error);
+  }
+}
+
 async function initialize() {
   initTheme();
   updateRepositories();
@@ -1873,6 +1885,7 @@ async function initialize() {
     byId('localNodeId').textContent = id;
     const view = localStorage.getItem('rustsync-file-view');
     if (['list', 'tiles', 'grid'].includes(view)) state.fileView = view;
+    void reportStartupIssues();
     await Promise.all([loadFolders(), sampleTransfers()]);
     setInterval(async () => {
       if (readingTransfers) return;

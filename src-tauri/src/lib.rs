@@ -108,6 +108,7 @@ struct Desktop {
     listener: async_runtime::Mutex<Option<PeerNode>>,
     repositories: async_runtime::Mutex<BTreeMap<String, Arc<Repository>>>,
     folder_changes: async_runtime::Mutex<()>,
+    startup: tokio::sync::watch::Sender<Option<Vec<String>>>,
 }
 
 impl Desktop {
@@ -1091,7 +1092,22 @@ async fn stop_share(desktop: State<'_, Desktop>, id: String) -> Result<(), Strin
     Ok(())
 }
 
+// The webview may subscribe before or after the native startup scan. Keep
+// the completed report available even when no webview was listening.
+async fn startup_report(
+    mut report: tokio::sync::watch::Receiver<Option<Vec<String>>>,
+) -> Result<Vec<String>, String> {
+    let ready = report.wait_for(Option::is_some).await.map_err(message)?;
+    Ok(ready.clone().unwrap_or_default())
+}
+
+#[tauri::command]
+async fn startup_issues(desktop: State<'_, Desktop>) -> Result<Vec<String>, String> {
+    startup_report(desktop.startup.subscribe()).await
+}
+
 async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
+    let mut issues = Vec::new();
     for (id, config) in prefs.repositories {
         #[cfg(target_os = "android")]
         if !desktop
@@ -1099,6 +1115,10 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
             .can_restore(desktop.settings_path.parent().unwrap(), &config.directory)
             .await
         {
+            issues.push(format!(
+                "无法访问「{}」，请检查手机文件夹权限。",
+                config.directory.display()
+            ));
             continue;
         }
         match FolderReplica::open(receiver, &config.directory).and_then(|folder| {
@@ -1114,9 +1134,10 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
                     .await
                     .insert(id, Arc::new(Repository::new(folder, config)));
             }
-            Err(error) => eprintln!("Restore {}: {error:#}", config.directory.display()),
+            Err(error) => issues.push(format!("「{}」\n{error:#}", config.directory.display())),
         }
     }
+    desktop.startup.send_replace(Some(issues));
 }
 
 async fn run_scheduler(handle: tauri::AppHandle) {
@@ -1178,6 +1199,7 @@ pub fn run() {
                 listener: Default::default(),
                 repositories: Default::default(),
                 folder_changes: Default::default(),
+                startup: tokio::sync::watch::channel(None).0,
             });
             let handle = app.handle().clone();
             async_runtime::spawn(async move {
@@ -1206,6 +1228,7 @@ pub fn run() {
             configure_listener,
             save_device,
             list_folders,
+            startup_issues,
             transfer_status,
             invitation_mode,
             set_sync_mode,
@@ -1252,6 +1275,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_report_reaches_early_and_late_webviews() {
+        async_runtime::block_on(async {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            let waiting = async_runtime::spawn(startup_report(rx));
+            let expected = vec!["pending rename".to_owned()];
+            tx.send_replace(Some(expected.clone()));
+            assert_eq!(waiting.await.unwrap().unwrap(), expected);
+            assert_eq!(startup_report(tx.subscribe()).await.unwrap(), expected);
+        });
+    }
 
     #[test]
     fn startup_discards_publisher_config_and_mismatched_repository_ids() {
