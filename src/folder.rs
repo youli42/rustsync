@@ -693,11 +693,10 @@ impl FolderReplica {
             }
         }
         catalog.set_hold(path, previous, false)?;
-        crate::blocks::forget(
-            &self.receiver.state,
-            path,
-            Some(self.storage_options()?.history_limit),
-        )?;
+        let options = self.storage_options()?;
+        if options.block_store {
+            crate::blocks::forget(&self.receiver.state, path, Some(options.history_limit))?;
+        }
         catalog.forget_materialized(path)?;
         Ok(())
     }

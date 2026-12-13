@@ -721,6 +721,40 @@ test('分块设置独立保存，查看历史只列旧版本，恢复需确认�
   assert.deepEqual({...actions[1]}, {id:save.id,action:'restore',version:8});
 });
 
+test('历史按游标翻页，缩短保留期先确认，取消不写设置', async () => {
+  const ui = desktop([share('A', [])]);
+  const el = ui.byId;
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (command, args) => {
+    if (command === 'storage_options') return { block_store: true, history_limit: 4, history_days: 0 };
+    if (command === 'index_sizes') return [0, 0];
+    if (command === 'local_versions') return {
+      stored_bytes: 30, logical_bytes: 60, history_count: 51, next_before: args.before ? null : 16,
+      versions: [{ id: 3, path: args.before ? '上一年' : '今天', recorded_ms: 1, size: 5 }],
+    };
+    return invoke(command, args);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  await el('showHistory').listeners.click();
+  assert.equal(el('historyPrev').hidden, true);
+  await el('historyNext').listeners.click();
+  assert.match(el('historyItems').children[0].children[0].textContent, /上一年/);
+  assert.equal(el('historyNext').hidden, true);
+  await el('historyPrev').listeners.click();
+  assert.equal(el('historyPrev').hidden, true);
+  el('historyDays').value = 7;
+  await el('historyDays').listeners.change();
+  assert.equal(el('retentionConfirm').hidden, false);
+  el('retentionCancel').listeners.click();
+  assert.equal(Number(el('historyDays').value), 0);
+  assert.equal(ui.calls.some(c => c.command === 'save_storage_options'), false);
+  el('historyDays').value = 30;
+  await el('historyDays').listeners.change();
+  await el('retentionApply').listeners.click();
+  assert.equal(ui.calls.find(c => c.command === 'save_storage_options').options.history_days, 30);
+  assert.equal(el('historyDays').disabled, false);
+});
+
 test('索引开关保存完整配置，仅刷新索引，失败后恢复开关', async () => {
   const ui = desktop([share('A', [{path:'远端.png', dimensions:[2,3], has_preview:true}])]);
   const el = ui.byId;
@@ -737,7 +771,7 @@ test('索引开关保存完整配置，仅刷新索引，失败后恢复开关',
   el('storeThumbnails').checked = true;
   await el('storeThumbnails').listeners.change();
   const save = ui.calls.find(call => call.command === 'save_storage_options');
-  assert.deepEqual({...save.options}, {block_store:false, history_limit:5, quality:'standard', idle_days:0, thumbnails:true, metadata:true, generate_for_peers:true});
+  assert.deepEqual({...save.options}, {block_store:false, history_limit:5, history_days:0, quality:'standard', idle_days:0, thumbnails:true, metadata:true, generate_for_peers:true});
   assert.equal(ui.calls.filter(call => call.command === 'refresh_index_only').length, 1);
   el('autoRelease').checked = true;
   await el('autoRelease').listeners.change();

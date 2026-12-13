@@ -1029,12 +1029,15 @@ byId('deviceSettingsForm').addEventListener('submit', async (event) => {
   }
 });
 
-const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers', 'indexQuality', 'blockStore', 'historyLimit'].map(byId);
+const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers', 'indexQuality', 'blockStore', 'historyLimit', 'historyDays'].map(byId);
 let storageView;
 
 function displayStorageOptions(options) {
   byId('blockStore').checked = Boolean(options.block_store);
   byId('historyLimit').value = options.history_limit ?? 5;
+  byId('historyDays').value = options.history_days ?? 0;
+  byId('historyDaysRow').hidden = !options.block_store || Number(byId('historyLimit').value) === 0;
+  byId('retentionConfirm').hidden = true;
   byId('historyRow').hidden = !options.block_store;
   byId('autoRelease').checked = options.idle_days > 0;
   byId('idleDaysRow').hidden = !byId('autoRelease').checked;
@@ -1221,19 +1224,25 @@ async function refreshIndex(view = storageView) {
 
 byId('refreshIndex').addEventListener('click', () => refreshIndex());
 
-async function showHistory(view, action = 'list', version = null) {
+async function showHistory(view, action = 'list', version = null, cursors = []) {
   if (!view || view.readingHistory || storageView !== view) return;
   view.readingHistory = true;
   const stats = byId('historyStats');
   byId('historyPanel').hidden = false;
   stats.textContent = '正在读取本机版本…';
   try {
-    const data = await invoke('local_versions', { id: view.id, action, version });
+    const before = cursors.at(-1);
+    const data = await invoke('local_versions', { id: view.id, action, version, ...(before ? { before } : {}) });
     if (storageView !== view) return;
     const rows = data.versions.filter(v => !v.current);
+    view.historyCursors = cursors;
+    view.nextBefore = data.next_before;
+    byId('historyPrev').hidden = !cursors.length;
+    byId('historyNext').hidden = !data.next_before;
+    byId('historyItems').scrollTop = 0;
     stats.textContent = (action === 'restore' ? '已恢复，下一轮同步将提交变更。' : '') +
       '块数据 ' + formatBytes(data.stored_bytes) + ' / 原始内容 ' + formatBytes(data.logical_bytes) +
-      (rows.length ? ' · 最多显示最近 500 个历史版本' : ' · 暂无历史版本');
+      (data.history_count || rows.length ? ' · 共 ' + (data.history_count ?? rows.length) + ' 个历史版本 · 第 ' + (cursors.length + 1) + ' 页' : ' · 暂无历史版本');
     byId('historyItems').replaceChildren(...rows.map(v => {
       const row = document.createElement('div');
       row.className = 'setting-row';
@@ -1261,6 +1270,29 @@ async function showHistory(view, action = 'list', version = null) {
   } finally { view.readingHistory = false; }
 }
 byId('showHistory').addEventListener('click', () => showHistory(storageView));
+byId('historyPrev').addEventListener('click', () => {
+  const view = storageView;
+  if (view?.historyCursors?.length) return showHistory(view, 'list', null, view.historyCursors.slice(0, -1));
+});
+byId('historyNext').addEventListener('click', () => {
+  const view = storageView;
+  if (view?.nextBefore) return showHistory(view, 'list', null, [...view.historyCursors, view.nextBefore]);
+});
+
+byId('retentionCancel').addEventListener('click', () => {
+  if (!storageView?.pendingOptions) return;
+  storageView.pendingOptions = null;
+  displayStorageOptions(storageView.options);
+  setStorageBusy(false);
+});
+byId('retentionApply').addEventListener('click', () => {
+  const view = storageView;
+  if (!view?.pendingOptions) return;
+  const options = view.pendingOptions;
+  view.pendingOptions = null;
+  byId('retentionConfirm').hidden = true;
+  return saveStorage(view, options);
+});
 
 for (const field of storageFields) {
   field.addEventListener('change', async () => {
@@ -1275,39 +1307,54 @@ for (const field of storageFields) {
     }
     const blocks = byId('blockStore').checked;
     byId('historyRow').hidden = !blocks;
-    if (blocks && !byId('historyLimit').reportValidity()) {
+    byId('historyDaysRow').hidden = !blocks || Number(byId('historyLimit').value) === 0;
+    if (blocks && (!byId('historyLimit').reportValidity() || !byId('historyDays').reportValidity())) {
       displayStorageOptions(view.options);
       return;
     }
     const options = {
       block_store: blocks,
       history_limit: Number(byId('historyLimit').value),
+      history_days: Number(byId('historyDays').value),
       quality: byId('indexQuality').value,
       idle_days: autoRelease ? Number(days.value) : 0,
       thumbnails: byId('storeThumbnails').checked,
       metadata: byId('storeMetadata').checked,
       generate_for_peers: byId('generateForPeers').checked,
     };
-    const enabledIndex = (options.thumbnails && (!view.options.thumbnails || options.quality !== (view.options.quality ?? 'standard')))
-      || (options.metadata && !view.options.metadata);
-    setStorageBusy(true);
-    try {
-      await invoke('save_storage_options', { id: view.id, options });
-    } catch (error) {
-      if (storageView !== view) return;
-      displayStorageOptions(view.options);
-      byId('storageSaveStatus').textContent = '未能保存，已恢复原设置。';
-      notices.error('保存文件夹设置失败', error);
+    const oldDays = view.options.history_days || Infinity;
+    if (blocks && (options.history_limit < view.options.history_limit ||
+        (options.history_limit > 0 && (options.history_days || Infinity) < oldDays))) {
+      view.pendingOptions = options;
+      setStorageBusy(true);
+      byId('retentionConfirm').hidden = false;
       return;
-    } finally {
-      if (storageView === view) setStorageBusy(false);
     }
-    if (storageView !== view) return;
-    view.options = options;
-    byId('storageSaveStatus').textContent = '已保存设置。';
-    if (enabledIndex) return refreshIndex(view);
-    await Promise.all([loadFolders().catch(error => notices.error('刷新文件列表失败', error)), readIndexSizes(view)]);
+    return saveStorage(view, options);
   });
+}
+
+async function saveStorage(view, options) {
+  const enabledIndex = (options.thumbnails && (!view.options.thumbnails || options.quality !== (view.options.quality ?? 'standard')))
+    || (options.metadata && !view.options.metadata);
+  setStorageBusy(true);
+  try {
+    await invoke('save_storage_options', { id: view.id, options });
+  } catch (error) {
+    if (storageView !== view) return;
+    displayStorageOptions(view.options);
+    byId('storageSaveStatus').textContent = '未能保存，已恢复原设置。';
+    notices.error('保存文件夹设置失败', error);
+    return;
+  } finally {
+    if (storageView === view) setStorageBusy(false);
+  }
+  if (storageView !== view) return;
+  view.options = options;
+  byId('storageSaveStatus').textContent = '已保存设置。';
+  if (!byId('historyPanel').hidden) await showHistory(view);
+  if (enabledIndex) return refreshIndex(view);
+  await Promise.all([loadFolders().catch(error => notices.error('刷新文件列表失败', error)), readIndexSizes(view)]);
 }
 
 function openShareDialog(id = state.activeRepoId) {

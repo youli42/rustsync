@@ -437,9 +437,20 @@
                     <label for="historyLimit">每个文件保留的旧版本数（0 为仅当前版）</label>
                     <input id="historyLimit" type="number" required min="0" max="1000" step="1" class="field-input" style="width:6rem" />
                   </div>
+                  <div class="setting-row" id="historyDaysRow" hidden>
+                    <label for="historyDays">旧版本保留天数（0 为不限天数）<small>从被替换或删除时算起。数量或天数达到上限时清理。</small></label>
+                    <input id="historyDays" type="number" required min="0" max="3650" step="1" class="field-input" style="width:6rem" />
+                  </div>
+                  <div id="retentionConfirm" hidden>
+                    <p class="settings-help" role="alert">缩短保留范围会永久清理本机超出限制的旧版本，不影响当前文件和其他设备。</p>
+                    <button type="button" class="settings-button" id="retentionCancel">取消</button>
+                    <button type="button" class="settings-button" id="retentionApply">确认保存并清理</button>
+                  </div>
                   <div id="historyPanel" hidden>
                     <p class="settings-help" id="historyStats" role="status"></p>
                     <div id="historyItems" style="max-height:18rem;overflow:auto"></div>
+                    <button type="button" class="settings-button" id="historyPrev" hidden>上一页</button>
+                    <button type="button" class="settings-button" id="historyNext" hidden>下一页</button>
                   </div>
                 </div>
               </section>

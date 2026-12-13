@@ -32,6 +32,8 @@ pub enum IndexQuality {
 pub struct StorageOptions {
     pub block_store: bool,
     pub history_limit: u32,
+    /// Maximum age since a version was superseded. Zero disables age expiry.
+    pub history_days: u32,
     pub quality: IndexQuality,
     pub idle_days: u32,
     pub thumbnails: bool,
@@ -109,12 +111,22 @@ pub(crate) fn set_policy(state: &Path, path: &str, policy: Availability) -> Resu
 
 pub(crate) fn set_options(state: &Path, options: StorageOptions) -> Result<()> {
     ensure!(options.history_limit <= 1000, "最多保留 1000 个历史版本");
+    ensure!(options.history_days <= 3650, "历史保留期限最多为 3650 天");
     ensure!(
         options.idle_days <= 3650,
         "retention must be within 3650 days"
     );
     let previous = Storage::load(state)?.options;
     Storage::update(state, |storage| storage.options = options)?;
+    if options.block_store
+        && (!previous.block_store
+            || previous.history_limit != options.history_limit
+            || previous.history_days != options.history_days)
+        && let Err(error) = crate::blocks::apply_retention(state, options)
+    {
+        Storage::update(state, |storage| storage.options = previous)?;
+        return Err(error);
+    }
     if !options.metadata {
         Catalog::open(state)?.clear_image_metadata()?;
     }

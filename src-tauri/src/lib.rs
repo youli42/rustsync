@@ -665,6 +665,7 @@ async fn local_versions(
     id: String,
     action: String,
     version: Option<i64>,
+    before: Option<i64>,
 ) -> Result<rustsync::blocks::BlockStats, String> {
     let hosted = desktop.published.lock().await.get(&id).cloned();
     let directory = if let Some(share) = hosted {
@@ -681,7 +682,7 @@ async fn local_versions(
                 .map_err(message)?,
             _ => return Err("未知操作".to_string()),
         }
-        rustsync::blocks::inspect(&directory).map_err(message)
+        rustsync::blocks::history_page(&directory, before).map_err(message)
     })
     .await
     .map_err(message)?

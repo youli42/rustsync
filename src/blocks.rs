@@ -32,6 +32,8 @@ pub struct BlockStats {
     pub blocks: i64,
     pub stored_bytes: i64,
     pub logical_bytes: i64,
+    pub history_count: i64,
+    pub next_before: Option<i64>,
     pub versions: Vec<Version>,
 }
 
@@ -50,6 +52,15 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
             size INTEGER NOT NULL, recorded INTEGER NOT NULL, current INTEGER NOT NULL);
         CREATE UNIQUE INDEX IF NOT EXISTS head ON versions(path) WHERE current=1;
         CREATE INDEX IF NOT EXISTS by_path ON versions(path,id);
+        CREATE TABLE IF NOT EXISTS history_since(
+            version INTEGER PRIMARY KEY REFERENCES versions ON DELETE CASCADE,
+            retired_ms INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS by_retirement ON history_since(retired_ms);
+        CREATE TRIGGER IF NOT EXISTS mark_history AFTER UPDATE OF current ON versions
+            WHEN OLD.current=1 AND NEW.current=0
+            BEGIN
+                INSERT INTO history_since VALUES(NEW.id, CAST(unixepoch('subsec')*1000 AS INTEGER));
+            END;
         CREATE TABLE IF NOT EXISTS parts(
             version INTEGER REFERENCES versions ON DELETE CASCADE, seq INTEGER,
             hash TEXT REFERENCES blocks, PRIMARY KEY(version,seq));
@@ -62,6 +73,41 @@ fn gc(db: &Connection) -> Result<()> {
         "DELETE FROM blocks WHERE NOT EXISTS (SELECT 1 FROM parts WHERE parts.hash=blocks.hash)",
         [],
     )?;
+    Ok(())
+}
+
+fn expire(db: &Connection, days: u32) -> Result<bool> {
+    if days == 0 {
+        return Ok(false);
+    }
+    let cutoff = storage::now().saturating_sub(u64::from(days) * 86_400_000);
+    Ok(db.execute(
+        "DELETE FROM versions WHERE current=0 AND id IN
+         (SELECT version FROM history_since WHERE retired_ms <= ?1)",
+        [i64::try_from(cutoff)?],
+    )? > 0)
+}
+
+pub(crate) fn apply_retention(state: &Path, options: StorageOptions) -> Result<()> {
+    if !state.join("blocks.sqlite3").is_file() {
+        return Ok(());
+    }
+    let mut db = open(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // The old schema only recorded when content was first seen. Give existing
+    // history a full retention window instead of expiring it retroactively.
+    tx.execute(
+        "INSERT OR IGNORE INTO history_since
+        SELECT id, ?1 FROM versions WHERE current=0",
+        [i64::try_from(storage::now())?],
+    )?;
+    let removed = tx.execute("DELETE FROM versions WHERE id IN (
+        SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY path ORDER BY id DESC) AS position
+            FROM versions WHERE current=0) WHERE position > ?1)", [options.history_limit])?;
+    if expire(&tx, options.history_days)? || removed != 0 {
+        gc(&tx)?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -129,7 +175,7 @@ pub(crate) fn capture_tree(
     capture(state, root, entries.values(), options)?;
     let mut db = open(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut changed = false;
+    let mut changed = expire(&tx, options.history_days)?;
     for path in tx
         .prepare("SELECT path FROM versions WHERE current=1")?
         .query_map([], |r| r.get::<_, String>(0))?
@@ -281,12 +327,23 @@ fn read_version(db: &Connection, id: i64, mut out: impl Write) -> Result<()> {
 }
 
 pub fn inspect(directory: &Path) -> Result<BlockStats> {
+    stats(directory, false, None)
+}
+
+/// An exclusive ID cursor keeps older pages stable as new versions arrive.
+pub fn history_page(directory: &Path, before: Option<i64>) -> Result<BlockStats> {
+    stats(directory, true, before)
+}
+
+fn stats(directory: &Path, history_only: bool, before: Option<i64>) -> Result<BlockStats> {
     let state = folder::metadata_directory(directory)?;
     if !state.join("blocks.sqlite3").is_file() {
         return Ok(BlockStats {
             blocks: 0,
             stored_bytes: 0,
             logical_bytes: 0,
+            history_count: 0,
+            next_before: None,
             versions: vec![],
         });
     }
@@ -300,20 +357,41 @@ pub fn inspect(directory: &Path) -> Result<BlockStats> {
     let logical_bytes = tx.query_row("SELECT coalesce(sum(size),0) FROM versions", [], |r| {
         r.get(0)
     })?;
-    let versions=tx.prepare(
-        "SELECT id,path,hash,size,recorded,current FROM versions ORDER BY current,id DESC LIMIT 500"
-    )?
-        .query_map([],|r|{
-            Ok(Version{
-                id:r.get(0)?, path:r.get(1)?, hash:r.get(2)?,
-                size:r.get(3)?, recorded_ms:r.get(4)?, current:r.get(5)?
-            })
-        })?
+    let history_count = tx.query_row("SELECT count(*) FROM versions WHERE current=0", [], |r| {
+        r.get(0)
+    })?;
+    let limit = if history_only { 50 } else { 500 };
+    let sql = if history_only {
+        "SELECT id,path,hash,size,recorded,current FROM versions
+         WHERE current=0 AND id < ?1 ORDER BY id DESC LIMIT ?2"
+    } else {
+        "SELECT id,path,hash,size,recorded,current FROM versions
+         WHERE id < ?1 ORDER BY current,id DESC LIMIT ?2"
+    };
+    let mut versions = tx
+        .prepare(sql)?
+        .query_map(
+            params![before.unwrap_or(i64::MAX), i64::try_from(limit + 1)?],
+            |r| {
+                Ok(Version {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    hash: r.get(2)?,
+                    size: r.get(3)?,
+                    recorded_ms: r.get(4)?,
+                    current: r.get(5)?,
+                })
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next_before = (history_only && versions.len() > limit).then(|| versions[limit - 1].id);
+    versions.truncate(limit);
     Ok(BlockStats {
         blocks,
         stored_bytes,
         logical_bytes,
+        history_count,
+        next_before,
         versions,
     })
 }

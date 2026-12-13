@@ -10,6 +10,74 @@ fn device(root: &Path, name: &str) -> (Receiver, FolderReplica) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_stays_local_and_rejoining_first_peer_accepts_restore_and_deletion()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let addr = "127.0.0.1:0".parse()?;
+    let (a, fa) = device(root, "a");
+    let (b, fb) = device(root, "b");
+    let (c, fc) = device(root, "c");
+    let first = a.start_peer(addr).await?;
+    let old = first.bound();
+    let _bn = b.start_peer(addr).await?;
+    let _cn = c.start_peer(addr).await?;
+    fs::write(fa.directory.join("doc"), "v1")?;
+    fs::write(fa.directory.join("obsolete"), "old")?;
+    let pairing = fa.create_repository().await?;
+    let sa = fa.serve();
+    fb.set_storage_options(StorageOptions {
+        block_store: true,
+        history_limit: 4,
+        history_days: 30,
+        ..Default::default()
+    })?;
+    fb.sync(&fa.share_code(ShareCodeKind::Temporary).await?, true, false)
+        .await?;
+    let _sb = fb.serve();
+    fc.sync(&fb.share_code(ShareCodeKind::Temporary).await?, true, false)
+        .await?;
+    let _sc = fc.serve();
+    fs::write(fc.directory.join("doc"), "v2")?;
+    fc.sync(&pairing, true, true).await?;
+    fb.sync(&pairing, true, true).await?;
+    fa.sync(&pairing, true, true).await?;
+    assert_eq!(fs::read(fa.directory.join("doc"))?, b"v2");
+    drop(sa);
+    first.stop().await?;
+    fs::write(fc.directory.join("doc"), "v3")?;
+    fc.sync(&pairing, true, true).await?;
+    fb.sync(&pairing, true, true).await?;
+    assert_eq!(fs::read(fb.directory.join("doc"))?, b"v3");
+    let page = blocks::history_page(&fb.directory, None)?;
+    assert_eq!(page.history_count, 2);
+    let original = page
+        .versions
+        .iter()
+        .find(|v| v.hash == blake3::hash(b"v1").to_hex().as_str())
+        .unwrap();
+    blocks::restore(&fb.directory, original.id)?;
+    fb.sync(&pairing, true, true).await?;
+    fb.delete_everywhere(
+        "obsolete",
+        &BTreeMap::from([("obsolete".into(), blake3::hash(b"old").to_hex().to_string())]),
+    )
+    .await?;
+    fc.sync(&pairing, true, true).await?;
+    assert_eq!(fs::read(fc.directory.join("doc"))?, b"v1");
+    assert_eq!(blocks::inspect(&fc.directory)?.history_count, 0);
+    let _an = a.start_peer(old).await?;
+    let _sa = fa.serve();
+    fa.sync(&pairing, true, true).await?;
+    fc.sync(&pairing, true, true).await?;
+    for folder in [&fa, &fb, &fc] {
+        assert_eq!(fs::read(folder.directory.join("doc"))?, b"v1");
+        assert!(!folder.directory.join("obsolete").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unavailable_file_does_not_block_other_members_files() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
