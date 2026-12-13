@@ -75,6 +75,67 @@ async fn limits_cover_unchanged_and_deleted_files_and_age_starts_on_replacement(
 }
 
 #[tokio::test]
+async fn verify_and_restore_shared_blocks_after_the_other_reference_is_deleted()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = folder(temp.path())?;
+    let dir = &repo.directory;
+    assert_eq!(blocks::verify(dir)?.versions, 0);
+    assert!(!dir.join(".RustSync/blocks.sqlite3").exists());
+    repo.set_storage_options(StorageOptions {
+        block_store: true,
+        history_limit: 3,
+        ..Default::default()
+    })?;
+    let mut bytes = vec![0; 1024 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    fs::write(dir.join("a"), &bytes)?;
+    fs::write(dir.join("b"), &bytes)?;
+    let pairing = repo.create_repository().await?;
+    let initial = blocks::verify(dir)?;
+    assert_eq!(
+        (initial.versions, initial.damaged, initial.orphan_blocks),
+        (2, 0, 0)
+    );
+    assert_eq!(blocks::inspect(dir)?.stored_bytes, bytes.len() as i64);
+    repo.delete_everywhere(
+        "a",
+        &std::collections::BTreeMap::from([(
+            "a".into(),
+            blake3::hash(&bytes).to_hex().to_string(),
+        )]),
+    )
+    .await?;
+    let old = blocks::history_page(dir, None)?.versions.remove(0);
+    blocks::remove_history(dir, old.id)?;
+    assert_eq!(blocks::verify(dir)?.blocks, initial.blocks);
+    fs::write(dir.join("b"), "new")?;
+    repo.sync(&pairing, true, true).await?;
+    let original = blocks::history_page(dir, None)?.versions.remove(0);
+    blocks::restore(dir, original.id)?;
+    assert_eq!(fs::read(dir.join("b"))?, bytes);
+    let db = rusqlite::Connection::open(dir.join(".RustSync/blocks.sqlite3"))?;
+    db.execute(
+        "UPDATE parts SET seq=seq+10000 WHERE version=?1",
+        [original.id],
+    )?;
+    let report = blocks::verify(dir)?;
+    assert_eq!(report.damaged, 1);
+    assert!(report.issues[0].contains("序号"));
+    db.execute(
+        "UPDATE parts SET seq=seq-10000 WHERE version=?1",
+        [original.id],
+    )?;
+    db.execute("UPDATE blocks SET data=zeroblob(length(data)) WHERE hash IN (SELECT hash FROM parts WHERE version=?1 LIMIT 1)",[original.id])?;
+    let report = blocks::verify(dir)?;
+    assert_eq!(report.damaged, 1);
+    assert!(report.issues[0].contains("历史版本"));
+    assert_eq!(fs::read(dir.join("b"))?, bytes);
+    assert_eq!(blocks::verify(dir)?.damaged, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn history_cursor_reaches_old_versions_without_repeating_new_entries() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let repo = folder(tmp.path())?;

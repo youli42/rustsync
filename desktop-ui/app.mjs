@@ -1074,6 +1074,8 @@ async function openRepoSettings(repoId) {
   selectRepo(repoId);
   const view = storageView = { id: repo.backendId, sizesRequest: 0 };
   byId('historyPanel').hidden = true;
+  byId('verifyPanel').hidden = true;
+  byId('verifyBlocks').disabled = false;
   byId('historyItems').replaceChildren();
   renderRepoSettings();
   showSettings('repo');
@@ -1223,6 +1225,35 @@ async function refreshIndex(view = storageView) {
 }
 
 byId('refreshIndex').addEventListener('click', () => refreshIndex());
+
+byId('verifyBlocks').addEventListener('click', async () => {
+  const view = storageView;
+  const button = byId('verifyBlocks');
+  if (!view || button.disabled) return;
+  const status = byId('verifyStatus');
+  button.disabled = true;
+  byId('verifyPanel').hidden = false;
+  byId('verifyIssues').replaceChildren();
+  status.textContent = '正在校验本机数据块和版本清单…';
+  try {
+    const report = await invoke('verify_local_blocks', { id: view.id });
+    if (storageView !== view) return;
+    const summary = report.versions + ' 个版本，' + report.blocks + ' 个数据块';
+    status.textContent = report.damaged ? summary + '，发现 ' + report.damaged + ' 个异常版本'
+      : report.versions ? '校验通过，' + summary : '尚无本机分块版本。';
+    if (report.orphan_blocks) status.textContent += ' · ' + report.orphan_blocks + ' 个无引用块';
+    if (report.damaged > report.issues.length) status.textContent += ' · 仅列出前 ' + report.issues.length + ' 项';
+    byId('verifyIssues').replaceChildren(...report.issues.map(message => {
+      const item = document.createElement('li');
+      item.textContent = message;
+      return item;
+    }));
+  } catch (error) {
+    if (storageView === view) status.textContent = '未能完成检查，' + String(error);
+  } finally {
+    if (storageView === view) button.disabled = false;
+  }
+});
 
 async function showHistory(view, action = 'list', version = null, cursors = []) {
   if (!view || view.readingHistory || storageView !== view) return;

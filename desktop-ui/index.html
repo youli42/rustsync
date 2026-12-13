@@ -446,6 +446,14 @@
                     <button type="button" class="settings-button" id="retentionCancel">取消</button>
                     <button type="button" class="settings-button" id="retentionApply">确认保存并清理</button>
                   </div>
+                  <div class="setting-row">
+                    <label for="verifyBlocks">本机分块库完整性<small>逐个校验当前版和历史版，不修改文件。大型仓库可能需要较长时间。</small></label>
+                    <button type="button" class="settings-button" id="verifyBlocks">检查完整性</button>
+                  </div>
+                  <div id="verifyPanel" hidden>
+                    <p class="settings-help" role="status" id="verifyStatus"></p>
+                    <ul id="verifyIssues" class="settings-help break-all" style="max-height:12rem;overflow:auto"></ul>
+                  </div>
                   <div id="historyPanel" hidden>
                     <p class="settings-help" id="historyStats" role="status"></p>
                     <div id="historyItems" style="max-height:18rem;overflow:auto"></div>

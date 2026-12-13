@@ -721,6 +721,33 @@ test('分块设置独立保存，查看历史只列旧版本，恢复需确认�
   assert.deepEqual({...actions[1]}, {id:save.id,action:'restore',version:8});
 });
 
+test('分块完整性检查只读，显示异常详情，切换仓库后忽略旧结果', async () => {
+  const ui = desktop([share('A', []), share('B', [])]);
+  const el = ui.byId;
+  const invoke = ui.core.invoke;
+  let finish;
+  ui.core.invoke = async (command, args) => {
+    if (command === 'storage_options') return { block_store: true };
+    if (command === 'index_sizes') return [0, 0];
+    if (command === 'verify_local_blocks') return new Promise(resolve => { finish = resolve; });
+    return invoke(command, args);
+  };
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  const pending = el('verifyBlocks').listeners.click();
+  assert.equal(el('verifyBlocks').disabled, true);
+  finish({ blocks: 3, versions: 4, damaged: 1, issues: ['<doc> 版本 #3 数据块缺失'] });
+  await pending;
+  assert.match(el('verifyStatus').textContent, /1 个异常版本/);
+  assert.match(el('verifyIssues').children[0].textContent, /<doc>/);
+  const late = el('verifyBlocks').listeners.click();
+  await ui.openRepoSettings(ui.state.repos[1].id);
+  finish({ blocks: 0, versions: 0, damaged: 0, issues: [] });
+  await late;
+  assert.equal(el('verifyPanel').hidden, true);
+  assert.equal(el('verifyBlocks').disabled, false);
+  assert.equal(ui.calls.some(c => c.command === 'local_versions'), false);
+});
+
 test('历史按游标翻页，缩短保留期先确认，取消不写设置', async () => {
   const ui = desktop([share('A', [])]);
   const el = ui.byId;

@@ -303,13 +303,17 @@ fn read_version(db: &Connection, id: i64, mut out: impl Write) -> Result<()> {
             Ok((r.get(0)?, r.get(1)?))
         })?;
     let mut stmt = db.prepare(
-        "SELECT hash,data FROM parts JOIN blocks USING(hash) WHERE version=?1 ORDER BY seq",
+        "SELECT hash,data,seq FROM parts LEFT JOIN blocks USING(hash) WHERE version=?1 ORDER BY seq",
     )?;
     let mut parts = stmt.query([id])?;
     let mut written = 0;
     let mut hasher = blake3::Hasher::new();
+    let mut seq = 0_i64;
     while let Some(row) = parts.next()? {
-        let data = row.get_ref(1)?.as_blob()?;
+        ensure!(row.get::<_, i64>(2)? == seq, "分块清单序号不连续");
+        seq += 1;
+        let data = row.get_ref(1)?.as_blob().context("数据块缺失")?;
+        ensure!(!data.is_empty() && data.len() <= 262144, "数据块长度异常");
         let expected: String = row.get(0)?;
         ensure!(
             blake3::hash(data).to_hex().as_str() == expected,
@@ -324,6 +328,73 @@ fn read_version(db: &Connection, id: i64, mut out: impl Write) -> Result<()> {
         "文件完整性校验失败"
     );
     Ok(())
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct IntegrityReport {
+    pub blocks: i64,
+    pub versions: usize,
+    pub damaged: usize,
+    pub orphan_blocks: i64,
+    pub issues: Vec<String>,
+}
+
+/// Verify the local manifests and their bodies in a consistent read snapshot.
+/// No repair, cleanup, working-file writes or network reads are performed.
+pub fn verify(directory: &Path) -> Result<IntegrityReport> {
+    let state = directory.canonicalize()?.join(".RustSync");
+    let file = state.join("blocks.sqlite3");
+    match file.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        metadata => ensure!(
+            metadata?.is_file() && state.canonicalize()? == state,
+            "分块库路径异常"
+        ),
+    }
+    let mut db = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(10))?;
+    let tx = db.transaction()?;
+    let check: String = tx.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    ensure!(check == "ok", "分块库结构异常，{check}");
+    let dangling: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM parts LEFT JOIN versions ON version=id WHERE id IS NULL)",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(!dangling, "分块清单引用了不存在的版本");
+    let mut report = IntegrityReport {
+        blocks: tx.query_row("SELECT count(*) FROM blocks", [], |r| r.get(0))?,
+        orphan_blocks: tx.query_row(
+            "SELECT count(*) FROM blocks WHERE NOT EXISTS
+            (SELECT 1 FROM parts WHERE parts.hash=blocks.hash)",
+            [],
+            |r| r.get(0),
+        )?,
+        ..Default::default()
+    };
+    let mut versions = tx.prepare("SELECT id,path,current FROM versions ORDER BY id DESC")?;
+    let mut rows = versions.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let path: String = row.get(1)?;
+        let kind = if row.get::<_, bool>(2)? {
+            "当前"
+        } else {
+            "历史"
+        };
+        report.versions += 1;
+        if let Err(error) =
+            catalog::validate_path(&path).and_then(|_| read_version(&tx, id, std::io::sink()))
+        {
+            report.damaged += 1;
+            if report.issues.len() < 20 {
+                report
+                    .issues
+                    .push(format!("{path}（{kind}版本 #{id}）{error}"));
+            }
+        }
+    }
+    Ok(report)
 }
 
 pub fn inspect(directory: &Path) -> Result<BlockStats> {

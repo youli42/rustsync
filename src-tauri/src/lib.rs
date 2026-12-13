@@ -659,6 +659,24 @@ async fn refresh_index_only(
     Ok(())
 }
 
+async fn block_directory(desktop: &Desktop, id: &str) -> Result<PathBuf, String> {
+    if let Some(share) = desktop.published.lock().await.get(id).cloned() {
+        return Ok(share.directory().to_owned());
+    }
+    Ok(desktop.incoming(id).await?.folder.directory.clone())
+}
+
+#[tauri::command]
+async fn verify_local_blocks(
+    desktop: State<'_, Desktop>,
+    id: String,
+) -> Result<rustsync::blocks::IntegrityReport, String> {
+    let directory = block_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || rustsync::blocks::verify(&directory).map_err(message))
+        .await
+        .map_err(message)?
+}
+
 #[tauri::command]
 async fn local_versions(
     desktop: State<'_, Desktop>,
@@ -667,12 +685,7 @@ async fn local_versions(
     version: Option<i64>,
     before: Option<i64>,
 ) -> Result<rustsync::blocks::BlockStats, String> {
-    let hosted = desktop.published.lock().await.get(&id).cloned();
-    let directory = if let Some(share) = hosted {
-        share.directory().to_owned()
-    } else {
-        desktop.incoming(&id).await?.folder.directory.clone()
-    };
+    let directory = block_directory(&desktop, &id).await?;
     async_runtime::spawn_blocking(move || {
         match action.as_str() {
             "list" => {}
@@ -1156,6 +1169,7 @@ pub fn run() {
             refresh_index_only,
             storage_options,
             local_versions,
+            verify_local_blocks,
             save_storage_options,
             delete_everywhere,
             rename_entry,
