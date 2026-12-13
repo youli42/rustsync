@@ -257,30 +257,71 @@ byId('fileCardView').addEventListener('keydown', event => {
 
 function revokePreviews() {
   previewEpoch += 1;
-  for (const url of previews.values()) if (url) URL.revokeObjectURL(url);
+  const player = byId('audioPreview');
+  if (player.src) {
+    player.pause();
+    player.removeAttribute('src');
+    player.load();
+    player.hidden = true;
+  }
+  for (const preview of previews.values()) if (preview.url) URL.revokeObjectURL(preview.url);
   previews.clear();
   pendingPreviews.clear();
+}
+
+// The native command returns a bounded clip with a canonical 16-bit PCM header.
+function wavPreview(bytes) {
+  const view = new DataView(bytes);
+  const rate = view.getUint32(24, true);
+  const count = view.getUint32(40, true) / 2;
+  const seconds = count / (rate * view.getUint16(22, true));
+  const peaks = Array(48).fill(0);
+  for (let i = 0; i < count; i++) {
+    const bucket = Math.floor(i * peaks.length / count);
+    peaks[bucket] = Math.max(peaks[bucket], Math.abs(view.getInt16(44 + i * 2, true)));
+  }
+  return {
+    audio: { duration: seconds.toFixed(1) + ' 秒', codec: 'PCM 16 bit', sampleRate: rate + ' Hz',
+      peaks: peaks.map(value => Math.max(3, Math.round(value * 100 / 32768))) },
+    url: URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' })),
+  };
 }
 
 const drawInspector = window.renderInspector;
 window.renderInspector = function renderInspector() {
   const found = findItemAcrossRepos(state.inspectedId);
   const item = found?.item;
-  const key = item?.previewType ? item.id + '/' + item.contentHash + '/' + item.availability : null;
+  const kind = item?.availability === 'local' && item.contentPreview;
+  const command = kind === 'text' ? 'preview_text' : kind === 'wav' ? 'preview_wav' : item?.previewType ? 'preview_file' : null;
+  const key = command ? item.id + '/' + item.contentHash + '/' + item.availability : null;
   if (key !== inspectedPreview) {
     revokePreviews();
     inspectedPreview = key;
   }
-  if (item?.previewType) item.previewImage = previews.get(item.id);
+  if (command) {
+    const preview = previews.get(item.id);
+    item.previewImage = command === 'preview_file' ? preview?.url : null;
+    item.previewCode = preview?.text;
+    item.previewAudio = preview?.audio;
+    item.previewError = preview?.error;
+    const player = byId('audioPreview');
+    if (preview?.audio && player.src !== preview.url) {
+      player.src = preview.url;
+      player.hidden = false;
+    }
+  }
   drawInspector();
-  if (!item?.previewType || previews.has(item.id) || pendingPreviews.has(item.id)) return;
+  if (!command || previews.has(item.id) || pendingPreviews.has(item.id)) return;
   const epoch = previewEpoch;
   pendingPreviews.set(item.id, epoch);
-  void invoke('preview_file', { id: found.repo.backendId, path: item.path }).then((bytes) => {
+  void invoke(command, { id: found.repo.backendId, path: item.path }).then((bytes) => {
     if (epoch !== previewEpoch) return;
-    previews.set(item.id, URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: item.previewType })));
+    if (kind === 'text') previews.set(item.id, { text: bytes });
+    else if (kind === 'wav') previews.set(item.id, wavPreview(bytes));
+    else previews.set(item.id, { url: URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: item.previewType })) });
   }).catch(() => {
-    if (epoch === previewEpoch) previews.set(item.id, null);
+    if (epoch === previewEpoch) previews.set(item.id, { error: kind === 'wav' ? '仅支持本机 16 位 PCM WAV 单声道或双声道' :
+      kind === 'text' ? '无法读取文本，请检查文件或 UTF-8 编码' : '无法读取图片' });
   }).finally(() => {
     if (pendingPreviews.get(item.id) === epoch) pendingPreviews.delete(item.id);
     if (epoch === previewEpoch && state.inspectedId === item.id) window.renderInspector();

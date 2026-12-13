@@ -949,17 +949,19 @@
         </div>`;
       } else if (item.previewAfterDownload) {
         previewBox = `<div class="rounded-xl bg-slate-100 dark:bg-slate-800 p-5 text-center text-xs text-slate-500">下载原图后可预览</div>`;
+      } else if (item.previewError || (isCloud && item.contentPreview)) {
+        previewBox = `<div class="rounded-xl bg-slate-100 dark:bg-slate-800 p-5 text-center text-xs text-slate-500">${escapeText(item.previewError || '下载文件后可预览')}</div>`;
       } else if (item.previewAudio) {
         previewBox = `
           <div class="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 p-3.5 space-y-2">
             <div class="flex items-center justify-between text-[11px]">
               <span class="font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                <i data-lucide="audio-waveform" class="w-3.5 h-3.5 text-rust-500"></i> 音频离线索引片段
+                <i data-lucide="audio-waveform" class="w-3.5 h-3.5 text-rust-500"></i> 本机试听 · 最长 15 秒
               </span>
               <span class="font-mono text-slate-400">${item.previewAudio.duration}</span>
             </div>
-            <div class="flex items-end gap-1 h-8 px-1">
-              ${[35, 68, 92, 54, 80, 42, 95, 70, 48, 86, 62, 30, 76, 88, 50, 64, 40, 72].map(h => `
+            <div class="flex items-end gap-px h-8 px-1">
+              ${item.previewAudio.peaks.map(h => `
                 <span class="flex-1 rounded-full bg-rust-500/70" style="height: ${h}%"></span>
               `).join('')}
             </div>
@@ -970,10 +972,10 @@
         previewBox = `
           <div class="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-950 p-3 overflow-hidden">
             <div class="flex items-center justify-between text-[10px] text-slate-400 mb-1.5">
-              <span>${isCloud ? '离线摘要索引' : '内容预览'}</span>
-              <span class="font-mono uppercase">${item.ext || 'TXT'}</span>
+              <span>${item.previewCode.truncated ? '前 32 KiB · 已截断' : '本机内容预览'}</span>
+              <span class="font-mono uppercase">${escapeText(item.ext || 'TXT')}</span>
             </div>
-            <pre class="text-[11px] font-mono text-slate-300 leading-relaxed overflow-x-auto whitespace-pre-wrap">${escapeText(item.previewCode)}</pre>
+            <pre class="text-[11px] font-mono text-slate-300 leading-relaxed max-h-64 overflow-auto whitespace-pre-wrap break-all">${escapeText(item.previewCode.content || '空文件')}</pre>
           </div>
         `;
       } else {

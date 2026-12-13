@@ -1084,3 +1084,49 @@ test('一个仓库固定失败时其他仓库仍等待设备上线再下载', as
   assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
     [{command:'download_file', id:'B', path:'same', inherit:true}]);
 });
+
+test('文本预览安全显示代码，切换文件忽略迟到结果，云端不自动取正文', async () => {
+  const ui = desktop([share('A', [
+    {path:'first.md', size: 10, local:true},
+    {path:'next.html', size: 10, local:true},
+    {path:'cloud.txt', size: 10, holders:['nas']},
+  ])]);
+  const [a,b,c] = ui.state.repos[0].files;
+  let finish;
+  const fetched = [];
+  ui.core.invoke = async (command,args) => {
+    fetched.push([command,args.path]);
+    if (args.path === a.path) return new Promise(resolve => { finish=resolve; });
+    return {content:'<b>你好</b>', truncated:true};
+  };
+  const inspect = item => { ui.state.inspectedId = item.id; ui.renderInspector(); };
+  inspect(c);
+  inspect(a);
+  inspect(b);
+  await new Promise(resolve => setImmediate(resolve));
+  finish({content:'old', truncated:false});
+  await new Promise(resolve => setImmediate(resolve));
+  const box = ui.byId('inspectorContent');
+  assert.match(box.innerHTML,/&lt;b&gt;你好/);
+  assert.match(box.innerHTML,/已截断/);
+  assert.doesNotMatch(box.innerHTML,/<b>你好/);
+  inspect(c);
+  assert.match(box.innerHTML,/下载文件后可预览/);
+  assert.deepEqual(fetched,[['preview_text','first.md'],['preview_text','next.html']]);
+});
+
+test('试听波形来自真实采样，左右声道都计入峰值', () => {
+  const wav = runInNewContext(appSource.slice(appSource.indexOf('function wavPreview'), appSource.indexOf('const drawInspector')) + '\nwavPreview',
+    { Blob, URL });
+  const data = new ArrayBuffer(44 + 32000);
+  const view = new DataView(data);
+  view.setUint16(22, 2, true);
+  view.setUint32(24, 8000, true);
+  view.setUint32(40, 32000, true);
+  view.setInt16(46, -32768, true);
+  const clip = wav(data);
+  assert.equal(clip.audio.duration, '1.0 秒');
+  assert.equal(clip.audio.peaks[0], 100);
+  assert.equal(clip.audio.peaks[1], 3);
+  URL.revokeObjectURL(clip.url);
+});

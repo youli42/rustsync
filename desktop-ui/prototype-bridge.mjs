@@ -17,6 +17,8 @@ export function parseAttribute(source, event, element) {
   });
 }
 
+const TEXT_PREVIEWS = new Set('txt md log csv tsv json jsonl xml html css js mjs ts tsx jsx vue rs go java kt c h cpp hpp cs py sh ps1 toml yaml yml ini sql diff patch srt'.split(' '));
+
 const IMAGE_PREVIEWS = new Map([
   ['png', 'image/png'], ['jpg', 'image/jpeg'], ['jpeg', 'image/jpeg'],
   ['gif', 'image/gif'], ['webp', 'image/webp'], ['bmp', 'image/bmp'],
@@ -63,6 +65,7 @@ export function indexTree(records, repoId, identify, expanded, { localId, direct
       meta: { ...(created ? { '创建时间': created } : {}), ...(record.dimensions ? { '图片分辨率': record.dimensions.join(' × ') } : {}) },
       receiving: Boolean(record.receiving), hasPreview: Boolean(record.has_preview),
       previewType: local && record.size <= 64 * 1024 * 1024 ? previewType : record.has_preview ? 'image/jpeg' : undefined,
+      contentPreview: TEXT_PREVIEWS.has(ext) ? 'text' : ext === 'wav' ? 'wav' : undefined,
       previewAfterDownload: !local && !record.has_preview && Boolean(previewType),
       availability: local ? 'local' : 'cloud', alwaysOffline: record.pinned, expiresMs: record.expires_ms,
       devices: [...new Set([

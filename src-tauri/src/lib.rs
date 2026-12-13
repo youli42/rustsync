@@ -20,6 +20,7 @@ use tauri::{
 
 #[cfg(any(target_os = "android", test))]
 mod android;
+mod preview;
 
 #[derive(Default)]
 struct DirectFeed(Mutex<Option<async_runtime::JoinHandle<()>>>);
@@ -440,6 +441,37 @@ async fn card_thumbnail(
         return Ok(Response::new(bytes));
     }
     cached_preview(&desktop, &id, &path).await
+}
+
+#[tauri::command]
+async fn preview_text(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+) -> Result<preview::Text, String> {
+    let repo = desktop.repository(&id).await?;
+    async_runtime::spawn_blocking(move || {
+        let local = repo.folder.local_path(&path).map_err(message)?;
+        preview::text(fs::File::open(local).map_err(message)?)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn preview_wav(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+) -> Result<Response, String> {
+    let repo = desktop.repository(&id).await?;
+    async_runtime::spawn_blocking(move || {
+        let local = repo.folder.local_path(&path).map_err(message)?;
+        let bytes = preview::wav(fs::File::open(local).map_err(message)?).map_err(message)?;
+        Ok(Response::new(bytes))
+    })
+    .await
+    .map_err(message)?
 }
 
 #[tauri::command]
@@ -1036,6 +1068,8 @@ pub fn run() {
             join_share,
             set_backup_deleted,
             preview_file,
+            preview_text,
+            preview_wav,
             card_thumbnail,
             download_file,
             cancel_download,
