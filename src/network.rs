@@ -34,6 +34,7 @@ use crate::{
 use tokio_stream::StreamExt;
 
 mod image_index;
+pub(crate) mod invite;
 mod transport;
 pub(crate) use transport::follow_presence;
 use transport::{connect, endpoint, routed_dial, serve_presence, start_listener};
@@ -223,6 +224,12 @@ impl std::error::Error for StaleFile {}
 
 #[derive(Serialize, Deserialize)]
 enum Request {
+    Changes,
+    Redeem {
+        share: ShareId,
+        token: [u8; 32],
+    },
+    Present(Ticket),
     Select {
         share: ShareId,
     },
@@ -284,6 +291,8 @@ enum Request {
 
 #[derive(Serialize, Deserialize)]
 enum Response {
+    Changes,
+    Delegated(Replica),
     Selected,
     Joined,
     Stored,
@@ -663,7 +672,7 @@ async fn handle_routed(
     if scope.is_none()
         && !matches!(
             request,
-            Request::PeerHello { .. } | Request::WatchPresence { .. }
+            Request::PeerHello { .. } | Request::WatchPresence { .. } | Request::Redeem { .. }
         )
     {
         let candidates: Vec<_> = router.origins.read().unwrap().values().cloned().collect();
@@ -682,7 +691,15 @@ async fn handle_routed(
         }
     }
     let state = match &request {
-        Request::PeerHello { ticket, .. } | Request::WatchPresence { ticket, .. } => {
+        Request::PeerHello {
+            ticket: Ticket { share, .. },
+            ..
+        }
+        | Request::WatchPresence {
+            ticket: Ticket { share, .. },
+            ..
+        }
+        | Request::Redeem { share, .. } => {
             // Subscribe while holding the registry lock, but do not keep the
             // sender alive. Unregistering a folder cancels its inbound sessions.
             let paths: Vec<_> = router
@@ -696,7 +713,7 @@ async fn handle_routed(
                 Catalog::open(state)
                     .and_then(|catalog| catalog.replica_owner())
                     .is_ok_and(|current| {
-                        current.is_some_and(|(_, replica)| replica.ticket.share == ticket.share)
+                        current.is_some_and(|(_, replica)| replica.ticket.share == *share)
                     })
             })
         }
@@ -853,6 +870,14 @@ async fn handle_origin(
         };
         ensure!(!*origin.stopped.borrow(), "share stopped");
         let response = match request {
+            Request::Present(ticket) => {
+                ticket.verify(origin.identity.public(), origin.namespace, device)?;
+                let folder = origin.writable_directory()?;
+                Catalog::open(&origin.state)?
+                    .admit_member(folder.as_os_str().as_encoded_bytes(), &device.to_string())?;
+                authorized = true;
+                Response::Joined
+            }
             Request::Join { token } if conn.alpn() != presence::mesh::ALPN => {
                 if origin.access.permits(device, Some(token)).await? {
                     authorized = true;
@@ -1145,6 +1170,14 @@ async fn handle_replica(
     (mut send, recv, request): (SendStream, RecvStream, Request),
 ) -> Result<()> {
     let device = conn.remote_id();
+    if let Request::Redeem { share, token } = request {
+        let reply = invite::redeem(state, identity, device, share, token)
+            .unwrap_or_else(|_| Response::Error("共享码无效、已过期或已使用".into()));
+        write_frame(&mut send, &encode(&reply, RESPONSE_LIMIT)?).await?;
+        send.finish()?;
+        let _ = timeout(IO_TIMEOUT, send.stopped()).await;
+        return Ok(());
+    }
     let enrolled = (|| -> Result<(EndpointId, ShareId, Group)> {
         let ticket = match &request {
             Request::PeerHello { ticket, .. } | Request::WatchPresence { ticket, .. } => ticket,
@@ -1210,6 +1243,20 @@ async fn handle_replica(
     let mut tracked = None;
     while let Ok(Ok((send, mut recv))) = timeout(IO_TIMEOUT, conn.accept_bi()).await {
         match read_frame(&mut recv, REQUEST_LIMIT).await? {
+            Request::Changes => {
+                let mut send = send;
+                let changes: Vec<_> = Catalog::open(state)?
+                    .member_view()?
+                    .pending
+                    .into_values()
+                    .collect();
+                write_frame(&mut send, &encode(&Response::Changes, RESPONSE_LIMIT)?).await?;
+                for batch in changes.chunks(128) {
+                    write_frame(&mut send, &encode(&batch, RESPONSE_LIMIT)?).await?;
+                }
+                write_frame(&mut send, &[]).await?;
+                send.finish()?;
+            }
             Request::LocalCopies => {
                 let state = state.to_owned();
                 let member = identity.public().to_string();
@@ -1248,10 +1295,9 @@ async fn handle_replica(
                         .get_or_insert_with(|| (direct_peers.track(device), group.track(device)));
                 }
                 let state = state.to_owned();
-                let (replica, entries) = tokio::task::spawn_blocking(move || {
-                    Catalog::open(&state)?.replica_index(share)
-                })
-                .await??;
+                let (replica, entries) =
+                    tokio::task::spawn_blocking(move || Catalog::open(&state)?.signed_base(share))
+                        .await??;
                 send_index(send, &entries, Some(replica.stamp)).await?;
             }
             Request::ImageIndex(batch) => {
@@ -1591,12 +1637,21 @@ async fn request_within(
 }
 
 pub(crate) struct FetchedIndex {
+    pub changes: Vec<crate::changes::Change>,
     pub entries: Vec<FileEntry>,
     pub replica: Option<Replica>,
     images: Option<(Endpoint, Connection, bool)>,
 }
 
 impl FetchedIndex {
+    pub fn cached(replica: Replica, entries: Vec<FileEntry>) -> Self {
+        Self {
+            entries,
+            replica: Some(replica),
+            images: None,
+            changes: Vec::new(),
+        }
+    }
     /// Persist the verified directory before waiting on any optional image work.
     pub async fn finish_images(&mut self, state: &Path, directory_only: bool) {
         if let Some((endpoint, conn, previews)) = self.images.take() {
@@ -1630,15 +1685,34 @@ pub(crate) async fn fetch_index(
 ) -> Result<FetchedIndex> {
     let endpoint = endpoint(identity.clone(), None).await?;
     let result = async {
-        let (conn, _tracked) = connect(
-            &endpoint,
-            peer,
-            predefined_hosts,
-            direct_peers,
-            Catalog::open(state)?.replica(peer)?.map(|r| r.ticket.share),
+        let enrolled = Catalog::open(state)?.replica(peer)?;
+        let wait = if enrolled.is_some() && peer.share.is_some() {
+            Duration::from_secs(3)
+        } else {
+            IO_TIMEOUT + Duration::from_secs(1)
+        };
+        let (conn, _tracked) = timeout(
+            wait,
+            connect(
+                &endpoint,
+                peer,
+                predefined_hosts,
+                direct_peers,
+                enrolled.as_ref().map(|r| r.ticket.share),
+            ),
         )
-        .await?;
-        if let Some(token) = options.token {
+        .await
+        .context("index connection timed out")??;
+        let delegated = enrolled.filter(|r| r.ticket.delegated());
+        if let Some(replica) = delegated {
+            ensure!(
+                matches!(
+                    request(&conn, Request::Present(replica.ticket)).await?.1,
+                    Response::Joined
+                ),
+                "membership rejected"
+            );
+        } else if let Some(token) = options.token {
             match request(&conn, Request::Join { token }).await?.1 {
                 Response::Joined => {}
                 Response::Error(message) => bail!("{message}"),
@@ -1693,6 +1767,7 @@ pub(crate) async fn fetch_index(
         };
         let images = desktop.then(|| (endpoint.clone(), conn, options.fetch_previews));
         Ok(FetchedIndex {
+            changes: Vec::new(),
             entries,
             replica,
             images,
@@ -1920,7 +1995,9 @@ impl ReplicaClient<'_> {
 
     pub async fn inventory(&self, hosts: &[String], files: &[FileEntry]) -> Result<Reports> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
+        let offline = Catalog::open(self.state)?.member_view()?.offline;
         let result = async {
+            ensure!(!offline, "use member inventories");
             let conn = routed_dial(
                 &endpoint,
                 self.origin,
@@ -2264,6 +2341,57 @@ impl ReplicaClient<'_> {
         result
     }
 
+    async fn read_changes(&self, conn: &Connection) -> Result<Vec<crate::changes::Change>> {
+        let mut changes = Vec::new();
+        if self.origin.share.is_some()
+            && let Ok((mut stream, Response::Changes)) = request(conn, Request::Changes).await
+        {
+            let mut total = 0;
+            loop {
+                let frame = read_payload(&mut stream, RESPONSE_LIMIT).await?;
+                if frame.is_empty() {
+                    break;
+                }
+                total += frame.len();
+                ensure!(total <= INDEX_MAX_BYTES, "too many member changes");
+                let batch: Vec<crate::changes::Change> = serde_json::from_slice(&frame)?;
+                ensure!(batch.len() <= 128, "invalid member batch");
+                for change in batch {
+                    change.verify(self.origin.id, self.replica.ticket.share)?;
+                    changes.push(change);
+                }
+            }
+        }
+        Ok(changes)
+    }
+
+    // Bridge partitions even when our own connection to the original device works.
+    // Poll a rotating pair of live neighbors instead of downloading every directory.
+    pub async fn neighbor_changes(&self) -> Result<Vec<crate::changes::Change>> {
+        let active = self.group()?.connected();
+        let mut peers: Vec<_> = self
+            .candidates()?
+            .into_iter()
+            .filter(|p| active.contains(&p.id))
+            .collect();
+        if peers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let start = (crate::storage::now() / 3000) as usize % peers.len();
+        peers.rotate_left(start);
+        let ep = endpoint(self.identity.clone(), None).await?;
+        let mut changes = Vec::new();
+        for peer in peers.into_iter().take(2) {
+            if let Ok(conn) = self.connect(&ep, peer, &[]).await
+                && let Ok(more) = self.read_changes(&conn).await
+            {
+                changes.extend(more);
+            }
+        }
+        ep.close().await;
+        Ok(changes)
+    }
+
     pub async fn index(&self, peer: Peer) -> Result<FetchedIndex> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
         let result = async {
@@ -2275,13 +2403,20 @@ impl ReplicaClient<'_> {
             let Response::PeerIndex(stamp) = response else {
                 bail!("peer did not provide a signed index")
             };
-            ensure!(
-                stamp.revision >= self.replica.stamp.revision,
-                "peer index is older than the local index"
-            );
             let entries = read_index(recv).await?;
             stamp.verify(self.origin.id, self.replica.ticket.share, &entries)?;
+            let changes = self.read_changes(&conn).await?;
+            if stamp.revision < self.replica.stamp.revision {
+                let (r, base) =
+                    Catalog::open(self.state)?.signed_base(self.replica.ticket.share)?;
+                r.stamp
+                    .verify(self.origin.id, self.replica.ticket.share, &base)?;
+                let mut index = FetchedIndex::cached(r, base);
+                index.changes = changes;
+                return Ok(index);
+            }
             Ok(FetchedIndex {
+                changes,
                 images: Some((endpoint.clone(), conn, self.fetch_previews)),
                 entries,
                 replica: Some(Replica {
@@ -2723,7 +2858,14 @@ mod tests {
         let entry = sample_entry(0, 3);
         crate::Catalog::open(&state)
             .unwrap()
-            .save_index(original, std::slice::from_ref(&entry), None, None)
+            .save_index(
+                original,
+                std::slice::from_ref(&entry),
+                None,
+                None,
+                Vec::new(),
+                false,
+            )
             .unwrap();
 
         let (requested, wait_requested) = oneshot::channel();

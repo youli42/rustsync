@@ -1,5 +1,6 @@
 pub mod blocks;
 mod catalog;
+mod changes;
 mod delta;
 mod folder;
 mod hosts;
@@ -716,11 +717,39 @@ impl Receiver {
     }
 
     async fn member_share_code(&self, kind: ShareCodeKind) -> Result<String> {
-        let catalog = Catalog::open(&self.state)?;
+        let mut catalog = Catalog::open(&self.state)?;
         let (origin, replica) = catalog
             .replica_owner()?
             .context("share membership is required")?;
         let saved = catalog.predefined_hosts("received", origin.to_string().as_bytes())?;
+        if origin.share.is_some()
+            && self
+                .router
+                .replicas
+                .read()
+                .unwrap()
+                .contains_key(&self.state)
+            && let Some(addresses) = self.listen_address()
+        {
+            let key = Catalog::open(&self.identity_state)?.identity()?;
+            let route = peer::Route {
+                ticket: replica.ticket,
+                announcement: peer::Announcement::new(
+                    &key,
+                    origin.id,
+                    addresses,
+                    self.direct_peers.device_name.read().unwrap().as_deref(),
+                )?,
+            };
+            let token = catalog.share_code(&route.ticket.share, kind)?;
+            return share_code::encode_invitation(
+                origin,
+                Vec::new(),
+                token,
+                Some(catalog.sync_mode()?),
+                Some(route),
+            );
+        }
         let (token, mode) = self
             .replica_client(origin, replica)?
             .invite(&self.with_direct_hosts(saved.clone()), kind)
@@ -1132,7 +1161,12 @@ impl Receiver {
     ) -> Result<(network::Peer, Vec<catalog::FileEntry>)> {
         let connection = connection.trim();
         let (peer, mut hosts, token) = if let Some(code) = share_code::decode(connection)? {
-            (code.peer, code.hosts, Some(code.token))
+            if let Some(route) = code.inviter {
+                self.enroll_via_member(code.peer, route, code.token).await?;
+                (code.peer, code.hosts, None)
+            } else {
+                (code.peer, code.hosts, Some(code.token))
+            }
         } else {
             let mut lines = connection.lines();
             let peer = self.parse_pairing(lines.next().unwrap_or_default().trim())?;
@@ -1208,11 +1242,14 @@ impl Receiver {
             self.listen_address(),
         )
         .await;
+        let offline = origin.is_err();
         let mut fetched = match (origin, previous.clone()) {
             (Ok(fetched), _) => fetched,
             (Err(error), None) => return Err(error),
             (Err(error), Some(replica)) => {
-                let client = self.replica_client(peer, replica)?;
+                let desktop = peer.share.is_some() && self.state != self.identity_state;
+                let client = self.replica_client(peer, replica.clone())?;
+                let mut changes = Vec::new();
                 let mut explored = BTreeSet::new();
                 let mut best: Option<network::FetchedIndex> = None;
                 while explored.len() < peer::MAX_ROUTES
@@ -1222,8 +1259,9 @@ impl Receiver {
                         .find(|candidate| !explored.contains(&candidate.id))
                 {
                     explored.insert(candidate.id);
-                    if let Ok(index) = client.index(candidate).await
-                        && best
+                    if let Ok(mut index) = client.index(candidate).await {
+                        changes.append(&mut index.changes);
+                        if best
                             .as_ref()
                             .and_then(|index| index.replica.as_ref())
                             .is_none_or(|best| {
@@ -1231,20 +1269,45 @@ impl Receiver {
                                     replica.stamp.revision > best.stamp.revision
                                 })
                             })
-                    {
-                        best = Some(index);
+                        {
+                            best = Some(index);
+                        }
                     }
                 }
-                best.ok_or(error)?
+                let mut fetched = match best {
+                    Some(index) => index,
+                    None if desktop && token.is_none() => {
+                        let (replica, entries) = catalog.signed_base(replica.ticket.share)?;
+                        replica
+                            .stamp
+                            .verify(peer.id, replica.ticket.share, &entries)?;
+                        network::FetchedIndex::cached(replica, entries)
+                    }
+                    None => return Err(error),
+                };
+                fetched.changes = changes;
+                fetched
             }
         };
+        if !offline
+            && peer.share.is_some()
+            && self.state != self.identity_state
+            && !directory_only
+            && let Some(replica) = fetched.replica.as_ref()
+            && let Ok(changes) = self
+                .replica_client(peer, replica.clone())?
+                .neighbor_changes()
+                .await
+        {
+            fetched.changes.extend(changes);
+        }
         if fetched.replica.is_none()
             && let Some(previous) = previous
         {
             // Keep the exact signed copy even when an older origin omits peer enrollment.
             if peer::digest(&fetched.entries)? == previous.stamp.digest {
                 if previous.stamp.times_signature.is_some() {
-                    fetched.entries = catalog.replica_index(previous.ticket.share)?.1;
+                    fetched.entries = catalog.signed_base(previous.ticket.share)?.1;
                 }
                 fetched.replica = Some(previous);
             }
@@ -1257,14 +1320,16 @@ impl Receiver {
             && old.stamp.revision == next.stamp.revision
             && old.stamp.digest == next.stamp.digest
         {
-            fetched.entries = catalog.replica_index(old.ticket.share)?.1;
+            fetched.entries = catalog.signed_base(old.ticket.share)?.1;
             fetched.replica = Some(old);
         }
-        catalog.save_index(
+        fetched.entries = catalog.save_index(
             peer,
             &fetched.entries,
             host_override,
             fetched.replica.as_ref(),
+            std::mem::take(&mut fetched.changes),
+            offline,
         )?;
         fetched.finish_images(&self.state, directory_only).await;
         if let Err(error) = catalog.collect_garbage(&self.state) {

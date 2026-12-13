@@ -566,6 +566,9 @@ impl Catalog {
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 key BLOB NOT NULL CHECK (length(key) = 32)
             );
+            CREATE TABLE IF NOT EXISTS member_view (
+                id INTEGER PRIMARY KEY CHECK (id=1), payload TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS image_metadata (
                 hash TEXT PRIMARY KEY,
                 width INTEGER NOT NULL,
@@ -734,13 +737,31 @@ impl Catalog {
         }
     }
 
+    pub fn member_view(&self) -> Result<crate::changes::View> {
+        Self::read_view(&self.0)
+    }
+
+    fn read_view(db: &Connection) -> Result<crate::changes::View> {
+        let json: Option<String> = db
+            .query_row("SELECT payload FROM member_view WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(json
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
     pub fn save_index(
         &mut self,
         peer: Peer,
         entries: &[FileEntry],
         predefined_hosts: Option<&[String]>,
         replica: Option<&Replica>,
-    ) -> Result<()> {
+        changes: Vec<crate::changes::Change>,
+        offline: bool,
+    ) -> Result<Vec<FileEntry>> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -772,6 +793,39 @@ impl Catalog {
         } else {
             tx.execute("DELETE FROM replica", [])?;
         }
+        let mut view = if same_scope {
+            Self::read_view(&tx)?
+        } else {
+            Default::default()
+        };
+        view.offline = offline;
+        let (merged, conflicts) =
+            view.merge(entries, replica.map_or(0, |r| r.stamp.revision), changes);
+        for file in conflicts {
+            if let Some(mut source) = local_body(&self.1, &file)? {
+                let directory = self.1.parent().context("missing local root")?;
+                ensure!(
+                    self.1.file_name().is_some_and(|n| n == ".RustSync"),
+                    "not a folder replica"
+                );
+                let root = Dir::open_ambient_dir(directory, ambient_authority())?;
+                let (mut copy, slot) =
+                    crate::folder::temporary_slot(&root, directory, "conflicts")?;
+                io::copy(&mut source, copy.as_file_mut())?;
+                copy.as_file().sync_all()?;
+                let folder = slot.with_extension("conflict");
+                root.create_dir(&folder)?;
+                let name = Path::new(&file.path)
+                    .file_name()
+                    .context("invalid filename")?;
+                root.rename(slot, &root, folder.join(name))?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO member_view VALUES (1,?1)",
+            [serde_json::to_string(&view)?],
+        )?;
+        let entries = merged.as_slice();
         if same_scope {
             let mut previous = tx.prepare(
                 "SELECT hash, size FROM files WHERE path = ?1 AND hash <> ?2
@@ -834,7 +888,7 @@ impl Catalog {
             [],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(merged)
     }
 
     pub fn index(&self, state: &Path) -> Result<Option<IndexSnapshot>> {
@@ -1006,6 +1060,14 @@ impl Catalog {
         Ok(allowed)
     }
 
+    pub fn admit_member(&self, folder: &[u8], device: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT OR IGNORE INTO share_members VALUES (?1, ?2)",
+            params![folder, device],
+        )?;
+        Ok(())
+    }
+
     pub fn share_member(&self, folder: &[u8], device: &str) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT EXISTS (SELECT 1 FROM share_members WHERE folder = ?1 AND device = ?2)",
@@ -1045,6 +1107,12 @@ impl Catalog {
     }
 
     pub fn replica_index(&self, share: ShareId) -> Result<(Replica, Vec<FileEntry>)> {
+        self.read_directory(share, false)
+    }
+    pub fn signed_base(&self, share: ShareId) -> Result<(Replica, Vec<FileEntry>)> {
+        self.read_directory(share, true)
+    }
+    fn read_directory(&self, share: ShareId, original: bool) -> Result<(Replica, Vec<FileEntry>)> {
         let tx = self.0.unchecked_transaction()?;
         let replica = require_replica(&tx, share)?;
         let mut statement = tx.prepare(
@@ -1055,7 +1123,14 @@ impl Catalog {
         let entries = statement
             .query_map([], read_entry)?
             .collect::<rusqlite::Result<_>>()?;
-        Ok((replica, entries))
+        Ok((
+            replica,
+            if original {
+                Self::read_view(&tx)?.base(entries)
+            } else {
+                entries
+            },
+        ))
     }
 
     pub fn replica_file(
@@ -1677,7 +1752,12 @@ impl Catalog {
                 &tx,
                 "SELECT hash FROM replica_holds UNION SELECT hash FROM delta_bases",
             )?;
-            bodies.retain(|h| !stored.contains(h) || protected.contains(h));
+            let pending = Self::read_view(&tx)?
+                .pending
+                .into_values()
+                .filter_map(|c| c.file.map(|e| e.hash))
+                .collect::<BTreeSet<_>>();
+            bodies.retain(|h| !stored.contains(h) || protected.contains(h) || pending.contains(h));
         }
         let previews = query_hashes(&tx, "SELECT DISTINCT hash FROM file_previews")?;
         let mut freed = sweep_hashed(&state.join("cache"), &bodies, None);

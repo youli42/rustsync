@@ -17,6 +17,8 @@ pub(crate) struct Ticket {
     pub share: ShareId,
     pub member: EndpointId,
     signature: Signature,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    chain: Vec<(EndpointId, Signature)>,
 }
 
 impl Ticket {
@@ -26,7 +28,23 @@ impl Ticket {
             share,
             member,
             signature,
+            chain: Vec::new(),
         })
+    }
+
+    pub fn delegate(&self, key: &SecretKey, member: EndpointId) -> Result<Self> {
+        ensure!(
+            key.public() == self.member && self.chain.len() < 16,
+            "invalid delegation"
+        );
+        let mut child = Self::issue(key, self.share, member)?;
+        child.chain.clone_from(&self.chain);
+        child.chain.push((self.member, self.signature));
+        Ok(child)
+    }
+
+    pub fn delegated(&self) -> bool {
+        !self.chain.is_empty()
     }
 
     pub fn verify(&self, origin: EndpointId, share: ShareId, member: EndpointId) -> Result<()> {
@@ -34,7 +52,16 @@ impl Ticket {
             self.share == share && self.member == member,
             "invalid share membership"
         );
-        origin.verify(
+        ensure!(self.chain.len() <= 16, "membership chain too long");
+        let mut issuer = origin;
+        for (next, signature) in &self.chain {
+            issuer.verify(
+                &serde_json::to_vec(&("rustsync/member/1", share, next))?,
+                signature,
+            )?;
+            issuer = *next;
+        }
+        issuer.verify(
             &serde_json::to_vec(&("rustsync/member/1", share, member))?,
             &self.signature,
         )?;

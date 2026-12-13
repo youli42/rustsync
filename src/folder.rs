@@ -310,6 +310,10 @@ impl FolderReplica {
     pub async fn release(&self, path: &str) -> Result<u64> {
         let _guard = self.lock().await?;
         let mut catalog = Catalog::open(&self.receiver.state)?;
+        ensure!(
+            !catalog.member_view()?.pending.contains_key(path),
+            "文件变更尚未确认，暂不能释放本机副本"
+        );
         let (_, entry) = catalog.lookup(path)?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         ensure!(
@@ -412,10 +416,40 @@ impl FolderReplica {
         .await?
     }
 
+    async fn publish_edits(
+        &self,
+        edits: BTreeMap<String, Option<FileEntry>>,
+    ) -> Result<Vec<FileEntry>> {
+        let state = self.receiver.state.clone();
+        let _sync = tokio::task::spawn_blocking(move || Catalog::lock_sync(&state)).await??;
+        let mut catalog = Catalog::open(&self.receiver.state)?;
+        let (peer, replica) = catalog.replica_owner()?.context("no active share")?;
+        let key = Catalog::open(&self.receiver.identity_state)?.identity()?;
+        let view = catalog.member_view()?;
+        let (_, base) = catalog.signed_base(replica.ticket.share)?;
+        let versions: BTreeMap<_, _> = base.iter().map(|e| (&e.path, &e.hash)).collect();
+        let mut changes = Vec::new();
+        for (path, file) in edits {
+            crate::catalog::validate_path(&path)?;
+            let hash = versions.get(&path).copied().cloned();
+            let change = view.sign(
+                &key,
+                &replica.ticket,
+                replica.stamp.revision,
+                path,
+                hash,
+                file,
+            )?;
+            change.verify(peer.id, replica.ticket.share)?;
+            changes.push(change);
+        }
+        catalog.save_index(peer, &base, None, Some(&replica), changes, view.offline)
+    }
+
     async fn upload_changes(
         &self,
         peer: crate::network::Peer,
-        entries: &[FileEntry],
+        entries: &mut Vec<FileEntry>,
         force: bool,
         contributions: &mut Vec<FileEntry>,
     ) -> Result<bool> {
@@ -437,6 +471,36 @@ impl FolderReplica {
         let state = self.receiver.state.clone();
         let local = self.scan_local(&root, force).await?;
         let mut uploaded = false;
+        let view = catalog.member_view()?;
+        let mut edits = BTreeMap::new();
+        if !view.offline {
+            // Publish replacements before tombstones (including both halves of renames).
+            let mut complete = true;
+            for change in view.pending.values() {
+                let Some(entry) = &change.file else { continue };
+                if let Some(file) = crate::catalog::local_body(&state, entry)?
+                    && client
+                        .upload(&hosts, entry, change.base.as_deref(), file)
+                        .await?
+                {
+                    uploaded = true;
+                } else {
+                    complete = false;
+                }
+            }
+            if complete {
+                for change in view.pending.values().filter(|c| c.file.is_none()) {
+                    if let Some(hash) = &change.base {
+                        let digest = deletion_digest(
+                            &change.path,
+                            &BTreeMap::from([(change.path.clone(), hash.clone())]),
+                        )?;
+                        client.delete(&hosts, &change.path, digest).await?;
+                        uploaded = true;
+                    }
+                }
+            }
+        }
         for entry in local {
             let current = versions.get(entry.path.as_str()).copied();
             let baseline = manifest.get(&entry.path).map(String::as_str);
@@ -458,6 +522,18 @@ impl FolderReplica {
             io::copy(&mut file, staged.as_file_mut())?;
             use std::io::Seek;
             staged.as_file_mut().rewind()?;
+            if view.offline {
+                let mut hash = blake3::Hasher::new();
+                hash.update_reader(staged.as_file_mut())?;
+                ensure!(
+                    hash.finalize().to_hex().as_str() == entry.hash,
+                    "local file changed during scan"
+                );
+                staged.persist(cache.join(&entry.hash))?;
+                edits.insert(entry.path.clone(), Some(entry.clone()));
+                contributions.push(entry);
+                continue;
+            }
             match client
                 .upload(&hosts, &entry, baseline, staged.reopen()?)
                 .await
@@ -471,6 +547,9 @@ impl FolderReplica {
                 Err(error) => eprintln!("Upload {}: {error:#}", entry.path),
             }
         }
+        if !edits.is_empty() {
+            *entries = self.publish_edits(edits).await?;
+        }
         Ok(uploaded)
     }
 
@@ -482,15 +561,33 @@ impl FolderReplica {
         let digest = deletion_digest(path, expected)?;
         let catalog = Catalog::open(&self.receiver.state)?;
         let (peer, replica) = catalog.replica_owner()?.context("没有可用的发布端")?;
-        let hosts = self.receiver.received_hosts(&catalog, peer)?;
-        self.receiver
-            .replica_client(peer, replica)?
-            .delete(&hosts, path, digest)
-            .await?;
-        // Only apply removals after verifying the publisher's new signed directory.
-        self.join_directory(&peer.to_string())
-            .await
-            .context("删除请求已提交，等待下次同步更新本机")?;
+        if !catalog.member_view()?.offline {
+            self.join_directory(&peer.to_string()).await?;
+        }
+        if catalog.member_view()?.offline {
+            let _guard = self.lock().await?;
+            let prefix = format!("{path}/");
+            let current: BTreeMap<_, _> = catalog
+                .replica_index(replica.ticket.share)?
+                .1
+                .into_iter()
+                .filter(|e| e.path == path || e.path.starts_with(&prefix))
+                .map(|e| (e.path, e.hash))
+                .collect();
+            ensure!(current == *expected, "文件列表已变更，请刷新后重新确认");
+            self.publish_edits(current.into_keys().map(|p| (p, None)).collect())
+                .await?;
+        } else {
+            let hosts = self.receiver.received_hosts(&catalog, peer)?;
+            self.receiver
+                .replica_client(peer, replica)?
+                .delete(&hosts, path, digest)
+                .await?;
+            // Only apply removals after verifying the publisher's new signed directory.
+            self.join_directory(&peer.to_string())
+                .await
+                .context("删除请求已提交，等待下次同步更新本机")?;
+        }
         let index = self.index()?.context("没有可用的索引")?;
         let remaining: BTreeSet<_> = index.files.iter().map(|f| f.path.as_str()).collect();
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
@@ -530,17 +627,56 @@ impl FolderReplica {
     }
 
     pub async fn rename(&self, path: &str, destination: &str) -> Result<()> {
+        crate::catalog::validate_path(path)?;
+        crate::catalog::validate_path(destination)?;
+        ensure!(
+            Path::new(path).parent() == Path::new(destination).parent(),
+            "rename must stay in the same folder"
+        );
         let mut catalog = Catalog::open(&self.receiver.state)?;
         let (peer, replica) = catalog
             .replica_owner()?
             .context("no active shared folder")?;
-        let hosts = self.receiver.received_hosts(&catalog, peer)?;
-        self.receiver
-            .replica_client(peer, replica)?
-            .rename(&hosts, path, destination)
-            .await?;
+        if !catalog.member_view()?.offline {
+            self.join_directory(&peer.to_string()).await?;
+        }
         let _guard = self.lock().await?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        if catalog.member_view()?.offline {
+            let files = catalog.replica_index(replica.ticket.share)?.1;
+            let src = format!("{path}/");
+            let dst = format!("{destination}/");
+            ensure!(
+                !files
+                    .iter()
+                    .any(|f| f.path == destination || f.path.starts_with(&dst))
+                    && root
+                        .symlink_metadata(destination)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+                "目标名称已存在"
+            );
+            let mut edits = BTreeMap::new();
+            for mut file in files
+                .into_iter()
+                .filter(|f| f.path == path || f.path.starts_with(&src))
+            {
+                ensure!(
+                    crate::catalog::local_body(&self.receiver.state, &file)?.is_some(),
+                    "请先下载需要重命名的文件"
+                );
+                edits.insert(file.path.clone(), None);
+                file.path = format!("{destination}{}", &file.path[path.len()..]);
+                edits.insert(file.path.clone(), Some(file));
+            }
+            ensure!(!edits.is_empty(), "找不到源文件");
+            self.publish_edits(edits).await?;
+        } else {
+            let hosts = self.receiver.received_hosts(&catalog, peer)?;
+            self.receiver
+                .replica_client(peer, replica)?
+                .rename(&hosts, path, destination)
+                .await?;
+        }
         if root.symlink_metadata(path).is_ok()
             && root
                 .symlink_metadata(destination)
@@ -576,7 +712,7 @@ impl FolderReplica {
         let (peer, mut entries) = self.receiver.sync_connection(pairing, None, force).await?;
         let mut contributions = Vec::new();
         if self
-            .upload_changes(peer, &entries, force, &mut contributions)
+            .upload_changes(peer, &mut entries, force, &mut contributions)
             .await?
         {
             entries = self

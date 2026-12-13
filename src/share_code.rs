@@ -16,6 +16,8 @@ pub enum ShareCodeKind {
 
 #[derive(Serialize, Deserialize)]
 struct Payload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inviter: Option<crate::peer::Route>,
     pairing: String,
     hosts: Vec<String>,
     token: String,
@@ -24,6 +26,7 @@ struct Payload {
 }
 
 pub(crate) struct DecodedCode {
+    pub inviter: Option<crate::peer::Route>,
     pub peer: Peer,
     pub hosts: Vec<String>,
     pub token: [u8; 32],
@@ -40,7 +43,18 @@ pub(crate) fn encode_with_mode(
     token: [u8; 32],
     mode: Option<SyncMode>,
 ) -> Result<String> {
+    encode_invitation(peer, hosts, token, mode, None)
+}
+
+pub(crate) fn encode_invitation(
+    peer: Peer,
+    hosts: Vec<String>,
+    token: [u8; 32],
+    mode: Option<SyncMode>,
+    inviter: Option<crate::peer::Route>,
+) -> Result<String> {
     let payload = Payload {
+        inviter,
         mode,
         pairing: peer.to_string(),
         hosts,
@@ -78,6 +92,7 @@ pub(crate) fn decode(code: &str) -> Result<Option<DecodedCode>> {
     );
     token.copy_from_slice(&decoded);
     Ok(Some(DecodedCode {
+        inviter: payload.inviter,
         peer: payload.pairing.parse()?,
         hosts: payload.hosts,
         token,

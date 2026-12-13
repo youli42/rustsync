@@ -343,7 +343,7 @@ pub(super) async fn routed_dial(
     select_share(conn, peer).await
 }
 
-async fn dial(
+pub(super) async fn dial(
     endpoint: &Endpoint,
     peer: Peer,
     predefined_hosts: &[String],
