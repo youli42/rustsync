@@ -2449,7 +2449,13 @@ async fn transfer_file(
     transfers: &Transfers,
 ) -> Result<Option<NamedTempFile>> {
     let key = cache.join(&entry.hash);
-    let offset = transfers.offset(&key);
+    let offset = match transfers.offset(&key) {
+        n if n < entry.size => n,
+        _ => {
+            transfers.take_partial(&key);
+            0
+        }
+    };
     if offset > 0 {
         basis = None;
     }
@@ -2487,6 +2493,7 @@ async fn transfer_file(
                 }
             };
             let transfer = transfers.start(folder_id, conn.remote_id(), entry, false);
+            let resumed = partial.is_some();
             let file = receive_file(
                 &mut recv,
                 entry,
@@ -2495,7 +2502,11 @@ async fn transfer_file(
                 &transfer,
                 ReceiveMode::Download(partial),
             )
-            .await?;
+            .await;
+            if resumed && file.as_ref().is_err_and(|e| e.is::<StaleFile>()) {
+                return Ok(None);
+            }
+            let file = file?;
             transfer.complete();
             Ok(Some(file))
         }

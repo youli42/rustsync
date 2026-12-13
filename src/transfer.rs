@@ -40,7 +40,6 @@ pub struct TransferSnapshot {
 #[derive(Default)]
 struct State {
     next_id: u64,
-    partials: BTreeMap<std::path::PathBuf, tempfile::NamedTempFile>,
     peers: BTreeMap<EndpointId, PeerBytes>,
     synced_bytes: u64,
     received_bytes: u64,
@@ -53,16 +52,26 @@ pub(crate) struct Transfers(Arc<Mutex<State>>);
 
 impl Transfers {
     pub fn offset(&self, key: &std::path::Path) -> u64 {
-        self.0
-            .lock()
-            .unwrap()
-            .partials
-            .get(key)
-            .and_then(|f| f.as_file().metadata().ok())
+        key.with_extension("partial")
+            .symlink_metadata()
+            .ok()
+            .filter(|m| m.is_file())
             .map_or(0, |m| m.len())
     }
     pub fn take_partial(&self, key: &std::path::Path) -> Option<tempfile::NamedTempFile> {
-        self.0.lock().unwrap().partials.remove(key)
+        let path = key.with_extension("partial");
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let slot = tempfile::NamedTempFile::new_in(key.parent()?)
+            .ok()?
+            .into_temp_path();
+        std::fs::rename(path, &slot).ok()?;
+        // Never append through a user-replaced hard link in a shared directory.
+        let mut source = std::fs::File::open(&slot).ok()?;
+        let mut output = tempfile::NamedTempFile::new_in(key.parent()?).ok()?;
+        std::io::copy(&mut source, output.as_file_mut()).ok()?;
+        Some(output)
     }
 
     pub fn snapshot(&self, network: crate::NetworkStatus) -> TransferSnapshot {
@@ -127,11 +136,32 @@ impl Transfer {
         if self.upload {
             return;
         }
-        let mut state = self.transfers.0.lock().unwrap();
-        if state.partials.len() >= 8 {
-            state.partials.pop_first();
+        let Some(cache) = key.parent() else { return };
+        if file.as_file().sync_all().is_err()
+            || file.persist(key.with_extension("partial")).is_err()
+        {
+            return;
         }
-        state.partials.insert(key, file);
+        let Ok(entries) = cache.read_dir() else {
+            return;
+        };
+        let mut checkpoints: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension()? != "partial"
+                    || crate::catalog::validate_hash(path.file_stem()?.to_str()?).is_err()
+                    || !entry.file_type().ok()?.is_file()
+                {
+                    return None;
+                }
+                Some((entry.metadata().ok()?.modified().ok()?, path))
+            })
+            .collect();
+        checkpoints.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, old) in checkpoints.into_iter().skip(8) {
+            let _ = std::fs::remove_file(old);
+        }
     }
 
     pub fn progress(&self, processed: usize, transferred: usize) {
