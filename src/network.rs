@@ -35,6 +35,7 @@ use tokio_stream::StreamExt;
 
 mod image_index;
 pub(crate) mod invite;
+pub(crate) mod parts;
 mod transport;
 pub(crate) use transport::follow_presence;
 use transport::{connect, endpoint, routed_dial, serve_presence, start_listener};
@@ -246,6 +247,8 @@ enum Request {
         hold: bool,
     },
     Upload {
+        #[serde(default)]
+        blocks: bool,
         entry: FileEntry,
         expected: Option<String>,
     },
@@ -281,6 +284,8 @@ enum Request {
         path: String,
         hash: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        blocks: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         delta: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<u64>,
@@ -291,6 +296,7 @@ enum Request {
 
 #[derive(Serialize, Deserialize)]
 enum Response {
+    BlockPlan,
     Changes,
     Delegated(Replica),
     Selected,
@@ -765,6 +771,7 @@ async fn store_upload(
     peers: &DirectPeers,
     device: EndpointId,
     recv: &mut RecvStream,
+    block_stream: Option<&mut SendStream>,
     entry: &FileEntry,
     expected: Option<&str>,
 ) -> Result<bool> {
@@ -777,15 +784,26 @@ async fn store_upload(
         false,
     );
     let mut downloaded = 0;
-    let staged = receive_file(
-        recv,
-        entry,
-        &origin.state,
-        &mut downloaded,
-        &transfer,
-        ReceiveMode::Upload,
-    )
-    .await?;
+    let staged = if let Some(send) = block_stream {
+        ensure!(
+            Catalog::open(&origin.state)?
+                .load_storage()?
+                .options
+                .block_store,
+            "block storage disabled"
+        );
+        parts::receive_upload(send, recv, &origin.state, entry, &transfer).await?
+    } else {
+        receive_file(
+            recv,
+            entry,
+            &origin.state,
+            &mut downloaded,
+            &transfer,
+            ReceiveMode::Upload,
+        )
+        .await?
+    };
     crate::folder::apply_times(staged.as_file(), entry)?;
     staged.as_file().sync_all()?;
     let _guard = origin.lock().await?;
@@ -932,12 +950,17 @@ async fn handle_origin(
                 send_reports(&mut send, reports).await?;
                 continue;
             }
-            Request::Upload { entry, expected } if authorized => {
+            Request::Upload {
+                entry,
+                expected,
+                blocks,
+            } if authorized => {
                 match store_upload(
                     origin,
                     direct_peers,
                     device,
                     &mut recv,
+                    blocks.then_some(&mut send),
                     &entry,
                     expected.as_deref(),
                 )
@@ -1135,7 +1158,15 @@ fn register(
         announcement,
     )?;
     Ok(Response::Registered {
-        replica: Replica { ticket, stamp },
+        replica: Replica {
+            ticket,
+            stamp,
+            block_upload: origin.writable_directory().is_ok()
+                && Catalog::open(&origin.state)?
+                    .load_storage()?
+                    .options
+                    .block_store,
+        },
         routes,
         device_name,
     })
@@ -1547,6 +1578,7 @@ async fn handle_content(
         Request::File {
             path,
             hash,
+            blocks,
             delta,
             offset,
         } => {
@@ -1570,6 +1602,14 @@ async fn handle_content(
                 Ok((entry, file)) => {
                     let transfer =
                         transfers.start(&presence::share_label(namespace), device, &entry, true);
+                    if blocks && parts::supported(&entry) {
+                        write_frame(&mut send, &encode(&Response::BlockPlan, RESPONSE_LIMIT)?)
+                            .await?;
+                        parts::send_parts(file, &entry, &mut send, recv, &transfer).await?;
+                        send.finish()?;
+                        transfer.complete_sent_part();
+                        return Ok(());
+                    }
                     let mut file = tokio::fs::File::from_std(file);
                     let start = offset.unwrap_or_default();
                     ensure!(
@@ -2215,18 +2255,24 @@ impl ReplicaClient<'_> {
                 entry,
                 true,
             );
+            let blocks = self.replica.block_upload && parts::supported(entry);
             let upload = Request::Upload {
+                blocks,
                 entry: entry.clone(),
                 expected: expected.map(str::to_owned),
             };
             write_frame(&mut send, &encode(&upload, REQUEST_LIMIT)?).await?;
-            let copied = copy_file(
-                tokio::fs::File::from_std(file).take(entry.size),
-                &mut send,
-                &transfer,
-            )
-            .await?;
-            ensure!(copied == entry.size, "file changed while uploading");
+            if blocks {
+                parts::send_parts(file, entry, &mut send, &mut recv, &transfer).await?;
+            } else {
+                let copied = copy_file(
+                    tokio::fs::File::from_std(file).take(entry.size),
+                    &mut send,
+                    &transfer,
+                )
+                .await?;
+                ensure!(copied == entry.size, "file changed while uploading");
+            }
             send.finish()?;
             match read_frame::<Response>(&mut recv, REQUEST_LIMIT).await? {
                 Response::Stored => {
@@ -2420,6 +2466,7 @@ impl ReplicaClient<'_> {
                 images: Some((endpoint.clone(), conn, self.fetch_previews)),
                 entries,
                 replica: Some(Replica {
+                    block_upload: self.replica.block_upload,
                     ticket: self.replica.ticket.clone(),
                     stamp,
                 }),
@@ -2597,6 +2644,7 @@ async fn transfer_file(
         basis = None;
     }
     let request_file = Request::File {
+        blocks: false,
         offset: (offset > 0).then_some(offset),
         path: entry.path.clone(),
         hash: entry.hash.clone(),
@@ -3002,6 +3050,7 @@ mod tests {
             Request::File {
                 path: entry.path.clone(),
                 hash: entry.hash.clone(),
+                blocks: false,
                 delta: false,
                 offset: None,
             },

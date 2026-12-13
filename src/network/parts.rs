@@ -1,0 +1,350 @@
+//! Exchange a bounded manifest, then one byte per chunk specifying which
+//! chunks to send. No peer can request bytes outside the selected file.
+use super::*;
+use rusqlite::{OptionalExtension, params};
+use tokio::io::{AsyncSeekExt, SeekFrom};
+
+const MIN: usize = 16 * 1024;
+const MAX: usize = 256 * 1024;
+const LIMIT: usize = 65536;
+pub(crate) fn supported(entry: &FileEntry) -> bool {
+    (delta::MIN_FILE_SIZE..=(LIMIT * MIN) as u64).contains(&entry.size)
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
+struct Part {
+    hash: String,
+    len: usize,
+}
+type Plan = Vec<Part>;
+
+async fn read_plan(recv: &mut RecvStream, size: u64) -> Result<Plan> {
+    let plan: Plan = read_frame_within(recv, RESPONSE_LIMIT, INDEX_TIMEOUT).await?;
+    ensure!(
+        !plan.is_empty() && plan.len() <= LIMIT,
+        "invalid part count"
+    );
+    let mut total = 0u64;
+    for (i, p) in plan.iter().enumerate() {
+        crate::catalog::validate_hash(&p.hash)?;
+        ensure!(
+            p.len > 0 && p.len <= MAX && (p.len >= MIN || i + 1 == plan.len()),
+            "invalid block size"
+        );
+        total += p.len as u64;
+    }
+    ensure!(total == size, "invalid manifest size");
+    Ok(plan)
+}
+
+pub(super) async fn send_parts(
+    file: fs::File,
+    entry: &FileEntry,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    transfer: &Transfer,
+) -> Result<()> {
+    let size = entry.size;
+    let (plan, hash, file) = tokio::task::spawn_blocking(move || -> Result<_> {
+        use std::io::Read;
+        let mut source = file;
+        let mut plan = Vec::new();
+        let mut digest = blake3::Hasher::new();
+        for part in fastcdc::v2020::StreamCDC::new((&mut source).take(size), MIN, 65536, MAX) {
+            let part = part?;
+            digest.update(&part.data);
+            plan.push(Part {
+                hash: blake3::hash(&part.data).to_hex().to_string(),
+                len: part.data.len(),
+            });
+        }
+        Ok((plan, digest.finalize(), source))
+    })
+    .await??;
+    ensure!(hash.to_hex().as_str() == entry.hash, "source changed");
+    write_frame(send, &encode(&plan, RESPONSE_LIMIT)?).await?;
+    let mask = read_payload_within(recv, plan.len(), INDEX_TIMEOUT).await?;
+    ensure!(mask.len() == plan.len(), "wrong mask size");
+    let mut file = tokio::fs::File::from_std(file);
+    let mut offset = 0;
+    let mut data = vec![0; MAX];
+    for (p, wanted) in plan.iter().zip(mask) {
+        if wanted == 1 {
+            file.seek(SeekFrom::Start(offset)).await?;
+            file.read_exact(&mut data[..p.len]).await?;
+            write_frame(send, &data[..p.len]).await?;
+            transfer.progress(p.len, p.len);
+        } else {
+            transfer.progress(p.len, 0);
+        }
+        offset += p.len as u64;
+    }
+    Ok(())
+}
+
+fn lookup(
+    db: &rusqlite::Connection,
+    target: &str,
+    p: &Part,
+    upload: bool,
+) -> Result<Option<Vec<u8>>> {
+    // Incoming uploads may reuse only blocks of live files, never private history.
+    let sql = "SELECT data FROM incoming WHERE target=?1 AND hash=?2
+        UNION ALL SELECT data FROM blocks WHERE hash=?2 AND (?3=0 OR EXISTS(
+        SELECT 1 FROM parts JOIN versions ON version=id WHERE parts.hash=?2 AND current=1)) LIMIT 1";
+    let data: Option<Vec<u8>> = db
+        .query_row(sql, params![target, p.hash, upload], |r| r.get(0))
+        .optional()?;
+    Ok(
+        data.filter(|bytes| {
+            bytes.len() == p.len && blake3::hash(bytes).to_hex().as_str() == p.hash
+        }),
+    )
+}
+
+fn masks(
+    state: &Path,
+    target: &str,
+    plan: &Plan,
+    count: usize,
+    upload: bool,
+) -> Result<Vec<Vec<u8>>> {
+    let db = crate::blocks::open(state)?;
+    db.execute(
+        "DELETE FROM incoming WHERE updated < unixepoch()-604800",
+        [],
+    )?;
+    let mut masks = vec![vec![0; plan.len()]; count];
+    let mut seen = BTreeSet::new();
+    let mut next = 0;
+    for (i, p) in plan.iter().enumerate() {
+        if seen.insert(&p.hash) && lookup(&db, target, p, upload)?.is_none() {
+            masks[next][i] = 1;
+            next = (next + 1) % count;
+        }
+    }
+    Ok(masks)
+}
+
+async fn receive(
+    state: &Path,
+    target: &str,
+    plan: &Plan,
+    mask: &[u8],
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    transfer: &Transfer,
+) -> Result<u64> {
+    write_frame(send, mask).await?;
+    let mut db = crate::blocks::open(state)?;
+    let mut bytes = 0;
+    let mut batch = Vec::new();
+    let mut remaining = mask.iter().filter(|&&v| v == 1).count();
+    for (p, &wanted) in plan.iter().zip(mask) {
+        if wanted == 0 {
+            continue;
+        }
+        let data = read_payload(recv, p.len).await?;
+        ensure!(
+            data.len() == p.len && blake3::hash(&data).to_hex().as_str() == p.hash,
+            "corrupt content block"
+        );
+        bytes += p.len as u64;
+        transfer.progress(p.len, p.len);
+        batch.push((&p.hash, data));
+        remaining -= 1;
+        if batch.len() == 8 || remaining == 0 {
+            let tx = db.transaction()?;
+            for (hash, data) in batch.drain(..) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO incoming(target,hash,data) VALUES(?1,?2,?3)",
+                    params![target, hash, data],
+                )?;
+            }
+            tx.commit()?;
+        }
+    }
+    Ok(bytes)
+}
+
+fn assemble(state: &Path, entry: &FileEntry, plan: &Plan, upload: bool) -> Result<NamedTempFile> {
+    use std::io::Write;
+    let db = crate::blocks::open(state)?;
+    let dir = if upload {
+        state.to_owned()
+    } else {
+        state.join("cache")
+    };
+    fs::create_dir_all(&dir)?;
+    let mut out = NamedTempFile::new_in(dir)?;
+    let mut hash = blake3::Hasher::new();
+    for p in plan {
+        let data = lookup(&db, &entry.hash, p, upload)?.context("missing block")?;
+        hash.update(&data);
+        out.write_all(&data)?;
+    }
+    ensure!(
+        hash.finalize().to_hex().as_str() == entry.hash,
+        "file hash mismatch"
+    );
+    out.as_file().sync_all()?;
+    db.execute("DELETE FROM incoming WHERE target=?1", [&entry.hash])?;
+    Ok(out)
+}
+
+pub(super) async fn receive_upload(
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    state: &Path,
+    entry: &FileEntry,
+    transfer: &Transfer,
+) -> Result<NamedTempFile> {
+    ensure!(supported(entry), "unsupported size");
+    let plan = read_plan(recv, entry.size).await?;
+    let mask = masks(state, &entry.hash, &plan, 1, true)?.pop().unwrap();
+    receive(state, &entry.hash, &plan, &mask, send, recv, transfer).await?;
+    finish(state, entry, plan, true).await
+}
+
+async fn finish(
+    state: &Path,
+    entry: &FileEntry,
+    plan: Plan,
+    upload: bool,
+) -> Result<NamedTempFile> {
+    let state = state.to_owned();
+    let entry = entry.clone();
+    tokio::task::spawn_blocking(move || assemble(&state, &entry, &plan, upload)).await?
+}
+
+struct Source {
+    conn: Connection,
+    send: SendStream,
+    recv: RecvStream,
+    plan: Plan,
+}
+impl ReplicaClient<'_> {
+    async fn part_source(
+        &self,
+        endpoint: &Endpoint,
+        peer: Peer,
+        hosts: &[String],
+        entry: &FileEntry,
+    ) -> Result<Source> {
+        let conn = if peer.id == self.origin.id {
+            routed_dial(endpoint, peer, hosts, self.direct_peers, peer.share).await?
+        } else {
+            self.connect(endpoint, peer, &[]).await?
+        };
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let req = Request::File {
+            path: entry.path.clone(),
+            hash: entry.hash.clone(),
+            blocks: true,
+            delta: false,
+            offset: None,
+        };
+        write_frame(&mut send, &encode(&req, REQUEST_LIMIT)?).await?;
+        ensure!(
+            matches!(
+                read_frame::<Response>(&mut recv, RESPONSE_LIMIT).await?,
+                Response::BlockPlan
+            ),
+            "no block service"
+        );
+        let plan = read_plan(&mut recv, entry.size).await?;
+        Ok(Source {
+            conn,
+            send,
+            recv,
+            plan,
+        })
+    }
+
+    pub(crate) async fn download_parts(
+        &self,
+        entry: &FileEntry,
+        hosts: &[String],
+    ) -> Result<(NamedTempFile, u64)> {
+        let ep = endpoint(self.identity.clone(), None).await?;
+        let mut peers = self.candidates()?.into_iter();
+        let endpoint = &ep;
+        let optional = |peer: Option<Peer>| async move {
+            let peer = peer?;
+            self.part_source(endpoint, peer, hosts, entry)
+                .await
+                .ok()
+                .map(|source| (peer, source))
+        };
+        let owner = (!Catalog::open(self.state)?.member_view()?.offline).then_some(self.origin);
+        let (a, b, c) = tokio::join!(
+            optional(owner),
+            optional(peers.next()),
+            optional(peers.next())
+        );
+        let mut sources: Vec<_> = [a, b, c].into_iter().flatten().collect();
+        let plan = sources.first().context("no block sources")?.1.plan.clone();
+        sources.retain(|(_, s)| s.plan == plan);
+        let mut bytes = 0;
+        let mut completed = None;
+        // A failed lane must not discard work already committed by the others.
+        // Each retry uses fewer sources and requests only still missing chunks.
+        loop {
+            let masks = masks(self.state, &entry.hash, &plan, sources.len(), false)?;
+            let mut jobs = JoinSet::new();
+            for ((peer, mut source), mask) in sources.drain(..).zip(masks) {
+                let state = self.state.to_owned();
+                let transfer = self.direct_peers.transfers.start(
+                    &self.origin.folder_id(),
+                    source.conn.remote_id(),
+                    entry,
+                    false,
+                );
+                let target = entry.hash.clone();
+                jobs.spawn(async move {
+                    let result = receive(
+                        &state,
+                        &target,
+                        &source.plan,
+                        &mask,
+                        &mut source.send,
+                        &mut source.recv,
+                        &transfer,
+                    )
+                    .await;
+                    let _ = source.send.finish();
+                    (peer, result, transfer)
+                });
+            }
+            let mut survivors = Vec::new();
+            let mut failed = false;
+            while let Some(result) = jobs.join_next().await {
+                let (peer, outcome, transfer) = result?;
+                bytes += transfer.bytes();
+                if outcome.is_ok() {
+                    survivors.push(peer);
+                } else {
+                    failed = true;
+                }
+                completed = Some(transfer);
+            }
+            if !failed {
+                break;
+            }
+            for peer in survivors {
+                if let Ok(source) = self.part_source(&ep, peer, hosts, entry).await
+                    && source.plan == plan
+                {
+                    sources.push((peer, source));
+                }
+            }
+            ensure!(!sources.is_empty(), "all block sources disconnected");
+        }
+        let out = finish(self.state, entry, plan, false).await?;
+        if let Some(t) = completed {
+            t.complete();
+        }
+        ep.close().await;
+        Ok((out, bytes))
+    }
+}

@@ -278,6 +278,8 @@ impl Stamp {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Replica {
+    #[serde(default)]
+    pub block_upload: bool,
     pub ticket: Ticket,
     pub stamp: Stamp,
 }

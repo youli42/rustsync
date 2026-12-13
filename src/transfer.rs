@@ -189,6 +189,23 @@ impl Transfer {
         *bytes = bytes.saturating_add(transferred as u64);
     }
 
+    pub fn bytes(&self) -> u64 {
+        self.transfers
+            .0
+            .lock()
+            .unwrap()
+            .active
+            .get(&self.id)
+            .map_or(0, |t| t.bytes)
+    }
+
+    pub fn complete_sent_part(self) {
+        let mut state = self.transfers.0.lock().unwrap();
+        if let Some(item) = state.active.remove(&self.id) {
+            state.synced_bytes = state.synced_bytes.saturating_add(item.bytes);
+        }
+    }
+
     pub fn complete(self) {
         let mut state = self.transfers.0.lock().unwrap();
         if let Some(item) = state.active.remove(&self.id) {

@@ -610,7 +610,11 @@ impl HostedShare {
         Ok(network::ReplicaClient {
             identity,
             origin,
-            replica: peer::Replica { ticket, stamp },
+            replica: peer::Replica {
+                ticket,
+                stamp,
+                block_upload: false,
+            },
             listen: self.receiver.listen_address(),
             state: &self.state,
             direct_peers: &self.receiver.direct_peers,
@@ -1384,6 +1388,18 @@ impl Receiver {
             && let Some(replica) = replica
         {
             let client = self.replica_client(peer, replica)?;
+            if peer.share.is_some()
+                && catalog.load_storage()?.options.block_store
+                && network::parts::supported(entry)
+            {
+                let hosts = self.received_hosts(catalog, peer)?;
+                match client.download_parts(entry, &hosts).await {
+                    Ok(result) => cached = Some(result),
+                    Err(error) => {
+                        eprintln!("Block download unavailable, trying file transfer: {error:#}")
+                    }
+                }
+            }
             let mut explored = BTreeSet::new();
             while cached.is_none()
                 && explored.len() < peer::MAX_ROUTES
