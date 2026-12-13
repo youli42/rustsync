@@ -1466,6 +1466,12 @@ impl Catalog {
                 )?;
             }
         }
+        let mut storage = read_storage(&tx)?;
+        storage.rename(source, destination);
+        tx.execute(
+            "INSERT OR REPLACE INTO storage_settings VALUES (1, ?1)",
+            [serde_json::to_string(&storage)?],
+        )?;
         tx.commit()?;
         Ok(())
     }

@@ -776,9 +776,14 @@ impl FolderReplica {
         }
         catalog.set_hold(path, previous, false)?;
         let options = self.storage_options()?;
-        if options.block_store {
-            crate::blocks::forget(&self.receiver.state, path, Some(options.history_limit))?;
-        }
+        // Retire a previously captured head even while recording is disabled.
+        // In that case preserve every saved version without applying new limits.
+        let limit = if options.block_store {
+            options.history_limit
+        } else {
+            u32::MAX
+        };
+        crate::blocks::forget(&self.receiver.state, path, Some(limit))?;
         catalog.forget_materialized(path)?;
         Ok(())
     }
@@ -841,6 +846,7 @@ impl FolderReplica {
         {
             root.rename(path, &root, destination)?;
             catalog.rename_materialized(path, destination)?;
+            crate::blocks::rename(&self.receiver.state, path, destination)?;
         }
         Ok(())
     }

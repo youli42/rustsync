@@ -78,6 +78,26 @@ impl Storage {
         self.accessed.insert(path.to_owned(), now());
     }
 
+    pub fn rename(&mut self, source: &str, destination: &str) {
+        fn move_keys<T>(map: &mut BTreeMap<String, T>, source: &str, destination: &str) {
+            let src = format!("{source}/");
+            let dst = format!("{destination}/");
+            map.retain(|k, _| k != destination && !k.starts_with(&dst));
+            let keys: Vec<_> = map
+                .keys()
+                .filter(|k| k.as_str() == source || k.starts_with(&src))
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(value) = map.remove(&key) {
+                    map.insert(format!("{destination}{}", &key[source.len()..]), value);
+                }
+            }
+        }
+        move_keys(&mut self.policies, source, destination);
+        move_keys(&mut self.accessed, source, destination);
+    }
+
     pub fn should_release(&self, path: &str) -> bool {
         self.policy(path) == Some(Availability::Online)
             || self.expires(path).is_some_and(|deadline| deadline <= now())

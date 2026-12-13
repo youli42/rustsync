@@ -183,7 +183,7 @@ fn save_from(
     commit_manifest(&mut db, root, files, trash, source).map_err(storage_error)
 }
 
-fn storage_error(error: anyhow::Error) -> anyhow::Error {
+pub(crate) fn storage_error(error: anyhow::Error) -> anyhow::Error {
     let full = error
         .downcast_ref::<rusqlite::Error>()
         .is_some_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
@@ -633,7 +633,7 @@ fn materialize(
 
 // The destination only becomes visible after every file was verified and
 // synced. On early return drop the directory handle before the temp guard.
-fn publish_tree(
+pub(crate) fn publish_tree(
     id: i64,
     staging: &Path,
     destination: &Path,
