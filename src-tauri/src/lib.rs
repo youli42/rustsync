@@ -649,6 +649,34 @@ async fn refresh_index_only(
 }
 
 #[tauri::command]
+async fn local_versions(
+    desktop: State<'_, Desktop>,
+    id: String,
+    action: String,
+    version: Option<i64>,
+) -> Result<rustsync::blocks::BlockStats, String> {
+    let hosted = desktop.published.lock().await.get(&id).cloned();
+    let directory = if let Some(share) = hosted {
+        share.directory().to_owned()
+    } else {
+        desktop.incoming(&id).await?.folder.directory.clone()
+    };
+    async_runtime::spawn_blocking(move || {
+        match action.as_str() {
+            "list" => {}
+            "restore" => rustsync::blocks::restore(&directory, version.ok_or("缺少版本")?)
+                .map_err(message)?,
+            "remove" => rustsync::blocks::remove_history(&directory, version.ok_or("缺少版本")?)
+                .map_err(message)?,
+            _ => return Err("未知操作".to_string()),
+        }
+        rustsync::blocks::inspect(&directory).map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
 async fn storage_options(
     desktop: State<'_, Desktop>,
     id: String,
@@ -1113,6 +1141,7 @@ pub fn run() {
             set_availability,
             refresh_index_only,
             storage_options,
+            local_versions,
             save_storage_options,
             delete_everywhere,
             rename_entry,

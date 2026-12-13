@@ -676,6 +676,40 @@ test('细节视图按设备合并跨仓库的上行和下行，已结束的小�
   assert.match(drawer.children[1].innerHTML, /上传 0 B\/s/);
 });
 
+test('分块设置独立保存，查看历史只列旧版本，恢复需确认并绑定仓库', async () => {
+  const ui = desktop([share('A', [])]);
+  const el = ui.byId;
+  const invoke = ui.core.invoke;
+  const actions = [];
+  ui.core.invoke = async (command, args) => {
+    if (command === 'storage_options') return {block_store:false, history_limit:3};
+    if (command === 'index_sizes') return [0, 0];
+    if (command === 'local_versions') {
+      actions.push(args);
+      return {stored_bytes:50,logical_bytes:100,versions:[
+        {id:9,current:true,path:'current',recorded_ms:1,size:10},
+        {id:8,current:false,path:'旧文件.txt',recorded_ms:1,size:10},
+      ]};
+    }
+    return invoke(command, args);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  assert.equal(el('historyRow').hidden, true);
+  el('blockStore').checked = true;
+  await el('blockStore').listeners.change();
+  const save = ui.calls.find(call => call.command === 'save_storage_options');
+  assert.equal(save.options.block_store, true);
+  assert.equal(save.options.history_limit, 3);
+  await el('showHistory').listeners.click();
+  assert.equal(el('historyItems').children.length,1);
+  const [name,restore] = el('historyItems').children[0].children;
+  assert.match(name.textContent,/旧文件/);
+  restore.listeners.click();
+  assert.equal(actions.length,1);
+  restore.listeners.click();
+  assert.deepEqual({...actions[1]}, {id:save.id,action:'restore',version:8});
+});
+
 test('索引开关保存完整配置，仅刷新索引，失败后恢复开关', async () => {
   const ui = desktop([share('A', [{path:'远端.png', dimensions:[2,3], has_preview:true}])]);
   const el = ui.byId;
@@ -692,7 +726,7 @@ test('索引开关保存完整配置，仅刷新索引，失败后恢复开关',
   el('storeThumbnails').checked = true;
   await el('storeThumbnails').listeners.change();
   const save = ui.calls.find(call => call.command === 'save_storage_options');
-  assert.deepEqual({...save.options}, {quality:'standard', idle_days:0, thumbnails:true, metadata:true, generate_for_peers:true});
+  assert.deepEqual({...save.options}, {block_store:false, history_limit:5, quality:'standard', idle_days:0, thumbnails:true, metadata:true, generate_for_peers:true});
   assert.equal(ui.calls.filter(call => call.command === 'refresh_index_only').length, 1);
   el('autoRelease').checked = true;
   await el('autoRelease').listeners.change();

@@ -397,7 +397,7 @@
                 <div class="settings-card settings-info">
                   <dl>
                     <div class="setting-row"><dt>保存路径</dt><dd id="settingsRepoPath" class="font-mono break-all text-right select-all"></dd></div>
-                    <div class="setting-row"><dt>存储方式</dt><dd>本地目录 · 按原始文件存储</dd></div>
+                    <div class="setting-row"><dt>工作目录</dt><dd>按原始文件存储</dd></div>
                   </dl>
                 </div>
                 <h3 class="settings-caption mt-4">同步与空间管理</h3>
@@ -420,6 +420,26 @@
                   <div id="idleDaysRow" class="setting-row" hidden>
                     <label for="idleDays">闲置期限</label>
                     <div class="flex items-center gap-2"><input id="idleDays" type="number" min="1" max="3650" required class="field-input" style="width:6rem" /> 天</div>
+                  </div>
+                </div>
+              </section>
+
+              <section aria-labelledby="blockHeading">
+                <div class="settings-heading"><h2 id="blockHeading">本机分块与历史</h2>
+                  <button class="settings-button ml-auto" type="button" id="showHistory">查看版本</button>
+                </div>
+                <div class="settings-card">
+                  <label class="setting-toggle">
+                    <span>分块保存本机副本<small>按内容去重，保留工作目录中的原文件。首次扫描会占用额外空间。关闭后停止记录，已有版本保留。</small></span>
+                    <input id="blockStore" class="switch" type="checkbox" role="switch" />
+                  </label>
+                  <div class="setting-row" id="historyRow" hidden>
+                    <label for="historyLimit">每个文件保留的旧版本数（0 为仅当前版）</label>
+                    <input id="historyLimit" type="number" required min="0" max="1000" step="1" class="field-input" style="width:6rem" />
+                  </div>
+                  <div id="historyPanel" hidden>
+                    <p class="settings-help" id="historyStats" role="status"></p>
+                    <div id="historyItems" style="max-height:18rem;overflow:auto"></div>
                   </div>
                 </div>
               </section>

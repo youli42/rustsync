@@ -1031,10 +1031,13 @@ byId('deviceSettingsForm').addEventListener('submit', async (event) => {
   }
 });
 
-const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers', 'indexQuality'].map(byId);
+const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers', 'indexQuality', 'blockStore', 'historyLimit'].map(byId);
 let storageView;
 
 function displayStorageOptions(options) {
+  byId('blockStore').checked = Boolean(options.block_store);
+  byId('historyLimit').value = options.history_limit ?? 5;
+  byId('historyRow').hidden = !options.block_store;
   byId('autoRelease').checked = options.idle_days > 0;
   byId('idleDaysRow').hidden = !byId('autoRelease').checked;
   byId('idleDays').value = options.idle_days || 30;
@@ -1069,6 +1072,8 @@ async function openRepoSettings(repoId) {
   closeRepoMenus();
   selectRepo(repoId);
   const view = storageView = { id: repo.backendId, sizesRequest: 0 };
+  byId('historyPanel').hidden = true;
+  byId('historyItems').replaceChildren();
   renderRepoSettings();
   showSettings('repo');
   for (const id of ['indexTotalSizeLabel', 'indexMetaSizeText', 'indexThumbSizeText']) byId(id).textContent = '—';
@@ -1217,6 +1222,47 @@ async function refreshIndex(view = storageView) {
 
 byId('refreshIndex').addEventListener('click', () => refreshIndex());
 
+async function showHistory(view, action = 'list', version = null) {
+  if (!view || view.readingHistory || storageView !== view) return;
+  view.readingHistory = true;
+  const stats = byId('historyStats');
+  byId('historyPanel').hidden = false;
+  stats.textContent = '正在读取本机版本…';
+  try {
+    const data = await invoke('local_versions', { id: view.id, action, version });
+    if (storageView !== view) return;
+    const rows = data.versions.filter(v => !v.current);
+    stats.textContent = (action === 'restore' ? '已恢复，下一轮同步将提交变更。' : '') +
+      '块数据 ' + formatBytes(data.stored_bytes) + ' / 原始内容 ' + formatBytes(data.logical_bytes) +
+      (rows.length ? ' · 最多显示最近 500 个历史版本' : ' · 暂无历史版本');
+    byId('historyItems').replaceChildren(...rows.map(v => {
+      const row = document.createElement('div');
+      row.className = 'setting-row';
+      const label = document.createElement('span');
+      label.className = 'break-all';
+      label.textContent = v.path + ' · ' + new Date(v.recorded_ms).toLocaleString() + ' · ' + formatBytes(v.size);
+      row.append(label);
+      for (const [op, name] of [['restore', '恢复'], ['remove', '删除']]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'settings-button';
+        button.textContent = name;
+        button.addEventListener('click', () => {
+          if (button.textContent === name) {
+            button.textContent = op === 'restore' ? '确认覆盖本机文件' : '确认删除此版本';
+            button.addEventListener('blur', () => { button.textContent = name; }, { once: true });
+          } else void showHistory(view, op, v.id);
+        });
+        row.append(button);
+      }
+      return row;
+    }));
+  } catch (error) {
+    if (storageView === view) stats.textContent = '本机版本操作失败，' + String(error);
+  } finally { view.readingHistory = false; }
+}
+byId('showHistory').addEventListener('click', () => showHistory(storageView));
+
 for (const field of storageFields) {
   field.addEventListener('change', async () => {
     const view = storageView;
@@ -1228,7 +1274,15 @@ for (const field of storageFields) {
       displayStorageOptions(view.options);
       return;
     }
+    const blocks = byId('blockStore').checked;
+    byId('historyRow').hidden = !blocks;
+    if (blocks && !byId('historyLimit').reportValidity()) {
+      displayStorageOptions(view.options);
+      return;
+    }
     const options = {
+      block_store: blocks,
+      history_limit: Number(byId('historyLimit').value),
       quality: byId('indexQuality').value,
       idle_days: autoRelease ? Number(days.value) : 0,
       thumbnails: byId('storeThumbnails').checked,
