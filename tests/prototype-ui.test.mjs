@@ -883,3 +883,30 @@ test('固定策略和实际持有分别展示，部分下载的文件夹不显�
   ui.setFileView('grid');
   assert.doesNotMatch(ui.byId('fileCardView').innerHTML, /始终离线/);
 });
+
+test('共享路由消失时忽略历史邻居，路径恢复仅重启未取消的任务', async () => {
+  const ui = desktop([share('A', [
+    { path: 'keep', holders: ['nas'], content_hash: 'v1' },
+    { path: 'stop', holders: ['nas'], content_hash: 'v2' },
+  ])]);
+  const invoke = ui.core.invoke;
+  const network = { routes: [], forwarded: 4096 };
+  ui.core.invoke = (cmd, args) => cmd === 'transfer_status'
+    ? { active: [], sent_bytes: 0, received_bytes: 0, synced_bytes: 0, network: structuredClone(network) }
+    : invoke(cmd, args);
+  await ui.sampleTransfers();
+  await ui.updateSharedConnections([{ share: 'A', first: 'relay', second: 'nas' }]);
+  const [keep, stop] = ui.getActiveRepo().files;
+  await ui.startDownload(keep.id);
+  await ui.startDownload(stop.id);
+  assert.equal(ui.state.activeDownloads[keep.id].phase, 'waiting');
+  await ui.cancelDownload(stop.id);
+  network.routes.push({ share: 'B', peer: 'nas', path: ['nas'], latency_ms: 3 });
+  await ui.sampleTransfers();
+  assert.equal(ui.state.activeDownloads[keep.id].phase, 'waiting');
+  network.routes.push({ share: 'A', peer: 'nas', path: ['relay', 'nas'], latency_ms: 10 });
+  await ui.sampleTransfers();
+  await ui.sampleTransfers();
+  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
+    [{ command: 'download_file', id: 'A', path: 'keep' }]);
+});

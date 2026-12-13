@@ -11,8 +11,10 @@ use tokio::sync::{broadcast, watch};
 
 use crate::peer::{MAX_ROUTES, ShareId, Ticket};
 
-const LEASE_MS: i64 = 60_000;
-const RENEW_MS: i64 = 20_000;
+pub(crate) mod mesh;
+
+const LEASE_MS: i64 = 18_000;
+const RENEW_MS: i64 = 5_000;
 const CLOCK_SKEW_MS: i64 = 10_000;
 const MEMBER_LIMIT: usize = MAX_ROUTES + 1;
 
@@ -46,8 +48,45 @@ pub(crate) struct Report {
     version: i64,
     neighbors: BTreeSet<EndpointId>,
     signature: Signature,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mesh: Option<Advertisement>,
 }
-
+#[derive(Clone, Serialize, Deserialize)]
+struct Advertisement {
+    stats: Stats,
+    signature: Signature,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Stats {
+    links: BTreeMap<EndpointId, Metric>,
+    relay: bool,
+    kib: u32,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Metric {
+    ms: u16,
+    stable: bool,
+    observed: Option<std::net::SocketAddr>,
+}
+fn signed_links(ticket: &Ticket, version: i64, stats: &Stats) -> Vec<u8> {
+    serde_json::to_vec(&(
+        "rustsync/links/1",
+        ticket.share,
+        ticket.member,
+        version,
+        stats,
+    ))
+    .unwrap()
+}
+impl Report {
+    #[cfg(test)]
+    fn links(&self) -> BTreeSet<EndpointId> {
+        self.mesh
+            .as_ref()
+            .map(|m| m.stats.links.keys().copied().collect())
+            .unwrap_or_default()
+    }
+}
 fn payload(ticket: &Ticket, version: i64, neighbors: &BTreeSet<EndpointId>) -> Vec<u8> {
     serde_json::to_vec(&(
         "rustsync/presence/1",
@@ -67,6 +106,16 @@ impl Report {
             self.neighbors.len() <= MEMBER_LIMIT && !self.neighbors.contains(&member),
             "invalid presence neighbors"
         );
+        if let Some(m) = &self.mesh {
+            ensure!(
+                m.stats.links.len() <= MEMBER_LIMIT && !m.stats.links.contains_key(&member),
+                "invalid mesh neighbors"
+            );
+            member.verify(
+                &signed_links(&self.ticket, self.version, &m.stats),
+                &m.signature,
+            )?;
+        }
         member.verify(
             &payload(&self.ticket, self.version, &self.neighbors),
             &self.signature,
@@ -79,6 +128,8 @@ struct Shared {
     origin: EndpointId,
     identity: SecretKey,
     ticket: Ticket,
+    mesh: mesh::Mesh,
+    policy: mesh::Policy,
     last_version: i64,
     local: BTreeMap<EndpointId, usize>,
     reports: BTreeMap<EndpointId, Report>,
@@ -89,7 +140,16 @@ impl Shared {
     fn publish(&mut self, time: i64) {
         self.last_version = time.max(self.last_version + 1);
         let neighbors = self.local.keys().copied().take(MEMBER_LIMIT).collect();
+        let stats = self.stats();
         let report = Report {
+            mesh: Some(Advertisement {
+                signature: self.identity.sign(&signed_links(
+                    &self.ticket,
+                    self.last_version,
+                    &stats,
+                )),
+                stats,
+            }),
             ticket: self.ticket.clone(),
             version: self.last_version,
             signature: self
@@ -105,16 +165,20 @@ impl Shared {
 #[derive(Clone)]
 pub(crate) struct Hub {
     groups: Arc<Mutex<BTreeMap<ShareId, Shared>>>,
+    policy: mesh::Policy,
     snapshot: watch::Sender<BTreeSet<SharedConnection>>,
     events: broadcast::Sender<SharedConnectionEvent>,
+    routes_changed: watch::Sender<()>,
 }
 
 impl Default for Hub {
     fn default() -> Self {
         Self {
             groups: Arc::default(),
+            policy: mesh::Policy::default(),
             snapshot: watch::Sender::default(),
             events: broadcast::channel(256).0,
+            routes_changed: watch::Sender::default(),
         }
     }
 }
@@ -123,19 +187,23 @@ impl Hub {
     pub fn group(&self, origin: EndpointId, identity: SecretKey, ticket: Ticket) -> Result<Group> {
         let share = ticket.share;
         ticket.verify(origin, share, identity.public())?;
-        self.groups
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .entry(share)
-            .or_insert_with(|| Shared {
-                origin,
-                identity,
-                ticket,
-                last_version: 0,
-                local: BTreeMap::new(),
-                reports: BTreeMap::new(),
-                outgoing: broadcast::channel(256).0,
-            });
+        let member = identity.public();
+        let mut groups = self.groups.lock().unwrap_or_else(|err| err.into_inner());
+        let group = groups.entry(share).or_insert_with(|| Shared {
+            origin,
+            identity,
+            ticket,
+            mesh: Default::default(),
+            policy: self.policy.clone(),
+            last_version: 0,
+            local: BTreeMap::new(),
+            reports: BTreeMap::new(),
+            outgoing: broadcast::channel(256).0,
+        });
+        ensure!(
+            group.origin == origin && group.ticket.member == member,
+            "share identity mismatch"
+        );
         Ok(Group {
             hub: self.clone(),
             share,
@@ -155,8 +223,11 @@ impl Hub {
         let time = now();
         let mut changed = false;
         for shared in groups.values_mut() {
-            if !shared.local.is_empty() && shared.last_version <= time - RENEW_MS {
+            if (!shared.local.is_empty() || !shared.mesh_neighbors().is_empty())
+                && shared.last_version <= time - RENEW_MS
+            {
                 shared.publish(time);
+                changed = true;
             }
             let before = shared.reports.len();
             shared
@@ -170,6 +241,10 @@ impl Hub {
     }
 
     fn update_view(&self, groups: &BTreeMap<ShareId, Shared>) {
+        for shared in groups.values() {
+            shared.rebuild();
+        }
+        self.routes_changed.send_replace(());
         let current: BTreeSet<_> = groups
             .iter()
             .flat_map(|(share, shared)| {
@@ -228,7 +303,8 @@ impl Group {
             .groups
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        groups[&self.share].local.keys().copied().collect()
+        let s = &groups[&self.share];
+        s.local.keys().copied().chain(s.reachable()).collect()
     }
 
     pub fn track(&self, remote: EndpointId) -> Tracking {

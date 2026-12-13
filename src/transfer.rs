@@ -28,6 +28,7 @@ pub struct PeerBytes {
 
 #[derive(Serialize)]
 pub struct TransferSnapshot {
+    pub network: crate::NetworkStatus,
     pub index_tasks: Vec<crate::IndexProgress>,
     pub synced_bytes: u64,
     pub received_bytes: u64,
@@ -39,6 +40,7 @@ pub struct TransferSnapshot {
 #[derive(Default)]
 struct State {
     next_id: u64,
+    partials: BTreeMap<std::path::PathBuf, tempfile::NamedTempFile>,
     peers: BTreeMap<EndpointId, PeerBytes>,
     synced_bytes: u64,
     received_bytes: u64,
@@ -50,9 +52,23 @@ struct State {
 pub(crate) struct Transfers(Arc<Mutex<State>>);
 
 impl Transfers {
-    pub fn snapshot(&self) -> TransferSnapshot {
+    pub fn offset(&self, key: &std::path::Path) -> u64 {
+        self.0
+            .lock()
+            .unwrap()
+            .partials
+            .get(key)
+            .and_then(|f| f.as_file().metadata().ok())
+            .map_or(0, |m| m.len())
+    }
+    pub fn take_partial(&self, key: &std::path::Path) -> Option<tempfile::NamedTempFile> {
+        self.0.lock().unwrap().partials.remove(key)
+    }
+
+    pub fn snapshot(&self, network: crate::NetworkStatus) -> TransferSnapshot {
         let state = self.0.lock().unwrap();
         TransferSnapshot {
+            network,
             index_tasks: crate::index_task::snapshot(),
             synced_bytes: state.synced_bytes,
             received_bytes: state.received_bytes,
@@ -107,6 +123,17 @@ pub(crate) struct Transfer {
 }
 
 impl Transfer {
+    pub fn checkpoint(&self, key: std::path::PathBuf, file: tempfile::NamedTempFile) {
+        if self.upload {
+            return;
+        }
+        let mut state = self.transfers.0.lock().unwrap();
+        if state.partials.len() >= 8 {
+            state.partials.pop_first();
+        }
+        state.partials.insert(key, file);
+    }
+
     pub fn progress(&self, processed: usize, transferred: usize) {
         let mut state = self.transfers.0.lock().unwrap();
         if let Some(item) = state.active.get_mut(&self.id) {

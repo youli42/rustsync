@@ -31,6 +31,8 @@ struct SharedFeed(Mutex<Option<async_runtime::JoinHandle<()>>>);
 struct Preferences {
     bind: SocketAddr,
     hosts: Vec<SocketAddr>,
+    relay: bool,
+    relay_kib: u32,
     name: String,
     published: Vec<PathBuf>,
     received: BTreeMap<String, IncomingConfig>,
@@ -46,6 +48,8 @@ impl Default for Preferences {
                 .ok()
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| "RustSync".into()),
+            relay: true,
+            relay_kib: 0,
             published: Vec::new(),
             received: BTreeMap::new(),
         }
@@ -155,6 +159,8 @@ fn message(error: impl std::fmt::Display) -> String {
 
 #[derive(Serialize)]
 struct NetworkSettings {
+    relay: bool,
+    relay_kib: u32,
     bind: SocketAddr,
     actual: Option<SocketAddr>,
     hosts: Vec<SocketAddr>,
@@ -166,6 +172,8 @@ async fn network_settings(desktop: State<'_, Desktop>) -> Result<NetworkSettings
     let listener = desktop.listener.lock().await;
     let prefs = desktop.preferences.lock().unwrap();
     Ok(NetworkSettings {
+        relay: prefs.relay,
+        relay_kib: prefs.relay_kib,
         bind: prefs.bind,
         actual: listener.as_ref().map(PeerNode::bound),
         hosts: prefs.hosts.clone(),
@@ -210,6 +218,8 @@ fn save_device(
     receiver: State<'_, Receiver>,
     name: String,
     hosts: Vec<SocketAddr>,
+    relay: bool,
+    relay_kib: u32,
 ) -> Result<(), String> {
     let name = name.trim();
     if name.chars().count() > 80 || name.chars().any(char::is_control) {
@@ -230,7 +240,10 @@ fn save_device(
     desktop.save(|prefs| {
         prefs.name = name.clone();
         prefs.hosts = hosts.clone();
+        prefs.relay = relay;
+        prefs.relay_kib = relay_kib;
     })?;
+    receiver.configure_relay(relay, relay_kib);
     receiver.set_device_name(name);
     receiver.set_direct_hosts(&hosts).map_err(message)
 }
@@ -1044,6 +1057,7 @@ pub fn run() {
                 Err(error) => return Err(error.into()),
             };
             receiver.set_direct_hosts(&prefs.hosts)?;
+            receiver.configure_relay(prefs.relay, prefs.relay_kib);
             receiver.set_device_name(prefs.name.clone());
             app.manage(receiver.clone());
             app.manage(Desktop {

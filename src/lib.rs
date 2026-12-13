@@ -28,6 +28,7 @@ use anyhow::{Context, Result, ensure};
 use catalog::{Catalog, Share};
 pub use folder::{FolderReplica, SyncMode};
 use iroh::EndpointId;
+pub use presence::mesh::{NetworkRoute, NetworkStatus};
 pub use presence::{SharedConnection, SharedConnectionEvent};
 use serde::Serialize;
 pub use share_code::ShareCodeKind;
@@ -47,7 +48,7 @@ pub struct PeerNode {
     running: Option<network::RunningShare>,
     peer: network::Peer,
     listener: Arc<Mutex<Option<peer::Addresses>>>,
-    announcements: tokio::task::JoinHandle<()>,
+    announcements: Option<tokio::task::JoinHandle<()>>,
     subscriptions: tokio::task::JoinHandle<()>,
 }
 
@@ -61,7 +62,9 @@ impl PeerNode {
     }
 
     pub async fn stop(mut self) -> Result<()> {
-        self.announcements.abort();
+        if let Some(task) = self.announcements.take() {
+            task.abort();
+        }
         self.subscriptions.abort();
         self.running.take().expect("running peer node").stop().await
     }
@@ -69,7 +72,9 @@ impl PeerNode {
 
 impl Drop for PeerNode {
     fn drop(&mut self) {
-        self.announcements.abort();
+        if let Some(task) = self.announcements.take() {
+            task.abort();
+        }
         self.subscriptions.abort();
         let mut listener = self
             .listener
@@ -634,6 +639,7 @@ impl HostedShare {
 
 impl Drop for HostedShare {
     fn drop(&mut self) {
+        self.origin.stop();
         self.receiver
             .router
             .origins
@@ -649,7 +655,11 @@ impl Receiver {
             .with_context(|| format!("create state at {}", state.display()))?;
         let state = state.canonicalize().context("resolve state directory")?;
         let router = network::Router::default();
-        router.replicas.write().unwrap().insert(state.clone());
+        router
+            .replicas
+            .write()
+            .unwrap()
+            .insert(state.clone(), Default::default());
         Ok(Self {
             identity_state: state.clone(),
             state,
@@ -686,6 +696,12 @@ impl Receiver {
         ))
     }
 
+    pub fn network_status(&self) -> NetworkStatus {
+        self.direct_peers.presence.status()
+    }
+    pub fn configure_relay(&self, enabled: bool, kib: u32) {
+        self.direct_peers.presence.configure(enabled, kib)
+    }
     pub fn set_device_name(&self, name: String) {
         *self.direct_peers.device_name.write().unwrap() = Some(name);
         self.direct_peers
@@ -754,7 +770,7 @@ impl Receiver {
             .replicas
             .write()
             .unwrap()
-            .insert(self.state.clone());
+            .insert(self.state.clone(), Default::default());
         let receiver = self.clone();
         let subscriptions = tokio::spawn(receiver.clone().subscribe_presence());
         let announcements = tokio::spawn(async move {
@@ -835,7 +851,7 @@ impl Receiver {
 
     /// Read active transfers and this instance's cumulative file and wire bytes.
     pub fn transfer_status(&self) -> TransferSnapshot {
-        self.direct_peers.transfers.snapshot()
+        self.direct_peers.transfers.snapshot(self.network_status())
     }
 
     /// Observe device IDs with active direct sessions on this instance.
@@ -853,6 +869,30 @@ impl Receiver {
         &self,
     ) -> tokio::sync::broadcast::Receiver<SharedConnectionEvent> {
         self.direct_peers.presence.events()
+    }
+
+    /// Attach one-shot CLI operations to a saved network. Never publish an
+    /// ephemeral listening address or register folders on this client.
+    pub async fn join_saved_network(&self) -> Result<Option<PeerNode>> {
+        if Catalog::open(&self.state)?.replica_owner()?.is_none() {
+            return Ok(None);
+        }
+        let identity = Catalog::open(&self.identity_state)?.identity()?;
+        let running = network::start_replica(
+            identity,
+            "0.0.0.0:0".parse()?,
+            network::Router::default(),
+            self.direct_peers.clone(),
+        )
+        .await?;
+        let subscriptions = tokio::spawn(self.clone().subscribe_presence());
+        Ok(Some(PeerNode {
+            peer: running.peer,
+            running: Some(running),
+            listener: self.listener.clone(),
+            subscriptions,
+            announcements: None,
+        }))
     }
 
     /// Serve the active share's signed index and locally cached files to its members.
@@ -897,7 +937,7 @@ impl Receiver {
             running: Some(running),
             peer,
             listener: self.listener.clone(),
-            announcements,
+            announcements: Some(announcements),
             subscriptions,
         })
     }
@@ -941,7 +981,7 @@ impl Receiver {
             let Ok(targets) = client.presence_targets(hosts) else {
                 continue;
             };
-            let current = (client.replica.ticket.share, targets.clone());
+            let current = (client.replica.ticket.share, origin);
             if scope.as_ref() != Some(&current) {
                 links.shutdown().await;
                 active.clear();
@@ -954,7 +994,7 @@ impl Receiver {
             let mut member_links = active.iter().filter(|id| **id != origin.id).count();
             for (peer, hosts) in targets {
                 let member = peer.id != origin.id;
-                if member && member_links >= 2 {
+                if member && member_links >= peer::MAX_ROUTES {
                     continue;
                 }
                 if retry_at
