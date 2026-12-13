@@ -214,6 +214,64 @@ impl FolderReplica {
         storage::set_policy(&self.receiver.state, path, policy)
     }
 
+    /// Persist one selection per transaction. A folder supersedes previous child overrides.
+    pub fn pin_paths(&self, paths: Vec<String>) -> Result<()> {
+        let paths: BTreeSet<_> = paths.into_iter().collect();
+        ensure!(!paths.is_empty(), "未选择文件");
+        for path in &paths {
+            crate::catalog::validate_path(path)?;
+        }
+        let covers = |path: &str| {
+            paths.contains(path)
+                || path
+                    .match_indices('/')
+                    .any(|(i, _)| paths.contains(&path[..i]))
+        };
+        let index = self.index()?.context("仓库无索引")?;
+        let mut present = BTreeSet::new();
+        for file in &index.files {
+            present.insert(file.path.as_str());
+            for (i, _) in file.path.match_indices('/') {
+                present.insert(&file.path[..i]);
+            }
+        }
+        present.extend(index.directories.iter().map(String::as_str));
+        ensure!(
+            paths.iter().all(|p| present.contains(p.as_str())),
+            "选中文件已变更，请刷新后重试"
+        );
+        Storage::update(&self.receiver.state, |storage| {
+            storage.policies.retain(|path, _| !covers(path));
+            let now = storage::now();
+            for path in &paths {
+                if path
+                    .match_indices('/')
+                    .any(|(i, _)| paths.contains(&path[..i]))
+                {
+                    continue;
+                }
+                storage.policies.insert(path.clone(), Availability::Pinned);
+                storage.accessed.insert(path.clone(), now);
+            }
+        })?;
+        for file in index.files {
+            if !file.local && covers(&file.path) {
+                self.defer_download(&file.path);
+            }
+        }
+        Ok(())
+    }
+
+    // A plain download may have been started before a later pin request.
+    pub fn keep_download(&self, path: &str) -> Result<()> {
+        crate::catalog::validate_path(path)?;
+        Storage::update(&self.receiver.state, |storage| {
+            if storage.policy(path) != Some(Availability::Pinned) {
+                storage.set_policy(path, Availability::Offline);
+            }
+        })
+    }
+
     pub fn touch(&self, path: &str) -> Result<()> {
         Storage::touch(&self.receiver.state, path)
     }

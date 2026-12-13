@@ -1052,3 +1052,35 @@ test('本机快照与回收站按仓库分页，恢复需确认，跨仓库忽�
   assert.equal(el('snapshotPanel').hidden, true);
   assert.equal(el('snapshotList').disabled, false);
 });
+
+test('始终离线按仓库合并父子选择，只下载远端文件，重复点击不重复提交', async () => {
+  const ui = desktop([share('A', [
+    { path: 'dir/a', size: 5, holders: ['nas'] },
+    { path: 'dir/b', size: 1, local: true },
+  ]), share('B', [{ path: 'dir/a', size: 4, local: true }])]);
+  ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
+  const [a, b] = ui.state.repos.map(r => r.files[0]);
+  for (const item of [a, a.children[0], b.children[0]]) ui.state.selectedIds.add(item.id);
+  await Promise.all([ui.batchPinSelected(), ui.batchPinSelected()]);
+  const pins = ui.calls.filter(c => c.command === 'pin_paths');
+  assert.deepEqual(pins.map(c => [c.id, ...c.paths]), [['A', 'dir'], ['B', 'dir/a']]);
+  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
+    [{command:'download_file', id:'A', path:'dir/a', inherit:true}]);
+  assert.equal(ui.state.selectedIds.size, 0);
+});
+
+test('一个仓库固定失败时其他仓库仍等待设备上线再下载', async () => {
+  const ui = desktop(['A','B'].map(id => share(id, [{path:'same', size:1, holders:['nas']}])));
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (command,args) => {
+    if (command === 'pin_paths' && args.id === 'A') throw new Error('old selection');
+    return invoke(command,args);
+  };
+  for (const repo of ui.state.repos) ui.state.selectedIds.add(repo.files[0].id);
+  await ui.batchPinSelected();
+  assert.ok(ui.messages.includes('部分仓库未能更新固定策略'));
+  assert.equal(ui.calls.filter(c => c.command === 'download_file').length, 0);
+  await ui.updateSharedConnections(['A','B'].map(share => ({ share, first:'local', second:'nas' })));
+  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
+    [{command:'download_file', id:'B', path:'same', inherit:true}]);
+});

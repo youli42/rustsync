@@ -503,17 +503,30 @@ async fn download_file(
     pinned: Option<bool>,
     inherit: Option<bool>,
 ) -> Result<u64, String> {
-    let policy = if pinned.unwrap_or(false) {
-        Availability::Pinned
-    } else {
-        Availability::Offline
-    };
     let repo = desktop.repository(&id).await?;
     let bytes = repo.folder.download(&path).await.map_err(message)?;
     if !inherit.unwrap_or(false) {
-        repo.folder.set_policy(&path, policy).map_err(message)?;
+        if pinned.unwrap_or(false) {
+            repo.folder
+                .set_policy(&path, Availability::Pinned)
+                .map_err(message)?;
+        } else {
+            repo.folder.keep_download(&path).map_err(message)?;
+        }
     }
     Ok(bytes)
+}
+
+#[tauri::command]
+async fn pin_paths(
+    desktop: State<'_, Desktop>,
+    id: String,
+    paths: Vec<String>,
+) -> Result<(), String> {
+    let repo = desktop.repository(&id).await?;
+    async_runtime::spawn_blocking(move || repo.folder.pin_paths(paths).map_err(message))
+        .await
+        .map_err(message)?
 }
 
 #[tauri::command]
@@ -1027,6 +1040,7 @@ pub fn run() {
             download_file,
             cancel_download,
             set_availability,
+            pin_paths,
             refresh_index_only,
             storage_options,
             local_versions,

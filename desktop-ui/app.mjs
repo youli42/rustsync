@@ -423,6 +423,49 @@ function batchDownloadSelected() {
   return enqueueDownloads(files);
 }
 
+let pinningSelection = false;
+async function batchPinSelected() {
+  if (pinningSelection || !state.selectedIds.size) return;
+  const groups = [];
+  for (const repo of state.repos) {
+    const paths = [], files = [];
+    function visit(items, covered) {
+      for (const item of items) {
+        const selected = state.selectedIds.has(item.id);
+        if (selected && !covered) paths.push(item.path);
+        if (item.type === 'folder') visit(item.children, covered || selected);
+        else if ((covered || selected) && item.availability === 'cloud') files.push({ repo, item });
+      }
+    }
+    visit(repo.files, false);
+    if (paths.length) groups.push({ repo, paths, files });
+  }
+  pinningSelection = true;
+  const downloadsToStart = [], failures = [];
+  let saved = 0;
+  try {
+    clearSelection();
+    for (const { repo, paths, files } of groups) {
+      try {
+        await invoke('pin_paths', { id: repo.backendId, paths });
+        saved += paths.length;
+        for (const file of files) downloadsToStart.push(file);
+      } catch (error) {
+        failures.push(`${repo.name} · ${error}`);
+      }
+    }
+    if (failures.length) notices.error('部分仓库未能更新固定策略', failures.join('\n'));
+    if (saved) {
+      toasts.success(`已为 ${saved} 项设置始终离线`);
+      // Refresh policy badges even if all holders are offline.
+      await loadFolders().catch(error => notices.error('刷新文件列表失败', error));
+      if (downloadsToStart.length) return enqueueDownloads(downloadsToStart, 'inherit');
+    }
+  } finally {
+    pinningSelection = false;
+  }
+}
+
 async function cancelDownload(id, event, grouped = false) {
   event?.stopPropagation();
   const found = findItemAcrossRepos(id);
@@ -1531,7 +1574,7 @@ const actions = {
   startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
   openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync,
   cancelDownload, stopFolderDownloads,
-  batchPinSelected: () => notices.pending('批量设为始终离线'),
+  batchPinSelected,
 };
 Object.assign(window, actions);
 

@@ -835,13 +835,6 @@
       renderFileTable();
     }
 
-    function batchPinSelected() {
-      for (const id of state.selectedIds) {
-        setAlwaysOffline(id, true);
-      }
-      clearSelection();
-    }
-
     function batchFreeSelected() {
       for (const id of state.selectedIds) {
         freeLocalSpace(id);

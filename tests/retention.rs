@@ -178,3 +178,32 @@ async fn history_cursor_reaches_old_versions_without_repeating_new_entries() -> 
     assert_eq!(ids, (2..=506).rev().collect::<Vec<_>>());
     Ok(())
 }
+
+#[tokio::test]
+async fn batch_pin_is_atomic_and_survives_a_late_download() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let device = Receiver::open(&temp.path().join("state"))?;
+    let dir = temp.path().join("share");
+    fs::create_dir_all(dir.join("folder"))?;
+    fs::write(dir.join("folder/a"), "same")?;
+    fs::write(dir.join("folder/b"), "same")?;
+    fs::write(dir.join("other"), "same")?;
+    let repo = FolderReplica::open(&device, &dir)?;
+    let pairing = repo.create_repository().await?;
+    repo.set_policy("folder/a", rustsync::Availability::Online)?;
+    assert!(
+        repo.pin_paths(vec!["folder".into(), "stale".into()])
+            .is_err()
+    );
+    assert!(repo.index()?.unwrap().files.iter().all(|f| !f.pinned));
+    repo.pin_paths(vec!["folder/a".into(), "folder".into()])?;
+    repo.keep_download("folder/a")?;
+    fs::write(dir.join("folder/c"), "new")?;
+    repo.sync(&pairing, true, true).await?;
+    let index = repo.index()?.unwrap();
+    assert_eq!(index.files.len(), 4);
+    for file in index.files {
+        assert_eq!(file.pinned, file.path.starts_with("folder/"));
+    }
+    Ok(())
+}
