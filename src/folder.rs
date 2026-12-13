@@ -685,7 +685,7 @@ impl FolderReplica {
             if local != previous {
                 archive(root, &self.directory, path, "conflicts")?;
             } else {
-                remove_copy(root, path, backup)?;
+                remove_copy(root, &self.receiver.state, path, previous, backup)?;
             }
         }
         catalog.set_hold(path, previous, false)?;
@@ -1077,7 +1077,16 @@ pub(crate) fn deletion_digest(path: &str, files: &BTreeMap<String, String>) -> R
 }
 
 /// Only remove verified regular files. Never recurse into unindexed directories.
-pub(crate) fn remove_copy(root: &Dir, path: &str, backup: bool) -> Result<()> {
+pub(crate) fn remove_copy(
+    root: &Dir,
+    state: &Path,
+    path: &str,
+    expected: &str,
+    backup: bool,
+) -> Result<()> {
+    if backup && Storage::load(state)?.options.block_store {
+        return crate::snapshots::recycle(state, root, path, expected);
+    }
     let file = Path::new(path);
     if backup {
         let mut folder = PathBuf::new();

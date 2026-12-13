@@ -65,12 +65,14 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
             version INTEGER REFERENCES versions ON DELETE CASCADE, seq INTEGER,
             hash TEXT REFERENCES blocks, PRIMARY KEY(version,seq));
         CREATE INDEX IF NOT EXISTS by_hash ON parts(hash);")?;
+    db.execute_batch(include_str!("snapshots.sql"))?;
     Ok(db)
 }
 
-fn gc(db: &Connection) -> Result<()> {
+pub(crate) fn gc(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM objects WHERE NOT EXISTS (SELECT 1 FROM snapshot_entries WHERE object=objects.hash)", [])?;
     db.execute(
-        "DELETE FROM blocks WHERE NOT EXISTS (SELECT 1 FROM parts WHERE parts.hash=blocks.hash)",
+        "DELETE FROM blocks WHERE NOT EXISTS (SELECT 1 FROM parts WHERE parts.hash=blocks.hash) AND NOT EXISTS (SELECT 1 FROM object_parts WHERE chunk=blocks.hash)",
         [],
     )?;
     Ok(())
@@ -135,9 +137,33 @@ fn record(db: &mut Connection, entry: &FileEntry, source: File, limit: u32) -> R
         ],
     )?;
     let id = tx.last_insert_rowid();
+    import(&tx, source, entry.size, &entry.hash, |seq, hash| {
+        tx.execute("INSERT INTO parts VALUES(?1,?2,?3)", params![id, seq, hash])?;
+        Ok(())
+    })?;
+    if prune(&tx, &entry.path, limit)? {
+        gc(&tx)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn import(
+    tx: &Connection,
+    source: File,
+    expected_size: u64,
+    expected_hash: &str,
+    mut link: impl FnMut(i64, &str) -> Result<()>,
+) -> Result<()> {
     let mut hasher = blake3::Hasher::new();
     let mut size = 0u64;
-    for (seq, part) in StreamCDC::new(source.take(entry.size + 1), 16384, 65536, 262144).enumerate()
+    for (seq, part) in StreamCDC::new(
+        source.take(expected_size.saturating_add(1)),
+        16384,
+        65536,
+        262144,
+    )
+    .enumerate()
     {
         let part = part?;
         size += part.data.len() as u64;
@@ -147,19 +173,12 @@ fn record(db: &mut Connection, entry: &FileEntry, source: File, limit: u32) -> R
             "INSERT INTO blocks VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET data=excluded.data WHERE blocks.data<>excluded.data",
             params![hash, part.data],
         )?;
-        tx.execute(
-            "INSERT INTO parts VALUES(?1,?2,?3)",
-            params![id, i64::try_from(seq)?, hash],
-        )?;
+        link(i64::try_from(seq)?, &hash)?;
     }
     ensure!(
-        size == entry.size && hasher.finalize().to_hex().as_str() == entry.hash,
+        size == expected_size && hasher.finalize().to_hex().as_str() == expected_hash,
         "file changed during block import"
     );
-    if prune(&tx, &entry.path, limit)? {
-        gc(&tx)?;
-    }
-    tx.commit()?;
     Ok(())
 }
 
@@ -297,7 +316,7 @@ pub(crate) fn cached(state: &Path, entry: &FileEntry) -> Result<Option<tempfile:
     Ok(Some(temp))
 }
 
-fn read_version(db: &Connection, id: i64, mut out: impl Write) -> Result<()> {
+fn read_version(db: &Connection, id: i64, out: impl Write) -> Result<()> {
     let (hash, size): (String, i64) =
         db.query_row("SELECT hash,size FROM versions WHERE id=?1", [id], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -305,7 +324,15 @@ fn read_version(db: &Connection, id: i64, mut out: impl Write) -> Result<()> {
     let mut stmt = db.prepare(
         "SELECT hash,data,seq FROM parts LEFT JOIN blocks USING(hash) WHERE version=?1 ORDER BY seq",
     )?;
-    let mut parts = stmt.query([id])?;
+    read_parts(stmt.query([id])?, &hash, size, out)
+}
+
+pub(crate) fn read_parts(
+    mut parts: rusqlite::Rows<'_>,
+    hash: &str,
+    size: i64,
+    mut out: impl Write,
+) -> Result<()> {
     let mut written = 0;
     let mut hasher = blake3::Hasher::new();
     let mut seq = 0_i64;
@@ -334,6 +361,7 @@ fn read_version(db: &Connection, id: i64, mut out: impl Write) -> Result<()> {
 pub struct IntegrityReport {
     pub blocks: i64,
     pub versions: usize,
+    pub objects: usize,
     pub damaged: usize,
     pub orphan_blocks: i64,
     pub issues: Vec<String>,
@@ -362,11 +390,13 @@ pub fn verify(directory: &Path) -> Result<IntegrityReport> {
         |r| r.get(0),
     )?;
     ensure!(!dangling, "分块清单引用了不存在的版本");
+    let has_objects = tx.table_exists(None, "object_parts")?;
     let mut report = IntegrityReport {
         blocks: tx.query_row("SELECT count(*) FROM blocks", [], |r| r.get(0))?,
         orphan_blocks: tx.query_row(
-            "SELECT count(*) FROM blocks WHERE NOT EXISTS
-            (SELECT 1 FROM parts WHERE parts.hash=blocks.hash)",
+            if has_objects {"SELECT count(*) FROM blocks WHERE NOT EXISTS
+            (SELECT 1 FROM parts WHERE parts.hash=blocks.hash) AND NOT EXISTS
+            (SELECT 1 FROM object_parts WHERE chunk=blocks.hash)"} else {"SELECT count(*) FROM blocks WHERE NOT EXISTS (SELECT 1 FROM parts WHERE parts.hash=blocks.hash)"},
             [],
             |r| r.get(0),
         )?,
@@ -393,6 +423,9 @@ pub fn verify(directory: &Path) -> Result<IntegrityReport> {
                     .push(format!("{path}（{kind}版本 #{id}）{error}"));
             }
         }
+    }
+    if has_objects {
+        crate::snapshots::verify(&tx, &mut report)?;
     }
     Ok(report)
 }
@@ -425,9 +458,12 @@ fn stats(directory: &Path, history_only: bool, before: Option<i64>) -> Result<Bl
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let logical_bytes = tx.query_row("SELECT coalesce(sum(size),0) FROM versions", [], |r| {
-        r.get(0)
-    })?;
+    let logical_bytes = tx.query_row(
+        "SELECT (SELECT coalesce(sum(size),0) FROM versions)
+        + (SELECT coalesce(sum(size),0) FROM snapshot_entries JOIN objects ON object=objects.hash)",
+        [],
+        |r| r.get(0),
+    )?;
     let history_count = tx.query_row("SELECT count(*) FROM versions WHERE current=0", [], |r| {
         r.get(0)
     })?;

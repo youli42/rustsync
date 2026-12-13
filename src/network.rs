@@ -614,7 +614,7 @@ impl Origin {
                 crate::folder::hash_file(&root, &key)?.as_ref() == Some(&hash),
                 "文件已变更"
             );
-            crate::folder::remove_copy(&root, &key, backup)?;
+            crate::folder::remove_copy(&root, &self.state, &key, &hash, backup)?;
         }
         self.share.refresh_since(std::time::Instant::now())?;
         Ok(())

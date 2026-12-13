@@ -8,6 +8,7 @@ mod network;
 mod peer;
 mod presence;
 mod share_code;
+pub mod snapshots;
 mod storage;
 mod thumbnail;
 pub use storage::{Availability, IndexQuality, StorageOptions};

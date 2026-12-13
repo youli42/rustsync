@@ -62,6 +62,14 @@ async fn limits_cover_unchanged_and_deleted_files_and_age_starts_on_replacement(
         history_limit: 0,
         ..options
     })?;
+    // Manual trash retention is independent of automatic history expiry.
+    assert_eq!(blocks::inspect(dir)?.blocks, 2);
+    let deleted = rustsync::snapshots::list(dir, true, None)?.items.remove(0);
+    assert_eq!(deleted.first_path, "doc");
+    assert!(!dir.join(".RustSync/backup").exists());
+    let restored = rustsync::snapshots::recover(dir, deleted.id)?;
+    assert_eq!(fs::read(dir.join(restored).join("doc"))?, b"third");
+    rustsync::snapshots::remove(dir, deleted.id)?;
     assert_eq!(blocks::inspect(dir)?.blocks, 1);
     assert_eq!(blocks::inspect(dir)?.history_count, 0);
     assert!(
@@ -128,10 +136,10 @@ async fn verify_and_restore_shared_blocks_after_the_other_reference_is_deleted()
     )?;
     db.execute("UPDATE blocks SET data=zeroblob(length(data)) WHERE hash IN (SELECT hash FROM parts WHERE version=?1 LIMIT 1)",[original.id])?;
     let report = blocks::verify(dir)?;
-    assert_eq!(report.damaged, 1);
+    assert_eq!(report.damaged, 2);
     assert!(report.issues[0].contains("历史版本"));
     assert_eq!(fs::read(dir.join("b"))?, bytes);
-    assert_eq!(blocks::verify(dir)?.damaged, 1);
+    assert_eq!(blocks::verify(dir)?.damaged, 2);
     Ok(())
 }
 
