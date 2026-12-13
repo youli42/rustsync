@@ -1130,3 +1130,32 @@ test('试听波形来自真实采样，左右声道都计入峰值', () => {
   assert.equal(clip.audio.peaks[1], 3);
   URL.revokeObjectURL(clip.url);
 });
+
+test('从快照浏览单个文件，导出只传文件相对路径，不触发同步恢复', async () => {
+  const ui = desktop([share('A', [])]);
+  const calls = [];
+  ui.core.invoke = async (command, args) => {
+    calls.push({command, ...args});
+    if (command === 'storage_options') return { block_store: true };
+    if (command === 'index_sizes') return [0, 0];
+    if (command === 'local_snapshots') return {items:[{id:8, trash:false, files:51, created_ms:100, bytes:2048}]};
+    if (command === 'snapshot_entries') return args.after ? [{path:'sub/尾.txt',size:2}] :
+      Array.from({length:51},(_,i)=>({path:'dir/' + i, size:1}));
+    if (command === 'export_snapshot') return null;
+    throw Error(command);
+  };
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  await ui.byId('snapshotList').listeners.click();
+  const box = ui.byId('snapshotItems');
+  await box.children[0].children.at(-1).listeners.click();
+  assert.equal(box.children.at(-1).textContent,'下一页');
+  await box.children.at(-1).listeners.click();
+  assert.equal(calls.at(-1).after,'dir/49');
+  const [label, recover, save] = box.children[1].children;
+  assert.match(label.textContent,/尾.txt/);
+  assert.equal(recover.textContent,'恢复副本');
+  assert.equal(save.textContent,'导出到仓库外');
+  await save.listeners.click();
+  assert.deepEqual(calls.find(c=>c.command==='export_snapshot'),{command:'export_snapshot', id:'A',snapshot:8,selection:'sub/尾.txt'});
+  assert.ok(!calls.some(c=>c.command==='change_snapshot'));
+});

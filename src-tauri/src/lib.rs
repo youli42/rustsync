@@ -663,11 +663,53 @@ async fn local_snapshots(
 }
 
 #[tauri::command]
+async fn snapshot_entries(
+    desktop: State<'_, Desktop>,
+    id: String,
+    snapshot: i64,
+    after: Option<String>,
+) -> Result<Vec<rustsync::snapshots::Entry>, String> {
+    let directory = repository_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || {
+        rustsync::snapshots::entries(&directory, snapshot, after.as_deref()).map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn export_snapshot(
+    window: tauri::WebviewWindow,
+    desktop: State<'_, Desktop>,
+    id: String,
+    snapshot: i64,
+    selection: Option<String>,
+) -> Result<Option<String>, String> {
+    let directory = repository_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || {
+        let Some(parent) = rfd::FileDialog::new()
+            .set_parent(&window)
+            .set_title("导出到 RustSync 仓库之外的目录")
+            .pick_folder()
+        else {
+            return Ok(None);
+        };
+        let name = rustsync::snapshots::export(&directory, snapshot, selection.as_deref(), &parent)
+            .map_err(message)?;
+        Ok(Some(format!("已导出到 {}", parent.join(name).display())))
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
 async fn change_snapshot(
     desktop: State<'_, Desktop>,
     id: String,
     action: String,
     snapshot: Option<i64>,
+    selection: Option<String>,
 ) -> Result<String, String> {
     let directory = repository_directory(&desktop, &id).await?;
     async_runtime::spawn_blocking(move || {
@@ -676,9 +718,13 @@ async fn change_snapshot(
             "create" => snapshots::create(&directory)
                 .map(|id| format!("已创建本机快照 #{id}"))
                 .map_err(message),
-            "recover" => snapshots::recover(&directory, snapshot.ok_or("请选择要恢复的记录")?)
-                .map(|path| format!("已恢复到 {path}，下次同步时将作为新文件提交。"))
-                .map_err(message),
+            "recover" => snapshots::recover_selection(
+                &directory,
+                snapshot.ok_or("请选择要恢复的记录")?,
+                selection.as_deref(),
+            )
+            .map(|path| format!("已恢复到 {path}，下次同步时将作为新文件提交。"))
+            .map_err(message),
             "remove" => snapshots::remove(&directory, snapshot.ok_or("请选择要删除的记录")?)
                 .map(|()| "已永久删除本机记录。".to_owned())
                 .map_err(message),
@@ -1080,6 +1126,9 @@ pub fn run() {
             local_versions,
             local_snapshots,
             change_snapshot,
+            snapshot_entries,
+            #[cfg(desktop)]
+            export_snapshot,
             verify_local_blocks,
             save_storage_options,
             delete_everywhere,

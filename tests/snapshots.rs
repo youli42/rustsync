@@ -77,3 +77,36 @@ fn cursor_does_not_repeat_entries_when_another_snapshot_arrives() -> Result<()> 
     assert!(snapshots::list(dir, true, None)?.items.is_empty());
     Ok(())
 }
+
+#[test]
+fn export_is_scoped_to_the_snapshot_and_rejects_sync_destinations() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("share");
+    let outside = temp.path().join("local");
+    fs::create_dir_all(dir.join("nested"))?;
+    fs::create_dir(&outside)?;
+    fs::write(dir.join("nested/old.txt"), "original")?;
+    fs::write(dir.join("new.txt"), "another")?;
+    let id = snapshots::create(&dir)?;
+    let files = snapshots::entries(&dir, id, None)?;
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].path, "nested/old.txt");
+    assert_eq!(snapshots::entries(&dir, id, Some(&files[0].path))?.len(), 1);
+    assert!(snapshots::export(&dir, id, None, &dir.join("nested")).is_err());
+    assert!(snapshots::export(&dir, id, Some("../escape"), &outside).is_err());
+    assert_eq!(fs::read_dir(&outside)?.count(), 0);
+    fs::write(dir.join("nested/old.txt"), "changed")?;
+    let result = outside.join(snapshots::export(
+        &dir,
+        id,
+        Some("nested/old.txt"),
+        &outside,
+    )?);
+    assert_eq!(fs::read(result.join("nested/old.txt"))?, b"original");
+    assert!(!result.join("new.txt").exists());
+    assert_eq!(fs::read(dir.join("nested/old.txt"))?, b"changed");
+    let other = temp.path().join("other");
+    fs::create_dir_all(other.join(".RustSync"))?;
+    assert!(snapshots::export(&dir, id, None, &other).is_err());
+    Ok(())
+}

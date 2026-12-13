@@ -1317,30 +1317,67 @@ byId('verifyBlocks').addEventListener('click', async () => {
 
 const snapshotControls = ['snapshotCreate', 'snapshotTrash', 'snapshotList', 'snapshotPrev', 'snapshotNext'];
 
-function snapshotRow(view, item) {
+function snapshotButton(text, onClick) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'settings-button';
+  button.textContent = text;
+  button.addEventListener('click', onClick);
+  return button;
+}
+
+async function showSnapshotFiles(view, item, cursors = []) {
+  if (view !== storageView || view.snapshotBusy) return;
+  view.snapshotBusy = true;
+  const box = byId('snapshotItems');
+  const status = byId('snapshotStatus');
+  byId('snapshotPrev').hidden = byId('snapshotNext').hidden = true;
+  const back = snapshotButton('返回快照', () => showSnapshots(view, false, view.snapshotPage.cursors));
+  box.replaceChildren(back);
+  status.textContent = '正在读取快照清单…';
+  try {
+    const entries = await invoke('snapshot_entries', { id: view.id, snapshot: item.id, after: cursors.at(-1) ?? null });
+    if (storageView !== view) return;
+    status.textContent = `快照 #${item.id} · ${item.files} 个文件 · 第 ${cursors.length + 1} 页`;
+    box.scrollTop = 0;
+    for (const entry of entries.slice(0, 50)) box.append(snapshotRow(view, item, entry));
+    if (cursors.length) box.append(snapshotButton('上一页', () => showSnapshotFiles(view, item, cursors.slice(0, -1))));
+    if (entries.length > 50) box.append(snapshotButton('下一页', () => showSnapshotFiles(view, item, [...cursors, entries[49].path])));
+  } catch (error) {
+    if (storageView === view) status.textContent = '读取快照清单失败，' + String(error);
+  } finally {
+    view.snapshotBusy = false;
+  }
+}
+
+function snapshotRow(view, item, entry = null) {
   const row = document.createElement('div');
   row.className = 'setting-row flex-wrap';
   const label = document.createElement('span');
   label.className = 'break-all';
   const title = item.trash ? item.first_path : `快照 #${item.id} · ${item.files} 个文件`;
   label.textContent = title + ' · ' + new Date(item.created_ms).toLocaleString() + ' · ' + formatBytes(item.bytes);
+  if (entry) {
+    label.textContent = entry.path + ' · ' + formatBytes(entry.size);
+    label.title = entry.hash;
+  }
   row.append(label);
   for (const [action, text, confirm] of [['recover', '恢复副本', '确认恢复并同步'], ['remove', '删除', '确认永久删除']]) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'settings-button';
-    button.textContent = text;
-    button.addEventListener('click', () => {
-      if (button.textContent === confirm) return showSnapshots(view, item.trash, [], action, item.id);
+    if (entry && action === 'remove') continue;
+    const button = snapshotButton(text, () => {
+      if (button.textContent === confirm) return showSnapshots(view, item.trash, [], action, item.id, entry?.path);
       button.textContent = confirm;
       button.addEventListener('blur', () => { button.textContent = text; }, { once: true });
     });
     row.append(button);
   }
+  if (!state.android) row.append(snapshotButton('导出到仓库外', () =>
+    showSnapshots(view, item.trash, view.snapshotPage.cursors, 'export', item.id, entry?.path)));
+  if (!entry && !item.trash) row.append(snapshotButton('浏览文件', () => showSnapshotFiles(view, item)));
   return row;
 }
 
-async function showSnapshots(view, trash, cursors = [], action = null, snapshot = null) {
+async function showSnapshots(view, trash, cursors = [], action = null, snapshot = null, selection = null) {
   if (!view || view !== storageView || view.snapshotBusy) return;
   view.snapshotBusy = true;
   const status = byId('snapshotStatus');
@@ -1354,9 +1391,11 @@ async function showSnapshots(view, trash, cursors = [], action = null, snapshot 
   let result = '';
   try {
     if (action) {
-      result = await invoke('change_snapshot', { id: view.id, action, snapshot });
+      result = action === 'export'
+        ? await invoke('export_snapshot', { id: view.id, snapshot, selection })
+        : await invoke('change_snapshot', { id: view.id, action, snapshot, selection });
       if (view !== storageView) return;
-      toasts.success(result);
+      if (result) toasts.success(result);
     }
     const page = await invoke('local_snapshots', { id: view.id, trash, before: cursors.at(-1) ?? null });
     if (view !== storageView) return;

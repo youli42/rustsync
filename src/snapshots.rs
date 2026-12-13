@@ -227,13 +227,87 @@ pub fn remove(directory: &Path, id: i64) -> Result<()> {
 
 /// Publish a complete verified tree in one rename. Never replace a working file.
 pub fn recover(directory: &Path, id: i64) -> Result<String> {
+    recover_selection(directory, id, None)
+}
+
+pub fn recover_selection(directory: &Path, id: i64, selection: Option<&str>) -> Result<String> {
     let state = folder::metadata_directory(directory)?;
-    let mut db = blocks::open(&state)?;
+    materialize(&state, id, selection, &state, directory)
+}
+
+/// The caller selects a destination using a native picker. Reject all RustSync
+/// trees, including nested paths reached through symlinks and inactive shares.
+pub fn export(
+    directory: &Path,
+    id: i64,
+    selection: Option<&str>,
+    destination: &Path,
+) -> Result<String> {
+    let state = folder::metadata_directory(directory)?;
+    let destination = destination.canonicalize()?;
+    ensure!(destination.is_dir(), "请选择现有文件夹");
+    for ancestor in destination.ancestors() {
+        match ancestor.join(".RustSync").symlink_metadata() {
+            Ok(_) => anyhow::bail!("请在 RustSync 共享目录之外选择导出位置"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    materialize(&state, id, selection, &destination, &destination)
+}
+
+#[derive(Serialize, Debug)]
+pub struct Entry {
+    pub path: String,
+    pub size: i64,
+    pub hash: String,
+}
+
+pub fn entries(directory: &Path, id: i64, after: Option<&str>) -> Result<Vec<Entry>> {
+    let mut db = blocks::open(&folder::metadata_directory(directory)?)?;
     let tx = db.transaction()?;
-    let files = manifest(&tx, id)?;
+    // The composite primary key makes paging independent of the number of
+    // earlier rows. Recovery still checks the complete manifest before writing.
+    tx.query_row("SELECT 1 FROM snapshots WHERE id=?1", [id], |_| Ok(()))
+        .context("找不到该快照")?;
+    let rows = tx
+        .prepare(
+            "SELECT path,size,object FROM snapshot_entries JOIN objects ON object=objects.hash
+         WHERE snapshot=?1 AND path>?2 ORDER BY path LIMIT 51",
+        )?
+        .query_map(params![id, after.unwrap_or("")], |r| {
+            Ok(Entry {
+                path: r.get(0)?,
+                size: r.get(1)?,
+                hash: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for entry in &rows {
+        catalog::validate_path(&entry.path)?;
+        catalog::validate_hash(&entry.hash)?;
+        ensure!(entry.size >= 0, "快照文件大小无效");
+    }
+    Ok(rows)
+}
+
+fn materialize(
+    state: &Path,
+    id: i64,
+    selection: Option<&str>,
+    staging: &Path,
+    destination: &Path,
+) -> Result<String> {
+    let mut db = blocks::open(state)?;
+    let tx = db.transaction()?;
+    let mut files = manifest(&tx, id)?;
+    if let Some(path) = selection {
+        let object = files.remove(path).context("所选文件不在此快照中")?;
+        files = Manifest::from([(path.to_string(), object)]);
+    }
     let temp = tempfile::Builder::new()
         .prefix("restore-")
-        .tempdir_in(&state)?;
+        .tempdir_in(staging)?;
     let out = Dir::open_ambient_dir(temp.path(), ambient_authority())?;
     for (path, (hash, size)) in files {
         let path = Path::new(&path);
@@ -252,7 +326,7 @@ pub fn recover(directory: &Path, id: i64) -> Result<String> {
         "Recovered-{id}-{}",
         temp.path().file_name().unwrap().to_string_lossy()
     );
-    let target = directory.join(&name);
+    let target = destination.join(&name);
     ensure!(!target.try_exists()?, "恢复目录已存在");
     std::fs::rename(temp.path(), target)?;
     let _ = temp.keep();
