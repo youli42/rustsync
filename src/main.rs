@@ -5,14 +5,14 @@ use clap::{Parser, Subcommand};
 use rustsync::{FolderReplica, Receiver, ShareCodeKind};
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Browse and fetch files from a paired RustSync device"
-)]
+#[command(version, about = "Synchronize equal-peer RustSync repositories")]
 struct Cli {
     /// Local state directory for this device. Keep it outside shared folders.
     #[arg(long, global = true, default_value = ".rustsync")]
     state: PathBuf,
+    /// Additional direct IP:port candidates for known members.
+    #[arg(long = "host", global = true)]
+    hosts: Vec<SocketAddr>,
     #[command(subcommand)]
     command: Command,
 }
@@ -22,6 +22,7 @@ enum Command {
     /// Print this device's public ID for pairing.
     Id,
     /// Create, reopen or join an equal-peer repository and sync until Ctrl+C.
+    #[command(visible_alias = "share")]
     Repo {
         directory: PathBuf,
         /// Read a member's invitation from standard input to join.
@@ -34,55 +35,23 @@ enum Command {
         #[arg(long)]
         permanent: bool,
     },
-    /// Publish a snapshot of a local directory until Ctrl+C.
-    Share {
-        directory: PathBuf,
-        /// Local socket address. Use this computer's LAN IP to share across devices.
-        #[arg(long)]
-        bind: Option<SocketAddr>,
-        /// Manually authorize a receiver. Omit to generate a share code.
-        #[arg(long, conflicts_with = "permanent")]
-        allow: Vec<String>,
-        /// Generate a reusable share code. By default the code is valid once for 15 minutes.
-        #[arg(long)]
-        permanent: bool,
-        /// IP address or DNS name to include in the pairing details. Repeat for multiple hosts.
-        #[arg(long = "host", conflicts_with = "clear_hosts")]
-        hosts: Vec<String>,
-        /// Remove saved predefined hosts for this folder.
-        #[arg(long)]
-        clear_hosts: bool,
-    },
-    /// Refresh the shared folder. Use --all to keep every file available offline.
+    /// Synchronize once, optionally joining with an RS3 invitation on stdin.
     Sync {
-        /// Share code or pairing address printed by the publisher.
-        peer: String,
-        /// IP address or DNS name to try on the publisher's port. Repeat to set multiple hosts.
-        #[arg(long = "host", conflicts_with = "clear_hosts")]
-        hosts: Vec<String>,
-        /// Remove saved predefined hosts when this sync succeeds.
+        directory: PathBuf,
         #[arg(long)]
-        clear_hosts: bool,
-        /// Fetch all files, reusing unchanged content from previous downloads.
+        join: bool,
+        /// Refresh metadata only, without publishing local edits or downloading files.
         #[arg(long)]
-        all: bool,
+        index_only: bool,
     },
-    /// Serve this member's cached files, optionally joining a share first.
-    Serve {
-        /// Share code or pairing address. Omit to serve the current share.
-        peer: Option<String>,
-        /// Local address on which other members can reach this node.
-        #[arg(long, default_value = "0.0.0.0:48223")]
-        bind: SocketAddr,
-    },
-    /// List the saved index and local cache status, including while offline.
-    List,
-    /// Fetch a file by its relative path in the saved index.
-    Get { path: String },
-    /// Print the local JPEG thumbnail path, including while offline.
-    Preview { path: String },
-    /// Release a local file body and keep its index entry and thumbnail.
-    Release { path: String },
+    /// List this repository's saved index, even while offline.
+    List { directory: PathBuf },
+    /// Download one file into its repository directory.
+    Get { directory: PathBuf, path: String },
+    /// Print the cached thumbnail path.
+    Preview { directory: PathBuf, path: String },
+    /// Release a local file only after verifying another member's copy.
+    Release { directory: PathBuf, path: String },
 }
 
 #[tokio::main]
@@ -91,31 +60,40 @@ async fn main() -> Result<()> {
     tokio::spawn(run()).await?
 }
 
+fn existing(device: &Receiver, directory: &std::path::Path) -> Result<(FolderReplica, String)> {
+    let folder = FolderReplica::open(device, directory)?;
+    let pairing = folder
+        .repository_pairing()?
+        .context("请先使用 repo 创建仓库，或使用 --join 加入")?;
+    Ok((folder, pairing))
+}
+
+async fn join(folder: &FolderReplica) -> Result<String> {
+    eprintln!("Enter an RS3 repository invitation:");
+    let mut invitation = String::new();
+    std::io::stdin().read_line(&mut invitation)?;
+    folder.join_repository(&invitation).await
+}
+
 async fn run() -> Result<()> {
-    let Cli { state, command } = Cli::parse();
-    let receiver = Receiver::open(&state)?;
-    let _network = if matches!(command, Command::Sync { .. } | Command::Get { .. }) {
-        receiver.join_saved_network().await.unwrap_or_else(|err| {
-            eprintln!("Mesh unavailable: {err:#}");
-            None
-        })
-    } else {
-        None
-    };
+    let Cli {
+        state,
+        command,
+        hosts,
+    } = Cli::parse();
+    let receiver = Receiver::open_device(&state)?;
+    receiver.set_direct_hosts(&hosts)?;
     match command {
         Command::Repo {
             directory,
-            join,
+            join: joining,
             bind,
             permanent,
         } => {
             let folder = FolderReplica::open(&receiver, &directory)?;
             let node = receiver.start_peer(bind).await?;
-            let pairing = if join {
-                eprintln!("Enter a repository invitation:");
-                let mut invitation = String::new();
-                std::io::stdin().read_line(&mut invitation)?;
-                folder.join_repository(&invitation).await?
+            let pairing = if joining {
+                join(&folder).await?
             } else {
                 Box::pin(folder.create_repository()).await?
             };
@@ -145,95 +123,35 @@ async fn run() -> Result<()> {
             drop(registration);
             node.stop().await?;
         }
-        Command::Share {
-            directory,
-            bind,
-            allow,
-            permanent,
-            hosts,
-            clear_hosts,
-        } => {
-            let uses_code = allow.is_empty();
-            let bind = bind.unwrap_or_else(|| {
-                if uses_code {
-                    "0.0.0.0:48222"
-                } else {
-                    "127.0.0.1:0"
-                }
-                .parse()
-                .expect("default bind is valid")
-            });
-            let mut active = if uses_code {
-                receiver.create_share(&directory, bind).await?
-            } else {
-                receiver.start_share(&directory, bind, &allow).await?
-            };
-            if (clear_hosts || !hosts.is_empty())
-                && let Err(error) = active.set_predefined_hosts(&hosts)
-            {
-                let _ = active.stop().await;
-                return Err(error);
-            }
-            if uses_code {
-                let kind = if permanent {
-                    ShareCodeKind::Permanent
-                } else {
-                    ShareCodeKind::Temporary
-                };
-                println!("{}", active.share_code(kind).await?);
-            } else {
-                println!("{}", active.info().pairing);
-                for host in &active.info().predefined_hosts {
-                    println!("{host}");
-                }
-            }
-            eprintln!(
-                "Sharing {} indexed file(s). Press Ctrl+C to stop.",
-                active.info().files
-            );
-            let signal = tokio::signal::ctrl_c().await;
-            active.stop().await?;
-            signal?;
-        }
         Command::Id => println!("{}", receiver.device_id()?),
-        Command::Serve { peer, bind } => {
-            let node = receiver.start_peer(bind).await?;
-            if let Some(peer) = peer {
-                receiver.sync(&peer).await?;
-            }
-            println!("{}", node.pairing());
-            let signal = tokio::signal::ctrl_c().await;
-            node.stop().await?;
-            signal?;
-        }
         Command::Sync {
-            peer,
-            hosts,
-            clear_hosts,
-            all,
+            directory,
+            join: joining,
+            index_only,
         } => {
-            let override_hosts = clear_hosts || !hosts.is_empty();
-            if all {
-                let report = receiver
-                    .sync_all(&peer, override_hosts.then_some(&hosts))
-                    .await?;
+            let (folder, pairing) = if joining {
+                let folder = FolderReplica::open(&receiver, &directory)?;
+                let pairing = join(&folder).await?;
+                (folder, pairing)
+            } else {
+                existing(&receiver, &directory)?
+            };
+            if index_only {
+                folder.sync_index_only(&pairing).await?;
+                let index = folder.index()?.context("缺少本机索引")?;
+                println!("Indexed {} file(s)", index.files.len());
+            } else {
+                let report =
+                    Box::pin(folder.sync(&pairing, folder.backup_deleted()?, false)).await?;
                 println!(
                     "Synced {} file(s), downloaded {} file bytes",
                     report.files, report.downloaded_bytes
                 );
-            } else {
-                let count = if override_hosts {
-                    receiver.sync_with_hosts(&peer, &hosts).await?
-                } else {
-                    receiver.sync(&peer).await?
-                };
-                println!("Indexed {count} file(s)");
             }
         }
-        Command::List => {
-            let index = receiver
-                .index()?
-                .context("no local index yet; run sync first")?;
+        Command::List { directory } => {
+            let (folder, _) = existing(&receiver, &directory)?;
+            let index = folder.index()?.context("缺少本机索引")?;
             println!("STATUS\tBYTES\tPATH");
             for file in index.files {
                 let status = if file.local {
@@ -244,10 +162,18 @@ async fn run() -> Result<()> {
                 println!("{status}\t{}\t{}", file.size, file.path);
             }
         }
-        Command::Get { path } => println!("{}", receiver.get(&path).await?.display()),
-        Command::Preview { path } => println!("{}", receiver.preview(&path)?.path.display()),
-        Command::Release { path } => {
-            let freed = receiver.release(&path)?;
+        Command::Get { directory, path } => {
+            let (folder, _) = existing(&receiver, &directory)?;
+            folder.download(&path).await?;
+            println!("{}", folder.local_path(&path)?.display());
+        }
+        Command::Preview { directory, path } => {
+            let (folder, _) = existing(&receiver, &directory)?;
+            println!("{}", folder.preview(&path)?.path.display());
+        }
+        Command::Release { directory, path } => {
+            let (folder, _) = existing(&receiver, &directory)?;
+            let freed = folder.release(&path).await?;
             println!("Released {path:?} ({freed} bytes freed)");
         }
     }

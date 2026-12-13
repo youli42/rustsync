@@ -1,12 +1,4 @@
-use std::{
-    fs,
-    io::{BufRead, BufReader},
-    path::Path,
-    process::{Child, Command, Stdio},
-    sync::mpsc,
-    thread,
-    time::Duration,
-};
+use std::{fs, path::Path, process::Command};
 
 use image::{Rgb, RgbImage};
 use rustsync::Receiver;
@@ -27,42 +19,6 @@ fn run(state: &Path, args: &[&str]) -> String {
     );
     String::from_utf8(output.stdout).unwrap()
 }
-
-struct Publisher(Child);
-
-impl Publisher {
-    fn start(state: &Path, shared: &Path, allowed: &str) -> (Self, String) {
-        let child = cli(state)
-            .arg("share")
-            .arg(shared)
-            .args(["--allow", allowed])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut publisher = Self(child);
-        let stdout = publisher.0.stdout.take().unwrap();
-        let (send, receive) = mpsc::channel();
-        thread::spawn(move || {
-            let mut pairing = String::new();
-            BufReader::new(stdout).read_line(&mut pairing).unwrap();
-            let _ = send.send(pairing);
-        });
-        let pairing = receive.recv_timeout(Duration::from_secs(20)).unwrap();
-        assert!(
-            !pairing.trim().is_empty(),
-            "publisher printed no pairing address"
-        );
-        (publisher, pairing.trim().to_owned())
-    }
-}
-
-impl Drop for Publisher {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 #[tokio::test]
 async fn receiver_api_previews_and_releases_files_offline() {
     let root = tempdir().unwrap();
@@ -81,7 +37,12 @@ async fn receiver_api_previews_and_releases_files_offline() {
     assert!(api.index().unwrap().is_none());
     let id = api.device_id().unwrap();
     assert_eq!(run(&receiver, &["id"]).trim(), id);
-    let (publisher, peer) = Publisher::start(&sender, &shared, &id);
+    let publisher = Receiver::open(&sender)
+        .unwrap()
+        .start_share(&shared, "127.0.0.1:0".parse().unwrap(), &[id])
+        .await
+        .unwrap();
+    let peer = publisher.info().pairing.clone();
     assert_eq!(api.sync(&peer).await.unwrap(), 3);
     let snapshot = api.index().unwrap().unwrap();
     assert_eq!(snapshot.peer, peer);
@@ -104,7 +65,7 @@ async fn receiver_api_previews_and_releases_files_offline() {
     let cache = api.get("photo.png").await.unwrap();
     let original = fs::read(&source).unwrap();
     assert_eq!(fs::read(&cache).unwrap(), original);
-    drop(publisher);
+    publisher.stop().await.unwrap();
 
     assert_eq!(api.release("photo.png").unwrap(), 0);
     let offline = api.index().unwrap().unwrap();
@@ -125,7 +86,7 @@ async fn receiver_api_previews_and_releases_files_offline() {
 }
 
 #[test]
-fn old_index_and_cached_files_remain_usable() {
+fn cli_does_not_adopt_or_release_legacy_cache() {
     let state = tempdir().unwrap();
     let cache = state.path().join("cache");
     fs::create_dir(&cache).unwrap();
@@ -148,10 +109,22 @@ fn old_index_and_cached_files_remain_usable() {
     .unwrap();
     drop(db);
 
-    let list = run(state.path(), &["list"]);
-    assert!(list.contains(&format!("local\t{}\told.txt", body.len())));
-    let result = run(state.path(), &["get", "old.txt"]);
-    assert_eq!(fs::read(result.trim()).unwrap(), body);
-    run(state.path(), &["release", "old.txt"]);
-    assert!(!cached.exists());
+    let before = fs::read(state.path().join("index.sqlite3")).unwrap();
+    for args in [
+        vec!["list"],
+        vec!["get", "old.txt"],
+        vec!["release", "old.txt"],
+    ] {
+        let result = cli(state.path())
+            .current_dir(state.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+    }
+    assert_eq!(fs::read(&cached).unwrap(), body);
+    assert_eq!(
+        fs::read(state.path().join("index.sqlite3")).unwrap(),
+        before
+    );
 }

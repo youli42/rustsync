@@ -64,6 +64,53 @@ fn wait_for(path: &Path, expected: &[u8]) {
 }
 
 #[test]
+fn one_shot_commands_use_the_selected_repository_and_check_last_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for name in ["a", "b"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    fs::write(root.join("a/doc"), b"example").unwrap();
+    let (a, code) = start(root, "a", None);
+    let cli = |args: &[&str], invite: Option<&str>| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rustsync"))
+            .current_dir(root)
+            .args(["--state", "b-device"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(value) = invite {
+            writeln!(child.stdin.take().unwrap(), "{value}").unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+    let run = |args: &[&str], invite: Option<&str>| {
+        let result = cli(args, invite);
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    run(&["sync", "b", "--join", "--index-only"], Some(&code));
+    assert!(!root.join("b/doc").exists());
+    assert!(run(&["list", "b"], None).contains("not-downloaded\t7\tdoc"));
+    run(&["get", "b", "doc"], None);
+    assert_eq!(fs::read(root.join("b/doc")).unwrap(), b"example");
+    run(&["release", "b", "doc"], None);
+    assert!(!root.join("b/doc").exists());
+    run(&["get", "b", "doc"], None);
+    drop(a);
+    assert!(run(&["list", "b"], None).contains("local\t7\tdoc"));
+    assert!(!cli(&["release", "b", "doc"], None).status.success());
+    assert_eq!(fs::read(root.join("b/doc")).unwrap(), b"example");
+}
+
+#[test]
 fn cli_member_can_invite_and_sync_after_first_process_exits() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

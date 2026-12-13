@@ -220,16 +220,7 @@ impl FolderReplica {
 
     pub fn offline_preview(&self, path: &str) -> Result<Vec<u8>> {
         ensure!(self.storage_options()?.thumbnails, "未开启缩略图缓存。");
-        let (_, file) = Catalog::open(&self.receiver.state)?.lookup(path)?;
-        let cached = self
-            .receiver
-            .state
-            .join("offline-previews")
-            .join(format!("{}.jpg", file.hash));
-        match fs::read(&cached) {
-            Ok(bytes) => Ok(bytes),
-            Err(_) => Ok(self.receiver.preview(path)?.jpeg),
-        }
+        Ok(self.preview(path)?.jpeg)
     }
 
     async fn index_local(&self, entries: &[FileEntry]) -> Result<()> {
@@ -348,6 +339,13 @@ impl FolderReplica {
     }
 
     pub fn preview(&self, path: &str) -> Result<crate::Preview> {
+        if self.storage_options()?.thumbnails {
+            let (_, entry) = Catalog::open(&self.receiver.state)?.lookup(path)?;
+            let cached = crate::thumbnail::offline_path(&self.receiver.state, &entry);
+            if let Ok(jpeg) = fs::read(&cached) {
+                return Ok(crate::Preview { path: cached, jpeg });
+            }
+        }
         self.receiver.preview(path)
     }
 
