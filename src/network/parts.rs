@@ -276,7 +276,9 @@ impl ReplicaClient<'_> {
                 .ok()
                 .map(|source| (peer, source))
         };
-        let owner = (!Catalog::open(self.state)?.member_view()?.offline).then_some(self.origin);
+        let owner = (!self.origin.is_repository()
+            && !Catalog::open(self.state)?.member_view()?.offline)
+            .then_some(self.origin);
         let (a, b, c) = tokio::join!(
             optional(owner),
             optional(peers.next()),

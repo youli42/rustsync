@@ -526,6 +526,26 @@ impl Catalog {
         Self::lock_file(state, "replication.lock")
     }
 
+    // A simultaneous attempt to release both copies must fail, not deadlock.
+    pub fn try_lock_replication(state: &Path) -> Result<CatalogLock> {
+        #[cfg(target_os = "android")]
+        {
+            let key = state.canonicalize()?.join("replication.lock");
+            Ok(process_locks::for_path(&key).try_lock_owned()?)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(state.join("replication.lock"))?;
+            file.try_lock()?;
+            Ok(file)
+        }
+    }
+
     pub fn lock_sync(state: &Path) -> Result<CatalogLock> {
         Self::lock_file(state, "sync.lock")
     }
@@ -710,6 +730,24 @@ impl Catalog {
         Ok(identity)
     }
 
+    // Repository admission keys live alongside the device identity, never in
+    // the synchronized directory, its public index or a reusable invitation.
+    pub fn repository_key(&self, peer: Peer, install: Option<&SecretKey>) -> Result<SecretKey> {
+        ensure!(peer.is_repository(), "expected a peer repository");
+        let path = self.1.join(format!("{}.key", peer));
+        if let Some(key) = install {
+            ensure!(key.public() == peer.id, "repository key mismatch");
+            match persist_identity(&path, &key.to_bytes()) {
+                Ok(()) => return Ok(key.clone()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let key = read_identity(&path)?.context("missing repository key")?;
+        ensure!(key.public() == peer.id, "repository key mismatch");
+        Ok(key)
+    }
+
     /// 旧版本把私钥存在数据库里；删除行时压紧页面，尽量避免密钥字节留在库文件中。
     fn wipe_legacy_identity(&self) -> Result<()> {
         let present: bool =
@@ -765,6 +803,15 @@ impl Catalog {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let repository = peer.is_repository();
+        if repository {
+            ensure!(
+                entries.is_empty()
+                    && replica
+                        .is_some_and(|r| r.stamp.is_none() && Some(r.ticket.share) == peer.share),
+                "unexpected repository base"
+            );
+        }
         let peer = peer.to_string();
         let same_source: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM source WHERE peer = ?1)",
@@ -778,11 +825,15 @@ impl Catalog {
             _ => false,
         };
         if let Some(replica) = replica {
-            if same_scope && let Some(previous) = previous {
+            if !repository
+                && same_scope
+                && let Some(previous) = previous
+            {
+                let current = replica.legacy_stamp()?;
+                let prior = previous.legacy_stamp()?;
                 ensure!(
-                    replica.stamp.revision > previous.stamp.revision
-                        || (replica.stamp.revision == previous.stamp.revision
-                            && replica.stamp.digest == previous.stamp.digest),
+                    current.revision > prior.revision
+                        || (current.revision == prior.revision && current.digest == prior.digest),
                     "received an older or conflicting signed index"
                 );
             }
@@ -798,9 +849,9 @@ impl Catalog {
         } else {
             Default::default()
         };
-        view.offline = offline;
+        view.offline = !repository && offline;
         let (merged, conflicts) =
-            view.merge(entries, replica.map_or(0, |r| r.stamp.revision), changes);
+            view.merge(entries, replica.map_or(0, Replica::revision), changes);
         for file in conflicts {
             if let Some(mut source) = local_body(&self.1, &file)? {
                 let directory = self.1.parent().context("missing local root")?;
@@ -1755,6 +1806,7 @@ impl Catalog {
             let pending = Self::read_view(&tx)?
                 .pending
                 .into_values()
+                .filter(|c| c.needs_upload())
                 .filter_map(|c| c.file.map(|e| e.hash))
                 .collect::<BTreeSet<_>>();
             bodies.retain(|h| !stored.contains(h) || protected.contains(h) || pending.contains(h));

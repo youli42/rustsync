@@ -3,7 +3,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 
@@ -53,6 +53,12 @@ impl Ticket {
             "invalid share membership"
         );
         ensure!(self.chain.len() <= 16, "membership chain too long");
+        if origin.as_bytes() == &share {
+            ensure!(
+                self.chain.is_empty() && member != origin,
+                "expected an independent device ticket"
+            );
+        }
         let mut issuer = origin;
         for (next, signature) in &self.chain {
             issuer.verify(
@@ -281,7 +287,21 @@ pub(crate) struct Replica {
     #[serde(default)]
     pub block_upload: bool,
     pub ticket: Ticket,
-    pub stamp: Stamp,
+    // Only legacy publisher-backed shares have a signed base index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<Stamp>,
+}
+
+impl Replica {
+    pub fn revision(&self) -> i64 {
+        self.stamp.as_ref().map_or(0, |stamp| stamp.revision)
+    }
+
+    pub fn legacy_stamp(&self) -> Result<&Stamp> {
+        self.stamp
+            .as_ref()
+            .context("missing signed publisher index")
+    }
 }
 
 #[cfg(test)]

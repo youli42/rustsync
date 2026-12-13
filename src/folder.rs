@@ -79,6 +79,35 @@ pub struct FolderReplica {
 }
 
 impl FolderReplica {
+    /// Initialize the same replica used by every subsequent member. Reopening
+    /// a previously stopped repository keeps its ID and signed changes.
+    pub async fn create_repository(&self) -> Result<String> {
+        ensure!(
+            !self.receiver.identity_state.starts_with(&self.directory),
+            "应用数据目录不能位于同步文件夹内"
+        );
+        let pairing = {
+            let _guard = self.lock().await?;
+            match Catalog::open(&self.receiver.state)?.source()? {
+                Some(peer) => {
+                    ensure!(peer.is_repository(), "该目录已有旧版同步关系");
+                    Catalog::open(&self.receiver.identity_state)?.repository_key(peer, None)?;
+                    peer.to_string()
+                }
+                None => {
+                    let key = iroh::SecretKey::generate();
+                    let repository = crate::network::Peer::repository(key.public());
+                    self.receiver
+                        .install_repository(repository, key, None)
+                        .await?;
+                    repository.to_string()
+                }
+            }
+        };
+        self.sync(&pairing, self.backup_deleted()?, false).await?;
+        Ok(pairing)
+    }
+
     pub fn open(device: &Receiver, directory: &Path) -> Result<Self> {
         let directory = directory.canonicalize()?;
         let receiver = device.in_folder(&directory)?;
@@ -310,11 +339,11 @@ impl FolderReplica {
     pub async fn release(&self, path: &str) -> Result<u64> {
         let _guard = self.lock().await?;
         let mut catalog = Catalog::open(&self.receiver.state)?;
+        let (peer, entry) = catalog.lookup(path)?;
         ensure!(
-            !catalog.member_view()?.pending.contains_key(path),
+            peer.is_repository() || !catalog.member_view()?.pending.contains_key(path),
             "文件变更尚未确认，暂不能释放本机副本"
         );
-        let (_, entry) = catalog.lookup(path)?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         ensure!(
             !catalog.is_held(&entry.hash)? || catalog.is_released(&entry)?,
@@ -323,8 +352,19 @@ impl FolderReplica {
         let file = hash_file(&root, path)?;
         ensure!(
             file.as_ref().is_none_or(|hash| hash == &entry.hash),
-            "the local copy has changes that are not on the publisher"
+            "本机文件有尚未同步的修改"
         );
+        if peer.is_repository() && !catalog.is_released(&entry)? {
+            let replica = catalog.replica(peer)?.context("missing membership")?;
+            self.receiver
+                .replica_client(peer, replica)?
+                .verify_other_copy(&entry)
+                .await?;
+            ensure!(
+                catalog.lookup(path)?.1.hash == entry.hash && hash_file(&root, path)? == file,
+                "检查远端副本期间文件已变更"
+            );
+        }
         if file.is_some() {
             self.index_local(std::slice::from_ref(&entry)).await?;
             root.remove_file(path)?;
@@ -426,20 +466,17 @@ impl FolderReplica {
         let (peer, replica) = catalog.replica_owner()?.context("no active share")?;
         let key = Catalog::open(&self.receiver.identity_state)?.identity()?;
         let view = catalog.member_view()?;
-        let (_, base) = catalog.signed_base(replica.ticket.share)?;
+        let base = if peer.is_repository() {
+            Vec::new()
+        } else {
+            catalog.signed_base(replica.ticket.share)?.1
+        };
         let versions: BTreeMap<_, _> = base.iter().map(|e| (&e.path, &e.hash)).collect();
         let mut changes = Vec::new();
         for (path, file) in edits {
             crate::catalog::validate_path(&path)?;
             let hash = versions.get(&path).copied().cloned();
-            let change = view.sign(
-                &key,
-                &replica.ticket,
-                replica.stamp.revision,
-                path,
-                hash,
-                file,
-            )?;
+            let change = view.sign(&key, &replica.ticket, replica.revision(), path, hash, file)?;
             change.verify(peer.id, replica.ticket.share)?;
             changes.push(change);
         }
@@ -473,7 +510,8 @@ impl FolderReplica {
         let mut uploaded = false;
         let view = catalog.member_view()?;
         let mut edits = BTreeMap::new();
-        if !view.offline {
+        let local_edits = peer.is_repository() || view.offline;
+        if !local_edits {
             // Publish replacements before tombstones (including both halves of renames).
             let mut complete = true;
             for change in view.pending.values() {
@@ -522,7 +560,7 @@ impl FolderReplica {
             io::copy(&mut file, staged.as_file_mut())?;
             use std::io::Seek;
             staged.as_file_mut().rewind()?;
-            if view.offline {
+            if local_edits {
                 let mut hash = blake3::Hasher::new();
                 hash.update_reader(staged.as_file_mut())?;
                 ensure!(
@@ -561,10 +599,10 @@ impl FolderReplica {
         let digest = deletion_digest(path, expected)?;
         let catalog = Catalog::open(&self.receiver.state)?;
         let (peer, replica) = catalog.replica_owner()?.context("没有可用的发布端")?;
-        if !catalog.member_view()?.offline {
+        if !peer.is_repository() && !catalog.member_view()?.offline {
             self.join_directory(&peer.to_string()).await?;
         }
-        if catalog.member_view()?.offline {
+        if peer.is_repository() || catalog.member_view()?.offline {
             let _guard = self.lock().await?;
             let prefix = format!("{path}/");
             let current: BTreeMap<_, _> = catalog
@@ -637,12 +675,12 @@ impl FolderReplica {
         let (peer, replica) = catalog
             .replica_owner()?
             .context("no active shared folder")?;
-        if !catalog.member_view()?.offline {
+        if !peer.is_repository() && !catalog.member_view()?.offline {
             self.join_directory(&peer.to_string()).await?;
         }
         let _guard = self.lock().await?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
-        if catalog.member_view()?.offline {
+        if peer.is_repository() || catalog.member_view()?.offline {
             let files = catalog.replica_index(replica.ticket.share)?.1;
             let src = format!("{path}/");
             let dst = format!("{destination}/");
@@ -709,12 +747,29 @@ impl FolderReplica {
         force: bool,
     ) -> Result<FolderSyncReport> {
         let mode = self.sync_mode()?;
-        let (peer, mut entries) = self.receiver.sync_connection(pairing, None, force).await?;
+        // Sign outstanding local writes against the last observed clocks
+        // before pulling remote edits, so concurrent changes remain concurrent.
+        let mut catalog = Catalog::open(&self.receiver.state)?;
+        let local = catalog.replica_owner()?.filter(|(peer, _)| {
+            peer.is_repository()
+                && self
+                    .receiver
+                    .folder_id(pairing)
+                    .is_ok_and(|id| id == peer.folder_id())
+        });
+        let scan_first = local.is_some();
+        let (peer, mut entries) = match local {
+            Some((peer, replica)) => (peer, catalog.replica_index(replica.ticket.share)?.1),
+            None => self.receiver.sync_connection(pairing, None, force).await?,
+        };
         let mut contributions = Vec::new();
-        if self
+        let uploaded = self
             .upload_changes(peer, &mut entries, force, &mut contributions)
-            .await?
-        {
+            .await?;
+        if scan_first {
+            catalog.accept_local_copies(&contributions)?;
+            entries = self.receiver.sync_connection(pairing, None, force).await?.1;
+        } else if uploaded {
             entries = self
                 .receiver
                 .sync_connection(&peer.to_string(), None, false)
@@ -722,8 +777,9 @@ impl FolderReplica {
                 .1;
         }
         let relative_paths: BTreeSet<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
-        let mut catalog = Catalog::open(&self.receiver.state)?;
-        catalog.accept_local_copies(&contributions)?;
+        if !scan_first {
+            catalog.accept_local_copies(&contributions)?;
+        }
         let manifest = catalog.materialized_files()?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let guard = self.lock().await?;

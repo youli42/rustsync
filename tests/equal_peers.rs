@@ -1,0 +1,152 @@
+use rustsync::{FolderReplica, Receiver, ShareCodeKind, StorageOptions, blocks};
+use std::{collections::BTreeMap, fs, path::Path};
+
+fn device(root: &Path, name: &str) -> (Receiver, FolderReplica) {
+    let device = Receiver::open(&root.join(name)).unwrap();
+    let path = root.join(format!("{name}-files"));
+    fs::create_dir_all(&path).unwrap();
+    let folder = FolderReplica::open(&device, &path).unwrap();
+    (device, folder)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_members_survive_loss_of_first_device() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let addr = "127.0.0.1:0".parse()?;
+    let (a, fa) = device(root, "a");
+    let (b, fb) = device(root, "b");
+    let (c, fc) = device(root, "c");
+    let (d, fd) = device(root, "d");
+    let node = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    let _cn = c.start_peer(addr).await?;
+    let _dn = d.start_peer(addr).await?;
+    fs::write(fa.directory.join("one"), "first")?;
+    fs::write(fa.directory.join("remove"), "old")?;
+    let pairing = fa.create_repository().await?;
+    assert!(
+        pairing.starts_with("rs3-") && !pairing.contains(&a.device_id()?) && !pairing.contains('@')
+    );
+    let served = fa.serve();
+    let invite = fa.share_code(ShareCodeKind::Permanent).await?;
+    assert!(fd.join_directory(&pairing).await.is_err());
+    fb.set_storage_options(StorageOptions {
+        block_store: true,
+        history_limit: 2,
+        ..Default::default()
+    })?;
+    fb.sync(&invite, true, false).await?;
+    let _bs = fb.serve();
+    fc.sync(&invite, true, false).await?;
+    let _cs = fc.serve();
+    assert_eq!(fs::read(fb.directory.join("one"))?, b"first");
+    assert_eq!(fs::read(fc.directory.join("one"))?, b"first");
+    drop(served);
+    node.stop().await?;
+    drop((a, fa));
+    fs::remove_dir_all(root.join("a"))?;
+    fs::remove_dir_all(root.join("a-files"))?;
+
+    fs::write(fb.directory.join("one"), "second")?;
+    fb.sync(&pairing, true, true).await?;
+    assert!(
+        blocks::inspect(&fb.directory)?
+            .versions
+            .iter()
+            .any(|v| v.path == "one" && !v.current)
+    );
+    fb.rename("one", "renamed").await?;
+    fb.delete_everywhere(
+        "remove",
+        &BTreeMap::from([("remove".into(), blake3::hash(b"old").to_hex().to_string())]),
+    )
+    .await?;
+    let invite = fb.share_code(ShareCodeKind::Temporary).await?;
+    fd.sync(&invite, true, false).await?;
+    let _ds = fd.serve();
+    assert_eq!(fd.index()?.unwrap().peer, pairing);
+    assert_eq!(fs::read(fd.directory.join("renamed"))?, b"second");
+    let (_e, fe) = device(root, "e");
+    assert!(fe.join_directory(&invite).await.is_err());
+    fs::write(fd.directory.join("new"), "via D")?;
+    fd.sync(&pairing, true, true).await?;
+    fb.sync(&pairing, true, true).await?;
+    fc.sync(&pairing, true, true).await?;
+    for folder in [&fb, &fc, &fd] {
+        assert_eq!(fs::read(folder.directory.join("renamed"))?, b"second");
+        assert_eq!(fs::read(folder.directory.join("new"))?, b"via D");
+        assert!(!folder.directory.join("one").exists());
+        assert!(!folder.directory.join("remove").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writes_preserve_conflict_and_last_copy() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let addr = "127.0.0.1:0".parse()?;
+    let (a, fa) = device(root, "a");
+    let (b, fb) = device(root, "b");
+    let an = a.start_peer(addr).await?;
+    let bn = b.start_peer(addr).await?;
+    let path = fa.directory.join("doc");
+    let other = fb.directory.join("doc");
+    fs::write(&path, "original")?;
+    let pairing = fa.create_repository().await?;
+    assert!(fa.release("doc").await.is_err());
+    let sa = fa.serve();
+    let invite = fa.share_code(ShareCodeKind::Temporary).await?;
+    fb.sync(&invite, true, false).await?;
+    let sb = fb.serve();
+    fs::write(&path, "from A")?;
+    fs::write(&other, "from B")?;
+    fa.sync(&pairing, true, true).await?;
+    fb.sync(&pairing, true, true).await?;
+    fa.sync(&pairing, true, true).await?;
+    let winner = fs::read(&path)?;
+    let loser = if winner == b"from A" {
+        b"from B"
+    } else {
+        b"from A"
+    };
+    assert_eq!(fs::read(&other)?, winner);
+    let mut conflicts = Vec::new();
+    for folder in [&fa, &fb] {
+        let dir = folder.directory.join(".RustSync/conflicts");
+        if dir.is_dir() {
+            for slot in fs::read_dir(&dir)? {
+                conflicts.push(fs::read(slot?.path().join("doc"))?);
+            }
+        }
+    }
+    assert!(conflicts.iter().any(|c| c == loser));
+    let (ra, rb) = tokio::join!(fa.release("doc"), fb.release("doc"));
+    assert!(ra.is_err() || rb.is_err());
+    if path.exists() && other.exists() {
+        fa.release("doc").await?;
+    }
+    let (remaining, released) = if path.exists() {
+        (&fa, &fb)
+    } else {
+        (&fb, &fa)
+    };
+    assert!(remaining.release("doc").await.is_err());
+    released.download("doc").await?;
+    assert_eq!(fs::read(&other)?, winner);
+    assert_eq!(fs::read(&path)?, winner);
+    drop((sa, sb));
+    an.stop().await?;
+    bn.stop().await?;
+    drop((a, fa, b, fb));
+    let (b, fb) = device(root, "b");
+    let _node = b.start_peer(addr).await?;
+    let _sb = fb.serve();
+    assert_eq!(fb.index()?.unwrap().peer, pairing);
+    let (_c, fc) = device(root, "c");
+    fc.sync(&fb.share_code(ShareCodeKind::Temporary).await?, true, false)
+        .await?;
+    assert_eq!(fs::read(fc.directory.join("doc"))?, winner);
+    Ok(())
+}

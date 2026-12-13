@@ -22,6 +22,10 @@ pub(crate) struct Change {
 }
 
 impl Change {
+    pub fn needs_upload(&self) -> bool {
+        self.revision > 0
+    }
+
     fn payload(&self) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&(
             "rustsync/change/1",
@@ -44,9 +48,16 @@ impl Change {
             file.validate()?;
             ensure!(file.path == self.path, "change path mismatch");
         }
+        if origin.as_bytes() == &share {
+            ensure!(
+                self.revision == 0 && self.base.is_none(),
+                "unexpected publisher base"
+            );
+        } else {
+            ensure!(self.revision > 0, "invalid base revision");
+        }
         ensure!(
-            self.revision > 0
-                && self.clock.len() <= crate::peer::MAX_ROUTES
+            self.clock.len() <= crate::peer::MAX_ROUTES
                 && self.clock.contains_key(&self.ticket.member)
                 && self.clock.values().all(|n| *n > 0 && *n < i64::MAX as u64),
             "invalid version vector"
@@ -83,6 +94,16 @@ pub(crate) struct View {
 }
 
 impl View {
+    // Signatures bind path, file (or tombstone), clock, author and repository.
+    // BTreeMap order makes the digest independent of arrival order.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        for edit in self.pending.values() {
+            hash.update(&edit.signature.to_bytes());
+        }
+        *hash.finalize().as_bytes()
+    }
+
     pub fn base(&self, files: Vec<FileEntry>) -> Vec<FileEntry> {
         if self.original.is_empty() {
             return files;
@@ -180,7 +201,9 @@ impl View {
                 }
                 return false;
             }
-            self.original.insert(path.clone(), files.remove(path));
+            if revision != 0 {
+                self.original.insert(path.clone(), files.remove(path));
+            }
             if let Some(file) = &edit.file {
                 files.insert(path.clone(), file.clone());
             }
@@ -242,6 +265,39 @@ mod tests {
                 .0
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn repository_events_have_no_publisher_revision_or_delegation_chain() {
+        let key = SecretKey::generate();
+        let share = *key.public().as_bytes();
+        let mut view = View::default();
+        let mut original = None;
+        for n in 0..20 {
+            let member = SecretKey::generate();
+            let ticket = Ticket::issue(&key, share, member.public()).unwrap();
+            assert!(!ticket.delegated());
+            let invalid = view
+                .sign(&member, &ticket, 42, "report".into(), None, None)
+                .unwrap();
+            assert!(invalid.verify(key.public(), share).is_err());
+            let edit = view
+                .sign(
+                    &member,
+                    &ticket,
+                    0,
+                    "report".into(),
+                    None,
+                    (n < 19).then(|| entry(&[n])),
+                )
+                .unwrap();
+            edit.verify(key.public(), share).unwrap();
+            original.get_or_insert_with(|| edit.clone());
+            view.merge(&[], 0, vec![edit]);
+        }
+        let digest = view.digest();
+        assert!(view.merge(&[], 0, vec![original.unwrap()]).0.is_empty());
+        assert_eq!(view.digest(), digest);
     }
 
     #[test]

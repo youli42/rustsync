@@ -612,7 +612,7 @@ impl HostedShare {
             origin,
             replica: peer::Replica {
                 ticket,
-                stamp,
+                stamp: Some(stamp),
                 block_upload: false,
             },
             listen: self.receiver.listen_address(),
@@ -661,7 +661,10 @@ impl Receiver {
         fs::create_dir_all(state)
             .with_context(|| format!("create state at {}", state.display()))?;
         let state = state.canonicalize().context("resolve state directory")?;
-        let router = network::Router::default();
+        let router = network::Router {
+            identity_state: state.clone(),
+            ..Default::default()
+        };
         router
             .replicas
             .write()
@@ -754,6 +757,7 @@ impl Receiver {
                 Some(route),
             );
         }
+        ensure!(!origin.is_repository(), "请先启动本机监听并启用此仓库");
         let (token, mode) = self
             .replica_client(origin, replica)?
             .invite(&self.with_direct_hosts(saved.clone()), kind)
@@ -772,7 +776,7 @@ impl Receiver {
     }
 
     fn parse_pairing(&self, pairing: &str) -> Result<network::Peer> {
-        if pairing.contains('@') {
+        if pairing.contains('@') || pairing.starts_with("rs3-") {
             return pairing.parse();
         }
         let (id, share) = match pairing.split_once('/') {
@@ -1231,6 +1235,27 @@ impl Receiver {
             None => self.received_hosts(&catalog, peer)?,
         };
         let previous = catalog.replica(peer)?;
+        if peer.is_repository() {
+            let replica = previous.context("请用任一成员的共享码加入仓库")?;
+            let client = self.replica_client(peer, replica.clone())?;
+            replica.ticket.verify(
+                peer.id,
+                peer.share.context("missing repository ID")?,
+                client.identity.public(),
+            )?;
+            let changes = client
+                .repository_changes(&predefined_hosts, directory_only)
+                .await?;
+            let entries = if changes.is_empty() && host_override.is_none() {
+                catalog.replica_index(replica.ticket.share)?.1
+            } else {
+                catalog.save_index(peer, &[], host_override, Some(&replica), changes, false)?
+            };
+            if let Err(error) = catalog.collect_garbage(&self.state) {
+                eprintln!("Cache cleanup skipped: {error:#}");
+            }
+            return Ok(entries);
+        }
         let origin = network::fetch_index(
             Catalog::open(&self.identity_state)?.identity()?,
             peer,
@@ -1269,9 +1294,10 @@ impl Receiver {
                             .as_ref()
                             .and_then(|index| index.replica.as_ref())
                             .is_none_or(|best| {
-                                index.replica.as_ref().is_some_and(|replica| {
-                                    replica.stamp.revision > best.stamp.revision
-                                })
+                                index
+                                    .replica
+                                    .as_ref()
+                                    .is_some_and(|replica| replica.revision() > best.revision())
                             })
                         {
                             best = Some(index);
@@ -1283,7 +1309,7 @@ impl Receiver {
                     None if desktop && token.is_none() => {
                         let (replica, entries) = catalog.signed_base(replica.ticket.share)?;
                         replica
-                            .stamp
+                            .legacy_stamp()?
                             .verify(peer.id, replica.ticket.share, &entries)?;
                         network::FetchedIndex::cached(replica, entries)
                     }
@@ -1309,20 +1335,20 @@ impl Receiver {
             && let Some(previous) = previous
         {
             // Keep the exact signed copy even when an older origin omits peer enrollment.
-            if peer::digest(&fetched.entries)? == previous.stamp.digest {
-                if previous.stamp.times_signature.is_some() {
+            if peer::digest(&fetched.entries)? == previous.legacy_stamp()?.digest {
+                if previous.legacy_stamp()?.times_signature.is_some() {
                     fetched.entries = catalog.signed_base(previous.ticket.share)?.1;
                 }
                 fetched.replica = Some(previous);
             }
         }
         if let Some(next) = fetched.replica.as_ref()
-            && next.stamp.times_signature.is_none()
+            && next.legacy_stamp()?.times_signature.is_none()
             && let Some(old) = catalog.replica(peer)?
             && old.ticket.share == next.ticket.share
-            && old.stamp.times_signature.is_some()
-            && old.stamp.revision == next.stamp.revision
-            && old.stamp.digest == next.stamp.digest
+            && old.legacy_stamp()?.times_signature.is_some()
+            && old.revision() == next.revision()
+            && old.legacy_stamp()?.digest == next.legacy_stamp()?.digest
         {
             fetched.entries = catalog.signed_base(old.ticket.share)?.1;
             fetched.replica = Some(old);
@@ -1417,6 +1443,9 @@ impl Receiver {
         }
         let (body, received) = match cached {
             Some(body) => body,
+            None if peer.is_repository() => {
+                anyhow::bail!("目前没有可用的文件副本，请等待持有该版本的设备上线")
+            }
             None => {
                 network::fetch_file(
                     Catalog::open(&self.identity_state)?.identity()?,

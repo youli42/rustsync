@@ -173,6 +173,20 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
+    // In a peer repository the share ID is its verification key. There is
+    // no privileged device or network address in the persistent pairing.
+    pub fn repository(id: EndpointId) -> Self {
+        Self {
+            id,
+            addr: ([0, 0, 0, 0], 0).into(),
+            share: Some(*id.as_bytes()),
+        }
+    }
+
+    pub fn is_repository(self) -> bool {
+        self.share.as_ref() == Some(self.id.as_bytes())
+    }
+
     pub fn folder_id(&self) -> String {
         self.share
             .map_or_else(|| self.to_string(), presence::share_label)
@@ -181,6 +195,9 @@ impl Peer {
 
 impl fmt::Display for Peer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_repository() {
+            return write!(f, "rs3-{}", self.id);
+        }
         write!(f, "{}@{}", self.id, self.addr)?;
         if let Some(share) = self.share {
             write!(f, "/{}", blake3::Hash::from_bytes(share))?;
@@ -193,6 +210,9 @@ impl FromStr for Peer {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self> {
+        if let Some(key) = s.strip_prefix("rs3-") {
+            return Ok(Self::repository(key.parse()?));
+        }
         let (id, addr) = s.split_once('@').context("expected device-id@ip:port")?;
         let (addr, share) = match addr.split_once('/') {
             Some((addr, share)) => (addr, Some(*blake3::Hash::from_hex(share)?.as_bytes())),
@@ -203,11 +223,16 @@ impl FromStr for Peer {
             !addr.ip().is_unspecified() && addr.port() != 0,
             "peer needs a reachable IP and port"
         );
-        Ok(Self {
+        let peer = Self {
             id: id.parse().context("invalid device ID")?,
             addr,
             share,
-        })
+        };
+        ensure!(
+            !peer.is_repository(),
+            "repository IDs have no device address"
+        );
+        Ok(peer)
     }
 }
 
@@ -226,6 +251,11 @@ impl std::error::Error for StaleFile {}
 #[derive(Serialize, Deserialize)]
 enum Request {
     Changes,
+    RepositoryChanges([u8; 32]),
+    VerifyCopy {
+        path: String,
+        hash: String,
+    },
     Redeem {
         share: ShareId,
         token: [u8; 32],
@@ -299,6 +329,7 @@ enum Response {
     BlockPlan,
     Changes,
     Delegated(Replica),
+    Admitted([u8; 32]),
     Selected,
     Joined,
     Stored,
@@ -468,6 +499,7 @@ pub(crate) async fn start_replica(
 
 #[derive(Clone, Default)]
 pub(crate) struct Router {
+    pub identity_state: PathBuf,
     pub origins: Arc<RwLock<BTreeMap<ShareId, Arc<Origin>>>>,
     pub replicas: Arc<RwLock<BTreeMap<PathBuf, watch::Sender<()>>>>,
 }
@@ -729,7 +761,7 @@ async fn handle_routed(
         tokio::select! {
             biased;
             _=registration.changed()=>Ok(()),
-            result=handle_replica(conn,&state,direct_peers,identity,(send,recv,request))=>result,
+            result=handle_replica(conn,&state,&router.identity_state,direct_peers,identity,(send,recv,request))=>result,
         }
     } else {
         write_frame(
@@ -1160,7 +1192,7 @@ fn register(
     Ok(Response::Registered {
         replica: Replica {
             ticket,
-            stamp,
+            stamp: Some(stamp),
             block_upload: origin.writable_directory().is_ok()
                 && Catalog::open(&origin.state)?
                     .load_storage()?
@@ -1196,13 +1228,14 @@ fn remember_announcement(
 async fn handle_replica(
     conn: Connection,
     state: &Path,
+    identity_state: &Path,
     direct_peers: &DirectPeers,
     identity: &SecretKey,
     (mut send, recv, request): (SendStream, RecvStream, Request),
 ) -> Result<()> {
     let device = conn.remote_id();
     if let Request::Redeem { share, token } = request {
-        let reply = invite::redeem(state, identity, device, share, token)
+        let reply = invite::redeem(state, identity_state, identity, device, share, token)
             .unwrap_or_else(|_| Response::Error("共享码无效、已过期或已使用".into()));
         write_frame(&mut send, &encode(&reply, RESPONSE_LIMIT)?).await?;
         send.finish()?;
@@ -1274,13 +1307,15 @@ async fn handle_replica(
     let mut tracked = None;
     while let Ok(Ok((send, mut recv))) = timeout(IO_TIMEOUT, conn.accept_bi()).await {
         match read_frame(&mut recv, REQUEST_LIMIT).await? {
-            Request::Changes => {
+            request @ (Request::Changes | Request::RepositoryChanges(_)) => {
                 let mut send = send;
-                let changes: Vec<_> = Catalog::open(state)?
-                    .member_view()?
-                    .pending
-                    .into_values()
-                    .collect();
+                let view = Catalog::open(state)?.member_view()?;
+                let unchanged = matches!(request, Request::RepositoryChanges(digest) if digest == view.digest());
+                let changes: Vec<_> = if unchanged {
+                    Vec::new()
+                } else {
+                    view.pending.into_values().collect()
+                };
                 write_frame(&mut send, &encode(&Response::Changes, RESPONSE_LIMIT)?).await?;
                 for batch in changes.chunks(128) {
                     write_frame(&mut send, &encode(&batch, RESPONSE_LIMIT)?).await?;
@@ -1317,10 +1352,27 @@ async fn handle_replica(
                 let mut send = send;
                 send_reports(&mut send, reports).await?;
             }
+            Request::VerifyCopy { path, hash } if origin.as_bytes() == &share => {
+                let state = state.to_owned();
+                let result = tokio::task::spawn_blocking(move || -> Result<()> {
+                    let _guard = Catalog::try_lock_replication(&state)?;
+                    Catalog::open(&state)?.replica_file(share, &path, &hash)?;
+                    Ok(())
+                })
+                .await?;
+                let reply = if result.is_ok() {
+                    Response::Stored
+                } else {
+                    Response::Conflict
+                };
+                let mut send = send;
+                write_frame(&mut send, &encode(&reply, RESPONSE_LIMIT)?).await?;
+                send.finish()?;
+            }
             Request::Hold { path, hash, hold } if device == origin => {
                 respond_hold(send, state, share, path, hash, hold).await?;
             }
-            Request::Index => {
+            Request::Index if origin.as_bytes() != &share => {
                 if conn.alpn() != presence::mesh::ALPN {
                     tracked
                         .get_or_insert_with(|| (direct_peers.track(device), group.track(device)));
@@ -1329,7 +1381,7 @@ async fn handle_replica(
                 let (replica, entries) =
                     tokio::task::spawn_blocking(move || Catalog::open(&state)?.signed_base(share))
                         .await??;
-                send_index(send, &entries, Some(replica.stamp)).await?;
+                send_index(send, &entries, replica.stamp).await?;
             }
             Request::ImageIndex(batch) => {
                 image_index::serve(
@@ -1791,7 +1843,7 @@ pub(crate) async fn fetch_index(
             )) => {
                 let share = replica.ticket.share;
                 replica.ticket.verify(peer.id, share, identity.public())?;
-                replica.stamp.verify(peer.id, share, &entries)?;
+                replica.legacy_stamp()?.verify(peer.id, share, &entries)?;
                 let mut catalog = Catalog::open(state)?;
                 catalog.remember_routes(peer.id, share, &routes)?;
                 if let Some(name) = device_name.filter(|name| {
@@ -1903,7 +1955,7 @@ impl ReplicaClient<'_> {
         let mut peers: Vec<_> = self
             .presence_targets(Vec::new())?
             .into_iter()
-            .skip(1)
+            .filter(|(peer, _)| peer.id != self.origin.id)
             .map(|(peer, _)| peer)
             .collect();
         peers.sort_by_key(|p| !active.contains(&p.id));
@@ -1926,7 +1978,10 @@ impl ReplicaClient<'_> {
     pub fn presence_targets(&self, hosts: Vec<String>) -> Result<Vec<(Peer, Vec<String>)>> {
         // Read and verify the directory once per discovery round. Addresses
         // observed by neighbors are ephemeral and never overwrite signed ones.
-        let mut targets = vec![(self.origin, hosts)];
+        let mut targets = Vec::new();
+        if !self.origin.is_repository() {
+            targets.push((self.origin, hosts.clone()));
+        }
         let mut observed = self.group()?.candidates();
         let local = self.identity.public();
         for route in Catalog::open(self.state)?.routes(self.replica.ticket.share)? {
@@ -1959,6 +2014,11 @@ impl ReplicaClient<'_> {
                 );
             }
         }
+        if self.origin.is_repository() {
+            for (_, alternatives) in &mut targets {
+                alternatives.extend_from_slice(&hosts);
+            }
+        }
         for (id, addresses) in observed {
             let mut addresses = addresses.into_iter();
             if let Some(addr) = addresses.next() {
@@ -1989,7 +2049,7 @@ impl ReplicaClient<'_> {
         peer: Peer,
         hosts: &[String],
     ) -> Result<Connection> {
-        let alternatives = if peer.id == self.origin.id {
+        let alternatives = if peer.id == self.origin.id || !hosts.is_empty() {
             hosts.to_vec()
         } else {
             self.alternatives(peer)?
@@ -2035,7 +2095,8 @@ impl ReplicaClient<'_> {
 
     pub async fn inventory(&self, hosts: &[String], files: &[FileEntry]) -> Result<Reports> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
-        let offline = Catalog::open(self.state)?.member_view()?.offline;
+        let offline =
+            self.origin.is_repository() || Catalog::open(self.state)?.member_view()?.offline;
         let result = async {
             ensure!(!offline, "use member inventories");
             let conn = routed_dial(
@@ -2088,7 +2149,7 @@ impl ReplicaClient<'_> {
                         reports.times.insert(id, crate::storage::now());
                     }
                 }
-                if reports.copies.is_empty() {
+                if reports.copies.is_empty() && !self.origin.is_repository() {
                     Err(err)
                 } else {
                     Ok(reports)
@@ -2097,6 +2158,27 @@ impl ReplicaClient<'_> {
         };
         endpoint.close().await;
         result
+    }
+
+    pub async fn verify_other_copy(&self, file: &FileEntry) -> Result<()> {
+        let peers = self.candidates()?;
+        let ep = endpoint(self.identity.clone(), None).await?;
+        let mut verified = false;
+        for peer in peers {
+            let check = Request::VerifyCopy {
+                path: file.path.clone(),
+                hash: file.hash.clone(),
+            };
+            if let Ok(conn) = self.connect(&ep, peer, &[]).await
+                && let Ok((_, Response::Stored)) = request_within(&conn, check, INDEX_TIMEOUT).await
+            {
+                verified = true;
+                break;
+            }
+        }
+        ep.close().await;
+        ensure!(verified, "其他在线设备没有可验证的完整副本，已保留本机文件");
+        Ok(())
     }
 
     pub fn hold_candidates(
@@ -2371,7 +2453,9 @@ impl ReplicaClient<'_> {
     pub async fn announce(&self, hosts: &[String], offset: usize) -> Result<()> {
         let endpoint = endpoint(self.identity.clone(), None).await?;
         let result = async {
-            let _ = self.connect(&endpoint, self.origin, hosts).await;
+            if !self.origin.is_repository() {
+                let _ = self.connect(&endpoint, self.origin, hosts).await;
+            }
             let mut peers = self.candidates()?;
             if !peers.is_empty() {
                 let start = offset % peers.len();
@@ -2387,11 +2471,73 @@ impl ReplicaClient<'_> {
         result
     }
 
-    async fn read_changes(&self, conn: &Connection) -> Result<Vec<crate::changes::Change>> {
+    // Poll a rotating set of neighbors. Prefer connected devices so a retired
+    // member cannot delay each scan. On restart try the persisted routes.
+    pub async fn repository_changes(
+        &self,
+        hosts: &[String],
+        directory_only: bool,
+    ) -> Result<Vec<crate::changes::Change>> {
+        let active = self.group()?.connected();
+        let mut targets = self.presence_targets(hosts.to_vec())?;
+        if targets.iter().any(|(peer, _)| active.contains(&peer.id)) {
+            targets.retain(|(peer, _)| active.contains(&peer.id));
+        }
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let offset = (crate::storage::now() / 3000) as usize % targets.len();
+        targets.rotate_left(offset);
+        let catalog = Catalog::open(self.state)?;
+        let digest = catalog.member_view()?.digest();
+        let ep = endpoint(self.identity.clone(), None).await?;
+        let poll = |target: Option<(Peer, Vec<String>)>, images: bool| {
+            let ep = &ep;
+
+            async move {
+                let Some((peer, hosts)) = target else {
+                    return Ok(Vec::new());
+                };
+                let conn = self.connect(ep, peer, &hosts).await?;
+                let edits = self.read_changes(&conn, Some(digest)).await?;
+                if images && !directory_only {
+                    let entries = Catalog::open(self.state)?
+                        .replica_index(self.replica.ticket.share)?
+                        .1;
+                    image_index::sync(&conn, self.state, &entries).await;
+                }
+                anyhow::Ok(edits)
+            }
+        };
+        let mut targets = targets.into_iter();
+        let (a, b, c) = tokio::join!(
+            poll(targets.next(), true),
+            poll(targets.next(), false),
+            poll(targets.next(), false)
+        );
+        ep.close().await;
         let mut changes = Vec::new();
-        if self.origin.share.is_some()
-            && let Ok((mut stream, Response::Changes)) = request(conn, Request::Changes).await
-        {
+        for result in [a, b, c] {
+            match result {
+                Ok(batch) => changes.extend(batch),
+                Err(error) => eprintln!("Peer index unavailable: {error:#}"),
+            }
+        }
+        Ok(changes)
+    }
+
+    async fn read_changes(
+        &self,
+        conn: &Connection,
+        digest: Option<[u8; 32]>,
+    ) -> Result<Vec<crate::changes::Change>> {
+        let mut changes = Vec::new();
+        if self.origin.share.is_some() {
+            let query = digest.map_or(Request::Changes, Request::RepositoryChanges);
+            let Ok((mut stream, Response::Changes)) = request(conn, query).await else {
+                ensure!(digest.is_none(), "peer did not return repository changes");
+                return Ok(changes);
+            };
             let mut total = 0;
             loop {
                 let frame = read_payload(&mut stream, RESPONSE_LIMIT).await?;
@@ -2429,7 +2575,7 @@ impl ReplicaClient<'_> {
         let mut changes = Vec::new();
         for peer in peers.into_iter().take(2) {
             if let Ok(conn) = self.connect(&ep, peer, &[]).await
-                && let Ok(more) = self.read_changes(&conn).await
+                && let Ok(more) = self.read_changes(&conn, None).await
             {
                 changes.extend(more);
             }
@@ -2451,11 +2597,11 @@ impl ReplicaClient<'_> {
             };
             let entries = read_index(recv).await?;
             stamp.verify(self.origin.id, self.replica.ticket.share, &entries)?;
-            let changes = self.read_changes(&conn).await?;
-            if stamp.revision < self.replica.stamp.revision {
+            let changes = self.read_changes(&conn, None).await?;
+            if stamp.revision < self.replica.revision() {
                 let (r, base) =
                     Catalog::open(self.state)?.signed_base(self.replica.ticket.share)?;
-                r.stamp
+                r.legacy_stamp()?
                     .verify(self.origin.id, self.replica.ticket.share, &base)?;
                 let mut index = FetchedIndex::cached(r, base);
                 index.changes = changes;
@@ -2468,7 +2614,7 @@ impl ReplicaClient<'_> {
                 replica: Some(Replica {
                     block_upload: self.replica.block_upload,
                     ticket: self.replica.ticket.clone(),
-                    stamp,
+                    stamp: Some(stamp),
                 }),
             })
         }
