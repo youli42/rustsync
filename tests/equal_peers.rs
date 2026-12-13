@@ -1,6 +1,65 @@
 use rustsync::{FolderReplica, Receiver, ShareCodeKind, StorageOptions, blocks};
 use std::{collections::BTreeMap, fs, path::Path};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_on_a_different_peer_after_receiver_restart() -> anyhow::Result<()> {
+    use std::time::Duration;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let addr = "127.0.0.1:0".parse()?;
+    let (a, fa) = device(root, "a");
+    let (b, fb) = device(root, "b");
+    let (c, fc) = device(root, "c");
+    let _an = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    let mut bytes = vec![0; 16 * 1024 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    fs::write(fa.directory.join("movie"), &bytes)?;
+    fa.create_repository().await?;
+    let sa = fa.serve();
+    fb.sync(&fa.share_code(ShareCodeKind::Temporary).await?, true, false)
+        .await?;
+    let sb = fb.serve();
+    fc.set_storage_options(StorageOptions {
+        block_store: true,
+        ..Default::default()
+    })?;
+    fc.set_sync_mode(rustsync::SyncMode::Selective)?;
+    fc.join_repository(&fb.share_code(ShareCodeKind::Temporary).await?)
+        .await?;
+    drop(sa);
+    let file = fc.directory.join(".RustSync/blocks.sqlite3");
+    let job = tokio::spawn(async move { fc.download("movie").await });
+    tokio::time::timeout(Duration::from_secs(40), async {
+        while c.transfer_status().received_bytes < 1024 * 1024 {
+            assert!(!job.is_finished(), "download ended before interruption");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await?;
+    job.abort();
+    assert!(job.await.unwrap_err().is_cancelled());
+    drop((sb, c));
+    let _again = fa.serve();
+    let db = rusqlite::Connection::open(&file)?;
+    let saved: i64 = db.query_row(
+        "SELECT coalesce(sum(length(data)),0) FROM incoming",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(saved > 0 && saved < bytes.len() as i64);
+    let (restarted, folder) = device(root, "c");
+    let received = folder.download("movie").await?;
+    assert_eq!(received, restarted.transfer_status().received_bytes);
+    assert_eq!(received + saved as u64, bytes.len() as u64);
+    assert_eq!(fs::read(folder.directory.join("movie"))?, bytes);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM incoming", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
 fn device(root: &Path, name: &str) -> (Receiver, FolderReplica) {
     let device = Receiver::open(&root.join(name)).unwrap();
     let path = root.join(format!("{name}-files"));
