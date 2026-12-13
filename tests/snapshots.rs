@@ -110,3 +110,78 @@ fn export_is_scoped_to_the_snapshot_and_rejects_sync_destinations() -> Result<()
     assert!(snapshots::export(&dir, id, None, &other).is_err());
     Ok(())
 }
+
+#[test]
+fn compare_detects_same_length_edits_and_zero_byte_presence_without_writes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    fs::write(dir.join("a"), "abc")?;
+    fs::write(dir.join("unchanged"), "same")?;
+    fs::write(dir.join("empty"), "")?;
+    let base = snapshots::create(dir)?;
+    fs::write(dir.join("a"), "xyz")?;
+    fs::rename(dir.join("empty"), dir.join("added"))?;
+    let second = snapshots::create(dir)?;
+    let stats = blocks::inspect(dir)?;
+    for target in [None, Some(second)] {
+        let report = snapshots::compare(dir, base, target)?;
+        let page = report.page(0)?;
+        let s = page.summary;
+        assert_eq!((s.added, s.modified, s.removed, s.unchanged), (1, 1, 1, 1));
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|x| (x.path.as_str(), x.before, x.after))
+                .collect::<Vec<_>>(),
+            [
+                ("a", Some(3), Some(3)),
+                ("added", None, Some(0)),
+                ("empty", Some(0), None)
+            ]
+        );
+        assert!(!page.more);
+    }
+    fs::write(dir.join("unsynced"), "not captured")?;
+    assert_eq!(
+        snapshots::compare(dir, base, None)?.page(0)?.summary.added,
+        2
+    );
+    assert_eq!(
+        snapshots::compare(dir, second, Some(base))?.page(0)?.items[1].before,
+        Some(0)
+    );
+    assert_eq!(
+        snapshots::compare(dir, base, Some(base))?
+            .page(0)?
+            .items
+            .len(),
+        0
+    );
+    assert_eq!(snapshots::list(dir, false, None)?.items.len(), 2);
+    assert_eq!(blocks::inspect(dir)?.stored_bytes, stats.stored_bytes);
+    assert_eq!(fs::read_to_string(dir.join("unsynced"))?, "not captured");
+    Ok(())
+}
+
+#[test]
+fn comparison_pages_are_stable_and_reject_damaged_manifests() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    fs::write(dir.join("base"), "unchanged")?;
+    let id = snapshots::create(dir)?;
+    for n in 0..103 {
+        fs::write(dir.join(format!("file{n:03}")), "")?;
+    }
+    let report = snapshots::compare(dir, id, None)?;
+    fs::write(dir.join("a"), "changed after comparison")?;
+    assert_eq!(report.page(0)?.items.len(), 50);
+    assert!(report.page(50)?.more);
+    assert_eq!(report.page(50)?.items[0].path, "file050");
+    assert_eq!(report.page(100)?.items.len(), 3);
+    assert!(!report.page(100)?.more);
+    assert!(report.page(usize::MAX).is_err());
+    let db = rusqlite::Connection::open(dir.join(".RustSync/blocks.sqlite3"))?;
+    db.execute("UPDATE snapshots SET digest='damaged'", [])?;
+    assert!(snapshots::compare(dir, id, None).is_err());
+    Ok(())
+}

@@ -1063,6 +1063,7 @@ async function loadNetwork() {
 }
 
 function openAppSettings() {
+  releaseComparison();
   const { address, port } = socketParts(network.bind);
   listenAddressInput.value = address;
   listenAddressInput.setCustomValidity('');
@@ -1140,6 +1141,7 @@ async function openRepoSettings(repoId) {
   if (!repo) return;
   closeRepoMenus();
   selectRepo(repoId);
+  releaseComparison();
   const view = storageView = { id: repo.backendId, sizesRequest: 0 };
   byId('snapshotPanel').hidden = true;
   byId('snapshotItems').replaceChildren();
@@ -1350,39 +1352,124 @@ async function showSnapshotFiles(view, item, cursors = []) {
   }
 }
 
+function releaseComparison(view = storageView) {
+  const generation = view?.comparison;
+  if (!generation) return;
+  view.comparison = null;
+  void invoke('comparison_page', { id: view.id, generation, offset: null }).catch(console.error);
+}
+window.releaseSnapshotComparison = releaseComparison;
+
+function comparisonTarget(view, item, base) {
+  const row = document.createElement('div');
+  row.className = 'setting-row flex-wrap';
+  const label = document.createElement('span');
+  label.textContent = `快照 #${item.id} · ${new Date(item.created_ms).toLocaleString()} · ${item.files} 个文件`;
+  row.append(label);
+  if (item.id === base) row.append(snapshotButton('取消选择', () => showSnapshots(view, false)));
+  else row.append(snapshotButton('与此快照比较', () => showComparison(view, base, item.id)));
+  return row;
+}
+
+function differenceRow(view, base, target, change) {
+  const missing = target === null ? '本机缺少' : '已移除';
+  const kind = change.before === null ? '新增' : change.after === null ? missing : '已修改';
+  const size = value => value === null ? '无' : formatBytes(value);
+  const description = `${kind} · ${change.path} · ${size(change.before)} → ${size(change.after)}`;
+  const source = change.before === null ? target : base;
+  if (source !== null) {
+    return snapshotRow(view, { id: source, trash: false }, {
+      path: change.path, description: description + ` · 操作来源 #${source}`,
+    });
+  }
+  const label = document.createElement('div');
+  label.className = 'setting-row break-all';
+  label.textContent = description;
+  return label;
+}
+
+async function showComparison(view, base, target, offset = 0, generation = null) {
+  if (view !== storageView || view.snapshotBusy) return;
+  const status = byId('snapshotStatus');
+  const box = byId('snapshotItems');
+  view.snapshotBusy = true;
+  for (const id of snapshotControls) byId(id).disabled = true;
+  byId('snapshotPrev').hidden = byId('snapshotNext').hidden = true;
+  box.replaceChildren();
+  status.textContent = target === null && !generation
+    ? '正在读取并校验本机工作目录，文件较多时可能需要几分钟…' : '正在比较快照…';
+  const current = () => view === storageView && state.settingsScope === 'repo';
+  try {
+    let page;
+    if (generation === null) {
+      const result = await invoke('compare_snapshots', { id: view.id, base, target });
+      page = result.page;
+      generation = result.generation;
+      if (page.more) view.comparison = generation;
+    } else {
+      page = await invoke('comparison_page', { id: view.id, generation, offset });
+    }
+    if (!current()) return releaseComparison(view);
+    const { added, removed, modified, unchanged } = page.summary;
+    const dest = target === null ? '本机工作目录' : '快照 #' + target;
+    status.textContent = `快照 #${base} → ${dest} · 新增 ${added} · 修改 ${modified} · ${target === null ? '本机缺少' : '移除'} ${removed} · 未变 ${unchanged}`;
+    if (target === null) status.textContent += '。只比较本机已下载的文件，缺少不代表远端已删除。';
+    if (added + modified + removed === 0) status.textContent += ' 文件内容一致。';
+    else status.textContent += ` 第 ${offset / 50 + 1} 页`;
+    box.scrollTop = 0;
+    for (const change of page.items) box.append(differenceRow(view, base, target, change));
+    if (offset > 0) box.append(snapshotButton('上一页', () => showComparison(view, base, target, offset - 50, generation)));
+    if (page.more) box.append(snapshotButton('下一页', () => showComparison(view, base, target, offset + 50, generation)));
+  } catch (error) {
+    if (current()) status.textContent = '比较失败，' + String(error);
+  } finally {
+    view.snapshotBusy = false;
+    if (view === storageView) {
+      for (const id of snapshotControls) byId(id).disabled = false;
+      box.append(snapshotButton('返回快照', () => showSnapshots(view, false, view.snapshotPage.cursors)));
+    }
+  }
+}
+
 function snapshotRow(view, item, entry = null) {
   const row = document.createElement('div');
   row.className = 'setting-row flex-wrap';
   const label = document.createElement('span');
   label.className = 'break-all';
-  const title = item.trash ? `#${item.id} · ${item.first_path}` : `快照 #${item.id} · ${item.files} 个文件`;
-  label.textContent = title + ' · ' + new Date(item.created_ms).toLocaleString() + ' · ' + formatBytes(item.bytes);
   if (entry) {
-    label.textContent = entry.path + ' · ' + formatBytes(entry.size);
-    label.title = entry.hash;
+    label.textContent = entry.description ?? (entry.path + ' · ' + formatBytes(entry.size));
+    if (entry.hash) label.title = entry.hash;
+  } else {
+    const title = item.trash ? `#${item.id} · ${item.first_path}` : `快照 #${item.id} · ${item.files} 个文件`;
+    label.textContent = title + ' · ' + new Date(item.created_ms).toLocaleString() + ' · ' + formatBytes(item.bytes);
   }
   row.append(label);
   if (item.pending) {
     label.textContent += ' · 删除中断，暂存文件待核验';
-    row.append(snapshotButton('保全暂存文件', () => showSnapshots(view, true, [], 'rescue', item.id)));
+    row.append(snapshotButton('保全暂存文件', () => showSnapshots(view, true, [], { action: 'rescue', snapshot: item.id })));
   }
   for (const [action, text, confirm] of [['recover', '恢复副本', '确认恢复并同步'], ['remove', '删除', '确认永久删除']]) {
     if ((entry || item.pending) && action === 'remove') continue;
     const button = snapshotButton(text, () => {
-      if (button.textContent === confirm) return showSnapshots(view, item.trash, [], action, item.id, entry?.path);
+      if (button.textContent === confirm) return showSnapshots(view, item.trash, [], { action, snapshot: item.id, selection: entry?.path });
       button.textContent = confirm;
       button.addEventListener('blur', () => { button.textContent = text; }, { once: true });
     });
     row.append(button);
   }
   if (!state.android) row.append(snapshotButton('导出到仓库外', () =>
-    showSnapshots(view, item.trash, view.snapshotPage.cursors, 'export', item.id, entry?.path)));
-  if (!entry && !item.trash) row.append(snapshotButton('浏览文件', () => showSnapshotFiles(view, item)));
+    showSnapshots(view, item.trash, view.snapshotPage.cursors, { action: 'export', snapshot: item.id, selection: entry?.path })));
+  if (!entry && !item.trash) {
+    row.append(snapshotButton('比较', () => showSnapshots(view, false, view.snapshotPage.cursors, { base: item.id })));
+    row.append(snapshotButton('浏览文件', () => showSnapshotFiles(view, item)));
+  }
   return row;
 }
 
-async function showSnapshots(view, trash, cursors = [], action = null, snapshot = null, selection = null) {
+async function showSnapshots(view, trash, cursors = [], options = {}) {
+  const { action = null, snapshot = null, selection = null, base = null } = options;
   if (!view || view !== storageView || view.snapshotBusy) return;
+  releaseComparison(view);
   view.snapshotBusy = true;
   const status = byId('snapshotStatus');
   const title = trash ? '本机回收站' : '本机快照';
@@ -1403,10 +1490,16 @@ async function showSnapshots(view, trash, cursors = [], action = null, snapshot 
     }
     const page = await invoke('local_snapshots', { id: view.id, trash, before: cursors.at(-1) ?? null });
     if (view !== storageView) return;
-    view.snapshotPage = { trash, cursors, next: page.next_before };
+    view.snapshotPage = { trash, cursors, next: page.next_before, base };
     byId('snapshotPrev').hidden = !cursors.length;
     byId('snapshotNext').hidden = !page.next_before;
     items.scrollTop = 0;
+    if (base !== null) {
+      status.textContent = `基准快照 #${base} · 选择另一份快照，或比较本机目录中的所有普通文件。`;
+      items.append(snapshotButton('与本机目录比较', () => showComparison(view, base, null)));
+      for (const item of page.items) items.append(comparisonTarget(view, item, base));
+      return;
+    }
     items.replaceChildren(...page.items.map(item => snapshotRow(view, item)));
     status.textContent = [result, title, page.items.length ? `第 ${cursors.length + 1} 页` : '暂无记录'].filter(Boolean).join(' · ');
   } catch (error) {
@@ -1417,16 +1510,16 @@ async function showSnapshots(view, trash, cursors = [], action = null, snapshot 
   }
 }
 
-byId('snapshotCreate').addEventListener('click', () => showSnapshots(storageView, false, [], 'create'));
+byId('snapshotCreate').addEventListener('click', () => showSnapshots(storageView, false, [], { action: 'create' }));
 byId('snapshotList').addEventListener('click', () => showSnapshots(storageView, false));
 byId('snapshotTrash').addEventListener('click', () => showSnapshots(storageView, true));
 byId('snapshotPrev').addEventListener('click', () => {
   const page = storageView?.snapshotPage;
-  if (page?.cursors.length) return showSnapshots(storageView, page.trash, page.cursors.slice(0, -1));
+  if (page?.cursors.length) return showSnapshots(storageView, page.trash, page.cursors.slice(0, -1), { base: page.base });
 });
 byId('snapshotNext').addEventListener('click', () => {
   const page = storageView?.snapshotPage;
-  if (page?.next) return showSnapshots(storageView, page.trash, [...page.cursors, page.next]);
+  if (page?.next) return showSnapshots(storageView, page.trash, [...page.cursors, page.next], { base: page.base });
 });
 
 async function showHistory(view, action = 'list', version = null, cursors = []) {

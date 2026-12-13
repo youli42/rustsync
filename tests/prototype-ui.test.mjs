@@ -1192,3 +1192,71 @@ test('回收站的未完成删除可保全，保全前不得直接清理，失�
   assert.ok(row().some(b => b.textContent === '删除'));
   assert.ok(!row().some(b => b.textContent === '保全暂存文件'));
 });
+
+test('快照比较支持分页、空文件和按来源导出，退出后释放缓存', async () => {
+  const ui = desktop([share('A', [])]);
+  const el = ui.byId;
+  const calls = [];
+  const summary = { added:1, removed:1, modified:49, unchanged:10 };
+  ui.core.invoke = async (command, args) => {
+    if (command === 'storage_options') return { block_store:true };
+    if (command === 'index_sizes') return [0,0];
+    calls.push({ command, ...args });
+    if (command === 'local_snapshots') return { items: [20,19].map(id => ({ id, trash:false, files:60, bytes:10, created_ms:1 })) };
+    if (command === 'compare_snapshots') return { generation:7, page:{summary, more:true, items:[
+      {path:'empty',before:0,after:null}, {path:'new',before:null,after:0}, {path:'<title>',before:2,after:2},
+    ]}};
+    if (command === 'comparison_page') return args.offset === null ? null : {summary,more:false,items:[{path:'tail',before:3,after:4}]};
+    if (command === 'export_snapshot') return '完成';
+    throw Error(command);
+  };
+  const rows = () => el('snapshotItems').children;
+  const click = (children,text) => children.find(b => b.textContent === text).listeners.click();
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  await el('snapshotList').listeners.click();
+  await click(rows()[1].children,'比较');
+  await click(rows()[1].children,'与此快照比较');
+  assert.deepEqual(calls.at(-1),{command:'compare_snapshots',id:'A',base:19,target:20});
+  assert.match(el('snapshotStatus').textContent,/快照 #19 → 快照 #20/);
+  assert.match(rows()[0].children[0].textContent,/已移除.*来源 #19/);
+  assert.match(rows()[1].children[0].textContent,/新增.*来源 #20/);
+  assert.match(rows()[2].children[0].textContent,/已修改.*<title>/);
+  await click(rows(),'下一页');
+  assert.equal(calls.at(-1).offset,50);
+  assert.equal(calls.at(-1).generation,7);
+  await click(rows()[0].children,'导出到仓库外');
+  assert.ok(calls.some(c => c.command==='comparison_page' && c.offset===null && c.generation===7));
+  assert.deepEqual(calls.find(c => c.command==='export_snapshot'),{command:'export_snapshot',id:'A',snapshot:19,selection:'tail'});
+  await click(rows()[0].children,'比较');
+  await click(rows(),'与本机目录比较');
+  assert.equal(calls.at(-1).target,null);
+  assert.match(el('snapshotStatus').textContent,/缺少不代表远端已删除/);
+  assert.equal(rows()[1].children,undefined);
+  assert.match(rows()[1].textContent,/新增/);
+  ui.closeSettings();
+  assert.deepEqual(calls.at(-1),{command:'comparison_page',id:'A',generation:7,offset:null});
+  assert.ok(!calls.some(c => c.command==='change_snapshot'));
+});
+
+test('切换仓库后忽略迟到的快照比较并释放原结果', async () => {
+  const ui = desktop([share('A', []),share('B', [])]);
+  let finish, released;
+  ui.core.invoke = async (command,args) => {
+    if (command === 'storage_options') return {block_store:true};
+    if (command === 'index_sizes') return [0,0];
+    if (command === 'local_snapshots') return {items:[{id:5,trash:false,files:1,bytes:1,created_ms:1}]};
+    if (command === 'compare_snapshots') return new Promise(resolve => { finish=resolve; });
+    if (command === 'comparison_page') released={...args};
+  };
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  await ui.byId('snapshotList').listeners.click();
+  const box=ui.byId('snapshotItems');
+  await box.children[0].children.find(b=>b.textContent==='比较').listeners.click();
+  const pending=box.children[0].listeners.click();
+  await ui.openRepoSettings(ui.state.repos[1].id);
+  finish({generation:6,page:{more:true}});
+  await pending;
+  assert.deepEqual(released,{id:'A',generation:6,offset:null});
+  assert.equal(ui.byId('snapshotPanel').hidden,true);
+  assert.equal(box.children.length,0);
+});

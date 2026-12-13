@@ -1318,6 +1318,7 @@
     }
 
     function closeSettings() {
+      window.releaseSnapshotComparison?.();
       state.settingsScope = null;
       document.getElementById('browserView').classList.remove('hidden');
       document.getElementById('rightSidebar').classList.remove('hidden');

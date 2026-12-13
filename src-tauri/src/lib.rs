@@ -662,6 +662,78 @@ async fn local_snapshots(
     .map_err(message)?
 }
 
+// Retain only one report. A stale page request must never return paths
+// belonging to a newer comparison or a different repository.
+#[derive(Default)]
+struct ComparisonCache {
+    generation: u64,
+    current: Option<(String, rustsync::snapshots::Comparison)>,
+}
+
+#[derive(Serialize)]
+struct ComparisonResult {
+    generation: u64,
+    page: rustsync::snapshots::ComparisonPage,
+}
+
+#[tauri::command]
+async fn compare_snapshots(
+    desktop: State<'_, Desktop>,
+    cache: State<'_, async_runtime::Mutex<ComparisonCache>>,
+    id: String,
+    base: i64,
+    target: Option<i64>,
+) -> Result<ComparisonResult, String> {
+    let directory = repository_directory(&desktop, &id).await?;
+    let mut cache = cache
+        .try_lock()
+        .map_err(|_| "另一项快照比较正在进行，请稍后重试")?;
+    cache.current = None;
+    let report = async_runtime::spawn_blocking(move || {
+        rustsync::snapshots::compare(&directory, base, target).map_err(message)
+    })
+    .await
+    .map_err(message)??;
+    let page = report.page(0).map_err(message)?;
+    cache.generation += 1;
+    if page.more {
+        cache.current = Some((id, report));
+    }
+    Ok(ComparisonResult {
+        generation: cache.generation,
+        page,
+    })
+}
+
+#[tauri::command]
+async fn comparison_page(
+    desktop: State<'_, Desktop>,
+    cache: State<'_, async_runtime::Mutex<ComparisonCache>>,
+    id: String,
+    generation: u64,
+    offset: Option<usize>,
+) -> Result<Option<rustsync::snapshots::ComparisonPage>, String> {
+    if offset.is_some() {
+        desktop.repository(&id).await?;
+    }
+    let mut cache = cache.lock().await;
+    if generation != cache.generation || cache.current.as_ref().is_none_or(|(repo, _)| repo != &id)
+    {
+        return if offset.is_none() {
+            Ok(None)
+        } else {
+            Err("比较结果已失效，请重新比较".into())
+        };
+    }
+    if let Some(offset) = offset {
+        let (_, report) = cache.current.as_ref().ok_or("请重新比较")?;
+        report.page(offset).map(Some).map_err(message)
+    } else {
+        cache.current = None;
+        Ok(None)
+    }
+}
+
 #[tauri::command]
 async fn snapshot_entries(
     desktop: State<'_, Desktop>,
@@ -1052,6 +1124,7 @@ pub fn run() {
     builder
         .manage(DirectFeed::default())
         .manage(SharedFeed::default())
+        .manage(async_runtime::Mutex::new(ComparisonCache::default()))
         .setup(|app| {
             let state = match std::env::var_os("RUSTSYNC_STATE_DIR") {
                 Some(path) => path.into(),
@@ -1130,6 +1203,8 @@ pub fn run() {
             local_snapshots,
             change_snapshot,
             snapshot_entries,
+            compare_snapshots,
+            comparison_page,
             #[cfg(desktop)]
             export_snapshot,
             verify_local_blocks,

@@ -29,6 +29,9 @@ pub struct Page {
     pub next_before: Option<i64>,
 }
 
+mod comparison;
+pub use comparison::{Comparison, ComparisonPage, compare};
+
 type Manifest = BTreeMap<String, (String, i64)>;
 
 fn digest(files: &Manifest) -> Result<String> {
@@ -43,14 +46,20 @@ fn manifest(db: &Connection, id: i64) -> Result<Manifest> {
             r.get(0)
         })
         .context("找不到该记录")?;
-    let files:Manifest=db.prepare("SELECT path,object,size FROM snapshot_entries JOIN objects ON object=objects.hash WHERE snapshot=?1")?
-        .query_map([id],|r|Ok((r.get(0)?,(r.get(1)?,r.get(2)?))))?.collect::<rusqlite::Result<_>>()?;
+    let sql = "SELECT path,object,size FROM snapshot_entries
+        JOIN objects ON object=objects.hash WHERE snapshot=?1";
+    let files: Manifest = db
+        .prepare(sql)?
+        .query_map([id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<rusqlite::Result<_>>()?;
     ensure!(
         !files.is_empty() && digest(&files)? == expected,
         "快照清单校验失败"
     );
-    for path in files.keys() {
+    for (path, (hash, size)) in &files {
         catalog::validate_path(path)?;
+        catalog::validate_hash(hash)?;
+        ensure!(*size >= 0, "快照文件大小无效");
     }
     Ok(files)
 }
