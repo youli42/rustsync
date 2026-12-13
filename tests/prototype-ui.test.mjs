@@ -511,6 +511,17 @@ test('覆盖率按文件计数，区分历史和近期清单，上线建议只�
   assert.ok(ui.visible().includes('nested/direct'));
 });
 
+test('对等仓库只列出实际设备，仓库 ID 不作为发布端或副本持有者', () => {
+  const ui = desktop([], [{ id: 'team', directory: 'team', index: {
+    peer: 'rs3-abc', share_id: 'team', peers: ['b'], member_names: { b: '电脑 B' },
+    files: [{ path: 'doc', size: 1 }],
+  } }]);
+  const repo = ui.getActiveRepo();
+  assert.deepEqual(Array.from(repo.devices, device => device.id), ['local', 'b']);
+  assert.equal(repo.devices[1].name, '电脑 B');
+  assert.equal(repo.files[0].devices.length, 0);
+});
+
 test('未报告的设备不计作持有者，空仓库和接近完整的仓库不会误报完整', () => {
   const ui = desktop([], [{ id: 'in', directory: 'in', index: {
     peer: 'owner@host', share_id: 'x', files: [{ path: 'remote', size: 1, holders: [] }],

@@ -126,14 +126,12 @@ function updateRepositories(preferred) {
   const [published, received] = folders;
   state.repos = [
     ...received.map(({ id, directory, index, backup_deleted, sync_mode }) => {
-      const origin = index.peer.split('@', 1)[0];
-      const publisherName = index.publisher_name || '发布端';
+      const origin = index.peer.startsWith('rs3-') ? undefined : index.peer.split('@', 1)[0];
+      const peers = shareMembers(index.share_id, index.peers ?? [], index.member_names, origin);
+      if (origin) peers.unshift({ peerId: origin, name: index.publisher_name || '发布端' });
       return repository(id, directory, index.files, {
         received: true, backupDeleted: backup_deleted, syncMode: sync_mode, directories: index.directories, pairing: index.peer, shareId: index.share_id,
-        inventoryTimes: index.inventory_times, publisherId: origin, peers: [
-          { peerId: origin, name: publisherName },
-          ...shareMembers(index.share_id, index.peers ?? [], index.member_names, origin),
-        ],
+        inventoryTimes: index.inventory_times, publisherId: origin, peers,
       });
     }),
     ...published.map(share => repository(share.share_id, share.directory, share.entries, {
@@ -1112,7 +1110,8 @@ function renderRepoSettings() {
   document.querySelectorAll('[data-local-repo]').forEach(row => { row.hidden = repo.received; });
   document.querySelectorAll('[data-received-repo]').forEach(row => { row.hidden = !repo.received; });
   byId('repoNodeId').textContent = localDeviceId ?? '—';
-  byId('settingsPeerLabel').textContent = repo.received ? '发布端配对地址' : '文件夹配对地址';
+  byId('settingsPeerLabel').textContent = repo.pairing?.startsWith('rs3-') ? '仓库 ID'
+    : repo.received ? '发布端配对地址' : '文件夹配对地址';
   byId('settingsPeerAddress').textContent = repo.pairing || '—';
   const peers = folders[0].find(share => share.share_id === repo.backendId)?.allowed ?? [];
   byId('settingsAuthorizedPeerList').replaceChildren(...peers.map(peer => {

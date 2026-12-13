@@ -149,7 +149,29 @@ impl Desktop {
             .await
             .get(id)
             .cloned()
-            .ok_or_else(|| "接收文件夹已停止。".into())
+            .ok_or_else(|| "同步文件夹已停止。".into())
+    }
+
+    // Creating, joining and restarting all use the same scheduler and
+    // registration. Published entries are retained for older configurations.
+    async fn register_folder(
+        &self,
+        id: String,
+        folder: FolderReplica,
+        pairing: String,
+    ) -> Result<(), String> {
+        let config = IncomingConfig {
+            directory: folder.directory.clone(),
+            pairing,
+        };
+        self.save(|prefs| {
+            prefs.received.insert(id.clone(), config.clone());
+        })?;
+        self.received
+            .lock()
+            .await
+            .insert(id, Arc::new(Incoming::new(folder, config)));
+        Ok(())
     }
 }
 
@@ -390,18 +412,7 @@ async fn join_share(
     let Some(index) = folder.index().map_err(message)? else {
         return Err("无法读取已加入的文件夹。".into());
     };
-    let config = IncomingConfig {
-        directory,
-        pairing: index.peer,
-    };
-    desktop.save(|prefs| {
-        prefs.received.insert(id.clone(), config.clone());
-    })?;
-    desktop
-        .received
-        .lock()
-        .await
-        .insert(id, Arc::new(Incoming::new(folder, config)));
+    desktop.register_folder(id, folder, index.peer).await?;
     Ok(None)
 }
 
@@ -928,15 +939,17 @@ async fn start_share(
     let _guard = desktop.folder_changes.lock().await;
     let directory = desktop.sync_directory(&directory, false).await?;
     desktop.check_overlap(&directory)?;
-    let share = receiver.host_folder(&directory).await.map_err(message)?;
-    share.set_sync_mode(mode).map_err(message)?;
-    let id = share.id();
-    desktop.save(|prefs| prefs.published.push(directory))?;
-    desktop
-        .published
-        .lock()
-        .await
-        .insert(id.clone(), Arc::new(share));
+    let folder = FolderReplica::open(&receiver, &directory).map_err(message)?;
+    if let Some(index) = folder.index().map_err(message)? {
+        let existing = receiver.folder_id(&index.peer).map_err(message)?;
+        if desktop.received.lock().await.contains_key(&existing) {
+            return Err("此同步文件夹已添加。".into());
+        }
+    }
+    folder.set_sync_mode(mode).map_err(message)?;
+    let pairing = folder.create_repository().await.map_err(message)?;
+    let id = receiver.folder_id(&pairing).map_err(message)?;
+    desktop.register_folder(id.clone(), folder, pairing).await?;
     Ok(id)
 }
 
