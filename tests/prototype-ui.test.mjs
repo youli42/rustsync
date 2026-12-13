@@ -45,7 +45,7 @@ test('创建和接收时选择同步类型，分享时才选择共享码类型',
     'newRepoPathInput',
   ]);
   assert.doesNotMatch(wizard, /共享码|data-share-code/);
-  assert.match(wizard, /id="publishedMode"[\s\S]*value="selective"/);
+  assert.match(wizard, /id="createMode"[\s\S]*value="selective"/);
   assert.match(html, /id="receiveMode"[\s\S]*value="selective"/);
   assert.match(appSource, /invoke\('start_share', \{ directory, mode:/);
   assert.match(appSource, /invoke\('configure_listener'/);
@@ -82,11 +82,11 @@ test('实际索引映射为原型的目录树并保留展开状态', () => {
   ];
   const identify = (repo, file) => `${repo}:${file}`;
   const [folder] = indexTree(entries, 'incoming', identify, new Set(['incoming:dir:相册']), {
-    localId: 'local-id', publisherId: 'publisher-id',
+    localId: 'local-id',
   });
   assert.equal(folder.expanded, true);
   assert.equal(folder.children[0].availability, 'local');
-  assert.deepEqual(folder.children[0].devices, ['local-id', 'publisher-id']);
+  assert.deepEqual(folder.children[0].devices, ['local-id']);
   assert.equal(folder.children[1].availability, 'cloud');
   assert.equal(folder.size, undefined);
   assert.equal(folder.availability, undefined);
@@ -101,19 +101,19 @@ test('网格和平铺只为可预览的图片生成缩略图', () => {
     { document: { addEventListener() {} } },
   );
   const entries = [
-    { path: 'Album, 2026/A&B.png', local: true, size: 1024, modified_ms: 1700000000000 },
+    { path: 'Album, 2026/A&B.png', local: true, holders: ['peer-b'], size: 1024, modified_ms: 1700000000000 },
     { path: 'Album, 2026/未下载.jpg', local: false, size: 800 },
     { path: '离线预览.jpg', local: false, size: 4096, has_preview: true },
   ];
   let sequence = 0;
   const files = indexTree(entries, 'repo-1', () => 'entry-' + ++sequence, new Set(['entry-1']), {
-    localId: 'local-id', publisherId: 'publisher-id',
+    localId: 'local-id',
   });
   const container = { dataset: {} };
   for (const view of ['grid', 'tiles']) {
     state.fileView = view;
     renderFileCards(container, flattenFiles(files), {
-      id: 'repo-1', devices: [{ id: 'publisher-id', online: true }],
+      id: 'repo-1', devices: [{ id: 'peer-b', online: true }],
     });
     assert.equal(container.dataset.layout, view);
     assert.equal(container.innerHTML.match(/<article /g).length, 4);
@@ -130,7 +130,7 @@ test('网格和平铺只为可预览的图片生成缩略图', () => {
 
 // Run the classic script and module in separate scopes, with the same global window.
 // Only the DOM, notification delivery, and Tauri boundary are simulated.
-function desktop(published, received = []) {
+function desktop(folders) {
   const calls = [], messages = [], nodes = new Map();
   function element() {
     return {
@@ -153,12 +153,12 @@ function desktop(published, received = []) {
     async invoke(command, args) {
       calls.push({ command, ...args });
       if (command === 'refresh_index_only') await args.finished.onmessage(null);
-      if (command === 'list_folders') return [published, received];
+      if (command === 'list_folders') return folders;
     },
   };
   const window = {
     document, performance: { now: () => performance.now() }, localStorage: { setItem() {} },
-    indexTree, parseAttribute, __TAURI__: { core, folders: [published, received] },
+    indexTree, parseAttribute, __TAURI__: { core, folders: folders },
     lucide: { createIcons() {} }, IntersectionObserver: class { disconnect() {} },
     createToasts: () => ({ attachToModal() {}, info: notify, success: notify, warn: notify }),
     createNotices: () => ({ error: notify }),
@@ -179,7 +179,8 @@ function desktop(published, received = []) {
 
 function share(id, entries, names = {}) {
   const inventory_times = Object.fromEntries(entries.flatMap(e => e.holders || []).map(id => [id, Date.now()]));
-  return { share_id: id, directory: id, entries, inventory_times, allowed: Object.keys(names), member_names: names };
+  return { id, directory: id, index: { peer: 'rs3-' + id, share_id: id,
+    files: entries, inventory_times, peers: Object.keys(names), member_names: names } };
 }
 
 test('安卓使用应用内文件夹，窄屏侧栏互斥，点击本地文件进入预览', () => {
@@ -301,7 +302,7 @@ test('从跨仓库搜索结果进入目录后退出搜索，目录被移除时�
   assert.equal(ui.state.searchQuery, '');
   assert.equal(ui.getActiveRepo().backendId, 'B');
   assert.deepEqual(ui.visible(), ['a/photos/one']);
-  repo.entries.shift();
+  repo.index.files.shift();
   ui.updateSharedConnections([]);
   assert.deepEqual(ui.visible(), ['a/two']);
   assert.equal(ui.state.cardDirectory, 'a');
@@ -423,8 +424,8 @@ test('批量下载在设备重连后自动开始，单项失败不会中断后�
 test('全局搜索合并各仓库设备，清空搜索后移除不再适用的设备筛选', () => {
   const ui = desktop([
     share('A', [{ path: 'a.jpg', holders: ['a'] }], { a: '主机' }),
-  ], [{ id: 'B', directory: 'B', index: { peer: 'b@host', publisher_name: '远端',
-    share_id: 'B', files: [{ path: 'b.jpg', holders: ['b'] }], peers: ['a'] } }]);
+    share('B', [{ path: 'b.jpg', holders: ['b'] }], { b: '远端', a: '主机' }),
+  ]);
   ui.selectRepo(ui.state.repos.find(repo => repo.backendId === 'A').id);
   ui.handleSearchInput('jpg');
   assert.match(ui.byId('filterDeviceGroup').innerHTML, /远端/);
@@ -488,7 +489,7 @@ test('覆盖率按文件计数，区分历史和近期清单，上线建议只�
     { path: 'lost', size: 6, holders: [] },
     { path: 'old', size: 7, holders: ['old'] },
   ], { a: 'NAS', b: '离线<B>', c: '笔记本', old: '历史' });
-  repo.inventory_times.old -= 120000;
+  repo.index.inventory_times.old -= 120000;
   const ui = desktop([repo, share('B', [{ path: 'local', local: true, size: 1 }])]);
   ui.updateSharedConnections(['a', 'old'].map(second => ({ share: 'A', first: 'local', second })));
   const s = ui.summarizeCopies([ui.getActiveRepo()], true);
@@ -512,7 +513,7 @@ test('覆盖率按文件计数，区分历史和近期清单，上线建议只�
 });
 
 test('对等仓库只列出实际设备，仓库 ID 不作为发布端或副本持有者', () => {
-  const ui = desktop([], [{ id: 'team', directory: 'team', index: {
+  const ui = desktop([{ id: 'team', directory: 'team', index: {
     peer: 'rs3-abc', share_id: 'team', peers: ['b'], member_names: { b: '电脑 B' },
     files: [{ path: 'doc', size: 1 }],
   } }]);
@@ -523,8 +524,8 @@ test('对等仓库只列出实际设备，仓库 ID 不作为发布端或副本�
 });
 
 test('未报告的设备不计作持有者，空仓库和接近完整的仓库不会误报完整', () => {
-  const ui = desktop([], [{ id: 'in', directory: 'in', index: {
-    peer: 'owner@host', share_id: 'x', files: [{ path: 'remote', size: 1, holders: [] }],
+  const ui = desktop([{ id: 'x', directory: 'in', index: {
+    peer: 'rs3-x', peers: ['owner'], share_id: 'x', files: [{ path: 'remote', size: 1, holders: [] }],
   } }]);
   ui.updateSharedConnections([{ share: 'x', first: 'local', second: 'owner' }]);
   const s = ui.summarizeCopies(ui.state.repos);
@@ -570,7 +571,7 @@ test('只在对应持有设备上线后发起一次下载，等待中的文件�
   await ui.setEntryAvailability(y.id, 'pinned');
   await ui.updateSharedConnections([{share:'A', first:'local', second:'other'}]);
   assert.equal(ui.calls.length, 0);
-  repo.entries[0].content_hash = 'v2';
+  repo.index.files[0].content_hash = 'v2';
   const edges = [{share:'A', first:'local', second:'nas'}];
   await Promise.all([ui.updateSharedConnections(edges), ui.updateSharedConnections(edges)]);
   assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
@@ -613,7 +614,7 @@ test('仓库状态区分本地、可获取、等待上线，分布页显示独�
   assert.match(ui.byId('coverageBody').innerHTML, /独占文件\/大小/);
   ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
   assert.equal(pill.textContent, '可获取全部文件');
-  repo.entries[0].local = true;
+  repo.index.files[0].local = true;
   ui.updateSharedConnections([]);
   assert.equal(pill.textContent, '文件全部在本地');
 });
@@ -838,12 +839,12 @@ test('设置页打开期间后台索引发生变化时同时更新缩略图数�
   const invoke = ui.core.invoke;
   ui.core.invoke = async (cmd, args) => {
     if (cmd === 'storage_options') return {idle_days:0, thumbnails:true, metadata:false};
-    if (cmd === 'index_sizes') return [1024, repo.entries[0].has_preview ? 500 : 0];
+    if (cmd === 'index_sizes') return [1024, repo.index.files[0].has_preview ? 500 : 0];
     return invoke(cmd, args);
   };
   await ui.openRepoSettings(ui.state.activeRepoId);
   assert.equal(ui.byId('indexThumbSizeText').textContent, '0 B');
-  repo.entries[0].has_preview = true;
+  repo.index.files[0].has_preview = true;
   await ui.loadFolders();
   await new Promise(resolve => setImmediate(resolve));
   assert.match(ui.byId('indexCoverage').textContent, /已缓存 1 张/);
@@ -881,7 +882,7 @@ test('接收成员上传时先展示新文件和下载进度，落盘后保留�
   assert.equal(row.availability, 'cloud');
   assert.equal(ui.state.activeDownloads[row.id].progress, 42);
   assert.match(ui.byId('fileTableBody').innerHTML, /正在下载/);
-  repo.entries.push({path:'new.bin', content_hash:'abc', size:100, local:true});
+  repo.index.files.push({path:'new.bin', content_hash:'abc', size:100, local:true});
   active = [];
   await ui.sampleTransfers();
   const files = ui.getActiveRepo().files;
@@ -899,7 +900,7 @@ test('全设备删除必须确认，确认时使用弹窗打开时的目录和�
   assert.equal(ui.byId('deleteEverywhere').open,true);
   assert.match(ui.byId('deleteBackup').textContent,/RustSync\/backup/);
   assert.equal(ui.calls.length,0);
-  repo.entries[0].content_hash = 'v4';
+  repo.index.files[0].content_hash = 'v4';
   await ui.byId('deleteForm').listeners.submit({preventDefault(){}});
   const call = ui.calls.find(c => c.command === 'delete_everywhere');
   assert.equal(call.path,'docs');
@@ -937,7 +938,7 @@ test('后台索引可查看进度，运行中修改质量会在本次结束后�
 
 test('文件与文件夹使用相同图钉、选中状态和切换操作，空子目录不影响固定状态', async () => {
   const repo = share('A', [{path:'docs/a.txt', local:true, pinned:true}]);
-  repo.directories = ['docs/empty'];
+  repo.index.directories = ['docs/empty'];
   const ui = desktop([repo]);
   const folder = ui.getActiveRepo().files[0];
   const file = folder.children.find(child => child.type === 'file');
@@ -962,7 +963,7 @@ test('文件与文件夹使用相同图钉、选中状态和切换操作，空�
   }
   const invoke = ui.core.invoke;
   ui.core.invoke = (command,args) => {
-    if (command === 'set_availability') repo.entries[0].pinned = args.availability === 'pinned';
+    if (command === 'set_availability') repo.index.files[0].pinned = args.availability === 'pinned';
     return invoke(command,args);
   };
   await ui.toggleAlwaysOffline(folder.id);

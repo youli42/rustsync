@@ -26,7 +26,7 @@ const identify = (repo, path) => {
   return ids.get(key);
 };
 
-let folders = [[], []];
+let folders = [];
 let foldersSignature = '';
 let lastInventoryCheck = 0;
 let refreshing = false;
@@ -69,15 +69,14 @@ function connectionState(shareId, peerId) {
   return { direct, online: direct || Boolean(neighbors?.size) };
 }
 
-function shareMembers(shareId, known, names = {}, origin) {
+function shareMembers(shareId, known, names = {}) {
   const ids = new Set([...known, ...(sharedConnections.get(shareId)?.keys() ?? [])]);
   for (const route of transfers.network?.routes ?? []) if (route.share === shareId) ids.add(route.peer);
   ids.delete(localDeviceId);
-  ids.delete(origin);
   return [...ids].map(peerId => ({ peerId, name: names[peerId] || '成员 ' + peerId.slice(0, 8) }));
 }
 
-function repository(backendId, directory, records, { peers = [], inventoryTimes = {}, shareId, received = false, pairing, backupDeleted, publisherId, syncMode, directories } = {}) {
+function repository(backendId, directory, records, { peers = [], inventoryTimes = {}, shareId, pairing, backupDeleted, syncMode, directories } = {}) {
   if (!repoIds.has(backendId)) repoIds.set(backendId, 'repo-' + (repoIds.size + 1));
   const id = repoIds.get(backendId);
   const name = directory.replace(/^\\\\\?\\/, '').split(/[\\/]/).filter(Boolean).at(-1) ?? directory;
@@ -112,33 +111,23 @@ function repository(backendId, directory, records, { peers = [], inventoryTimes 
     devices.push({ id: peerId, peerId, name, reported: inventoryTimes[peerId], ...connectionState(shareId, peerId) });
   }
   return {
-    id, backendId, name, pairing, received, backupDeleted, syncMode,
+    id, backendId, name, pairing, backupDeleted, syncMode,
     backend: 'local', blockStorage: false, localPath: directory.replace(/^\\\\\?\\/, ''), encrypted: true,
     repoPassword: '', shareId, expandedInSidebar: previous?.expandedInSidebar ?? true,
     devices,
     files: indexTree(records, id, identify, expanded, {
-      localId: localDeviceId, publisherId, directoryPaths: directories,
+      localId: localDeviceId, directoryPaths: directories,
     }),
   };
 }
 
 function updateRepositories(preferred) {
-  const [published, received] = folders;
-  state.repos = [
-    ...received.map(({ id, directory, index, backup_deleted, sync_mode }) => {
-      const origin = index.peer.startsWith('rs3-') ? undefined : index.peer.split('@', 1)[0];
-      const peers = shareMembers(index.share_id, index.peers ?? [], index.member_names, origin);
-      if (origin) peers.unshift({ peerId: origin, name: index.publisher_name || '发布端' });
-      return repository(id, directory, index.files, {
-        received: true, backupDeleted: backup_deleted, syncMode: sync_mode, directories: index.directories, pairing: index.peer, shareId: index.share_id,
-        inventoryTimes: index.inventory_times, publisherId: origin, peers,
-      });
-    }),
-    ...published.map(share => repository(share.share_id, share.directory, share.entries, {
-      shareId: share.share_id, pairing: share.pairing, backupDeleted: share.backup_deleted, syncMode: share.sync_mode, directories: share.directories,
-      inventoryTimes: share.inventory_times, peers: shareMembers(share.share_id, share.allowed, share.member_names),
-    })),
-  ];
+  state.repos = folders.map(({ id, directory, index, backup_deleted, sync_mode }) =>
+    repository(id, directory, index.files, {
+      backupDeleted: backup_deleted, syncMode: sync_mode, directories: index.directories,
+      pairing: index.peer, shareId: id, inventoryTimes: index.inventory_times,
+      peers: shareMembers(id, index.peers ?? [], index.member_names),
+    }));
   const preferredId = repoIds.get(preferred);
   if (preferredId || !state.repos.some((repo) => repo.id === state.activeRepoId)) {
     const nextRepoId = preferredId ?? state.repos[0]?.id ?? null;
@@ -874,7 +863,7 @@ async function loadFolders(preferred) {
 async function submitIpConnect() {
   if (connecting) return;
   const pairing = byId('ipAddressInput').value.trim();
-  if (!pairing) return notices.error('需要共享码或配对 ID', '请填写共享码或配对地址。');
+  if (!pairing.startsWith('RS3-')) return notices.error('需要对等仓库共享码', '请粘贴任一成员生成的 RS3- 共享码。');
   const target = byId('receivePath');
   if (!target.value.trim()) {
     if (state.android) return notices.error('需要文件夹名称', '请填写接收文件的文件夹名称。');
@@ -888,11 +877,10 @@ async function submitIpConnect() {
   try {
     const mode = receiveModeEdited ? byId('receiveMode').value :
       (await invoke('invitation_mode', { pairing })) ?? byId('receiveMode').value;
-    const partial = await invoke('join_share', { pairing, directory: target.value.trim(), mode });
+    await invoke('join_share', { pairing, directory: target.value.trim(), mode });
     closeIpConnectModal();
     await loadFolders();
-    if (partial) notices.error('已添加文件夹，部分文件待同步', partial, { blocking: true });
-    else toasts.success(mode === 'selective' ? '已同步文件列表' : '已载入文件列表，正在后台同步');
+    toasts.success(mode === 'selective' ? '已同步文件列表' : '已载入文件列表，正在后台同步');
   } catch (error) {
     notices.error('建立连接失败', error, { blocking: true });
   } finally {
@@ -912,12 +900,8 @@ async function forceSync(id = state.activeRepoId) {
   try {
     const report = await invoke('sync_folder', { id: repo.backendId });
     await loadFolders();
-    if (report) {
-      toasts.success(repo.syncMode === 'selective' ? '已重新检查文件索引' :
-        '强制同步完成，共 ' + report.files + ' 个文件');
-    } else {
-      toasts.success('已重新扫描本地文件夹');
-    }
+    toasts.success(repo.syncMode === 'selective' ? '已重新检查文件索引' :
+      '强制同步完成，共 ' + report.files + ' 个文件');
     return true;
   } catch (error) {
     notices.error('强制同步失败', error, { blocking: true });
@@ -1112,19 +1096,8 @@ function renderRepoSettings() {
     }
   }
   byId('settingsRepoPath').textContent = repo.localPath;
-  document.querySelectorAll('[data-local-repo]').forEach(row => { row.hidden = repo.received; });
-  document.querySelectorAll('[data-received-repo]').forEach(row => { row.hidden = !repo.received; });
   byId('repoNodeId').textContent = localDeviceId ?? '—';
-  byId('settingsPeerLabel').textContent = repo.pairing?.startsWith('rs3-') ? '仓库 ID'
-    : repo.received ? '发布端配对地址' : '文件夹配对地址';
   byId('settingsPeerAddress').textContent = repo.pairing || '—';
-  const peers = folders[0].find(share => share.share_id === repo.backendId)?.allowed ?? [];
-  byId('settingsAuthorizedPeerList').replaceChildren(...peers.map(peer => {
-    const item = document.createElement('li');
-    item.textContent = peer;
-    return item;
-  }));
-  byId('repoSyncModeLabel').textContent = repo.received ? '同步类型' : '接收方默认同步类型';
   if (!byId('repoSyncMode').disabled) byId('repoSyncMode').value = repo.syncMode ?? 'full';
   if (!byId('backupDeleted').disabled) byId('backupDeleted').checked = repo.backupDeleted ?? false;
 }
@@ -1174,7 +1147,7 @@ function openReceiveDialog() {
 async function readInvitationMode() {
   const request = ++invitationRequest;
   const pairing = byId('ipAddressInput').value.trim();
-  if (receiveModeEdited || !pairing.startsWith('RS1-')) return;
+  if (receiveModeEdited || !pairing.startsWith('RS3-')) return;
   try {
     const mode = await invoke('invitation_mode', { pairing });
     if (mode && !receiveModeEdited && request === invitationRequest) byId('receiveMode').value = mode;
@@ -1449,7 +1422,7 @@ byId('share-setup-form').addEventListener('submit', async (event) => {
   shareStart.disabled = true;
   byId('share-back').disabled = true;
   try {
-    const id = await invoke('start_share', { directory, mode: byId('publishedMode').value });
+    const id = await invoke('start_share', { directory, mode: byId('createMode').value });
     setup.close();
     if (state.settingsScope) closeSettings();
     await loadFolders(id);

@@ -8,8 +8,8 @@ use std::{
 };
 
 use rustsync::{
-    Availability, FolderReplica, FolderSyncReport, HostedShare, IndexSnapshot, PeerNode, Receiver,
-    ReplicaRegistration, ShareCodeKind, ShareInfo, SharedConnection, StorageOptions, SyncMode,
+    Availability, FolderReplica, FolderSyncReport, IndexSnapshot, PeerNode, Receiver,
+    ReplicaRegistration, ShareCodeKind, SharedConnection, StorageOptions, SyncMode,
     TransferSnapshot,
 };
 use serde::{Deserialize, Serialize};
@@ -34,8 +34,8 @@ struct Preferences {
     relay: bool,
     relay_kib: u32,
     name: String,
-    published: Vec<PathBuf>,
-    received: BTreeMap<String, IncomingConfig>,
+    #[serde(rename = "received")]
+    repositories: BTreeMap<String, RepositoryConfig>,
 }
 
 impl Default for Preferences {
@@ -50,27 +50,34 @@ impl Default for Preferences {
                 .unwrap_or_else(|| "RustSync".into()),
             relay: true,
             relay_kib: 0,
-            published: Vec::new(),
-            received: BTreeMap::new(),
+            repositories: BTreeMap::new(),
         }
     }
 }
 
+impl Preferences {
+    fn retain_repositories(&mut self) {
+        self.repositories.retain(|id, config| {
+            Receiver::repository_id(&config.pairing).is_ok_and(|actual| actual == *id)
+        });
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
-struct IncomingConfig {
+struct RepositoryConfig {
     directory: PathBuf,
     pairing: String,
 }
 
-struct Incoming {
-    config: IncomingConfig,
+struct Repository {
+    config: RepositoryConfig,
     folder: FolderReplica,
     sync: async_runtime::Mutex<()>,
     _registration: ReplicaRegistration,
 }
 
-impl Incoming {
-    fn new(folder: FolderReplica, config: IncomingConfig) -> Self {
+impl Repository {
+    fn new(folder: FolderReplica, config: RepositoryConfig) -> Self {
         let registration = folder.serve();
         Self {
             config,
@@ -96,8 +103,7 @@ struct Desktop {
     settings_path: PathBuf,
     preferences: Mutex<Preferences>,
     listener: async_runtime::Mutex<Option<PeerNode>>,
-    published: async_runtime::Mutex<BTreeMap<String, Arc<HostedShare>>>,
-    received: async_runtime::Mutex<BTreeMap<String, Arc<Incoming>>>,
+    repositories: async_runtime::Mutex<BTreeMap<String, Arc<Repository>>>,
     folder_changes: async_runtime::Mutex<()>,
 }
 
@@ -130,9 +136,9 @@ impl Desktop {
     fn check_overlap(&self, directory: &Path) -> Result<(), String> {
         let config = self.preferences.lock().unwrap();
         if config
-            .published
-            .iter()
-            .chain(config.received.values().map(|entry| &entry.directory))
+            .repositories
+            .values()
+            .map(|entry| &entry.directory)
             .any(|other| directory.starts_with(other) || other.starts_with(directory))
         {
             return Err("同步目录不能重叠，请选择其他目录。".into());
@@ -143,8 +149,8 @@ impl Desktop {
         Ok(())
     }
 
-    async fn incoming(&self, id: &str) -> Result<Arc<Incoming>, String> {
-        self.received
+    async fn repository(&self, id: &str) -> Result<Arc<Repository>, String> {
+        self.repositories
             .lock()
             .await
             .get(id)
@@ -152,25 +158,23 @@ impl Desktop {
             .ok_or_else(|| "同步文件夹已停止。".into())
     }
 
-    // Creating, joining and restarting all use the same scheduler and
-    // registration. Published entries are retained for older configurations.
     async fn register_folder(
         &self,
         id: String,
         folder: FolderReplica,
         pairing: String,
     ) -> Result<(), String> {
-        let config = IncomingConfig {
+        let config = RepositoryConfig {
             directory: folder.directory.clone(),
             pairing,
         };
         self.save(|prefs| {
-            prefs.received.insert(id.clone(), config.clone());
+            prefs.repositories.insert(id.clone(), config.clone());
         })?;
-        self.received
+        self.repositories
             .lock()
             .await
-            .insert(id, Arc::new(Incoming::new(folder, config)));
+            .insert(id, Arc::new(Repository::new(folder, config)));
         Ok(())
     }
 }
@@ -335,7 +339,7 @@ fn invitation_mode(pairing: String) -> Result<Option<SyncMode>, String> {
 }
 
 #[derive(Serialize)]
-struct ReceivedInfo {
+struct RepositoryInfo {
     id: String,
     directory: PathBuf,
     backup_deleted: bool,
@@ -344,20 +348,13 @@ struct ReceivedInfo {
 }
 
 #[tauri::command]
-async fn list_folders(
-    desktop: State<'_, Desktop>,
-) -> Result<(Vec<ShareInfo>, Vec<ReceivedInfo>), String> {
-    let published: Vec<_> = desktop.published.lock().await.values().cloned().collect();
-    let mut local = Vec::with_capacity(published.len());
-    for share in published {
-        local.push(share.info().await.map_err(message)?);
-    }
-    let received = desktop.received.lock().await.clone();
-    let remote = async_runtime::spawn_blocking(move || -> Result<_, String> {
-        let mut remote = Vec::with_capacity(received.len());
-        for (id, repo) in received {
+async fn list_folders(desktop: State<'_, Desktop>) -> Result<Vec<RepositoryInfo>, String> {
+    let repositories = desktop.repositories.lock().await.clone();
+    let result = async_runtime::spawn_blocking(move || -> Result<_, String> {
+        let mut result = Vec::with_capacity(repositories.len());
+        for (id, repo) in repositories {
             if let Some(index) = repo.folder.index().map_err(message)? {
-                remote.push(ReceivedInfo {
+                result.push(RepositoryInfo {
                     id,
                     directory: repo.config.directory.clone(),
                     backup_deleted: repo.folder.backup_deleted().map_err(message)?,
@@ -366,24 +363,16 @@ async fn list_folders(
                 });
             }
         }
-        Ok(remote)
+        Ok(result)
     })
     .await
     .map_err(message)??;
-    Ok((local, remote))
+    Ok(result)
 }
 
 #[tauri::command]
-async fn sync_folder(
-    desktop: State<'_, Desktop>,
-    id: String,
-) -> Result<Option<FolderSyncReport>, String> {
-    let hosted = desktop.published.lock().await.get(&id).cloned();
-    if let Some(share) = hosted {
-        share.refresh(true).await.map_err(message)?;
-        return Ok(None);
-    }
-    desktop.incoming(&id).await?.sync(true).await.map(Some)
+async fn sync_folder(desktop: State<'_, Desktop>, id: String) -> Result<FolderSyncReport, String> {
+    desktop.repository(&id).await?.sync(true).await
 }
 
 #[tauri::command]
@@ -393,27 +382,18 @@ async fn join_share(
     pairing: String,
     directory: PathBuf,
     mode: SyncMode,
-) -> Result<Option<String>, String> {
+) -> Result<(), String> {
     let _guard = desktop.folder_changes.lock().await;
+    let id = Receiver::repository_invitation_id(&pairing).map_err(message)?;
     let directory = desktop.sync_directory(&directory, true).await?;
-    let id = receiver.folder_id(&pairing).map_err(message)?;
-    if desktop.received.lock().await.contains_key(&id) {
+    if desktop.repositories.lock().await.contains_key(&id) {
         return Err("此共享文件夹已添加。".into());
     }
     desktop.check_overlap(&directory)?;
     let folder = FolderReplica::open(&receiver, &directory).map_err(message)?;
-    if let Some(index) = folder.index().map_err(message)?
-        && receiver.folder_id(&index.peer).map_err(message)? != id
-    {
-        return Err("该目录已用于接收另一个共享，请选择其他目录。".into());
-    }
+    let pairing = folder.join_repository(&pairing).await.map_err(message)?;
     folder.set_sync_mode(mode).map_err(message)?;
-    folder.join_directory(&pairing).await.map_err(message)?;
-    let Some(index) = folder.index().map_err(message)? else {
-        return Err("无法读取已加入的文件夹。".into());
-    };
-    desktop.register_folder(id, folder, index.peer).await?;
-    Ok(None)
+    desktop.register_folder(id, folder, pairing).await
 }
 
 #[tauri::command]
@@ -422,11 +402,11 @@ async fn set_backup_deleted(
     id: String,
     enabled: bool,
 ) -> Result<(), String> {
-    if let Some(share) = desktop.published.lock().await.get(&id) {
-        return share.set_backup_deleted(enabled).map_err(message);
-    }
-    let incoming = desktop.incoming(&id).await?;
-    incoming.folder.set_backup_deleted(enabled).map_err(message)
+    let repository = desktop.repository(&id).await?;
+    repository
+        .folder
+        .set_backup_deleted(enabled)
+        .map_err(message)
 }
 
 #[tauri::command]
@@ -435,24 +415,13 @@ async fn set_sync_mode(
     id: String,
     mode: SyncMode,
 ) -> Result<(), String> {
-    {
-        let published = desktop.published.lock().await;
-        if let Some(share) = published.get(&id) {
-            return share.set_sync_mode(mode).map_err(message);
-        }
-    }
-    let incoming = desktop.incoming(&id).await?;
-    let _guard = incoming.sync.lock().await;
-    incoming.folder.set_sync_mode(mode).map_err(message)
+    let repository = desktop.repository(&id).await?;
+    let _guard = repository.sync.lock().await;
+    repository.folder.set_sync_mode(mode).map_err(message)
 }
 
 async fn cached_preview(desktop: &Desktop, id: &str, path: &str) -> Result<Response, String> {
-    let hosted = desktop.published.lock().await.get(id).cloned();
-    let data = if let Some(share) = hosted {
-        share.offline_preview(path)
-    } else {
-        desktop.incoming(id).await?.folder.offline_preview(path)
-    };
+    let data = desktop.repository(id).await?.folder.offline_preview(path);
     data.map(Response::new).map_err(message)
 }
 
@@ -519,11 +488,8 @@ async fn cancel_download(
     path: String,
     queued: bool,
 ) -> Result<bool, String> {
-    if let Some(share) = desktop.published.lock().await.get(&id) {
-        return Ok(share.cancel_download(&path, queued));
-    }
     Ok(desktop
-        .incoming(&id)
+        .repository(&id)
         .await?
         .folder
         .cancel_download(&path, queued))
@@ -542,15 +508,7 @@ async fn download_file(
     } else {
         Availability::Offline
     };
-    let hosted = desktop.published.lock().await.get(&id).cloned();
-    if let Some(share) = hosted {
-        let bytes = share.download(&path).await.map_err(message)?;
-        if !inherit.unwrap_or(false) {
-            share.set_policy(&path, policy).map_err(message)?;
-        }
-        return Ok(bytes);
-    }
-    let repo = desktop.incoming(&id).await?;
+    let repo = desktop.repository(&id).await?;
     let bytes = repo.folder.download(&path).await.map_err(message)?;
     if !inherit.unwrap_or(false) {
         repo.folder.set_policy(&path, policy).map_err(message)?;
@@ -566,31 +524,18 @@ async fn set_availability(
     availability: Availability,
     defer_downloads: Option<bool>,
 ) -> Result<(), String> {
-    let hosted = desktop.published.lock().await.get(&id).cloned();
-    let incoming = if hosted.is_none() {
-        Some(desktop.incoming(&id).await?)
-    } else {
-        None
-    };
+    let repo = desktop.repository(&id).await?;
     let prefix = format!("{path}/");
-    let files = if let Some(share) = &hosted {
-        if availability == Availability::Online {
-            share.ensure_release_peer().map_err(message)?;
-        } else {
-            share.set_policy(&path, availability).map_err(message)?;
-        }
-        share.info().await.map_err(message)?.entries
-    } else if let Some(repo) = &incoming {
+    if availability != Availability::Online {
         repo.folder
             .set_policy(&path, availability)
             .map_err(message)?;
-        repo.folder
-            .index()
-            .map_err(message)?
-            .map_or_else(Vec::new, |index| index.files)
-    } else {
-        return Err("文件夹已停止。".into());
-    };
+    }
+    let files = repo
+        .folder
+        .index()
+        .map_err(message)?
+        .map_or_else(Vec::new, |index| index.files);
     let mut error = None;
     for file in files
         .into_iter()
@@ -598,11 +543,7 @@ async fn set_availability(
     {
         if file.local == (availability != Availability::Online) {
             if file.local {
-                let result = if let Some(share) = &hosted {
-                    share.touch(&file.path)
-                } else {
-                    incoming.as_ref().unwrap().folder.touch(&file.path)
-                };
+                let result = repo.folder.touch(&file.path);
                 if let Err(failure) = result {
                     error = Some(message(failure));
                 }
@@ -610,17 +551,12 @@ async fn set_availability(
             continue;
         }
         if defer_downloads.unwrap_or(false) && availability != Availability::Online {
-            if let Some(repo) = &incoming {
-                repo.folder.defer_download(&file.path);
-            }
+            repo.folder.defer_download(&file.path);
             continue;
         }
-        let result = match (&hosted, &incoming, availability) {
-            (Some(share), _, Availability::Online) => share.release(&file.path).await,
-            (Some(share), _, _) => share.download(&file.path).await,
-            (_, Some(repo), Availability::Online) => repo.folder.release(&file.path).await,
-            (_, Some(repo), _) => repo.folder.download(&file.path).await,
-            _ => unreachable!(),
+        let result = match availability {
+            Availability::Online => repo.folder.release(&file.path).await,
+            _ => repo.folder.download(&file.path).await,
         };
         if let Err(failure) = result {
             error = Some(message(failure));
@@ -628,10 +564,10 @@ async fn set_availability(
     }
     error.map_or(Ok(()), Err)?;
     // A failed release must not schedule a delayed removal on the next reconnect.
-    if availability == Availability::Online
-        && let Some(share) = hosted
-    {
-        share.set_policy(&path, availability).map_err(message)?;
+    if availability == Availability::Online {
+        repo.folder
+            .set_policy(&path, availability)
+            .map_err(message)?;
     }
     Ok(())
 }
@@ -642,28 +578,17 @@ async fn refresh_index_only(
     id: String,
     finished: Channel<Option<String>>,
 ) -> Result<(), String> {
-    let hosted = desktop.published.lock().await.get(&id).cloned();
-    if let Some(share) = hosted {
-        async_runtime::spawn(async move {
-            let result = share.refresh(false).await;
-            let _ = finished.send(result.err().map(message));
-        });
-    } else {
-        let repo = desktop.incoming(&id).await?;
-        async_runtime::spawn(async move {
-            let _guard = repo.sync.lock().await;
-            let result = repo.folder.sync_index_only(&repo.config.pairing).await;
-            let _ = finished.send(result.err().map(message));
-        });
-    }
+    let repo = desktop.repository(&id).await?;
+    async_runtime::spawn(async move {
+        let _guard = repo.sync.lock().await;
+        let result = repo.folder.sync_index_only(&repo.config.pairing).await;
+        let _ = finished.send(result.err().map(message));
+    });
     Ok(())
 }
 
-async fn block_directory(desktop: &Desktop, id: &str) -> Result<PathBuf, String> {
-    if let Some(share) = desktop.published.lock().await.get(id).cloned() {
-        return Ok(share.directory().to_owned());
-    }
-    Ok(desktop.incoming(id).await?.folder.directory.clone())
+async fn repository_directory(desktop: &Desktop, id: &str) -> Result<PathBuf, String> {
+    Ok(desktop.repository(id).await?.folder.directory.clone())
 }
 
 #[tauri::command]
@@ -671,7 +596,7 @@ async fn verify_local_blocks(
     desktop: State<'_, Desktop>,
     id: String,
 ) -> Result<rustsync::blocks::IntegrityReport, String> {
-    let directory = block_directory(&desktop, &id).await?;
+    let directory = repository_directory(&desktop, &id).await?;
     async_runtime::spawn_blocking(move || rustsync::blocks::verify(&directory).map_err(message))
         .await
         .map_err(message)?
@@ -685,7 +610,7 @@ async fn local_versions(
     version: Option<i64>,
     before: Option<i64>,
 ) -> Result<rustsync::blocks::BlockStats, String> {
-    let directory = block_directory(&desktop, &id).await?;
+    let directory = repository_directory(&desktop, &id).await?;
     async_runtime::spawn_blocking(move || {
         match action.as_str() {
             "list" => {}
@@ -706,12 +631,8 @@ async fn storage_options(
     desktop: State<'_, Desktop>,
     id: String,
 ) -> Result<StorageOptions, String> {
-    let hosted = desktop.published.lock().await.get(&id).cloned();
-    if let Some(share) = hosted {
-        return share.storage_options().map_err(message);
-    }
     desktop
-        .incoming(&id)
+        .repository(&id)
         .await?
         .folder
         .storage_options()
@@ -724,14 +645,7 @@ async fn save_storage_options(
     id: String,
     options: StorageOptions,
 ) -> Result<(), String> {
-    let hosted = desktop.published.lock().await.get(&id).cloned();
-    if let Some(share) = hosted {
-        return async_runtime::spawn_blocking(move || share.set_storage_options(options))
-            .await
-            .map_err(message)?
-            .map_err(message);
-    }
-    let repo = desktop.incoming(&id).await?;
+    let repo = desktop.repository(&id).await?;
     async_runtime::spawn_blocking(move || repo.folder.set_storage_options(options))
         .await
         .map_err(message)?
@@ -745,14 +659,7 @@ async fn delete_everywhere(
     path: String,
     expected: BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let hosted = desktop.published.lock().await.get(&id).cloned();
-    if let Some(share) = hosted {
-        return share
-            .delete_everywhere(&path, &expected)
-            .await
-            .map_err(message);
-    }
-    let repo = desktop.incoming(&id).await?;
+    let repo = desktop.repository(&id).await?;
     let _guard = repo.sync.lock().await;
     repo.folder
         .delete_everywhere(&path, &expected)
@@ -776,13 +683,9 @@ async fn rename_entry(
     if destination == path {
         return Ok(());
     }
-    let hosted = desktop.published.lock().await.get(&id).cloned();
-    if let Some(share) = hosted {
-        return share.rename(&path, &destination).await.map_err(message);
-    }
-    let incoming = desktop.incoming(&id).await?;
-    let _sync = incoming.sync.lock().await;
-    incoming
+    let repository = desktop.repository(&id).await?;
+    let _sync = repository.sync.lock().await;
+    repository
         .folder
         .rename(&path, &destination)
         .await
@@ -827,12 +730,7 @@ async fn reveal_entry(
     path: String,
     folder: bool,
 ) -> Result<(), String> {
-    let hosted = desktop.published.lock().await.get(&id).cloned();
-    let root = if let Some(share) = hosted {
-        share.directory().to_owned()
-    } else {
-        desktop.incoming(&id).await?.folder.directory.clone()
-    };
+    let root = repository_directory(&desktop, &id).await?;
     async_runtime::spawn_blocking(move || {
         let directory = reveal_directory(&root, &path, folder)?;
         open::that_detached(directory).map_err(message)
@@ -842,60 +740,30 @@ async fn reveal_entry(
 }
 
 async fn local_file(desktop: &Desktop, id: &str, path: &str) -> Result<PathBuf, String> {
-    let directory = desktop
-        .published
-        .lock()
-        .await
-        .get(id)
-        .map(|share| share.directory().to_owned());
-    if let Some(directory) = directory {
-        let full = directory.join(path).canonicalize().map_err(message)?;
-        let valid = full.strip_prefix(&directory).ok().is_some_and(|relative| {
-            relative
-                .components()
-                .all(|part| !part.as_os_str().eq_ignore_ascii_case(".RustSync"))
-        });
-        if !valid || !full.is_file() {
-            return Err("文件路径无效。".into());
-        }
-        Ok(full)
-    } else {
-        desktop
-            .incoming(id)
-            .await?
-            .folder
-            .local_path(path)
-            .map_err(message)
-    }
+    desktop
+        .repository(id)
+        .await?
+        .folder
+        .local_path(path)
+        .map_err(message)
 }
 
 #[cfg(desktop)]
 #[tauri::command]
 async fn open_file(desktop: State<'_, Desktop>, id: String, path: String) -> Result<(), String> {
     let local = local_file(&desktop, &id, &path).await?;
-    let hosted = desktop.published.lock().await.get(&id).cloned();
-    if let Some(share) = hosted {
-        share.touch(&path).map_err(message)?;
-    } else {
-        desktop
-            .incoming(&id)
-            .await?
-            .folder
-            .touch(&path)
-            .map_err(message)?;
-    }
+    desktop
+        .repository(&id)
+        .await?
+        .folder
+        .touch(&path)
+        .map_err(message)?;
     open::that_detached(local).map_err(message)
 }
 
 #[tauri::command]
 async fn index_sizes(desktop: State<'_, Desktop>, id: String) -> Result<[u64; 2], String> {
-    let published = desktop.published.lock().await;
-    let directory = if let Some(share) = published.get(&id) {
-        share.directory().to_owned()
-    } else {
-        drop(published);
-        desktop.incoming(&id).await?.folder.directory.clone()
-    };
+    let directory = repository_directory(&desktop, &id).await?;
     let state = directory.join(".RustSync");
     let metadata = fs::metadata(state.join("index.sqlite3")).map_or(0, |stat| stat.len());
     let previews = ["previews", "share-previews", "offline-previews"]
@@ -954,15 +822,15 @@ async fn start_share(
     let directory = desktop.sync_directory(&directory, false).await?;
     desktop.check_overlap(&directory)?;
     let folder = FolderReplica::open(&receiver, &directory).map_err(message)?;
-    if let Some(index) = folder.index().map_err(message)? {
-        let existing = receiver.folder_id(&index.peer).map_err(message)?;
-        if desktop.received.lock().await.contains_key(&existing) {
+    if let Some(pairing) = folder.repository_pairing().map_err(message)? {
+        let existing = Receiver::repository_id(&pairing).map_err(message)?;
+        if desktop.repositories.lock().await.contains_key(&existing) {
             return Err("此同步文件夹已添加。".into());
         }
     }
     folder.set_sync_mode(mode).map_err(message)?;
     let pairing = folder.create_repository().await.map_err(message)?;
-    let id = receiver.folder_id(&pairing).map_err(message)?;
+    let id = Receiver::repository_id(&pairing).map_err(message)?;
     desktop.register_folder(id.clone(), folder, pairing).await?;
     Ok(id)
 }
@@ -973,14 +841,8 @@ async fn get_share_code(
     id: String,
     kind: ShareCodeKind,
 ) -> Result<String, String> {
-    {
-        let published = desktop.published.lock().await;
-        if let Some(share) = published.get(&id) {
-            return share.share_code(kind).await.map_err(message);
-        }
-    }
     desktop
-        .incoming(&id)
+        .repository(&id)
         .await?
         .folder
         .share_code(kind)
@@ -991,41 +853,15 @@ async fn get_share_code(
 #[tauri::command]
 async fn stop_share(desktop: State<'_, Desktop>, id: String) -> Result<(), String> {
     let _guard = desktop.folder_changes.lock().await;
-    let mut published = desktop.published.lock().await;
-    if let Some(share) = published.get(&id) {
-        desktop.save(|prefs| prefs.published.retain(|path| path != share.directory()))?;
-        published.remove(&id);
-    } else {
-        desktop.save(|prefs| {
-            prefs.received.remove(&id);
-        })?;
-        desktop.received.lock().await.remove(&id);
-    }
+    desktop.save(|prefs| {
+        prefs.repositories.remove(&id);
+    })?;
+    desktop.repositories.lock().await.remove(&id);
     Ok(())
 }
 
 async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
-    for directory in prefs.published {
-        #[cfg(target_os = "android")]
-        if !desktop
-            .storage
-            .can_restore(desktop.settings_path.parent().unwrap(), &directory)
-            .await
-        {
-            continue;
-        }
-        match receiver.host_folder(&directory).await {
-            Ok(share) => {
-                desktop
-                    .published
-                    .lock()
-                    .await
-                    .insert(share.id(), Arc::new(share));
-            }
-            Err(error) => eprintln!("Restore {}: {error:#}", directory.display()),
-        }
-    }
-    for (id, config) in prefs.received {
+    for (id, config) in prefs.repositories {
         #[cfg(target_os = "android")]
         if !desktop
             .storage
@@ -1034,13 +870,18 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
         {
             continue;
         }
-        match FolderReplica::open(receiver, &config.directory) {
+        match FolderReplica::open(receiver, &config.directory).and_then(|folder| {
+            if folder.repository_pairing()?.as_deref() != Some(&config.pairing) {
+                return Err(std::io::Error::other("本机仓库与设置不匹配").into());
+            }
+            Ok(folder)
+        }) {
             Ok(folder) => {
                 desktop
-                    .received
+                    .repositories
                     .lock()
                     .await
-                    .insert(id, Arc::new(Incoming::new(folder, config)));
+                    .insert(id, Arc::new(Repository::new(folder, config)));
             }
             Err(error) => eprintln!("Restore {}: {error:#}", config.directory.display()),
         }
@@ -1052,36 +893,14 @@ async fn run_scheduler(handle: tauri::AppHandle) {
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tasks = tokio::task::JoinSet::new();
-    let mut scans = BTreeMap::new();
     loop {
         interval.tick().await;
-        let shares: Vec<_> = desktop.published.lock().await.values().cloned().collect();
-        for share in shares {
-            let guard = scans
-                .entry(share.id())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
-            let Ok(guard) = guard.clone().try_lock_owned() else {
-                continue;
-            };
-            tasks.spawn(async move {
-                if let Err(error) = share.scan_directory(false).await {
-                    eprintln!("Scan {}: {error:#}", share.directory().display());
-                }
-                if let Err(error) = share.expire().await {
-                    eprintln!("Expire {}: {error:#}", share.directory().display());
-                }
-                drop(guard);
-                if let Err(error) = share.update_images(false).await {
-                    eprintln!("Index images {}: {error:#}", share.directory().display());
-                }
-            });
-        }
         while tasks.try_join_next().is_some() {}
-        for incoming in desktop.received.lock().await.values().cloned() {
-            if incoming.sync.try_lock().is_ok() {
+        for repository in desktop.repositories.lock().await.values().cloned() {
+            if repository.sync.try_lock().is_ok() {
                 tasks.spawn(async move {
-                    if let Err(error) = incoming.sync(false).await {
-                        eprintln!("Sync {}: {error}", incoming.folder.directory.display());
+                    if let Err(error) = repository.sync(false).await {
+                        eprintln!("Sync {}: {error}", repository.folder.directory.display());
                     }
                 });
             }
@@ -1102,15 +921,16 @@ pub fn run() {
                 Some(path) => path.into(),
                 None => app.path().app_local_data_dir()?,
             };
-            let receiver = Receiver::open(&state)?;
+            let receiver = Receiver::open_device(&state)?;
             let settings_path = state.canonicalize()?.join("desktop.json");
-            let prefs = match fs::File::open(&settings_path) {
+            let mut prefs = match fs::File::open(&settings_path) {
                 Ok(file) => serde_json::from_reader::<_, Preferences>(file)?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     Preferences::default()
                 }
                 Err(error) => return Err(error.into()),
             };
+            prefs.retain_repositories();
             receiver.set_direct_hosts(&prefs.hosts)?;
             receiver.configure_relay(prefs.relay, prefs.relay_kib);
             receiver.set_device_name(prefs.name.clone());
@@ -1124,8 +944,7 @@ pub fn run() {
                 settings_path,
                 preferences: Mutex::new(prefs.clone()),
                 listener: Default::default(),
-                published: Default::default(),
-                received: Default::default(),
+                repositories: Default::default(),
                 folder_changes: Default::default(),
             });
             let handle = app.handle().clone();
@@ -1189,8 +1008,36 @@ pub fn run() {
 }
 
 #[cfg(test)]
-mod reveal_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn startup_discards_publisher_config_and_mismatched_repository_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = Receiver::open_device(temp.path()).unwrap();
+        let id = device.device_id().unwrap();
+        let pairing = format!("rs3-{id}");
+        let mut prefs: Preferences = serde_json::from_value(serde_json::json!({
+            "name": "local",
+            "published": ["old-publisher"],
+            "received": {
+                "old": { "directory": "old-client", "pairing": format!("{id}@127.0.0.1:48222") },
+                "wrong": { "directory": "wrong", "pairing": pairing },
+                (id.clone()): { "directory": "valid", "pairing": pairing }
+            }
+        }))
+        .unwrap();
+        prefs.retain_repositories();
+        assert_eq!(prefs.repositories.len(), 1);
+        assert_eq!(prefs.repositories[&id].directory, PathBuf::from("valid"));
+        assert_eq!(prefs.name, "local");
+        assert!(
+            serde_json::to_value(&prefs)
+                .unwrap()
+                .get("published")
+                .is_none()
+        );
+    }
 
     #[test]
     fn file_location_preserves_spaces_commas_and_falls_back_for_missing_folders() {

@@ -513,8 +513,7 @@
                   <dl>
                     <div class="setting-row"><dt>传输端到端加密</dt><dd>默认开启</dd></div>
                     <div class="setting-row"><dt>本机节点 ID</dt><dd id="repoNodeId" class="font-mono break-all text-right select-all"></dd></div>
-                    <div class="setting-row"><dt id="settingsPeerLabel">同步配对地址</dt><dd id="settingsPeerAddress" class="font-mono break-all text-right select-all">—</dd></div>
-                    <div data-local-repo hidden class="setting-row"><dt>已授权的接收端</dt><dd><ul id="settingsAuthorizedPeerList" class="font-mono space-y-1 break-all text-right select-all"></ul></dd></div>
+                    <div class="setting-row"><dt id="settingsPeerLabel">仓库 ID</dt><dd id="settingsPeerAddress" class="font-mono break-all text-right select-all">—</dd></div>
                   </dl>
                 </div>
                 <div class="mt-3 flex flex-wrap justify-end gap-2">
@@ -550,8 +549,8 @@
         <span class="text-sm font-semibold">打开其他人的共享</span>
         <button data-on-click="closeIpConnectModal()" class="text-slate-400 hover:text-slate-600"><i data-lucide="x" class="w-4 h-4"></i></button>
       </div>
-      <label for="ipAddressInput" class="block text-xs">共享码或配对 ID</label>
-      <textarea id="ipAddressInput" rows="4" spellcheck="false" placeholder="粘贴共享码或配对 ID" class="w-full text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 outline-none focus:border-rust-500"></textarea>
+      <label for="ipAddressInput" class="block text-xs">对等仓库共享码</label>
+      <textarea id="ipAddressInput" rows="4" spellcheck="false" placeholder="粘贴 RS3- 开头的共享码" class="w-full text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 outline-none focus:border-rust-500"></textarea>
       <label for="receivePath" class="block text-xs">存放位置</label>
       <div class="flex gap-2">
         <input id="receivePath" type="text" required placeholder="选择本地文件夹" class="field-input min-w-0" />
@@ -614,8 +613,8 @@
         <p id="shareLocation" hidden class="text-xs text-slate-500 dark:text-slate-400 break-all"></p>
       </div>
       <div class="space-y-1">
-        <label for="publishedMode" class="block">接收方默认同步类型</label>
-        <select id="publishedMode" class="field-input">
+        <label for="createMode" class="block">本机同步类型</label>
+        <select id="createMode" class="field-input">
           <option value="full">始终同步全部文件</option>
           <option value="selective">选择性同步（手动下载）</option>
         </select>

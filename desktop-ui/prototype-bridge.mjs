@@ -29,7 +29,7 @@ function dateLabel(ms) {
   return Number.isNaN(date.valueOf()) ? undefined : date.toLocaleString();
 }
 
-export function indexTree(records, repoId, identify, expanded, { localId, publisherId, directoryPaths = [] } = {}) {
+export function indexTree(records, repoId, identify, expanded, { localId, directoryPaths = [] } = {}) {
   const root = { children: [] };
   const folders = new Map();
   function directory(parts) {
@@ -67,7 +67,7 @@ export function indexTree(records, repoId, identify, expanded, { localId, publis
       availability: local ? 'local' : 'cloud', alwaysOffline: record.pinned, expiresMs: record.expires_ms,
       devices: [...new Set([
         ...(local && localId ? [localId] : []),
-        ...(record.holders ?? (publisherId ? [publisherId] : [])),
+        ...(record.holders ?? []),
       ])],
     });
   }
