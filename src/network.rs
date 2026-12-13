@@ -1216,14 +1216,16 @@ async fn handle_replica(
                 let reports = tokio::task::spawn_blocking(move || -> Result<Reports> {
                     let catalog = Catalog::open(&state)?;
                     let (_, entries) = catalog.replica_index(share)?;
+                    let stored = crate::blocks::cached_hashes(&state)?;
                     let mut files = BTreeMap::new();
                     for entry in entries {
                         if !catalog.is_released(&entry)?
-                            && state
-                                .join("cache")
-                                .join(&entry.hash)
-                                .metadata()
-                                .is_ok_and(|m| m.is_file() && m.len() == entry.size)
+                            && (stored.contains(&entry.hash)
+                                || state
+                                    .join("cache")
+                                    .join(&entry.hash)
+                                    .metadata()
+                                    .is_ok_and(|m| m.is_file() && m.len() == entry.size))
                         {
                             files.insert(entry.path, entry.hash);
                         }

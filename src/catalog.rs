@@ -196,6 +196,7 @@ impl Share {
                 ..Default::default()
             }
         };
+        crate::blocks::capture_tree(&self.state, &self.root, &entries, options)?;
         let quality_changed = self.read_index().quality != options.quality;
         let mut preview_hashes = BTreeSet::new();
         for entry in entries.values_mut() {
@@ -1080,7 +1081,7 @@ impl Catalog {
         if released || entry.hash != hash {
             return Err(StaleFile.into());
         }
-        let Some(file) = verified_body(&self.1.join("cache").join(hash), &entry)? else {
+        let Some(file) = local_body(&self.1, &entry)? else {
             return Err(StaleFile.into());
         };
         Ok((entry, file))
@@ -1663,13 +1664,21 @@ impl Catalog {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let bodies = query_hashes(
+        let mut bodies = query_hashes(
             &tx,
             "SELECT DISTINCT files.hash FROM files WHERE NOT EXISTS (
                 SELECT 1 FROM released_files
                 WHERE released_files.path = files.path AND released_files.hash = files.hash
             ) UNION SELECT hash FROM delta_bases UNION SELECT hash FROM replica_holds",
         )?;
+        if read_storage(&tx)?.options.block_store {
+            let stored = crate::blocks::cached_hashes(state)?;
+            let protected = query_hashes(
+                &tx,
+                "SELECT hash FROM replica_holds UNION SELECT hash FROM delta_bases",
+            )?;
+            bodies.retain(|h| !stored.contains(h) || protected.contains(h));
+        }
         let previews = query_hashes(&tx, "SELECT DISTINCT hash FROM file_previews")?;
         let mut freed = sweep_hashed(&state.join("cache"), &bodies, None);
         freed += sweep_hashed(&state.join("previews"), &previews, Some(".jpg"));
@@ -1893,6 +1902,13 @@ fn require_replica(db: &Connection, share: ShareId) -> Result<Replica> {
 
 fn body_is_valid(path: &Path, entry: &FileEntry) -> Result<bool> {
     Ok(verified_body(path, entry)?.is_some())
+}
+
+pub(crate) fn local_body(state: &Path, entry: &FileEntry) -> Result<Option<File>> {
+    if let Some(file) = verified_body(&state.join("cache").join(&entry.hash), entry)? {
+        return Ok(Some(file));
+    }
+    Ok(crate::blocks::cached(state, entry)?.map(NamedTempFile::into_file))
 }
 
 fn verified_body(path: &Path, entry: &FileEntry) -> Result<Option<File>> {

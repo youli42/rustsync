@@ -1,0 +1,363 @@
+//! Optional, device-local block store. An ordered manifest and its chunks are
+//! committed together. Version IDs never get reused after retention cleanup.
+use crate::{
+    StorageOptions,
+    catalog::{self, FileEntry},
+    folder, storage,
+};
+use anyhow::{Context, Result, ensure};
+use cap_std::{ambient_authority, fs::Dir};
+use fastcdc::v2020::StreamCDC;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    time::Duration,
+};
+
+#[derive(Serialize, Debug)]
+pub struct Version {
+    pub id: i64,
+    pub path: String,
+    pub hash: String,
+    pub size: i64,
+    pub recorded_ms: i64,
+    pub current: bool,
+}
+
+#[derive(Serialize)]
+pub struct BlockStats {
+    pub blocks: i64,
+    pub stored_bytes: i64,
+    pub logical_bytes: i64,
+    pub versions: Vec<Version>,
+}
+
+pub(crate) fn open(state: &Path) -> Result<Connection> {
+    let file = state.join("blocks.sqlite3");
+    if let Ok(m) = file.symlink_metadata() {
+        ensure!(m.is_file(), "invalid block database");
+    }
+    let db = Connection::open(file)?;
+    db.busy_timeout(Duration::from_secs(10))?;
+    db.execute_batch("PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS blocks(hash TEXT PRIMARY KEY, data BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS incoming(target TEXT,hash TEXT,data BLOB NOT NULL,updated INTEGER DEFAULT(unixepoch()),PRIMARY KEY(target,hash));
+        CREATE TABLE IF NOT EXISTS versions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,path TEXT NOT NULL, hash TEXT NOT NULL,
+            size INTEGER NOT NULL, recorded INTEGER NOT NULL, current INTEGER NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS head ON versions(path) WHERE current=1;
+        CREATE INDEX IF NOT EXISTS by_path ON versions(path,id);
+        CREATE TABLE IF NOT EXISTS parts(
+            version INTEGER REFERENCES versions ON DELETE CASCADE, seq INTEGER,
+            hash TEXT REFERENCES blocks, PRIMARY KEY(version,seq));
+        CREATE INDEX IF NOT EXISTS by_hash ON parts(hash);")?;
+    Ok(db)
+}
+
+fn gc(db: &Connection) -> Result<()> {
+    db.execute(
+        "DELETE FROM blocks WHERE NOT EXISTS (SELECT 1 FROM parts WHERE parts.hash=blocks.hash)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn record(db: &mut Connection, entry: &FileEntry, source: File, limit: u32) -> Result<()> {
+    entry.validate()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM versions WHERE current=1 AND path=?1 AND hash=?2)",
+        params![entry.path, entry.hash],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE versions SET current=0 WHERE path=?1 AND current=1",
+        [&entry.path],
+    )?;
+    tx.execute(
+        "INSERT INTO versions(path,hash,size,recorded,current) VALUES(?1,?2,?3,?4,1)",
+        params![
+            entry.path,
+            entry.hash,
+            i64::try_from(entry.size)?,
+            i64::try_from(storage::now())?
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    let mut hasher = blake3::Hasher::new();
+    let mut size = 0u64;
+    for (seq, part) in StreamCDC::new(source.take(entry.size + 1), 16384, 65536, 262144).enumerate()
+    {
+        let part = part?;
+        size += part.data.len() as u64;
+        hasher.update(&part.data);
+        let hash = blake3::hash(&part.data).to_hex().to_string();
+        tx.execute(
+            "INSERT INTO blocks VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET data=excluded.data WHERE blocks.data<>excluded.data",
+            params![hash, part.data],
+        )?;
+        tx.execute(
+            "INSERT INTO parts VALUES(?1,?2,?3)",
+            params![id, i64::try_from(seq)?, hash],
+        )?;
+    }
+    ensure!(
+        size == entry.size && hasher.finalize().to_hex().as_str() == entry.hash,
+        "file changed during block import"
+    );
+    if prune(&tx, &entry.path, limit)? {
+        gc(&tx)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn capture_tree(
+    state: &Path,
+    root: &Dir,
+    entries: &std::collections::BTreeMap<String, FileEntry>,
+    options: StorageOptions,
+) -> Result<()> {
+    if !options.block_store {
+        return Ok(());
+    }
+    capture(state, root, entries.values(), options)?;
+    let mut db = open(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut changed = false;
+    for path in tx
+        .prepare("SELECT path FROM versions WHERE current=1")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    {
+        if !entries.contains_key(&path)
+            && root
+                .symlink_metadata(&path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            tx.execute(
+                "UPDATE versions SET current=0 WHERE path=?1 AND current=1",
+                [&path],
+            )?;
+            changed |= prune(&tx, &path, options.history_limit)?;
+        }
+    }
+    if changed {
+        gc(&tx)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn prune(db: &Connection, path: &str, limit: u32) -> Result<bool> {
+    Ok(db.execute("DELETE FROM versions WHERE id IN (
+            SELECT id FROM versions WHERE path=?1 AND current=0 ORDER BY id DESC LIMIT -1 OFFSET ?2)",
+            params![path,limit])?>0)
+}
+
+pub(crate) fn capture<'a>(
+    state: &Path,
+    root: &Dir,
+    entries: impl Iterator<Item = &'a FileEntry>,
+    options: StorageOptions,
+) -> Result<()> {
+    if !options.block_store {
+        return Ok(());
+    }
+    let mut db = open(state)?;
+    let mut query = db.prepare("SELECT hash FROM versions WHERE path=?1 AND current=1")?;
+    let mut missing = Vec::new();
+    for file in entries {
+        let current: Option<String> = query.query_row([&file.path], |r| r.get(0)).optional()?;
+        if current.as_ref() != Some(&file.hash) {
+            missing.push(file);
+        }
+    }
+    drop(query);
+    for entry in missing {
+        if root
+            .symlink_metadata(&entry.path)
+            .is_ok_and(|meta| meta.is_file())
+            && root.canonicalize(&entry.path)? == Path::new(&entry.path)
+        {
+            record(
+                &mut db,
+                entry,
+                root.open(&entry.path)?.into_std(),
+                options.history_limit,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn forget(state: &Path, path: &str, retain: Option<u32>) -> Result<()> {
+    if !state.join("blocks.sqlite3").is_file() {
+        return Ok(());
+    }
+    let mut db = open(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(limit) = retain {
+        tx.execute(
+            "UPDATE versions SET current=0 WHERE path=?1 AND current=1",
+            [path],
+        )?;
+        if prune(&tx, path, limit)? {
+            gc(&tx)?;
+        }
+    } else if tx.execute("DELETE FROM versions WHERE path=?1 AND current=1", [path])? > 0 {
+        gc(&tx)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn cached_hashes(state: &Path) -> Result<std::collections::BTreeSet<String>> {
+    if !state.join("blocks.sqlite3").is_file() {
+        return Ok(Default::default());
+    }
+    let db = open(state)?;
+    let hashes = db
+        .prepare("SELECT DISTINCT hash FROM versions WHERE current=1")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(hashes)
+}
+
+pub(crate) fn cached(state: &Path, entry: &FileEntry) -> Result<Option<tempfile::NamedTempFile>> {
+    if !state.join("blocks.sqlite3").is_file() {
+        return Ok(None);
+    }
+    let mut db = open(state)?;
+    let tx = db.transaction()?;
+    let id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM versions WHERE current=1 AND hash=?1 AND size=?2 LIMIT 1",
+            params![entry.hash, i64::try_from(entry.size)?],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else { return Ok(None) };
+    let dir = state.join("cache");
+    std::fs::create_dir_all(&dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    read_version(&tx, id, temp.as_file_mut())?;
+    std::io::Seek::rewind(temp.as_file_mut())?;
+    Ok(Some(temp))
+}
+
+fn read_version(db: &Connection, id: i64, mut out: impl Write) -> Result<()> {
+    let (hash, size): (String, i64) =
+        db.query_row("SELECT hash,size FROM versions WHERE id=?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let mut stmt = db.prepare(
+        "SELECT hash,data FROM parts JOIN blocks USING(hash) WHERE version=?1 ORDER BY seq",
+    )?;
+    let mut parts = stmt.query([id])?;
+    let mut written = 0;
+    let mut hasher = blake3::Hasher::new();
+    while let Some(row) = parts.next()? {
+        let data = row.get_ref(1)?.as_blob()?;
+        let expected: String = row.get(0)?;
+        ensure!(
+            blake3::hash(data).to_hex().as_str() == expected,
+            "数据块校验失败"
+        );
+        hasher.update(data);
+        written += data.len() as u64;
+        out.write_all(data)?;
+    }
+    ensure!(
+        written == u64::try_from(size)? && hasher.finalize().to_hex().as_str() == hash,
+        "文件完整性校验失败"
+    );
+    Ok(())
+}
+
+pub fn inspect(directory: &Path) -> Result<BlockStats> {
+    let state = folder::metadata_directory(directory)?;
+    if !state.join("blocks.sqlite3").is_file() {
+        return Ok(BlockStats {
+            blocks: 0,
+            stored_bytes: 0,
+            logical_bytes: 0,
+            versions: vec![],
+        });
+    }
+    let mut db = open(&state)?;
+    let tx = db.transaction()?;
+    let (blocks, stored_bytes) = tx.query_row(
+        "SELECT count(*),coalesce(sum(length(data)),0) FROM blocks",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let logical_bytes = tx.query_row("SELECT coalesce(sum(size),0) FROM versions", [], |r| {
+        r.get(0)
+    })?;
+    let versions=tx.prepare(
+        "SELECT id,path,hash,size,recorded,current FROM versions ORDER BY current,id DESC LIMIT 500"
+    )?
+        .query_map([],|r|{
+            Ok(Version{
+                id:r.get(0)?, path:r.get(1)?, hash:r.get(2)?,
+                size:r.get(3)?, recorded_ms:r.get(4)?, current:r.get(5)?
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(BlockStats {
+        blocks,
+        stored_bytes,
+        logical_bytes,
+        versions,
+    })
+}
+
+pub fn remove_history(directory: &Path, id: i64) -> Result<()> {
+    let mut db = open(&folder::metadata_directory(directory)?)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(
+        tx.execute("DELETE FROM versions WHERE id=?1 AND current=0", [id])? == 1,
+        "只能清理历史版本"
+    );
+    gc(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn restore(directory: &Path, id: i64) -> Result<()> {
+    let state = folder::metadata_directory(directory)?;
+    let root = Dir::open_ambient_dir(directory, ambient_authority())?;
+    let mut db = open(&state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let path: String = tx
+        .query_row("SELECT path FROM versions WHERE id=?1", [id], |r| r.get(0))
+        .context("找不到此版本")?;
+    catalog::validate_path(&path)?;
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT hash FROM versions WHERE path=?1 AND current=1",
+            [&path],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let (mut temp, slot) = folder::temporary_slot(&root, directory, "staging")?;
+    read_version(&tx, id, temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    crate::network::prepare_target(&root, Path::new(&path))?;
+    match root.symlink_metadata(&path) {
+        Ok(meta) => ensure!(
+            meta.is_file() && current.is_some() && folder::hash_file(&root, &path)? == current,
+            "文件已被修改，请先同步再恢复"
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    root.rename(slot, &root, &path)?;
+    Ok(())
+}

@@ -1,3 +1,4 @@
+pub mod blocks;
 mod catalog;
 mod delta;
 mod folder;
@@ -553,6 +554,7 @@ impl HostedShare {
             let _ = client.hold(holder, &entry, false).await;
             return Err(error.into());
         }
+        blocks::forget(&self.state, path, None)?;
         Ok(entry.size)
     }
 
@@ -1306,11 +1308,20 @@ impl Receiver {
         }
 
         let (replica, basis) = catalog.download_sources(peer, entry)?;
-        let mut cached = None;
-        if let Some(replica) = replica {
+        let mut cached = if catalog.load_storage()?.options.block_store {
+            blocks::cached(&self.state, entry)
+                .unwrap_or(None)
+                .map(|f| (f, 0))
+        } else {
+            None
+        };
+        if cached.is_none()
+            && let Some(replica) = replica
+        {
             let client = self.replica_client(peer, replica)?;
             let mut explored = BTreeSet::new();
-            while explored.len() < peer::MAX_ROUTES
+            while cached.is_none()
+                && explored.len() < peer::MAX_ROUTES
                 && let Some(candidate) = client
                     .candidates()?
                     .into_iter()

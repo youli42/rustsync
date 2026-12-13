@@ -326,6 +326,7 @@ impl FolderReplica {
             root.remove_file(path)?;
         }
         let cached = catalog.release(path, &self.receiver.state)?;
+        crate::blocks::forget(&self.receiver.state, path, None)?;
         Ok(cached.saturating_add(file.map_or(0, |_| entry.size)))
     }
 
@@ -388,6 +389,12 @@ impl FolderReplica {
             archive(root, &self.directory, path, "conflicts")?;
         }
         root.rename(slot, root, target)?;
+        crate::blocks::capture(
+            &self.receiver.state,
+            root,
+            std::iter::once(entry),
+            self.storage_options()?,
+        )?;
         Ok(())
     }
 
@@ -399,6 +406,7 @@ impl FolderReplica {
             let _scan = crate::index_task::Task::new(&state, "检查本地文件", 0);
             let mut indexed = cache.lock().unwrap();
             *indexed = crate::catalog::scan_tree(&root, Some(&indexed), force)?;
+            crate::blocks::capture_tree(&state, &root, &indexed, Storage::load(&state)?.options)?;
             Ok(indexed.values().cloned().collect())
         })
         .await?
@@ -512,6 +520,11 @@ impl FolderReplica {
             }
         }
         catalog.set_hold(path, previous, false)?;
+        crate::blocks::forget(
+            &self.receiver.state,
+            path,
+            Some(self.storage_options()?.history_limit),
+        )?;
         catalog.forget_materialized(path)?;
         Ok(())
     }

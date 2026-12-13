@@ -30,6 +30,8 @@ pub enum IndexQuality {
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageOptions {
+    pub block_store: bool,
+    pub history_limit: u32,
     pub quality: IndexQuality,
     pub idle_days: u32,
     pub thumbnails: bool,
@@ -106,6 +108,7 @@ pub(crate) fn set_policy(state: &Path, path: &str, policy: Availability) -> Resu
 }
 
 pub(crate) fn set_options(state: &Path, options: StorageOptions) -> Result<()> {
+    ensure!(options.history_limit <= 1000, "最多保留 1000 个历史版本");
     ensure!(
         options.idle_days <= 3650,
         "retention must be within 3650 days"
