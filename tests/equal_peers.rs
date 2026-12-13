@@ -60,6 +60,38 @@ async fn resume_on_a_different_peer_after_receiver_restart() -> anyhow::Result<(
     Ok(())
 }
 
+#[tokio::test]
+async fn repository_entry_points_reject_old_codes_and_unrelated_device_keys() -> anyhow::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let a = Receiver::open_device(&root.join("device-a"))?;
+    let b = Receiver::open_device(&root.join("device-b"))?;
+    let _listener = a.start_peer("127.0.0.1:0".parse()?).await?;
+    let src = root.join("src");
+    let dst = root.join("dst");
+    fs::create_dir(&src)?;
+    fs::create_dir(&dst)?;
+    let folder = FolderReplica::open(&a, &src)?;
+    let pairing = folder.create_repository().await?;
+    let _reg = folder.serve();
+    let code = folder.share_code(ShareCodeKind::Temporary).await?;
+    assert!(code.starts_with("RS3-"));
+    let target = FolderReplica::open(&b, &dst)?;
+    assert!(
+        target
+            .join_repository(&code.replacen("RS3-", "RS1-", 1))
+            .await
+            .is_err()
+    );
+    assert!(target.join_repository(&pairing).await.is_err());
+    assert!(target.repository_pairing()?.is_none());
+    assert!(FolderReplica::open(&b, &src)?.repository_pairing().is_err());
+    assert_eq!(target.join_repository(&code).await?, pairing);
+    assert_eq!(target.repository_pairing()?, Some(pairing));
+    Ok(())
+}
+
 fn device(root: &Path, name: &str) -> (Receiver, FolderReplica) {
     let device = Receiver::open(&root.join(name)).unwrap();
     let path = root.join(format!("{name}-files"));

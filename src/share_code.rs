@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{SyncMode, network::Peer};
 
 const PREFIX: &str = "RS1-";
+const REPOSITORY_PREFIX: &str = "RS3-";
 const MAX_CODE_LEN: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -60,8 +61,13 @@ pub(crate) fn encode_invitation(
         hosts,
         token: URL_SAFE_NO_PAD.encode(token),
     };
+    let prefix = if peer.is_repository() {
+        REPOSITORY_PREFIX
+    } else {
+        PREFIX
+    };
     let code = format!(
-        "{PREFIX}{}",
+        "{prefix}{}",
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload)?)
     );
     ensure!(
@@ -71,8 +77,21 @@ pub(crate) fn encode_invitation(
     Ok(code)
 }
 
+pub(crate) fn repository(invitation: &str) -> Result<DecodedCode> {
+    let input = invitation.trim();
+    ensure!(
+        input.starts_with(REPOSITORY_PREFIX),
+        "请使用新版对等仓库共享码（RS3-）"
+    );
+    let code = decode(input)?.context("无效共享码")?;
+    let route = code.inviter.as_ref().context("缺少邀请设备")?;
+    route.verify(code.peer.id, code.peer.share.context("缺少仓库 ID")?)?;
+    Ok(code)
+}
+
 pub(crate) fn decode(code: &str) -> Result<Option<DecodedCode>> {
-    let Some(encoded) = code.strip_prefix(PREFIX) else {
+    let repo = code.starts_with(REPOSITORY_PREFIX);
+    let Some(encoded) = code.strip_prefix(if repo { REPOSITORY_PREFIX } else { PREFIX }) else {
         return Ok(None);
     };
     ensure!(code.len() <= MAX_CODE_LEN, "invalid share code length");
@@ -91,9 +110,11 @@ pub(crate) fn decode(code: &str) -> Result<Option<DecodedCode>> {
         "invalid share code credential length"
     );
     token.copy_from_slice(&decoded);
+    let peer: Peer = payload.pairing.parse()?;
+    ensure!(peer.is_repository() == repo, "共享码版本与仓库类型不匹配");
     Ok(Some(DecodedCode {
         inviter: payload.inviter,
-        peer: payload.pairing.parse()?,
+        peer,
         hosts: payload.hosts,
         token,
         mode: payload.mode,

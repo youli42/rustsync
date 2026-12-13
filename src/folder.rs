@@ -90,17 +90,32 @@ pub struct FolderReplica {
 }
 
 impl FolderReplica {
+    /// Validate the saved device membership before serving or opening files.
+    /// Never initialize an empty repository as a side effect of restoring one.
+    pub fn repository_pairing(&self) -> Result<Option<String>> {
+        let catalog = Catalog::open(&self.receiver.state)?;
+        let Some(peer) = catalog.source()? else {
+            return Ok(None);
+        };
+        ensure!(peer.is_repository(), "不支持旧版发布式仓库，请选择新目录");
+        let device = Catalog::open(&self.receiver.identity_state)?;
+        device.repository_key(peer, None)?;
+        let replica = catalog.replica(peer)?.context("缺少仓库成员凭证")?;
+        ensure!(replica.stamp.is_none(), "不支持发布端签名的基础索引");
+        replica.ticket.verify(
+            peer.id,
+            peer.share.context("缺少仓库 ID")?,
+            device.identity()?.public(),
+        )?;
+        Ok(Some(peer.to_string()))
+    }
+
     /// Join using any current member's invitation. Never overwrite another
     /// repository already bound to this directory.
     pub async fn join_repository(&self, invitation: &str) -> Result<String> {
-        let code =
-            crate::share_code::decode(invitation.trim())?.context("请使用对等仓库的共享码")?;
-        ensure!(
-            code.peer.is_repository() && code.inviter.is_some(),
-            "请使用对等仓库的共享码"
-        );
-        if let Some(current) = Catalog::open(&self.receiver.state)?.source()? {
-            ensure!(current == code.peer, "此目录已加入其他仓库");
+        let code = crate::share_code::repository(invitation)?;
+        if let Some(current) = self.repository_pairing()? {
+            ensure!(current == code.peer.to_string(), "此目录已加入其他仓库");
         }
         self.join_directory(invitation).await?;
         Ok(code.peer.to_string())
@@ -111,32 +126,15 @@ impl FolderReplica {
     pub async fn create_repository(&self) -> Result<String> {
         let pairing = {
             let _guard = self.lock().await?;
-            match Catalog::open(&self.receiver.state)?.source()? {
-                Some(peer) => {
-                    ensure!(peer.is_repository(), "该目录已有旧版同步关系");
-                    let device = Catalog::open(&self.receiver.identity_state)?;
-                    device.repository_key(peer, None)?;
-                    let replica = Catalog::open(&self.receiver.state)?
-                        .replica(peer)?
-                        .context("缺少仓库成员凭证")?;
-                    replica.ticket.verify(
-                        peer.id,
-                        peer.share.context("缺少仓库 ID")?,
-                        device.identity()?.public(),
-                    )?;
-                    // Start serving before requesting missing bodies. Two peers
-                    // restarting together may each have files the other needs.
-                    return Ok(peer.to_string());
-                }
-                None => {
-                    let key = iroh::SecretKey::generate();
-                    let repository = crate::network::Peer::repository(key.public());
-                    self.receiver
-                        .install_repository(repository, key, None)
-                        .await?;
-                    repository.to_string()
-                }
+            if let Some(pairing) = self.repository_pairing()? {
+                return Ok(pairing);
             }
+            let key = iroh::SecretKey::generate();
+            let repository = crate::network::Peer::repository(key.public());
+            self.receiver
+                .install_repository(repository, key, None)
+                .await?;
+            repository.to_string()
         };
         self.sync(&pairing, self.backup_deleted()?, false).await?;
         Ok(pairing)

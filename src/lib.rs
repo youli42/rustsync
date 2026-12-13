@@ -658,6 +658,14 @@ impl Drop for HostedShare {
 }
 
 impl Receiver {
+    /// Device state holds identity and keys only. A folder becomes reachable
+    /// exclusively through an explicit FolderReplica::serve registration.
+    pub fn open_device(state: &Path) -> Result<Self> {
+        let device = Self::open(state)?;
+        device.router.replicas.write().unwrap().clear();
+        Ok(device)
+    }
+
     pub fn open(state: &Path) -> Result<Self> {
         fs::create_dir_all(state)
             .with_context(|| format!("create state at {}", state.display()))?;
@@ -718,6 +726,16 @@ impl Receiver {
         self.direct_peers
             .persistent_tracking
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn repository_id(pairing: &str) -> Result<String> {
+        let peer = pairing.parse::<network::Peer>()?;
+        ensure!(peer.is_repository(), "不支持旧版发布式仓库");
+        Ok(peer.folder_id())
+    }
+
+    pub fn repository_invitation_id(invitation: &str) -> Result<String> {
+        Ok(share_code::repository(invitation)?.peer.folder_id())
     }
 
     pub fn invitation_mode(connection: &str) -> Result<Option<SyncMode>> {
@@ -957,8 +975,22 @@ impl Receiver {
         });
         drop(listener);
         let receiver = self.clone();
-        let subscriptions = tokio::spawn(receiver.clone().subscribe_presence());
+        let serve_root = self
+            .router
+            .replicas
+            .read()
+            .unwrap()
+            .contains_key(&self.state);
+        let root = receiver.clone();
+        let subscriptions = tokio::spawn(async move {
+            if serve_root {
+                root.subscribe_presence().await;
+            }
+        });
         let announcements = tokio::spawn(async move {
+            if !serve_root {
+                return;
+            }
             if let Err(error) = receiver.enroll_existing_share().await {
                 eprintln!("Could not enroll the saved share: {error:#}");
             }
