@@ -79,13 +79,25 @@ pub struct FolderReplica {
 }
 
 impl FolderReplica {
+    /// Join using any current member's invitation. Never overwrite another
+    /// repository already bound to this directory.
+    pub async fn join_repository(&self, invitation: &str) -> Result<String> {
+        let code =
+            crate::share_code::decode(invitation.trim())?.context("请使用对等仓库的共享码")?;
+        ensure!(
+            code.peer.is_repository() && code.inviter.is_some(),
+            "请使用对等仓库的共享码"
+        );
+        if let Some(current) = Catalog::open(&self.receiver.state)?.source()? {
+            ensure!(current == code.peer, "此目录已加入其他仓库");
+        }
+        self.join_directory(invitation).await?;
+        Ok(code.peer.to_string())
+    }
+
     /// Initialize the same replica used by every subsequent member. Reopening
     /// a previously stopped repository keeps its ID and signed changes.
     pub async fn create_repository(&self) -> Result<String> {
-        ensure!(
-            !self.receiver.identity_state.starts_with(&self.directory),
-            "应用数据目录不能位于同步文件夹内"
-        );
         let pairing = {
             let _guard = self.lock().await?;
             match Catalog::open(&self.receiver.state)?.source()? {
@@ -110,6 +122,10 @@ impl FolderReplica {
 
     pub fn open(device: &Receiver, directory: &Path) -> Result<Self> {
         let directory = directory.canonicalize()?;
+        ensure!(
+            !device.identity_state.starts_with(&directory),
+            "应用数据目录不能位于同步文件夹内"
+        );
         let receiver = device.in_folder(&directory)?;
         Ok(Self {
             directory,

@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rustsync::{Receiver, ShareCodeKind};
+use rustsync::{FolderReplica, Receiver, ShareCodeKind};
 
 #[derive(Parser)]
 #[command(
@@ -21,6 +21,19 @@ struct Cli {
 enum Command {
     /// Print this device's public ID for pairing.
     Id,
+    /// Create, reopen or join an equal-peer repository and sync until Ctrl+C.
+    Repo {
+        directory: PathBuf,
+        /// Read a member's invitation from standard input to join.
+        #[arg(long)]
+        join: bool,
+        /// Listen on this address. Use a LAN address to share across devices.
+        #[arg(long, default_value = "0.0.0.0:48223")]
+        bind: SocketAddr,
+        /// Print a reusable invitation instead of a single-use code.
+        #[arg(long)]
+        permanent: bool,
+    },
     /// Publish a snapshot of a local directory until Ctrl+C.
     Share {
         directory: PathBuf,
@@ -74,6 +87,11 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Keep the command state machine off the small Windows main thread stack.
+    tokio::spawn(run()).await?
+}
+
+async fn run() -> Result<()> {
     let Cli { state, command } = Cli::parse();
     let receiver = Receiver::open(&state)?;
     let _network = if matches!(command, Command::Sync { .. } | Command::Get { .. }) {
@@ -85,6 +103,48 @@ async fn main() -> Result<()> {
         None
     };
     match command {
+        Command::Repo {
+            directory,
+            join,
+            bind,
+            permanent,
+        } => {
+            let folder = FolderReplica::open(&receiver, &directory)?;
+            let node = receiver.start_peer(bind).await?;
+            let pairing = if join {
+                eprintln!("Enter a repository invitation:");
+                let mut invitation = String::new();
+                std::io::stdin().read_line(&mut invitation)?;
+                folder.join_repository(&invitation).await?
+            } else {
+                Box::pin(folder.create_repository()).await?
+            };
+            let registration = folder.serve();
+            let kind = if permanent {
+                ShareCodeKind::Permanent
+            } else {
+                ShareCodeKind::Temporary
+            };
+            println!("{}", folder.share_code(kind).await?);
+            eprintln!("Syncing {pairing}. Press Ctrl+C to stop.");
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let stopped = tokio::signal::ctrl_c();
+            tokio::pin!(stopped);
+            loop {
+                tokio::select! {
+                    result = &mut stopped => { result?; break; }
+                    _ = interval.tick() => {
+                        let sync = folder.sync(&pairing, folder.backup_deleted()?, false);
+                        if let Err(error) = Box::pin(sync).await {
+                            eprintln!("Sync will retry: {error:#}");
+                        }
+                    }
+                }
+            }
+            drop(registration);
+            node.stop().await?;
+        }
         Command::Share {
             directory,
             bind,
