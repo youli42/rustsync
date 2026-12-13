@@ -286,6 +286,8 @@ impl Stamp {
 pub(crate) struct Replica {
     #[serde(default)]
     pub block_upload: bool,
+    #[serde(default)]
+    pub paged_upload: bool,
     pub ticket: Ticket,
     // Only legacy publisher-backed shares have a signed base index.
     #[serde(default, skip_serializing_if = "Option::is_none")]

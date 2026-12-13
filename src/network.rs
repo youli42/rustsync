@@ -1193,6 +1193,7 @@ fn register(
         replica: Replica {
             ticket,
             stamp: Some(stamp),
+            paged_upload: true,
             block_upload: origin.writable_directory().is_ok()
                 && Catalog::open(&origin.state)?
                     .load_storage()?
@@ -2337,7 +2338,9 @@ impl ReplicaClient<'_> {
                 entry,
                 true,
             );
-            let blocks = self.replica.block_upload && parts::supported(entry);
+            let blocks = self.replica.block_upload
+                && parts::supported(entry)
+                && (self.replica.paged_upload || entry.size <= parts::SINGLE_FRAME_MAX);
             let upload = Request::Upload {
                 blocks,
                 entry: entry.clone(),
@@ -2356,7 +2359,7 @@ impl ReplicaClient<'_> {
                 ensure!(copied == entry.size, "file changed while uploading");
             }
             send.finish()?;
-            match read_frame::<Response>(&mut recv, REQUEST_LIMIT).await? {
+            match read_frame_within::<Response>(&mut recv, REQUEST_LIMIT, INDEX_TIMEOUT).await? {
                 Response::Stored => {
                     transfer.complete();
                     Ok(true)
@@ -2613,6 +2616,7 @@ impl ReplicaClient<'_> {
                 entries,
                 replica: Some(Replica {
                     block_upload: self.replica.block_upload,
+                    paged_upload: self.replica.paged_upload,
                     ticket: self.replica.ticket.clone(),
                     stamp: Some(stamp),
                 }),

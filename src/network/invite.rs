@@ -44,6 +44,7 @@ impl Receiver {
             ticket: Ticket::issue(&key, share, member)?,
             stamp: None,
             block_upload: false,
+            paged_upload: false,
         };
         replica.ticket.verify(repository.id, share, member)?;
         // Never report a successful first sync with an empty index just

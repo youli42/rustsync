@@ -6,9 +6,12 @@ use tokio::io::{AsyncSeekExt, SeekFrom};
 
 const MIN: usize = 16 * 1024;
 const MAX: usize = 256 * 1024;
-const LIMIT: usize = 65536;
+pub(super) const SINGLE_FRAME_MAX: u64 = 1 << 30;
+const MAX_FILE: u64 = 16 * SINGLE_FRAME_MAX;
+const PAGE: usize = 2048;
+const PAGE_BYTES: usize = PAGE * 128;
 pub(crate) fn supported(entry: &FileEntry) -> bool {
-    (delta::MIN_FILE_SIZE..=(LIMIT * MIN) as u64).contains(&entry.size)
+    (delta::MIN_FILE_SIZE..=MAX_FILE).contains(&entry.size)
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Clone)]
@@ -18,22 +21,75 @@ struct Part {
 }
 type Plan = Vec<Part>;
 
-async fn read_plan(recv: &mut RecvStream, size: u64) -> Result<Plan> {
-    let plan: Plan = read_frame_within(recv, RESPONSE_LIMIT, INDEX_TIMEOUT).await?;
-    ensure!(
-        !plan.is_empty() && plan.len() <= LIMIT,
-        "invalid part count"
+#[cfg(test)]
+#[test]
+fn validate_page_boundaries_and_single_frame_compatibility() {
+    let part = Part {
+        hash: blake3::hash(b"sample").to_hex().to_string(),
+        len: MAX,
+    };
+    let page = vec![part; PAGE];
+    let size = SINGLE_FRAME_MAX + 1;
+    assert!(page_end(&page[..8], 0, size).is_err());
+    assert!(page_end(&page, 0, SINGLE_FRAME_MAX).is_err());
+    assert!(page_end(&[], 0, size).is_err());
+    let first = page_end(&page, 0, size).unwrap();
+    assert_eq!(page_end(&page, first, size).unwrap(), SINGLE_FRAME_MAX);
+    assert!(page_end(&page, SINGLE_FRAME_MAX, size).is_err());
+    let tail = Part {
+        hash: page[0].hash.clone(),
+        len: 1,
+    };
+    assert_eq!(page_end(&[tail], SINGLE_FRAME_MAX, size).unwrap(), size);
+    assert_eq!(
+        page_end(&[page.clone(), page].concat(), 0, SINGLE_FRAME_MAX).unwrap(),
+        SINGLE_FRAME_MAX
     );
-    let mut total = 0u64;
-    for (i, p) in plan.iter().enumerate() {
+}
+
+fn page_end(page: &[Part], mut total: u64, size: u64) -> Result<u64> {
+    let paged = size > SINGLE_FRAME_MAX;
+    let limit = if paged {
+        PAGE
+    } else {
+        (SINGLE_FRAME_MAX / MIN as u64) as usize
+    };
+    ensure!(
+        !page.is_empty() && page.len() <= limit,
+        "invalid manifest page"
+    );
+    for p in page {
         crate::catalog::validate_hash(&p.hash)?;
-        ensure!(
-            p.len > 0 && p.len <= MAX && (p.len >= MIN || i + 1 == plan.len()),
-            "invalid block size"
-        );
+        ensure!((1..=MAX).contains(&p.len), "invalid block size");
         total += p.len as u64;
+        ensure!(
+            total <= size && (p.len >= MIN || total == size),
+            "invalid block boundary"
+        );
     }
-    ensure!(total == size, "invalid manifest size");
+    ensure!(
+        total == size || (paged && page.len() == PAGE),
+        "incomplete manifest page"
+    );
+    Ok(total)
+}
+
+// Only sizes which used to fall back to whole-file transfer use multiple
+// frames. The signed file size bounds the total number of pages and parts.
+async fn read_plan(recv: &mut RecvStream, size: u64) -> Result<Plan> {
+    ensure!(size > 0 && size <= MAX_FILE, "invalid manifest size");
+    let mut plan = Vec::new();
+    let mut total = 0;
+    let limit = if size > SINGLE_FRAME_MAX {
+        PAGE_BYTES
+    } else {
+        RESPONSE_LIMIT
+    };
+    while total < size {
+        let page: Plan = read_frame_within(recv, limit, INDEX_TIMEOUT).await?;
+        total = page_end(&page, total, size)?;
+        plan.extend(page);
+    }
     Ok(plan)
 }
 
@@ -45,39 +101,58 @@ pub(super) async fn send_parts(
     transfer: &Transfer,
 ) -> Result<()> {
     let size = entry.size;
-    let (plan, hash, file) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (pages, mut reader) = tokio::sync::mpsc::channel(1);
+    let expected = entry.hash.clone();
+    let worker = tokio::task::spawn_blocking(move || -> Result<_> {
         use std::io::Read;
         let mut source = file;
         let mut plan = Vec::new();
+        let mut lengths = Vec::new();
         let mut digest = blake3::Hasher::new();
         for part in fastcdc::v2020::StreamCDC::new((&mut source).take(size), MIN, 65536, MAX) {
             let part = part?;
+            if size > SINGLE_FRAME_MAX && plan.len() == PAGE {
+                pages
+                    .blocking_send(encode(&plan, PAGE_BYTES)?)
+                    .map_err(|_| anyhow::anyhow!("manifest cancelled"))?;
+                plan.clear();
+            }
             digest.update(&part.data);
+            lengths.push(part.data.len());
             plan.push(Part {
                 hash: blake3::hash(&part.data).to_hex().to_string(),
                 len: part.data.len(),
             });
         }
-        Ok((plan, digest.finalize(), source))
-    })
-    .await??;
-    ensure!(hash.to_hex().as_str() == entry.hash, "source changed");
-    write_frame(send, &encode(&plan, RESPONSE_LIMIT)?).await?;
-    let mask = read_payload_within(recv, plan.len(), INDEX_TIMEOUT).await?;
-    ensure!(mask.len() == plan.len(), "wrong mask size");
+        ensure!(
+            digest.finalize().to_hex().as_str() == expected,
+            "source changed"
+        );
+        Ok((lengths, encode(&plan, RESPONSE_LIMIT)?, source))
+    });
+    while let Some(page) = reader.recv().await {
+        write_frame(send, &page).await?;
+    }
+    let (lengths, last, file) = worker.await??;
+    write_frame(send, &last).await?;
+    let mask = read_payload_within(recv, lengths.len(), INDEX_TIMEOUT).await?;
+    ensure!(
+        mask.len() == lengths.len() && mask.iter().all(|&bit| bit <= 1),
+        "invalid block mask"
+    );
     let mut file = tokio::fs::File::from_std(file);
     let mut offset = 0;
     let mut data = vec![0; MAX];
-    for (p, wanted) in plan.iter().zip(mask) {
+    for (len, wanted) in lengths.into_iter().zip(mask) {
         if wanted == 1 {
             file.seek(SeekFrom::Start(offset)).await?;
-            file.read_exact(&mut data[..p.len]).await?;
-            write_frame(send, &data[..p.len]).await?;
-            transfer.progress(p.len, p.len);
+            file.read_exact(&mut data[..len]).await?;
+            write_frame(send, &data[..len]).await?;
+            transfer.progress(len, len);
         } else {
-            transfer.progress(p.len, 0);
+            transfer.progress(len, 0);
         }
-        offset += p.len as u64;
+        offset += len as u64;
     }
     Ok(())
 }
@@ -247,7 +322,7 @@ impl ReplicaClient<'_> {
         write_frame(&mut send, &encode(&req, REQUEST_LIMIT)?).await?;
         ensure!(
             matches!(
-                read_frame::<Response>(&mut recv, RESPONSE_LIMIT).await?,
+                read_frame_within::<Response>(&mut recv, RESPONSE_LIMIT, INDEX_TIMEOUT).await?,
                 Response::BlockPlan
             ),
             "no block service"

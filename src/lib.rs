@@ -614,6 +614,7 @@ impl HostedShare {
                 ticket,
                 stamp: Some(stamp),
                 block_upload: false,
+                paged_upload: false,
             },
             listen: self.receiver.listen_address(),
             state: &self.state,
