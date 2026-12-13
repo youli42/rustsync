@@ -1159,3 +1159,36 @@ test('从快照浏览单个文件，导出只传文件相对路径，不触发�
   assert.deepEqual(calls.find(c=>c.command==='export_snapshot'),{command:'export_snapshot', id:'A',snapshot:8,selection:'sub/尾.txt'});
   assert.ok(!calls.some(c=>c.command==='change_snapshot'));
 });
+
+test('回收站的未完成删除可保全，保全前不得直接清理，失败后仍可重试', async () => {
+  const ui = desktop([share('A', [])]);
+  const calls = [];
+  let pending = true;
+  ui.core.invoke = async (command,args) => {
+    if (command === 'storage_options') return { block_store:true };
+    if (command === 'index_sizes') return [0,0];
+    if (command === 'local_snapshots') {
+      return {items:[{id:15,trash:true,first_path:'文档.txt',pending,files:1,bytes:12,created_ms:5}]};
+    }
+    calls.push({command,...args});
+    if (calls.length === 1) throw new Error('写入失败');
+    pending = false;
+    return '已保全';
+  };
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  const load = ui.byId('snapshotTrash').listeners.click;
+  const row = () => ui.byId('snapshotItems').children[0].children;
+  await load();
+  assert.match(row()[0].textContent,/删除中断/);
+  assert.equal(row()[1].textContent,'保全暂存文件');
+  assert.ok(!row().some(b => b.textContent === '删除'));
+  await row()[1].listeners.click();
+  assert.match(ui.byId('snapshotStatus').textContent,/写入失败/);
+  await load();
+  await row()[1].listeners.click();
+  assert.equal(calls[1].command,'change_snapshot');
+  assert.equal(calls[1].action,'rescue');
+  assert.equal(calls[1].snapshot,15);
+  assert.ok(row().some(b => b.textContent === '删除'));
+  assert.ok(!row().some(b => b.textContent === '保全暂存文件'));
+});

@@ -1355,15 +1355,19 @@ function snapshotRow(view, item, entry = null) {
   row.className = 'setting-row flex-wrap';
   const label = document.createElement('span');
   label.className = 'break-all';
-  const title = item.trash ? item.first_path : `快照 #${item.id} · ${item.files} 个文件`;
+  const title = item.trash ? `#${item.id} · ${item.first_path}` : `快照 #${item.id} · ${item.files} 个文件`;
   label.textContent = title + ' · ' + new Date(item.created_ms).toLocaleString() + ' · ' + formatBytes(item.bytes);
   if (entry) {
     label.textContent = entry.path + ' · ' + formatBytes(entry.size);
     label.title = entry.hash;
   }
   row.append(label);
+  if (item.pending) {
+    label.textContent += ' · 删除中断，暂存文件待核验';
+    row.append(snapshotButton('保全暂存文件', () => showSnapshots(view, true, [], 'rescue', item.id)));
+  }
   for (const [action, text, confirm] of [['recover', '恢复副本', '确认恢复并同步'], ['remove', '删除', '确认永久删除']]) {
-    if (entry && action === 'remove') continue;
+    if ((entry || item.pending) && action === 'remove') continue;
     const button = snapshotButton(text, () => {
       if (button.textContent === confirm) return showSnapshots(view, item.trash, [], action, item.id, entry?.path);
       button.textContent = confirm;

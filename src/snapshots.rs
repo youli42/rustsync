@@ -16,6 +16,7 @@ pub struct Snapshot {
     pub id: i64,
     pub created_ms: i64,
     pub trash: bool,
+    pub pending: bool,
     pub digest: String,
     pub files: i64,
     pub bytes: i64,
@@ -109,7 +110,27 @@ fn scan(dir: &Dir, prefix: &str, files: &mut Manifest) -> Result<()> {
     Ok(())
 }
 
+fn import_object(db: &Connection, source: std::fs::File, hash: &str, size: i64) -> Result<()> {
+    blocks::import(db, source, u64::try_from(size)?, hash, |seq, chunk| {
+        db.execute(
+            "INSERT INTO object_parts VALUES(?1,?2,?3)",
+            params![hash, seq, chunk],
+        )?;
+        Ok(())
+    })
+}
+
 fn save(state: &Path, root: &Dir, files: Manifest, trash: bool) -> Result<i64> {
+    save_from(state, root, files, trash, None)
+}
+
+fn save_from(
+    state: &Path,
+    root: &Dir,
+    files: Manifest,
+    trash: bool,
+    source: Option<&str>,
+) -> Result<i64> {
     ensure!(!files.is_empty(), "本机目录没有可保存的文件");
     let mut db = blocks::open(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -121,8 +142,10 @@ fn save(state: &Path, root: &Dir, files: Manifest, trash: bool) -> Result<i64> {
     let mut checked = std::collections::BTreeSet::new();
     for (path, (hash, size)) in &files {
         catalog::validate_path(path)?;
+        let source_path = source.unwrap_or(path);
         ensure!(
-            root.canonicalize(path)? == Path::new(path) && root.symlink_metadata(path)?.is_file(),
+            root.canonicalize(source_path)? == Path::new(source_path)
+                && root.symlink_metadata(source_path)?.is_file(),
             "文件路径发生变化"
         );
         if checked.insert(hash) {
@@ -131,19 +154,7 @@ fn save(state: &Path, root: &Dir, files: Manifest, trash: bool) -> Result<i64> {
                 params![hash, size],
             )?;
             if new == 1 {
-                blocks::import(
-                    &tx,
-                    root.open(path)?.into_std(),
-                    u64::try_from(*size)?,
-                    hash,
-                    |seq, chunk| {
-                        tx.execute(
-                            "INSERT INTO object_parts VALUES(?1,?2,?3)",
-                            params![hash, seq, chunk],
-                        )?;
-                        Ok(())
-                    },
-                )?;
+                import_object(&tx, root.open(source_path)?.into_std(), hash, *size)?;
             } else {
                 read_object(&tx, hash, *size, io::sink())?;
             }
@@ -175,47 +186,179 @@ pub fn create(directory: &Path) -> Result<i64> {
 pub(crate) fn recycle(state: &Path, root: &Dir, path: &str, expected: &str) -> Result<()> {
     let size = i64::try_from(root.symlink_metadata(path)?.len())?;
     let files = Manifest::from([(path.to_owned(), (expected.to_owned(), size))]);
-    save(state, root, files, true)?;
-    // Detach first so an editor replacing the original path after verification
-    // cannot cause the replacement to be unlinked. Never auto-delete this slot.
-    let slot = tempfile::Builder::new()
-        .prefix("pending-delete-")
-        .tempdir_in(state)?
-        .keep();
-    let relative = Path::new(".RustSync")
-        .join(slot.file_name().context("暂存路径无效")?)
-        .join("original");
-    if let Err(error) = root.rename(path, root, &relative) {
-        let _ = std::fs::remove_dir(&slot);
+    let id = save(state, root, files, true)?;
+    detach(state, root, path, expected, id)?;
+    finish_pending(state, id)
+}
+
+fn pending_name(id: i64) -> String {
+    format!("pending-delete-{id}")
+}
+
+fn pending_file(state: &Path, id: i64) -> Result<Option<Dir>> {
+    let path = state.join(pending_name(id));
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        meta => ensure!(
+            meta?.is_dir() && path.canonicalize()? == path,
+            "暂存目录异常"
+        ),
+    }
+    let slot = Dir::open_ambient_dir(&path, ambient_authority())?;
+    match slot.symlink_metadata("original") {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        meta => {
+            ensure!(
+                meta?.is_file() && slot.canonicalize("original")? == Path::new("original"),
+                "暂存文件异常"
+            );
+            Ok(Some(slot))
+        }
+    }
+}
+
+fn trash_entry(tx: &Connection, id: i64) -> Result<(String, String, i64)> {
+    let mut files = manifest(tx, id)?;
+    ensure!(
+        files.len() == 1
+            && tx.query_row("SELECT trash FROM snapshots WHERE id=?1", [id], |r| r
+                .get::<_, bool>(0))?,
+        "无效的回收站记录"
+    );
+    let (path, (hash, size)) = files.pop_first().context("回收站记录为空")?;
+    Ok((path, hash, size))
+}
+
+// Only detach after the backup commits. A second write transaction excludes
+// concurrent removal, including another process operating on this repository.
+fn detach(state: &Path, root: &Dir, path: &str, expected: &str, id: i64) -> Result<()> {
+    let mut db = blocks::open(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (saved, hash, _) = trash_entry(&tx, id)?;
+    ensure!(
+        saved == path && hash == expected,
+        "删除前回收站记录发生变化"
+    );
+    ensure!(
+        root.symlink_metadata(path)?.is_file() && root.canonicalize(path)? == Path::new(path),
+        "删除目标类型或路径发生变化，已取消移动"
+    );
+    let relative = Path::new(".RustSync").join(pending_name(id));
+    root.create_dir(&relative)?;
+    if let Err(error) = root.rename(path, root, relative.join("original")) {
+        let _ = root.remove_dir(&relative);
         return Err(error.into());
     }
-    let detached = Dir::open_ambient_dir(&slot, ambient_authority())?;
-    ensure!(
-        folder::hash_file(&detached, "original")?.as_deref() == Some(expected),
-        "文件在删除时发生变化，已保留在 {}",
-        slot.display()
-    );
-    detached.remove_file("original")?;
-    drop(detached);
-    let _ = std::fs::remove_dir(slot);
+    tx.commit()?;
     Ok(())
 }
 
+// A crash at any point leaves either the original, a discoverable staging
+// file or the verified trash object. Never replay a removal at the live path.
+fn finish_pending(state: &Path, id: i64) -> Result<()> {
+    let mut db = blocks::open(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (_, hash, size) = trash_entry(&tx, id)?;
+    let slot = pending_file(state, id)?.context("没有待核验的暂存文件")?;
+    read_object(&tx, &hash, size, io::sink()).context("回收站内容校验失败，已保留暂存文件")?;
+    ensure!(
+        folder::hash_file(&slot, "original")?.as_ref() == Some(&hash),
+        "文件在删除时发生变化，已保留在 {}。请在回收站保全暂存文件",
+        state.join(pending_name(id)).display()
+    );
+    slot.remove_file("original")?;
+    drop(slot);
+    let _ = std::fs::remove_dir(state.join(pending_name(id)));
+    tx.commit()?;
+    Ok(())
+}
+
+/// Import an interrupted deletion without touching a newer working copy.
+pub fn rescue(directory: &Path, id: i64) -> Result<i64> {
+    let state = folder::metadata_directory(directory)?;
+    let db = blocks::open(&state)?;
+    let (path, old_hash, size) = trash_entry(&db, id)?;
+    let slot = pending_file(&state, id)?.context("没有待核验的暂存文件")?;
+    let hash = folder::hash_file(&slot, "original")?.context("暂存文件不可用")?;
+    if hash == old_hash {
+        // Never release the last verified copy until the rebuilt manifest
+        // has committed. A failed rebuild rolls back all chunk replacements.
+        if read_object(&db, &hash, size, io::sink()).is_err() {
+            let mut db = blocks::open(&state)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (_, expected, bytes) = trash_entry(&tx, id)?;
+            ensure!(expected == hash && bytes == size, "回收站内容已改变");
+            tx.execute("DELETE FROM object_parts WHERE object=?1", [&hash])?;
+            import_object(&tx, slot.open("original")?.into_std(), &hash, size)?;
+            read_object(&tx, &hash, size, io::sink())?;
+            blocks::gc(&tx)?;
+            tx.commit()?;
+        }
+        drop(slot);
+        finish_pending(&state, id)?;
+        return Ok(id);
+    }
+    // Use the original relative path for the incoming object. If anything
+    // fails, leave the slot intact for a later retry.
+    let size = i64::try_from(slot.symlink_metadata("original")?.len())?;
+    let files = Manifest::from([(path, (hash.clone(), size))]);
+    let saved = save_from(&state, &slot, files, true, Some("original"))?;
+    let mut db = blocks::open(&state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (_, saved_hash, saved_size) = trash_entry(&tx, saved)?;
+    ensure!(saved_hash == hash && saved_size == size, "保全记录不匹配");
+    read_object(&tx, &hash, size, io::sink())?;
+    ensure!(
+        folder::hash_file(&slot, "original")?.as_ref() == Some(&hash),
+        "暂存文件已改变，请重新核验"
+    );
+    slot.remove_file("original")?;
+    drop(slot);
+    let _ = std::fs::remove_dir(state.join(pending_name(id)));
+    tx.commit()?;
+    Ok(saved)
+}
+
 pub fn list(directory: &Path, trash: bool, before: Option<i64>) -> Result<Page> {
-    let db = blocks::open(&folder::metadata_directory(directory)?)?;
-    let mut items=db.prepare("SELECT s.id,created,trash,digest,count(e.path),coalesce(sum(o.size),0),coalesce(min(e.path),'')
-        FROM snapshots s LEFT JOIN snapshot_entries e ON e.snapshot=s.id LEFT JOIN objects o ON o.hash=e.object
-        WHERE trash=?1 AND s.id<?2 GROUP BY s.id ORDER BY s.id DESC LIMIT 51")?
-        .query_map(params![trash,before.unwrap_or(i64::MAX)],|r|Ok(Snapshot{id:r.get(0)?,created_ms:r.get(1)?,trash:r.get(2)?,digest:r.get(3)?,files:r.get(4)?,bytes:r.get(5)?,first_path:r.get(6)?}))?
+    let state = folder::metadata_directory(directory)?;
+    let db = blocks::open(&state)?;
+    let sql = "SELECT s.id,created,trash,digest,count(e.path),coalesce(sum(o.size),0),coalesce(min(e.path),'')
+         FROM snapshots s LEFT JOIN snapshot_entries e ON e.snapshot=s.id LEFT JOIN objects o ON o.hash=e.object
+         WHERE trash=?1 AND s.id<?2 GROUP BY s.id ORDER BY s.id DESC LIMIT 51";
+    let mut items = db
+        .prepare(sql)?
+        .query_map(params![trash, before.unwrap_or(i64::MAX)], |r| {
+            Ok(Snapshot {
+                id: r.get(0)?,
+                created_ms: r.get(1)?,
+                trash: r.get(2)?,
+                digest: r.get(3)?,
+                files: r.get(4)?,
+                bytes: r.get(5)?,
+                first_path: r.get(6)?,
+                pending: false,
+            })
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if trash {
+        for item in &mut items {
+            // Still allow recovery of the saved version if the slot itself is damaged.
+            item.pending = !matches!(pending_file(&state, item.id), Ok(None));
+        }
+    }
     let next_before = (items.len() > 50).then(|| items[49].id);
     items.truncate(50);
     Ok(Page { items, next_before })
 }
 
 pub fn remove(directory: &Path, id: i64) -> Result<()> {
-    let mut db = blocks::open(&folder::metadata_directory(directory)?)?;
+    let state = folder::metadata_directory(directory)?;
+    let mut db = blocks::open(&state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(
+        pending_file(&state, id)?.is_none(),
+        "请先保全回收站暂存文件"
+    );
     ensure!(
         tx.execute("DELETE FROM snapshots WHERE id=?1", [id])? == 1,
         "未找到快照或回收站记录"
@@ -331,4 +474,114 @@ fn materialize(
     std::fs::rename(temp.path(), target)?;
     let _ = temp.keep();
     Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn setup() -> Result<(tempfile::TempDir, std::path::PathBuf, Dir, i64, String)> {
+        let dir = tempfile::tempdir()?;
+        let state = folder::metadata_directory(dir.path())?;
+        let root = Dir::open_ambient_dir(dir.path(), ambient_authority())?;
+        fs::write(dir.path().join("file"), "first")?;
+        let hash = folder::hash_file(&root, "file")?.unwrap();
+        let id = save(
+            &state,
+            &root,
+            Manifest::from([("file".into(), (hash.clone(), 5))]),
+            true,
+        )?;
+        Ok((dir, state, root, id, hash))
+    }
+
+    #[test]
+    fn deleted_backup_cannot_trigger_a_later_unlink() -> Result<()> {
+        let (dir, state, root, id, hash) = setup()?;
+        remove(dir.path(), id)?;
+        assert!(detach(&state, &root, "file", &hash, id).is_err());
+        assert_eq!(fs::read(dir.path().join("file"))?, b"first");
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_directory_is_never_detached() -> Result<()> {
+        let (dir, state, root, id, hash) = setup()?;
+        let path = dir.path().join("file");
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        fs::write(path.join("new"), "unindexed")?;
+        assert!(detach(&state, &root, "file", &hash, id).is_err());
+        assert_eq!(fs::read(path.join("new"))?, b"unindexed");
+        assert!(!list(dir.path(), true, None)?.items[0].pending);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_detach_is_recoverable_and_never_replayed() -> Result<()> {
+        let (dir, state, root, id, hash) = setup()?;
+        detach(&state, &root, "file", &hash, id)?;
+        drop(root);
+        fs::write(dir.path().join("file"), "replacement")?;
+        assert!(list(dir.path(), true, None)?.items[0].pending);
+        assert!(remove(dir.path(), id).is_err());
+        assert_eq!(rescue(dir.path(), id)?, id);
+        assert!(!list(dir.path(), true, None)?.items[0].pending);
+        assert!(rescue(dir.path(), id).is_err());
+        let saved = dir.path().join(recover(dir.path(), id)?);
+        assert_eq!(fs::read(saved.join("file"))?, b"first");
+        assert_eq!(fs::read(dir.path().join("file"))?, b"replacement");
+        Ok(())
+    }
+
+    #[test]
+    fn late_edit_becomes_a_separate_trash_object_after_failed_import() -> Result<()> {
+        let (dir, state, root, id, hash) = setup()?;
+        fs::write(dir.path().join("file"), "late changes")?;
+        detach(&state, &root, "file", &hash, id)?;
+        assert!(finish_pending(&state, id).is_err());
+        let db = blocks::open(&state)?;
+        db.execute_batch(
+            "CREATE TRIGGER failed_write BEFORE INSERT ON object_parts
+           BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;",
+        )?;
+        assert!(rescue(dir.path(), id).is_err());
+        let slot = state.join(pending_name(id)).join("original");
+        assert_eq!(fs::read(&slot)?, b"late changes");
+        assert_eq!(list(dir.path(), true, None)?.items.len(), 1);
+        db.execute_batch("DROP TRIGGER failed_write")?;
+        let second = rescue(dir.path(), id)?;
+        assert_ne!(second, id);
+        assert!(!slot.exists());
+        for (which, expected) in [(id, "first"), (second, "late changes")] {
+            let copy = dir.path().join(recover(dir.path(), which)?);
+            assert_eq!(fs::read_to_string(copy.join("file"))?, expected);
+        }
+        assert_eq!(blocks::verify(dir.path())?.orphan_blocks, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_backup_never_discards_the_only_intact_copy() -> Result<()> {
+        let (dir, state, root, id, hash) = setup()?;
+        detach(&state, &root, "file", &hash, id)?;
+        blocks::open(&state)?.execute("UPDATE blocks SET data=x'ff'", [])?;
+        assert!(finish_pending(&state, id).is_err());
+        assert!(remove(dir.path(), id).is_err());
+        let staged = state.join(pending_name(id)).join("original");
+        assert_eq!(fs::read(&staged)?, b"first");
+        let db = blocks::open(&state)?;
+        db.execute_batch("CREATE TRIGGER fail_repair BEFORE INSERT ON object_parts BEGIN SELECT RAISE(ABORT,'write failed'); END;")?;
+        assert!(rescue(dir.path(), id).is_err());
+        assert_eq!(fs::read(&staged)?, b"first");
+        assert_eq!(blocks::verify(dir.path())?.damaged, 1);
+        db.execute_batch("DROP TRIGGER fail_repair")?;
+        assert_eq!(rescue(dir.path(), id)?, id);
+        assert!(!staged.exists());
+        assert_eq!(blocks::verify(dir.path())?.damaged, 0);
+        let restored = dir.path().join(recover(dir.path(), id)?);
+        assert_eq!(fs::read(restored.join("file"))?, b"first");
+        Ok(())
+    }
 }

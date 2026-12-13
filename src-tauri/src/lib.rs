@@ -725,6 +725,9 @@ async fn change_snapshot(
             )
             .map(|path| format!("已恢复到 {path}，下次同步时将作为新文件提交。"))
             .map_err(message),
+            "rescue" => snapshots::rescue(&directory, snapshot.ok_or("请选择暂存记录")?)
+                .map(|saved| format!("已核验暂存文件，内容保存在回收站 #{saved}。"))
+                .map_err(message),
             "remove" => snapshots::remove(&directory, snapshot.ok_or("请选择要删除的记录")?)
                 .map(|()| "已永久删除本机记录。".to_owned())
                 .map_err(message),
