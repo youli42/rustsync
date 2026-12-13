@@ -20,3 +20,13 @@ CREATE TABLE IF NOT EXISTS snapshot_entries(
     PRIMARY KEY(snapshot,path)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS snapshot_objects ON snapshot_entries(object);
+
+-- Repeated, unchanged manual snapshots share a single ordered path manifest.
+-- Keep IDs independent so deleting any one observation is non-destructive.
+CREATE INDEX IF NOT EXISTS snapshot_digest ON snapshots(digest) WHERE trash=0;
+CREATE TABLE IF NOT EXISTS snapshot_aliases(
+    snapshot INTEGER PRIMARY KEY REFERENCES snapshots(id) ON DELETE CASCADE,
+    owner INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE RESTRICT,
+    CHECK (snapshot <> owner)
+);
+CREATE INDEX IF NOT EXISTS snapshot_owners ON snapshot_aliases(owner);

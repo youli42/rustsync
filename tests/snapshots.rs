@@ -185,3 +185,159 @@ fn comparison_pages_are_stable_and_reject_damaged_manifests() -> Result<()> {
     assert!(snapshots::compare(dir, id, None).is_err());
     Ok(())
 }
+
+/// Local smoke benchmark. Probe SQLite writer availability without committing
+/// changes. Timing is diagnostic only, never a CI pass/fail threshold.
+#[test]
+#[ignore = "creates a temporary 1000-file tree and measures lock contention"]
+fn repeated_snapshot_writer_contention() -> Result<()> {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
+    };
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    for group in 0..20 {
+        let path = dir.join(format!("group-{group}"));
+        fs::create_dir(&path)?;
+        for item in 0..50 {
+            fs::write(path.join(format!("file-{item}")), vec![item; 4096])?;
+        }
+    }
+    let start = Instant::now();
+    snapshots::create(dir)?;
+    let first = start.elapsed();
+    let db_path = dir.join(".RustSync/blocks.sqlite3");
+    let stop = AtomicBool::new(false);
+    let (elapsed, busy, samples) = std::thread::scope(|scope| -> Result<_> {
+        let mut probe = rusqlite::Connection::open(&db_path)?;
+        probe.busy_timeout(Duration::ZERO)?;
+        let done = &stop;
+        let handle = scope.spawn(move || -> Result<_> {
+            let (mut busy, mut samples) = (0, 0);
+            while !done.load(Ordering::Relaxed) {
+                match probe.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                    Ok(tx) => tx.rollback()?,
+                    Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                        busy += 1
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                samples += 1;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok((busy, samples))
+        });
+        let start = Instant::now();
+        let result = snapshots::create(dir);
+        let elapsed = start.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let (busy, samples) = handle.join().unwrap()?;
+        result?;
+        Ok((elapsed, busy, samples))
+    })?;
+    let db = rusqlite::Connection::open(db_path)?;
+    let rows: i64 = db.query_row("SELECT count(*) FROM snapshot_entries", [], |r| r.get(0))?;
+    eprintln!(
+        "1000 files, first={first:?}, repeat={elapsed:?}, writer busy={busy}/{samples}, path rows={rows}"
+    );
+    let entries = snapshots::list(dir, false, None)?.items;
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.files == 1000 && e.bytes == 4_096_000)
+    );
+    assert_eq!(entries[0].digest, entries[1].digest);
+    assert_eq!(blocks::inspect(dir)?.stored_bytes, 50 * 4096);
+    Ok(())
+}
+
+#[test]
+fn identical_snapshots_share_rows_and_deleting_each_owner_preserves_the_rest() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    fs::write(dir.join("a"), "original")?;
+    fs::write(dir.join("z"), "different")?;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(snapshots::create(dir)?);
+    }
+    let db = rusqlite::Connection::open(dir.join(".RustSync/blocks.sqlite3"))?;
+    let count = || {
+        db.query_row("SELECT count(*) FROM snapshot_entries", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    assert_eq!(count()?, 2);
+    assert_eq!(blocks::inspect(dir)?.logical_bytes, 17 * 4);
+    let order = [ids[1], ids[0], ids[2], ids[3]];
+    for (index, id) in order.into_iter().enumerate() {
+        snapshots::remove(dir, id)?;
+        let left = (3 - index) as i64;
+        assert_eq!(count()?, if left == 0 { 0 } else { 2 });
+        let stats = blocks::inspect(dir)?;
+        assert_eq!(stats.logical_bytes, 17 * left);
+        assert_eq!(stats.stored_bytes, if left == 0 { 0 } else { 17 });
+        let page = snapshots::list(dir, false, None)?;
+        assert_eq!(page.items.len(), left as usize);
+        for item in page.items {
+            assert_eq!((item.files, item.bytes), (2, 17));
+            assert_eq!(snapshots::entries(dir, item.id, Some("a"))?[0].path, "z");
+            assert!(
+                snapshots::compare(dir, item.id, None)?
+                    .page(0)?
+                    .items
+                    .is_empty()
+            );
+        }
+        assert_eq!(blocks::verify(dir)?.damaged, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn older_manifest_database_remains_readable_and_upgrade_never_reuses_corrupt_data() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    fs::write(dir.join("doc"), "document")?;
+    let first = snapshots::create(dir)?;
+    let db = rusqlite::Connection::open(dir.join(".RustSync/blocks.sqlite3"))?;
+    db.execute_batch("DROP TABLE snapshot_aliases; DROP INDEX snapshot_digest;")?;
+    assert_eq!(blocks::verify(dir)?.damaged, 0);
+    assert!(!db.table_exists(None, "snapshot_aliases")?);
+    let second = snapshots::create(dir)?;
+    assert_ne!(first, second);
+    assert_eq!(snapshots::entries(dir, second, None)?[0].path, "doc");
+    db.execute("UPDATE blocks SET data=X'00'", [])?;
+    assert!(snapshots::create(dir).is_err());
+    assert!(snapshots::recover(dir, second).is_err());
+    assert_eq!(snapshots::list(dir, false, None)?.items.len(), 2);
+    assert_eq!(blocks::verify(dir)?.damaged, 1);
+    Ok(())
+}
+
+#[test]
+fn corrupted_shared_reference_cannot_be_used_to_read_or_discard_another_tree() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    fs::write(dir.join("a"), "first")?;
+    let owner = snapshots::create(dir)?;
+    let alias = snapshots::create(dir)?;
+    fs::write(dir.join("a"), "second")?;
+    let other = snapshots::create(dir)?;
+    let db = rusqlite::Connection::open(dir.join(".RustSync/blocks.sqlite3"))?;
+    db.execute(
+        "UPDATE snapshot_aliases SET owner=?1 WHERE snapshot=?2",
+        [other, alias],
+    )?;
+    assert!(snapshots::entries(dir, alias, None).is_err());
+    assert!(snapshots::recover(dir, alias).is_err());
+    assert!(snapshots::remove(dir, other).is_err());
+    assert_eq!(blocks::verify(dir)?.damaged, 1);
+    for (id, value) in [(owner, "first"), (other, "second")] {
+        let copy = dir.join(snapshots::recover(dir, id)?);
+        assert_eq!(fs::read_to_string(copy.join("a"))?, value);
+    }
+    Ok(())
+}

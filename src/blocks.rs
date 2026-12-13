@@ -460,7 +460,10 @@ fn stats(directory: &Path, history_only: bool, before: Option<i64>) -> Result<Bl
     )?;
     let logical_bytes = tx.query_row(
         "SELECT (SELECT coalesce(sum(size),0) FROM versions)
-        + (SELECT coalesce(sum(size),0) FROM snapshot_entries JOIN objects ON object=objects.hash)",
+        + (SELECT coalesce(sum(o.size*(1+coalesce(refs.extra,0))),0)
+           FROM snapshot_entries e JOIN objects o ON e.object=o.hash
+           LEFT JOIN (SELECT owner,count(*) AS extra FROM snapshot_aliases GROUP BY owner) refs
+           ON refs.owner=e.snapshot)",
         [],
         |r| r.get(0),
     )?;

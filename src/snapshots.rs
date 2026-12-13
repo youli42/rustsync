@@ -3,7 +3,7 @@
 use crate::{blocks, catalog, folder, storage};
 use anyhow::{Context, Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -40,6 +40,31 @@ fn digest(files: &Manifest) -> Result<String> {
     Ok(h.finalize().to_hex().to_string())
 }
 
+fn manifest_owner(db: &Connection, id: i64) -> Result<i64> {
+    // Verification can open an older database read-only before any migration.
+    if !db.table_exists(None, "snapshot_aliases")? {
+        return Ok(id);
+    }
+    let reference: Option<(i64, bool)> = db
+        .query_row(
+            "SELECT a.owner,
+            owner.id IS NOT NULL AND owner.trash=0 AND child.trash=0
+            AND owner.digest=child.digest
+            AND NOT EXISTS(SELECT 1 FROM snapshot_aliases p WHERE p.snapshot=a.owner)
+            AND NOT EXISTS(SELECT 1 FROM snapshot_entries e WHERE e.snapshot=a.snapshot)
+         FROM snapshot_aliases a JOIN snapshots child ON child.id=a.snapshot
+         LEFT JOIN snapshots owner ON owner.id=a.owner WHERE a.snapshot=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match reference {
+        Some((owner, true)) => Ok(owner),
+        Some((_, false)) => anyhow::bail!("快照 #{id} 的共享清单引用异常"),
+        None => Ok(id),
+    }
+}
+
 fn manifest(db: &Connection, id: i64) -> Result<Manifest> {
     let expected: String = db
         .query_row("SELECT digest FROM snapshots WHERE id=?1", [id], |r| {
@@ -50,7 +75,9 @@ fn manifest(db: &Connection, id: i64) -> Result<Manifest> {
         JOIN objects ON object=objects.hash WHERE snapshot=?1";
     let files: Manifest = db
         .prepare(sql)?
-        .query_map([id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .query_map([manifest_owner(db, id)?], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     ensure!(
         !files.is_empty() && digest(&files)? == expected,
@@ -65,7 +92,10 @@ fn manifest(db: &Connection, id: i64) -> Result<Manifest> {
 }
 
 fn read_object(db: &Connection, hash: &str, size: i64, out: impl Write) -> Result<()> {
-    let mut stmt=db.prepare("SELECT chunk,data,seq FROM object_parts LEFT JOIN blocks ON chunk=blocks.hash WHERE object=?1 ORDER BY seq")?;
+    let mut stmt = db.prepare_cached(
+        "SELECT chunk,data,seq FROM object_parts
+        LEFT JOIN blocks ON chunk=blocks.hash WHERE object=?1 ORDER BY seq",
+    )?;
     blocks::read_parts(stmt.query([hash])?, hash, size, out)
 }
 
@@ -76,10 +106,18 @@ pub(crate) fn verify(db: &Connection, report: &mut blocks::IntegrityReport) -> R
             report.issues.push(format!("{error:#}"));
         }
     };
+    // Every owner is verified below. Check each incoming reference, but do
+    // not re-hash the same directory tree for each repeated observation.
     let mut query = db.prepare("SELECT id FROM snapshots")?;
     for id in query.query_map([], |r| r.get::<_, i64>(0))? {
         let id = id?;
-        if let Err(e) = manifest(db, id) {
+        let check = manifest_owner(db, id).and_then(|owner| {
+            if owner == id {
+                manifest(db, id)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = check {
             issue(e.context(format!("快照 #{id}")));
         }
     }
@@ -162,6 +200,54 @@ fn storage_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+// Validate reused data before requesting the writer slot. The SQLite data
+// version is connection-local and changes if another connection commits. If
+// this happens, the caller performs a fresh import under the writer lock.
+fn reuse_manifest(
+    db: &mut Connection,
+    root: &Dir,
+    files: &Manifest,
+    expected: &str,
+) -> Result<Option<i64>> {
+    let version: i64 = db.pragma_query_value(None, "data_version", |r| r.get(0))?;
+    let owner: Option<i64> = db
+        .query_row(
+            "SELECT s.id FROM snapshots s WHERE s.digest=?1 AND s.trash=0
+         AND NOT EXISTS (SELECT 1 FROM snapshot_aliases a WHERE a.snapshot=s.id)
+         LIMIT 1",
+            [expected],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(owner) = owner else { return Ok(None) };
+    ensure!(manifest(db, owner)? == *files, "无法复用损坏的快照清单");
+    let mut checked = std::collections::BTreeSet::new();
+    for (hash, size) in files.values() {
+        if checked.insert(hash) {
+            read_object(db, hash, *size, io::sink())?;
+        }
+    }
+    let mut check = Manifest::new();
+    scan(root, "", &mut check)?;
+    ensure!(check == *files, "保存期间目录发生变化，请重试");
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let latest: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
+    if latest != version {
+        return Ok(None);
+    }
+    tx.execute(
+        "INSERT INTO snapshots(created,trash,digest) VALUES(?1,0,?2)",
+        params![i64::try_from(storage::now())?, expected],
+    )?;
+    let id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO snapshot_aliases(snapshot,owner) VALUES(?1,?2)",
+        params![id, owner],
+    )?;
+    tx.commit()?;
+    Ok(Some(id))
+}
+
 fn commit_manifest(
     db: &mut Connection,
     root: &Dir,
@@ -169,10 +255,14 @@ fn commit_manifest(
     trash: bool,
     source: Option<&str>,
 ) -> Result<i64> {
+    let fingerprint = digest(&files)?;
+    if !trash && let Some(id) = reuse_manifest(db, root, &files, &fingerprint)? {
+        return Ok(id);
+    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO snapshots(created,trash,digest) VALUES(?1,?2,?3)",
-        params![i64::try_from(storage::now())?, trash, digest(&files)?],
+        params![i64::try_from(storage::now())?, trash, fingerprint],
     )?;
     let id = tx.last_insert_rowid();
     let mut checked = std::collections::BTreeSet::new();
@@ -195,10 +285,8 @@ fn commit_manifest(
                 read_object(&tx, hash, *size, io::sink())?;
             }
         }
-        tx.execute(
-            "INSERT INTO snapshot_entries VALUES(?1,?2,?3)",
-            params![id, path, hash],
-        )?;
+        tx.prepare_cached("INSERT INTO snapshot_entries VALUES(?1,?2,?3)")?
+            .execute(params![id, path, hash])?;
     }
     ensure!(manifest(&tx, id)? == files, "快照写入不完整");
     if !trash {
@@ -358,9 +446,17 @@ pub fn rescue(directory: &Path, id: i64) -> Result<i64> {
 pub fn list(directory: &Path, trash: bool, before: Option<i64>) -> Result<Page> {
     let state = folder::metadata_directory(directory)?;
     let db = blocks::open(&state)?;
-    let sql = "SELECT s.id,created,trash,digest,count(e.path),coalesce(sum(o.size),0),coalesce(min(e.path),'')
-         FROM snapshots s LEFT JOIN snapshot_entries e ON e.snapshot=s.id LEFT JOIN objects o ON o.hash=e.object
-         WHERE trash=?1 AND s.id<?2 GROUP BY s.id ORDER BY s.id DESC LIMIT 51";
+    let sql = "WITH page AS (
+         SELECT s.*, coalesce(a.owner,s.id) AS root FROM snapshots s
+         LEFT JOIN snapshot_aliases a ON a.snapshot=s.id
+         WHERE s.trash=?1 AND s.id<?2 ORDER BY s.id DESC LIMIT 51
+    ), totals AS (
+         SELECT e.snapshot,count(*) AS files,sum(o.size) AS bytes,min(e.path) AS first_path
+         FROM snapshot_entries e JOIN objects o ON o.hash=e.object
+         WHERE e.snapshot IN (SELECT root FROM page) GROUP BY e.snapshot
+    )
+    SELECT p.id,p.created,p.trash,p.digest,coalesce(t.files,0),coalesce(t.bytes,0),coalesce(t.first_path,'')
+    FROM page p LEFT JOIN totals t ON t.snapshot=p.root ORDER BY p.id DESC";
     let mut items = db
         .prepare(sql)?
         .query_map(params![trash, before.unwrap_or(i64::MAX)], |r| {
@@ -395,12 +491,42 @@ pub fn remove(directory: &Path, id: i64) -> Result<()> {
         pending_file(&state, id)?.is_none(),
         "请先保全回收站暂存文件"
     );
+    remove_record(&tx, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn remove_record(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
+    // Transfer ownership within one transaction. Aliases never form chains.
+    let successor: Option<i64> = tx
+        .query_row(
+            "SELECT snapshot FROM snapshot_aliases WHERE owner=?1 ORDER BY snapshot LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let shared = successor.is_some() || manifest_owner(tx, id)? != id;
+    if let Some(next) = successor {
+        ensure!(manifest_owner(tx, next)? == id, "无法转移损坏的快照清单");
+        tx.execute("DELETE FROM snapshot_aliases WHERE snapshot=?1", [next])?;
+        tx.execute(
+            "UPDATE snapshot_entries SET snapshot=?1 WHERE snapshot=?2",
+            params![next, id],
+        )?;
+        tx.execute(
+            "UPDATE snapshot_aliases SET owner=?1 WHERE owner=?2",
+            params![next, id],
+        )?;
+        manifest(tx, next)?;
+    }
     ensure!(
         tx.execute("DELETE FROM snapshots WHERE id=?1", [id])? == 1,
         "未找到快照或回收站记录"
     );
-    blocks::gc(&tx)?;
-    tx.commit()?;
+    if !shared {
+        blocks::gc(tx)?;
+    }
+
     Ok(())
 }
 
@@ -454,13 +580,16 @@ pub fn entries(directory: &Path, id: i64, after: Option<&str>) -> Result<Vec<Ent
             "SELECT path,size,object FROM snapshot_entries JOIN objects ON object=objects.hash
          WHERE snapshot=?1 AND path>?2 ORDER BY path LIMIT 51",
         )?
-        .query_map(params![id, after.unwrap_or("")], |r| {
-            Ok(Entry {
-                path: r.get(0)?,
-                size: r.get(1)?,
-                hash: r.get(2)?,
-            })
-        })?
+        .query_map(
+            params![manifest_owner(&tx, id)?, after.unwrap_or("")],
+            |r| {
+                Ok(Entry {
+                    path: r.get(0)?,
+                    size: r.get(1)?,
+                    hash: r.get(2)?,
+                })
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for entry in &rows {
         catalog::validate_path(&entry.path)?;
@@ -531,6 +660,48 @@ fn publish_tree(
 mod tests {
     use super::*;
     use std::fs;
+
+    // An actual process exit skips Rust destructors and SQLite rollback.
+    // Always create a fresh subdirectory, even in the child process.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn uncommitted_owner_transfer_recovers_after_process_exit() -> Result<()> {
+        const CHILD: &str = "RUSTSYNC_TEST_SNAPSHOT_CRASH";
+        const NAME: &str = "interrupted-handoff";
+        if std::env::var_os(CHILD).is_some() {
+            fs::create_dir(NAME)?;
+            let dir = Path::new(NAME);
+            fs::write(dir.join("letter"), "keep both references")?;
+            let first = create(dir)?;
+            create(dir)?;
+            let mut db = blocks::open(&folder::metadata_directory(dir)?)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            remove_record(&tx, first)?;
+            tx.cache_flush()?;
+            std::process::exit(94);
+        }
+        let temp = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "snapshots::tests::uncommitted_owner_transfer_recovers_after_process_exit",
+            ])
+            .current_dir(temp.path())
+            .env(CHILD, "1")
+            .status()?;
+        assert_eq!(status.code(), Some(94));
+        let dir = temp.path().join(NAME);
+        assert!(dir.join(".RustSync/blocks.sqlite3-journal").is_file());
+        let page = list(&dir, false, None)?;
+        assert_eq!(page.items.len(), 2);
+        for saved in page.items {
+            assert_eq!(saved.files, 1);
+            let copy = dir.join(recover(&dir, saved.id)?);
+            assert_eq!(fs::read(copy.join("letter"))?, b"keep both references");
+        }
+        assert_eq!(blocks::verify(&dir)?.damaged, 0);
+        Ok(())
+    }
 
     #[test]
     fn full_database_rolls_back_the_whole_snapshot_and_allows_retry() -> Result<()> {
