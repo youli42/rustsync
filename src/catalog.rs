@@ -468,6 +468,11 @@ fn keep_previous(
 
 pub(crate) struct Catalog(Connection, PathBuf);
 
+pub(crate) enum IndexWrite<'a> {
+    Update(Option<&'a [String]>),
+    Rename(&'a crate::rename::Pending),
+}
+
 #[cfg(not(target_os = "android"))]
 pub(crate) type CatalogLock = File;
 #[cfg(target_os = "android")]
@@ -635,6 +640,11 @@ impl Catalog {
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 backup_deleted INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS pending_rename (
+                id INTEGER PRIMARY KEY CHECK (id=1),
+                payload TEXT NOT NULL,
+                published INTEGER NOT NULL CHECK (published IN (0,1))
+            );
             CREATE TABLE IF NOT EXISTS materialized_files (
                 path TEXT PRIMARY KEY,
                 hash TEXT NOT NULL
@@ -800,6 +810,25 @@ impl Catalog {
         changes: Vec<crate::changes::Change>,
         offline: bool,
     ) -> Result<Vec<FileEntry>> {
+        self.write_index(
+            peer,
+            entries,
+            IndexWrite::Update(predefined_hosts),
+            replica,
+            changes,
+            offline,
+        )
+    }
+
+    pub fn write_index(
+        &mut self,
+        peer: Peer,
+        entries: &[FileEntry],
+        operation: IndexWrite<'_>,
+        replica: Option<&Replica>,
+        changes: Vec<crate::changes::Change>,
+        offline: bool,
+    ) -> Result<Vec<FileEntry>> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -904,8 +933,17 @@ impl Catalog {
             tx.execute("DELETE FROM released_files", [])?;
         }
         tx.execute("INSERT OR REPLACE INTO source VALUES (1, ?1)", [&peer])?;
-        if let Some(hosts) = predefined_hosts {
-            write_predefined_hosts(&tx, "received", peer.as_bytes(), hosts)?;
+        match operation {
+            IndexWrite::Update(Some(hosts)) => {
+                write_predefined_hosts(&tx, "received", peer.as_bytes(), hosts)?
+            }
+            IndexWrite::Update(None) => {}
+            IndexWrite::Rename(plan) => {
+                plan.verify_result(entries)?;
+                ensure!(tx.execute("UPDATE pending_rename SET published=1 WHERE id=1 AND published=0 AND payload=?1",
+                    [serde_json::to_string(plan)?])? == 1, "改名记录已改变");
+                Self::move_materialized(&tx, &plan.source, &plan.destination)?;
+            }
         }
         tx.execute("DELETE FROM files", [])?;
         tx.execute("DELETE FROM file_previews", [])?;
@@ -1452,11 +1490,45 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn begin_rename(&self, plan: &crate::rename::Pending) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO pending_rename VALUES(1,?1,0)",
+            [serde_json::to_string(plan)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_rename(&self) -> Result<Option<(crate::rename::Pending, bool)>> {
+        let pending = self
+            .0
+            .query_row(
+                "SELECT payload,published FROM pending_rename WHERE id=1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        pending
+            .map(|(json, done)| Ok((serde_json::from_str(&json)?, done)))
+            .transpose()
+    }
+
+    pub fn finish_rename(&self) -> Result<()> {
+        self.0
+            .execute("DELETE FROM pending_rename WHERE id=1", [])?;
+        Ok(())
+    }
+
     pub fn rename_materialized(&mut self, source: &str, destination: &str) -> Result<()> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (path, hash) in read_materialized(&tx)? {
+        Self::move_materialized(&tx, source, destination)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn move_materialized(tx: &Connection, source: &str, destination: &str) -> Result<()> {
+        for (path, hash) in read_materialized(tx)? {
             if path == source || path.starts_with(&format!("{source}/")) {
                 let new_path = format!("{destination}{}", &path[source.len()..]);
                 tx.execute("DELETE FROM materialized_files WHERE path = ?1", [&path])?;
@@ -1466,13 +1538,12 @@ impl Catalog {
                 )?;
             }
         }
-        let mut storage = read_storage(&tx)?;
+        let mut storage = read_storage(tx)?;
         storage.rename(source, destination);
         tx.execute(
             "INSERT OR REPLACE INTO storage_settings VALUES (1, ?1)",
             [serde_json::to_string(&storage)?],
         )?;
-        tx.commit()?;
         Ok(())
     }
 

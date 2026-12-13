@@ -147,6 +147,7 @@ impl FolderReplica {
             "应用数据目录不能位于同步文件夹内"
         );
         let receiver = device.in_folder(&directory)?;
+        crate::rename::recover_if_needed(&receiver.state, &directory)?;
         Ok(Self {
             directory,
             receiver,
@@ -582,25 +583,7 @@ impl FolderReplica {
     ) -> Result<Vec<FileEntry>> {
         let state = self.receiver.state.clone();
         let _sync = tokio::task::spawn_blocking(move || Catalog::lock_sync(&state)).await??;
-        let mut catalog = Catalog::open(&self.receiver.state)?;
-        let (peer, replica) = catalog.replica_owner()?.context("no active share")?;
-        let key = Catalog::open(&self.receiver.identity_state)?.identity()?;
-        let view = catalog.member_view()?;
-        let base = if peer.is_repository() {
-            Vec::new()
-        } else {
-            catalog.signed_base(replica.ticket.share)?.1
-        };
-        let versions: BTreeMap<_, _> = base.iter().map(|e| (&e.path, &e.hash)).collect();
-        let mut changes = Vec::new();
-        for (path, file) in edits {
-            crate::catalog::validate_path(&path)?;
-            let hash = versions.get(&path).copied().cloned();
-            let change = view.sign(&key, &replica.ticket, replica.revision(), path, hash, file)?;
-            change.verify(peer.id, replica.ticket.share)?;
-            changes.push(change);
-        }
-        catalog.save_index(peer, &base, None, Some(&replica), changes, view.offline)
+        publish_locked(&self.receiver, edits, None)
     }
 
     async fn upload_changes(
@@ -802,37 +785,19 @@ impl FolderReplica {
         if !peer.is_repository() && !catalog.member_view()?.offline {
             self.join_directory(&peer.to_string()).await?;
         }
+        if peer.is_repository() || catalog.member_view()?.offline {
+            let receiver = self.receiver.clone();
+            let directory = self.directory.clone();
+            let source = path.to_owned();
+            let destination = destination.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                crate::rename::execute(&receiver, &directory, &source, &destination)
+            })
+            .await?;
+        }
         let _guard = self.lock().await?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
-        if peer.is_repository() || catalog.member_view()?.offline {
-            let files = catalog.replica_index(replica.ticket.share)?.1;
-            let src = format!("{path}/");
-            let dst = format!("{destination}/");
-            ensure!(
-                !files
-                    .iter()
-                    .any(|f| f.path == destination || f.path.starts_with(&dst))
-                    && root
-                        .symlink_metadata(destination)
-                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
-                "目标名称已存在"
-            );
-            let mut edits = BTreeMap::new();
-            for mut file in files
-                .into_iter()
-                .filter(|f| f.path == path || f.path.starts_with(&src))
-            {
-                ensure!(
-                    crate::catalog::local_body(&self.receiver.state, &file)?.is_some(),
-                    "请先下载需要重命名的文件"
-                );
-                edits.insert(file.path.clone(), None);
-                file.path = format!("{destination}{}", &file.path[path.len()..]);
-                edits.insert(file.path.clone(), Some(file));
-            }
-            ensure!(!edits.is_empty(), "找不到源文件");
-            self.publish_edits(edits).await?;
-        } else {
+        {
             let hosts = self.receiver.received_hosts(&catalog, peer)?;
             self.receiver
                 .replica_client(peer, replica)?
@@ -844,7 +809,7 @@ impl FolderReplica {
                 .symlink_metadata(destination)
                 .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
         {
-            root.rename(path, &root, destination)?;
+            crate::rename::move_new(&root, &self.directory, path, destination)?;
             catalog.rename_materialized(path, destination)?;
             crate::blocks::rename(&self.receiver.state, path, destination)?;
         }
@@ -871,6 +836,7 @@ impl FolderReplica {
         backup_deleted: bool,
         force: bool,
     ) -> Result<FolderSyncReport> {
+        crate::rename::recover_if_needed(&self.receiver.state, &self.directory)?;
         let mode = self.sync_mode()?;
         // Sign outstanding local writes against the last observed clocks
         // before pulling remote edits, so concurrent changes remain concurrent.
@@ -1015,6 +981,43 @@ impl FolderReplica {
             downloaded_bytes,
         })
     }
+}
+
+pub(crate) fn publish_locked(
+    receiver: &Receiver,
+    edits: BTreeMap<String, Option<FileEntry>>,
+    rename: Option<&crate::rename::Pending>,
+) -> Result<Vec<FileEntry>> {
+    let mut catalog = Catalog::open(&receiver.state)?;
+    let (peer, replica) = catalog.replica_owner()?.context("no active share")?;
+    let key = Catalog::open(&receiver.identity_state)?.identity()?;
+    let view = catalog.member_view()?;
+    let base = if peer.is_repository() {
+        Vec::new()
+    } else {
+        catalog.signed_base(replica.ticket.share)?.1
+    };
+    let versions: BTreeMap<_, _> = base.iter().map(|e| (&e.path, &e.hash)).collect();
+    let mut changes = Vec::new();
+    for (path, file) in edits {
+        crate::catalog::validate_path(&path)?;
+        let hash = versions.get(&path).copied().cloned();
+        let change = view.sign(&key, &replica.ticket, replica.revision(), path, hash, file)?;
+        change.verify(peer.id, replica.ticket.share)?;
+        changes.push(change);
+    }
+    let operation = match rename {
+        None => crate::catalog::IndexWrite::Update(None),
+        Some(plan) => crate::catalog::IndexWrite::Rename(plan),
+    };
+    catalog.write_index(
+        peer,
+        &base,
+        operation,
+        Some(&replica),
+        changes,
+        view.offline,
+    )
 }
 
 fn times_need_update(metadata: &cap_std::fs::Metadata, entry: &FileEntry) -> bool {

@@ -7,6 +7,7 @@ mod hosts;
 mod network;
 mod peer;
 mod presence;
+mod rename;
 mod share_code;
 pub mod snapshots;
 mod storage;

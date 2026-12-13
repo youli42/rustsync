@@ -4144,11 +4144,13 @@ dependencies = [
  "n0-watcher",
  "noq-udp",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-stream",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
