@@ -24,20 +24,24 @@ async fn paged_download_and_upload_over_one_gib() -> anyhow::Result<()> {
     file.seek(SeekFrom::Start(1 << 30))?;
     file.write_all(b"tail")?;
     drop(file);
-    let a = Receiver::open(&root.join("a"))?;
-    let b = Receiver::open(&root.join("b"))?;
+    let a = Receiver::open_device(&root.join("a"))?;
+    let b = Receiver::open_device(&root.join("b"))?;
     let _an = a.start_peer("127.0.0.1:0".parse()?).await?;
-    let share = a.host_folder(&src).await?;
+    let _bn = b.start_peer("127.0.0.1:0".parse()?).await?;
+    let fa = FolderReplica::open(&a, &src)?;
     let options = StorageOptions {
         block_store: true,
         ..Default::default()
     };
-    share.set_storage_options(options)?;
-    share.scan_directory(true).await?;
-    let invite = share.share_code(ShareCodeKind::Temporary).await?;
+    fa.set_storage_options(options)?;
+    let pairing = fa.create_repository().await?;
+    let _sa = fa.serve();
+    let invite = fa.share_code(ShareCodeKind::Temporary).await?;
     let fb = FolderReplica::open(&b, &dst)?;
     fb.set_storage_options(options)?;
-    let stats = fb.sync(&invite, true, false).await?;
+    assert_eq!(fb.join_repository(&invite).await?, pairing);
+    let _sb = fb.serve();
+    let stats = fb.sync(&pairing, true, false).await?;
     let local = dst.join("large");
     assert_eq!(fs::metadata(&local)?.len(), (1 << 30) + 4);
     assert_eq!(hash(&path)?, hash(&local)?);
@@ -47,7 +51,8 @@ async fn paged_download_and_upload_over_one_gib() -> anyhow::Result<()> {
         .write(true)
         .open(&local)?
         .write_all(b"new")?;
-    fb.sync(&fb.index()?.unwrap().peer, true, true).await?;
+    fb.sync(&pairing, true, true).await?;
+    fa.sync(&pairing, true, false).await?;
     let uploaded = b.transfer_status().sent_bytes - before;
     eprintln!(
         "download {} bytes, upload {uploaded} bytes",
