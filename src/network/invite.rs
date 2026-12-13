@@ -54,7 +54,7 @@ impl Receiver {
             let ep = endpoint(client.identity.clone(), None).await?;
             let conn = client.connect(&ep, inviter, &[]).await?;
             let changes = client
-                .read_changes(&conn, Some(crate::changes::View::default().digest()))
+                .read_changes(&conn, Some(&crate::changes::View::default()))
                 .await;
             ep.close().await;
             changes?

@@ -33,6 +33,7 @@ use crate::{
 };
 use tokio_stream::StreamExt;
 
+mod changeset;
 mod image_index;
 pub(crate) mod invite;
 pub(crate) mod parts;
@@ -296,6 +297,8 @@ enum Request {
     PeerHello {
         ticket: Ticket,
         announcement: Option<Announcement>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        compare_changes: bool,
     },
     WatchPresence {
         #[serde(default)]
@@ -326,6 +329,9 @@ enum Request {
 
 #[derive(Serialize, Deserialize)]
 enum Response {
+    CompareChanges {
+        grouped: bool,
+    },
     BlockPlan,
     Changes,
     Delegated(Replica),
@@ -1094,6 +1100,7 @@ async fn handle_origin(
             Request::PeerHello {
                 ticket,
                 announcement,
+                ..
             } if authorized => {
                 ticket.verify(origin.identity.public(), origin.namespace, device)?;
                 Response::Members(remember_announcement(
@@ -1294,6 +1301,7 @@ async fn handle_replica(
     let Request::PeerHello {
         ticket,
         announcement,
+        compare_changes,
     } = request
     else {
         bail!("expected peer introduction");
@@ -1311,18 +1319,23 @@ async fn handle_replica(
             request @ (Request::Changes | Request::RepositoryChanges(_)) => {
                 let mut send = send;
                 let view = Catalog::open(state)?.member_view()?;
-                let unchanged = matches!(request, Request::RepositoryChanges(digest) if digest == view.digest());
-                let changes: Vec<_> = if unchanged {
-                    Vec::new()
-                } else {
-                    view.pending.into_values().collect()
+                let changes = match request {
+                    Request::RepositoryChanges(digest) if digest == view.digest() => Vec::new(),
+                    Request::RepositoryChanges(digest)
+                        if compare_changes
+                            && origin.as_bytes() == &share
+                            && digest != crate::changes::View::default().digest()
+                            && !view.pending.is_empty() =>
+                    {
+                        // The comparison sends its own response header.
+                        let edits = changeset::select(&mut send, &mut recv, view).await?;
+                        changeset::send_batches(send, &edits).await?;
+                        continue;
+                    }
+                    _ => view.pending.into_values().collect(),
                 };
                 write_frame(&mut send, &encode(&Response::Changes, RESPONSE_LIMIT)?).await?;
-                for batch in changes.chunks(128) {
-                    write_frame(&mut send, &encode(&batch, RESPONSE_LIMIT)?).await?;
-                }
-                write_frame(&mut send, &[]).await?;
-                send.finish()?;
+                changeset::send_batches(send, &changes).await?;
             }
             Request::LocalCopies => {
                 let state = state.to_owned();
@@ -2080,6 +2093,7 @@ impl ReplicaClient<'_> {
             Request::PeerHello {
                 ticket: self.replica.ticket.clone(),
                 announcement,
+                compare_changes: self.origin.is_repository(),
             },
         )
         .await?;
@@ -2492,17 +2506,18 @@ impl ReplicaClient<'_> {
         let offset = (crate::storage::now() / 3000) as usize % targets.len();
         targets.rotate_left(offset);
         let catalog = Catalog::open(self.state)?;
-        let digest = catalog.member_view()?.digest();
+        let view = catalog.member_view()?;
         let ep = endpoint(self.identity.clone(), None).await?;
         let poll = |target: Option<(Peer, Vec<String>)>, images: bool| {
             let ep = &ep;
+            let view = &view;
 
             async move {
                 let Some((peer, hosts)) = target else {
                     return Ok(Vec::new());
                 };
                 let conn = self.connect(ep, peer, &hosts).await?;
-                let edits = self.read_changes(&conn, Some(digest)).await?;
+                let edits = self.read_changes(&conn, Some(view)).await?;
                 if images && !directory_only {
                     let entries = Catalog::open(self.state)?
                         .replica_index(self.replica.ticket.share)?
@@ -2532,13 +2547,15 @@ impl ReplicaClient<'_> {
     async fn read_changes(
         &self,
         conn: &Connection,
-        digest: Option<[u8; 32]>,
+        view: Option<&crate::changes::View>,
     ) -> Result<Vec<crate::changes::Change>> {
         let mut changes = Vec::new();
         if self.origin.share.is_some() {
-            let query = digest.map_or(Request::Changes, Request::RepositoryChanges);
-            let Ok((mut stream, Response::Changes)) = request(conn, query).await else {
-                ensure!(digest.is_none(), "peer did not return repository changes");
+            let mut stream = if let Some(view) = view {
+                changeset::request_changes(conn, view).await?
+            } else if let Ok((stream, Response::Changes)) = request(conn, Request::Changes).await {
+                stream
+            } else {
                 return Ok(changes);
             };
             let mut total = 0;

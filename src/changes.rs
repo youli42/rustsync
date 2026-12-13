@@ -22,6 +22,10 @@ pub(crate) struct Change {
 }
 
 impl Change {
+    pub fn fingerprint(&self) -> [u8; 32] {
+        *blake3::hash(&self.signature.to_bytes()).as_bytes()
+    }
+
     pub fn needs_upload(&self) -> bool {
         self.revision > 0
     }
@@ -72,7 +76,7 @@ impl Change {
             self.revision,
             self.clock.values().map(|&v| v as u128).sum(),
             self.ticket.member,
-            *blake3::hash(&self.signature.to_bytes()).as_bytes(),
+            self.fingerprint(),
         )
     }
     fn hash(&self) -> Option<&str> {
