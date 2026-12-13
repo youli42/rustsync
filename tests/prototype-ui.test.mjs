@@ -721,7 +721,7 @@ test('分块设置独立保存，查看历史只列旧版本，恢复需确认�
   restore.listeners.click();
   assert.equal(actions.length,1);
   restore.listeners.click();
-  assert.deepEqual({...actions[1]}, {id:save.id,action:'restore',version:8});
+  assert.deepEqual({...actions[1]}, {id:save.id,action:'restore',version:8,expected:'旧文件.txt'});
 });
 
 test('分块完整性检查只读，显示异常详情，切换仓库后忽略旧结果', async () => {
@@ -1309,4 +1309,44 @@ test('无法停止正在保存的下载时不执行释放操作',async()=>{
   finish(0);
   await download;
   assert.equal(ui.state.activeDownloads[id],undefined);
+});
+
+test('文件菜单按仓库和文件浏览历史，翻页保持筛选，副本不覆盖原文件', async () => {
+  const path = '目录/记录.txt';
+  const ui = desktop([share('A', [{ path, local:true }]), share('B', [{ path, local:true }])]);
+  const el = ui.byId;
+  const invoke = ui.core.invoke;
+  const actions = [];
+  ui.core.invoke = async (command, args) => {
+    if (command === 'storage_options') return { block_store:true, history_limit:100 };
+    if (command === 'index_sizes') return [0,0];
+    if (command === 'local_versions') {
+      actions.push({...args});
+      if (args.action === 'copy') return 'Recovered-8-restore-abc';
+      return { stored_bytes:30, logical_bytes:60, history_count:51, next_before:args.before ? null : 9,
+        versions:[{ id:args.before ? 8 : 9, path, recorded_ms:1, size:5 }] };
+    }
+    return invoke(command, args);
+  };
+  const folder = ui.state.repos[1].files[0];
+  const file = folder.children[0];
+  for (const item of [folder,file]) {
+    ui.openContextMenu(item.id, ui.state.repos[1].id, {preventDefault(){},stopPropagation(){}});
+    assert.equal(el('contextMenu').innerHTML.includes('本机历史版本'), item === file);
+  }
+  await ui.openFileHistory(file.id);
+  assert.deepEqual(actions[0], {id:'B',action:'list',version:null,path});
+  assert.match(el('historyStats').textContent,/记录.txt/);
+  assert.doesNotMatch(el('historyStats').textContent,/块数据/);
+  await el('historyNext').listeners.click();
+  assert.deepEqual(actions[1], {id:'B',action:'list',version:null,path,before:9});
+  const copy = el('historyItems').children[0].children[2];
+  copy.listeners.click();
+  assert.equal(actions.length,2);
+  await copy.listeners.click();
+  assert.deepEqual(actions[2], {id:'B',action:'copy',version:8,path});
+  assert.match(el('historyStats').textContent,/Recovered-8/);
+  await el('showHistory').listeners.click();
+  assert.deepEqual(actions[3], {id:'B',action:'list',version:null});
+  assert.match(el('historyStats').textContent,/块数据/);
 });

@@ -807,6 +807,14 @@ async fn change_snapshot(
     .map_err(message)?
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum LocalVersions {
+    All(rustsync::blocks::BlockStats),
+    File(rustsync::blocks::FileHistory),
+    Copy(String),
+}
+
 #[tauri::command]
 async fn local_versions(
     desktop: State<'_, Desktop>,
@@ -814,18 +822,36 @@ async fn local_versions(
     action: String,
     version: Option<i64>,
     before: Option<i64>,
-) -> Result<rustsync::blocks::BlockStats, String> {
+    path: Option<String>,
+    expected: Option<String>,
+) -> Result<LocalVersions, String> {
     let directory = repository_directory(&desktop, &id).await?;
     async_runtime::spawn_blocking(move || {
         match action.as_str() {
             "list" => {}
-            "restore" => rustsync::blocks::restore(&directory, version.ok_or("缺少版本")?)
-                .map_err(message)?,
+            "restore" => rustsync::blocks::restore_checked(
+                &directory,
+                version.ok_or("缺少版本")?,
+                Some(expected.as_deref().ok_or("缺少目标文件")?),
+            )
+            .map_err(message)?,
+            "copy" => {
+                return rustsync::blocks::recover_copy(&directory, version.ok_or("缺少版本")?)
+                    .map(LocalVersions::Copy)
+                    .map_err(message);
+            }
             "remove" => rustsync::blocks::remove_history(&directory, version.ok_or("缺少版本")?)
                 .map_err(message)?,
             _ => return Err("未知操作".to_string()),
         }
-        rustsync::blocks::history_page(&directory, before).map_err(message)
+        match path {
+            Some(path) => rustsync::blocks::file_history_page(&directory, &path, before)
+                .map(LocalVersions::File)
+                .map_err(message),
+            None => rustsync::blocks::history_page(&directory, before)
+                .map(LocalVersions::All)
+                .map_err(message),
+        }
     })
     .await
     .map_err(message)?

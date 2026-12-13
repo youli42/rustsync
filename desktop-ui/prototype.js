@@ -1110,6 +1110,7 @@
       menu.innerHTML = [
         state.android ? '' : action('在资源管理器中显示', 'folder-open', `revealEntry('${item.id}')`),
         state.activeDownloads[item.id] ? action('停止下载', 'square', `cancelDownload('${item.id}', event)`) : '',
+        item.type === 'file' ? action('本机历史版本', 'history', `openFileHistory('${item.id}')`) : '',
         action('重命名', 'pencil', `openRename('${item.id}')`),
         action('释放本地空间', 'cloud-off', `setEntryAvailability('${item.id}', 'online')`),
         item.alwaysOffline ? '' : action('离线', 'download', `setEntryAvailability('${item.id}', 'offline')`),

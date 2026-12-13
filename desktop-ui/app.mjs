@@ -1155,17 +1155,24 @@ async function readIndexSizes(view) {
   }
 }
 
-async function openRepoSettings(repoId) {
+function openFileHistory(id) {
+  const found = findItemAcrossRepos(id);
+  if (found?.item.type === 'file') return openRepoSettings(found.repo.id, found.item.path);
+}
+
+async function openRepoSettings(repoId, historyPath = null) {
   const repo = state.repos.find(item => item.id === repoId);
   if (!repo) return;
   closeRepoMenus();
   selectRepo(repoId);
   releaseComparison();
-  const view = storageView = { id: repo.backendId, sizesRequest: 0 };
+  const view = storageView = { id: repo.backendId, sizesRequest: 0, historyPath };
   byId('snapshotPanel').hidden = true;
   byId('snapshotItems').replaceChildren();
   for (const id of snapshotControls) byId(id).disabled = false;
   byId('historyPanel').hidden = true;
+  byId('historyPrev').hidden = byId('historyNext').hidden = true;
+  byId('showHistory').textContent = historyPath ? '查看全部版本' : '查看版本';
   byId('verifyPanel').hidden = true;
   byId('verifyBlocks').disabled = false;
   byId('historyItems').replaceChildren();
@@ -1175,6 +1182,7 @@ async function openRepoSettings(repoId) {
   setStorageBusy(true);
   displayStorageOptions({ idle_days: 0, thumbnails: false, metadata: false });
   byId('storageSaveStatus').textContent = '正在读取设置…';
+  const history = historyPath ? showHistory(view) : null;
   try {
     const [options] = await Promise.all([invoke('storage_options', { id: view.id }), readIndexSizes(view)]);
     if (storageView !== view) return;
@@ -1186,6 +1194,12 @@ async function openRepoSettings(repoId) {
     if (storageView !== view) return;
     byId('storageSaveStatus').textContent = '无法读取设置，请重新打开文件夹设置。';
     notices.error('读取存储设置失败', error);
+  }
+  if (history) {
+    await history;
+    if (storageView === view && state.settingsScope === 'repo') {
+      byId('historyPanel').scrollIntoView?.({ block: 'center' });
+    }
   }
 }
 
@@ -1541,7 +1555,7 @@ byId('snapshotNext').addEventListener('click', () => {
   if (page?.next) return showSnapshots(storageView, page.trash, [...page.cursors, page.next], { base: page.base });
 });
 
-async function showHistory(view, action = 'list', version = null, cursors = []) {
+async function showHistory(view, action = 'list', version = null, cursors = [], expected = null) {
   if (!view || view.readingHistory || storageView !== view) return;
   view.readingHistory = true;
   const stats = byId('historyStats');
@@ -1549,8 +1563,16 @@ async function showHistory(view, action = 'list', version = null, cursors = []) 
   stats.textContent = '正在读取本机版本…';
   try {
     const before = cursors.at(-1);
-    const data = await invoke('local_versions', { id: view.id, action, version, ...(before ? { before } : {}) });
+    const path = view.historyPath;
+    const data = await invoke('local_versions', {
+      id: view.id, action, version, ...(before ? { before } : {}), ...(path ? { path } : {}),
+      ...(expected ? { expected } : {}),
+    });
     if (storageView !== view) return;
+    if (action === 'copy') {
+      stats.textContent = '已恢复到 ' + data + '，下一轮同步将添加此副本。';
+      return;
+    }
     const rows = data.versions.filter(v => !v.current);
     view.historyCursors = cursors;
     view.nextBefore = data.next_before;
@@ -1558,8 +1580,9 @@ async function showHistory(view, action = 'list', version = null, cursors = []) 
     byId('historyNext').hidden = !data.next_before;
     byId('historyItems').scrollTop = 0;
     stats.textContent = (action === 'restore' ? '已恢复，下一轮同步将提交变更。' : '') +
-      '块数据 ' + formatBytes(data.stored_bytes) + ' / 原始内容 ' + formatBytes(data.logical_bytes) +
+      (path ? '本机文件 ' + path : '块数据 ' + formatBytes(data.stored_bytes) + ' / 原始内容 ' + formatBytes(data.logical_bytes)) +
       (data.history_count || rows.length ? ' · 共 ' + (data.history_count ?? rows.length) + ' 个历史版本 · 第 ' + (cursors.length + 1) + ' 页' : ' · 暂无历史版本');
+    if (path && !data.history_count && !rows.length) stats.textContent += '。更早或已删除的记录可在全部版本中查找。';
     byId('historyItems').replaceChildren(...rows.map(v => {
       const row = document.createElement('div');
       row.className = 'setting-row';
@@ -1567,16 +1590,19 @@ async function showHistory(view, action = 'list', version = null, cursors = []) 
       label.className = 'break-all';
       label.textContent = v.path + ' · ' + new Date(v.recorded_ms).toLocaleString() + ' · ' + formatBytes(v.size);
       row.append(label);
-      for (const [op, name] of [['restore', '恢复'], ['remove', '删除']]) {
+      for (const [op, name] of [['restore', '恢复'], ['copy', '恢复副本'], ['remove', '删除']]) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'settings-button';
         button.textContent = name;
         button.addEventListener('click', () => {
           if (button.textContent === name) {
-            button.textContent = op === 'restore' ? '确认覆盖本机文件' : '确认删除此版本';
+            button.textContent = { restore: '确认覆盖本机文件', copy: '确认新建同步副本', remove: '确认删除此版本' }[op];
             button.addEventListener('blur', () => { button.textContent = name; }, { once: true });
-          } else void showHistory(view, op, v.id);
+          } else {
+            button.textContent = name;
+            return showHistory(view, op, v.id, [], op === 'restore' ? v.path : null);
+          }
         });
         row.append(button);
       }
@@ -1586,7 +1612,13 @@ async function showHistory(view, action = 'list', version = null, cursors = []) 
     if (storageView === view) stats.textContent = '本机版本操作失败，' + String(error);
   } finally { view.readingHistory = false; }
 }
-byId('showHistory').addEventListener('click', () => showHistory(storageView));
+byId('showHistory').addEventListener('click', () => {
+  const view = storageView;
+  if (!view || view.readingHistory) return;
+  view.historyPath = null;
+  byId('showHistory').textContent = '查看版本';
+  return showHistory(view);
+});
 byId('historyPrev').addEventListener('click', () => {
   const view = storageView;
   if (view?.historyCursors?.length) return showHistory(view, 'list', null, view.historyCursors.slice(0, -1));
@@ -1767,7 +1799,7 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 });
 
 const actions = {
-  startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
+  startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, openFileHistory, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
   openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync,
   cancelDownload, stopFolderDownloads,
   batchPinSelected,
