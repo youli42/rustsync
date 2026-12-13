@@ -363,7 +363,10 @@ function reconcileDownloads() {
   for (const job of downloads.values()) {
     if (job.phase === 'running' || job.phase === 'stopping') continue;
     const found = current.get(job.id);
-    if (!found || found.item.contentHash !== job.item.contentHash || found.item.availability === 'local') {
+    // One-shot downloads bind to a version. Persistent availability requests
+    // follow the path to the latest version, including while all peers are offline.
+    const replaced = found && found.item.contentHash !== job.item.contentHash;
+    if (!found || (replaced && job.policy !== 'inherit') || found.item.availability === 'local') {
       if (!found || found.item.availability !== 'local') invalid++;
       removeJob(job);
       continue;
@@ -400,6 +403,19 @@ function enqueueDownloads(files, policy) {
   return runDownloads();
 }
 
+function enqueuePolicyDownloads(ids) {
+  const files = [];
+  for (const repo of state.repos) {
+    for (const item of collectAllFiles(repo.files)) {
+      if (!ids.has(item.id) || item.availability !== 'cloud') continue;
+      const job = downloads.get(item.id);
+      if (job) job.policy = 'inherit';
+      else if (!state.activeDownloads[item.id]) files.push({ repo, item });
+    }
+  }
+  if (files.length) return enqueueDownloads(files, 'inherit');
+}
+
 async function runDownloads() {
   let completed = 0, started = 0;
   const failures = [];
@@ -415,8 +431,7 @@ async function runDownloads() {
       started++;
       try {
         const args = { id: repo.backendId, path: item.path };
-        if (policy === 'inherit') args.inherit = true;
-        else if (policy === 'pinned' || (!policy && item.alwaysOffline)) args.pinned = true;
+        if (policy === 'inherit' || item.alwaysOffline) args.inherit = true;
         await invoke('download_file', args);
         completed++;
       } catch (error) {
@@ -475,14 +490,14 @@ async function batchPinSelected() {
         const selected = state.selectedIds.has(item.id);
         if (selected && !covered) paths.push(item.path);
         if (item.type === 'folder') visit(item.children, covered || selected);
-        else if ((covered || selected) && item.availability === 'cloud') files.push({ repo, item });
+        else if (covered || selected) files.push(item.id);
       }
     }
     visit(repo.files, false);
     if (paths.length) groups.push({ repo, paths, files });
   }
   pinningSelection = true;
-  const downloadsToStart = [], failures = [];
+  const downloadsToStart = new Set(), failures = [];
   let saved = 0;
   try {
     clearSelection();
@@ -490,7 +505,7 @@ async function batchPinSelected() {
       try {
         await invoke('pin_paths', { id: repo.backendId, paths });
         saved += paths.length;
-        for (const file of files) downloadsToStart.push(file);
+        for (const id of files) downloadsToStart.add(id);
       } catch (error) {
         failures.push(`${repo.name} · ${error}`);
       }
@@ -500,7 +515,7 @@ async function batchPinSelected() {
       toasts.success(`已为 ${saved} 项设置始终离线`);
       // Refresh policy badges even if all holders are offline.
       await loadFolders().catch(error => notices.error('刷新文件列表失败', error));
-      if (downloadsToStart.length) return enqueueDownloads(downloadsToStart, 'inherit');
+      return enqueuePolicyDownloads(downloadsToStart);
     }
   } finally {
     pinningSelection = false;
@@ -512,7 +527,7 @@ async function cancelDownload(id, event, grouped = false) {
   const found = findItemAcrossRepos(id);
   const job = downloads.get(id);
   const active = state.activeDownloads[id];
-  if (!found || !active || active.phase === 'stopping') return;
+  if (!found || !active || active.phase === 'stopping') return false;
   const phase = job?.phase;
   const queued = phase === 'waiting' || phase === 'queued';
   // Change phase synchronously so an online event cannot start a cancelled job.
@@ -530,8 +545,10 @@ async function cancelDownload(id, event, grouped = false) {
       if (job) removeJob(job);
       else if (state.activeDownloads[id] === active) delete state.activeDownloads[id];
       if (!grouped) toasts.info('已停止下载 ' + found.item.name);
+      return true;
     } else {
       toasts.info('下载已结束或正在保存文件');
+      return false;
     }
   } catch (error) {
     if (job && downloads.get(id) === job) {
@@ -540,6 +557,7 @@ async function cancelDownload(id, event, grouped = false) {
       if (queued) void reconcileDownloads();
     } else delete active.phase;
     notices.error('停止下载失败', error);
+    return false;
   } finally {
     if (!grouped) redraw();
   }
@@ -563,9 +581,6 @@ function freeLocalSpace(id, event) {
 async function setEntryAvailability(id, availability) {
   const found = findItemAcrossRepos(id);
   if (!found) return;
-  if (found.item.type === 'file' && found.item.availability === 'cloud' && availability !== 'online') {
-    return enqueueDownloads([found], availability);
-  }
   return applyAvailability(found.repo, found.item.path, availability, id);
 }
 
@@ -583,13 +598,17 @@ async function applyAvailability(repo, path, availability, id) {
       (!path || item.path === path || item.path.startsWith(path + '/')));
     if (availability === 'online') {
       for (const item of files) {
-        if (state.activeDownloads[item.id]) await cancelDownload(item.id);
+        if (state.activeDownloads[item.id] && !await cancelDownload(item.id)) {
+          throw new Error('下载未能停止或正在保存，未执行释放。请刷新后重试。');
+        }
       }
     }
     const deferDownloads = availability !== 'online' && files.some(item => item.availability === 'cloud');
     await invoke('set_availability', { id: repo.backendId, path, availability, deferDownloads });
     if (deferDownloads) {
-      await enqueueDownloads(files.map(item => ({ repo, item })), 'inherit');
+      // The policy is persisted. Do not prevent another policy change for
+      // the whole duration of the data transfer.
+      void enqueuePolicyDownloads(new Set(files.map(item => item.id)));
     }
     toasts.success(availability === 'online' ? '已释放本地空间' : '已更新可用性');
   } catch (error) {

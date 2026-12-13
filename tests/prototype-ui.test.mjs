@@ -385,7 +385,7 @@ test('多选目录统计和批量下载递归去重，保留固定策略，跳�
   await ui.batchDownloadSelected();
   assert.deepEqual(ui.calls, [
     { command: 'download_file', id: 'A', path: 'dir/sub/a' },
-    { command: 'download_file', id: 'A', path: 'dir/b', pinned: true },
+    { command: 'download_file', id: 'A', path: 'dir/b', inherit: true },
     { command: 'list_folders' },
   ]);
   assert.ok(ui.messages.some(text => text.includes('跳过 1 个')));
@@ -570,12 +570,14 @@ test('只在对应持有设备上线后发起一次下载，等待中的文件�
   await ui.startDownload(x.id);
   await ui.setEntryAvailability(y.id, 'pinned');
   await ui.updateSharedConnections([{share:'A', first:'local', second:'other'}]);
-  assert.equal(ui.calls.length, 0);
+  assert.equal(ui.calls.filter(c => c.command === 'download_file').length, 0);
+  assert.deepEqual(ui.calls.find(c => c.command === 'set_availability'),
+    {command:'set_availability',id:'A',path:'y',availability:'pinned',deferDownloads:true});
   repo.index.files[0].content_hash = 'v2';
   const edges = [{share:'A', first:'local', second:'nas'}];
   await Promise.all([ui.updateSharedConnections(edges), ui.updateSharedConnections(edges)]);
   assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
-    [{command:'download_file', id:'A', path:'y', pinned:true}]);
+    [{command:'download_file', id:'A', path:'y', inherit:true}]);
   assert.ok(ui.messages.some(m => m.includes('已变更或移除')));
 });
 
@@ -866,7 +868,7 @@ test('下载文件夹保留子项的固定设置，整组停止后不会因上�
   assert.equal(ui.calls.some(c => c.command === 'download_file'), false);
   await ui.startDownload(dir.id);
   assert.equal(ui.calls.some(c => c.command === 'set_availability'), false);
-  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file').map(c => [c.path,!!c.pinned]).sort(),
+  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file').map(c => [c.path,!!c.inherit]).sort(),
     [['dir/b',false],['dir/sub/a',true]]);
 });
 
@@ -1259,4 +1261,52 @@ test('切换仓库后忽略迟到的快照比较并释放原结果', async () =>
   assert.deepEqual(released,{id:'A',generation:6,offset:null});
   assert.equal(ui.byId('snapshotPanel').hidden,true);
   assert.equal(box.children.length,0);
+});
+
+test('离线期间改为固定再取消固定，只更新策略并在上线后继承最新选择', async () => {
+  const repo=share('A',[{path:'doc',holders:['nas'],content_hash:'first'}]);
+  const ui=desktop([repo]);
+  const id=ui.getActiveRepo().files[0].id;
+  await ui.startDownload(id);
+  await ui.setEntryAvailability(id,'pinned');
+  await ui.setEntryAvailability(id,'offline');
+  assert.deepEqual(ui.calls.filter(c=>c.command==='set_availability').map(c=>c.availability),['pinned','offline']);
+  repo.index.files[0].content_hash='latest';
+  const edges=[{share:'A',first:'local',second:'nas'}];
+  await Promise.all([ui.updateSharedConnections(edges),ui.updateSharedConnections(edges)]);
+  assert.deepEqual(ui.calls.filter(c=>c.command==='download_file'),[{command:'download_file',id:'A',path:'doc',inherit:true}]);
+});
+
+test('批量固定返回时重新读取索引，已落盘文件不重复下载',async()=>{
+  const repo=share('A',[{path:'ready',holders:['nas']}]);
+  const ui=desktop([repo]);
+  await ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+  const invoke=ui.core.invoke;
+  ui.core.invoke=async(cmd,args)=>{
+    if(cmd==='pin_paths') repo.index.files[0].local=true;
+    return invoke(cmd,args);
+  };
+  ui.state.selectedIds.add(ui.getActiveRepo().files[0].id);
+  await ui.batchPinSelected();
+  assert.ok(!ui.calls.some(c=>c.command==='download_file'));
+  assert.equal(Object.keys(ui.state.activeDownloads).length,0);
+});
+
+test('无法停止正在保存的下载时不执行释放操作',async()=>{
+  const ui=desktop([share('A',[{path:'live',holders:['nas']}])]);
+  await ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+  const id=ui.getActiveRepo().files[0].id;
+  const invoke=ui.core.invoke;
+  let finish;
+  ui.core.invoke=async(cmd,args)=>{
+    if (cmd==='download_file') return new Promise(resolve=>{finish=resolve;});
+    if (cmd==='cancel_download') return false;
+    return invoke(cmd,args);
+  };
+  const download=ui.startDownload(id);
+  await ui.freeLocalSpace(id);
+  assert.ok(!ui.calls.some(c=>c.command==='set_availability'));
+  finish(0);
+  await download;
+  assert.equal(ui.state.activeDownloads[id],undefined);
 });

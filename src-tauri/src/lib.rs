@@ -74,6 +74,7 @@ struct Repository {
     config: RepositoryConfig,
     folder: FolderReplica,
     sync: async_runtime::Mutex<()>,
+    policy_changes: async_runtime::Mutex<()>,
     _registration: ReplicaRegistration,
 }
 
@@ -84,6 +85,7 @@ impl Repository {
             config,
             folder,
             sync: async_runtime::Mutex::new(()),
+            policy_changes: async_runtime::Mutex::new(()),
             _registration: registration,
         }
     }
@@ -532,21 +534,13 @@ async fn download_file(
     desktop: State<'_, Desktop>,
     id: String,
     path: String,
-    pinned: Option<bool>,
     inherit: Option<bool>,
 ) -> Result<u64, String> {
     let repo = desktop.repository(&id).await?;
-    let bytes = repo.folder.download(&path).await.map_err(message)?;
-    if !inherit.unwrap_or(false) {
-        if pinned.unwrap_or(false) {
-            repo.folder
-                .set_policy(&path, Availability::Pinned)
-                .map_err(message)?;
-        } else {
-            repo.folder.keep_download(&path).map_err(message)?;
-        }
-    }
-    Ok(bytes)
+    repo.folder
+        .download_for_user(&path, !inherit.unwrap_or(false))
+        .await
+        .map_err(message)
 }
 
 #[tauri::command]
@@ -556,7 +550,9 @@ async fn pin_paths(
     paths: Vec<String>,
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
-    async_runtime::spawn_blocking(move || repo.folder.pin_paths(paths).map_err(message))
+    let _policy = repo.policy_changes.lock().await;
+    let repository = repo.clone();
+    async_runtime::spawn_blocking(move || repository.folder.pin_paths(paths).map_err(message))
         .await
         .map_err(message)?
 }
@@ -570,6 +566,7 @@ async fn set_availability(
     defer_downloads: Option<bool>,
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
+    let _policy = repo.policy_changes.lock().await;
     let prefix = format!("{path}/");
     if availability != Availability::Online {
         repo.folder

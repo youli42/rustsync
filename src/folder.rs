@@ -268,6 +268,8 @@ impl FolderReplica {
         Storage::update(&self.receiver.state, |storage| {
             if storage.policy(path) != Some(Availability::Pinned) {
                 storage.set_policy(path, Availability::Offline);
+            } else {
+                storage.accessed.insert(path.to_string(), storage::now());
             }
         })
     }
@@ -491,6 +493,12 @@ impl FolderReplica {
     }
 
     pub async fn download(&self, path: &str) -> Result<u64> {
+        self.download_for_user(path, false).await
+    }
+
+    /// Complete a plain download and its local policy update under the same
+    /// replication lock. Inherited downloads never rewrite a folder policy.
+    pub async fn download_for_user(&self, path: &str, keep: bool) -> Result<u64> {
         let job = self.downloads.begin(path, true).context("此文件正在下载")?;
         let ((cached, received), _guard) = job
             .fetch(async {
@@ -515,7 +523,11 @@ impl FolderReplica {
         }
         catalog.mark_materialized(&entry)?;
         self.index_local(std::slice::from_ref(&entry)).await?;
-        self.touch(path)?;
+        if keep {
+            self.keep_download(path)?;
+        } else {
+            self.touch(path)?;
+        }
         Ok(received)
     }
 
