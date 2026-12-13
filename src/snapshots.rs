@@ -141,7 +141,34 @@ fn save_from(
     source: Option<&str>,
 ) -> Result<i64> {
     ensure!(!files.is_empty(), "本机目录没有可保存的文件");
-    let mut db = blocks::open(state)?;
+    let mut db = blocks::open(state).map_err(storage_error)?;
+    commit_manifest(&mut db, root, files, trash, source).map_err(storage_error)
+}
+
+fn storage_error(error: anyhow::Error) -> anyhow::Error {
+    let full = error
+        .downcast_ref::<rusqlite::Error>()
+        .is_some_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+        || error.downcast_ref::<io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            )
+        });
+    if full {
+        error.context("写入空间不足，请检查可用空间或存储配额后重试")
+    } else {
+        error
+    }
+}
+
+fn commit_manifest(
+    db: &mut Connection,
+    root: &Dir,
+    files: Manifest,
+    trash: bool,
+    source: Option<&str>,
+) -> Result<i64> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO snapshots(created,trash,digest) VALUES(?1,?2,?3)",
@@ -457,22 +484,37 @@ fn materialize(
         let object = files.remove(path).context("所选文件不在此快照中")?;
         files = Manifest::from([(path.to_string(), object)]);
     }
+    publish_tree(id, staging, destination, |out| {
+        for (path, (hash, size)) in files {
+            let path = Path::new(&path);
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                out.create_dir_all(parent)?;
+            }
+            let mut file = out.open_with(
+                path,
+                cap_std::fs::OpenOptions::new().create_new(true).write(true),
+            )?;
+            read_object(&tx, &hash, size, &mut file)?;
+            file.sync_all()?;
+        }
+        Ok(())
+    })
+    .map_err(storage_error)
+}
+
+// The destination only becomes visible after every file was verified and
+// synced. On early return drop the directory handle before the temp guard.
+fn publish_tree(
+    id: i64,
+    staging: &Path,
+    destination: &Path,
+    write: impl FnOnce(&Dir) -> Result<()>,
+) -> Result<String> {
     let temp = tempfile::Builder::new()
         .prefix("restore-")
         .tempdir_in(staging)?;
     let out = Dir::open_ambient_dir(temp.path(), ambient_authority())?;
-    for (path, (hash, size)) in files {
-        let path = Path::new(&path);
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            out.create_dir_all(parent)?;
-        }
-        let mut file = out.open_with(
-            path,
-            cap_std::fs::OpenOptions::new().create_new(true).write(true),
-        )?;
-        read_object(&tx, &hash, size, &mut file)?;
-        file.sync_all()?;
-    }
+    write(&out)?;
     drop(out);
     let name = format!(
         "Recovered-{id}-{}",
@@ -489,6 +531,67 @@ fn materialize(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn full_database_rolls_back_the_whole_snapshot_and_allows_retry() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        fs::write(dir.join("a"), b"stable")?;
+        let original = create(dir)?;
+        let state = folder::metadata_directory(dir)?;
+        let root = Dir::open_ambient_dir(dir, ambient_authority())?;
+        let mut db = blocks::open(&state)?;
+        let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        db.pragma_update(None, "max_page_count", pages)?;
+        fs::write(dir.join("a"), b"new edit")?;
+        fs::write(dir.join("b"), vec![7; 300_000])?;
+        let mut files = Manifest::new();
+        scan(&root, "", &mut files)?;
+        let err = commit_manifest(&mut db, &root, files, false, None).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<rusqlite::Error>()
+                .unwrap()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull)
+        );
+        assert!(storage_error(err).to_string().contains("空间不足"));
+        drop(db);
+        assert_eq!(list(dir, false, None)?.items.len(), 1);
+        let report = blocks::verify(dir)?;
+        assert_eq!(
+            (
+                report.blocks,
+                report.objects,
+                report.orphan_blocks,
+                report.damaged
+            ),
+            (1, 1, 0, 0)
+        );
+        assert_eq!(fs::read(dir.join("a"))?, b"new edit");
+        assert_eq!(fs::metadata(dir.join("b"))?.len(), 300_000);
+        create(dir)?;
+        let recovered = dir.join(recover(dir, original)?);
+        assert_eq!(fs::read(recovered.join("a"))?, b"stable");
+        assert!(!recovered.join("b").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_restore_cleans_staging_and_leaves_existing_files_intact() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dest = temp.path();
+        fs::write(dest.join("doc"), "current")?;
+        let err = publish_tree(77, dest, dest, |out| {
+            out.write("doc", b"older")?;
+            out.write("partial", b"incomplete")?;
+            Err(io::Error::from(io::ErrorKind::StorageFull).into())
+        })
+        .unwrap_err();
+        assert!(storage_error(err).to_string().contains("空间不足"));
+        assert_eq!(fs::read_dir(dest)?.count(), 1);
+        assert_eq!(fs::read(dest.join("doc"))?, b"current");
+        Ok(())
+    }
 
     fn setup() -> Result<(tempfile::TempDir, std::path::PathBuf, Dir, i64, String)> {
         let dir = tempfile::tempdir()?;
