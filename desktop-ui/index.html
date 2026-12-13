@@ -410,7 +410,7 @@
                     </select>
                   </div>
                   <label class="setting-toggle">
-                    <span>保留被远端删除的文件<small>全设备删除时也保留本机副本。按原目录归档到 .RustSync/backup，文件名附加时间戳。关闭后不再生成新备份。</small></span>
+                    <span>保留被远端删除的文件<small>全设备删除时也保留本机副本。开启分块保存时进入本机回收站，否则归档到 .RustSync/backup。关闭后不再生成新备份。</small></span>
                     <input id="backupDeleted" class="switch" type="checkbox" role="switch" />
                   </label>
                   <label class="setting-toggle">
@@ -447,12 +447,27 @@
                     <button type="button" class="settings-button" id="retentionApply">确认保存并清理</button>
                   </div>
                   <div class="setting-row">
-                    <label for="verifyBlocks">本机分块库完整性<small>逐个校验当前版和历史版，不修改文件。大型仓库可能需要较长时间。</small></label>
+                    <label for="verifyBlocks">本机分块库完整性<small>校验当前版、历史版、快照和回收站，不修改文件。大型仓库可能需要较长时间。</small></label>
                     <button type="button" class="settings-button" id="verifyBlocks">检查完整性</button>
                   </div>
                   <div id="verifyPanel" hidden>
                     <p class="settings-help" role="status" id="verifyStatus"></p>
                     <ul id="verifyIssues" class="settings-help break-all" style="max-height:12rem;overflow:auto"></ul>
+                  </div>
+                  <div class="setting-row">
+                    <span>本机快照与回收站<small>快照只保存本机目录中的普通文件，不含云端未下载内容和空目录。手动快照和回收站共用数据块，须手动清理。</small></span>
+                  </div>
+                  <div class="flex flex-wrap gap-2 px-4 py-2">
+                    <button type="button" class="settings-button" id="snapshotCreate">创建本机快照</button>
+                    <button type="button" class="settings-button" id="snapshotList">查看快照</button>
+                    <button type="button" class="settings-button" id="snapshotTrash">回收站</button>
+                  </div>
+                  <div id="snapshotPanel" hidden>
+                    <p class="settings-help" role="status" id="snapshotStatus"></p>
+                    <p class="settings-help">恢复会在共享目录下新建 Recovered 文件夹，随后同步给其他设备。不会覆盖原文件。</p>
+                    <div id="snapshotItems" style="max-height:18rem;overflow:auto"></div>
+                    <button type="button" class="settings-button" id="snapshotPrev" hidden>上一页</button>
+                    <button type="button" class="settings-button" id="snapshotNext" hidden>下一页</button>
                   </div>
                   <div id="historyPanel" hidden>
                     <p class="settings-help" id="historyStats" role="status"></p>

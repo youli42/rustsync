@@ -603,6 +603,48 @@ async fn verify_local_blocks(
 }
 
 #[tauri::command]
+async fn local_snapshots(
+    desktop: State<'_, Desktop>,
+    id: String,
+    trash: bool,
+    before: Option<i64>,
+) -> Result<rustsync::snapshots::Page, String> {
+    let directory = repository_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || {
+        rustsync::snapshots::list(&directory, trash, before).map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn change_snapshot(
+    desktop: State<'_, Desktop>,
+    id: String,
+    action: String,
+    snapshot: Option<i64>,
+) -> Result<String, String> {
+    let directory = repository_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || {
+        use rustsync::snapshots;
+        match action.as_str() {
+            "create" => snapshots::create(&directory)
+                .map(|id| format!("已创建本机快照 #{id}"))
+                .map_err(message),
+            "recover" => snapshots::recover(&directory, snapshot.ok_or("请选择要恢复的记录")?)
+                .map(|path| format!("已恢复到 {path}，下次同步时将作为新文件提交。"))
+                .map_err(message),
+            "remove" => snapshots::remove(&directory, snapshot.ok_or("请选择要删除的记录")?)
+                .map(|()| "已永久删除本机记录。".to_owned())
+                .map_err(message),
+            _ => Err("未知快照操作".to_string()),
+        }
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
 async fn local_versions(
     desktop: State<'_, Desktop>,
     id: String,
@@ -988,6 +1030,8 @@ pub fn run() {
             refresh_index_only,
             storage_options,
             local_versions,
+            local_snapshots,
+            change_snapshot,
             verify_local_blocks,
             save_storage_options,
             delete_everywhere,

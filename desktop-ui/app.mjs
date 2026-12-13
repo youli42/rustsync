@@ -544,7 +544,7 @@ function openDelete(id) {
     expected: Object.fromEntries(files.map(file => [file.path, file.contentHash])) };
   byId('deleteTarget').textContent = `${repo.name} / ${item.path}（${files.length} 个文件）`;
   byId('deleteBackup').textContent = repo.backupDeleted
-    ? '本机已开启备份，文件保留在 .RustSync/backup。' : '本机未开启备份，删除后无法从本机备份恢复。';
+    ? '本机已开启备份。已下载的文件在启用分块保存时进入本机回收站，否则保留在 .RustSync/backup。' : '本机未开启备份，删除后无法从本机备份恢复。';
   deleteDialog.showModal();
   toasts.attachToModal(deleteDialog);
 }
@@ -1057,6 +1057,9 @@ async function openRepoSettings(repoId) {
   closeRepoMenus();
   selectRepo(repoId);
   const view = storageView = { id: repo.backendId, sizesRequest: 0 };
+  byId('snapshotPanel').hidden = true;
+  byId('snapshotItems').replaceChildren();
+  for (const id of snapshotControls) byId(id).disabled = false;
   byId('historyPanel').hidden = true;
   byId('verifyPanel').hidden = true;
   byId('verifyBlocks').disabled = false;
@@ -1211,9 +1214,9 @@ byId('verifyBlocks').addEventListener('click', async () => {
   try {
     const report = await invoke('verify_local_blocks', { id: view.id });
     if (storageView !== view) return;
-    const summary = report.versions + ' 个版本，' + report.blocks + ' 个数据块';
+    const summary = report.versions + ' 个版本，' + (report.objects ? report.objects + ' 个快照或回收站对象，' : '') + report.blocks + ' 个数据块';
     status.textContent = report.damaged ? summary + '，发现 ' + report.damaged + ' 个异常版本'
-      : report.versions ? '校验通过，' + summary : '尚无本机分块版本。';
+      : report.versions || report.objects ? '校验通过，' + summary : '尚无本机分块版本。';
     if (report.orphan_blocks) status.textContent += ' · ' + report.orphan_blocks + ' 个无引用块';
     if (report.damaged > report.issues.length) status.textContent += ' · 仅列出前 ' + report.issues.length + ' 项';
     byId('verifyIssues').replaceChildren(...report.issues.map(message => {
@@ -1226,6 +1229,77 @@ byId('verifyBlocks').addEventListener('click', async () => {
   } finally {
     if (storageView === view) button.disabled = false;
   }
+});
+
+const snapshotControls = ['snapshotCreate', 'snapshotTrash', 'snapshotList', 'snapshotPrev', 'snapshotNext'];
+
+function snapshotRow(view, item) {
+  const row = document.createElement('div');
+  row.className = 'setting-row flex-wrap';
+  const label = document.createElement('span');
+  label.className = 'break-all';
+  const title = item.trash ? item.first_path : `快照 #${item.id} · ${item.files} 个文件`;
+  label.textContent = title + ' · ' + new Date(item.created_ms).toLocaleString() + ' · ' + formatBytes(item.bytes);
+  row.append(label);
+  for (const [action, text, confirm] of [['recover', '恢复副本', '确认恢复并同步'], ['remove', '删除', '确认永久删除']]) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'settings-button';
+    button.textContent = text;
+    button.addEventListener('click', () => {
+      if (button.textContent === confirm) return showSnapshots(view, item.trash, [], action, item.id);
+      button.textContent = confirm;
+      button.addEventListener('blur', () => { button.textContent = text; }, { once: true });
+    });
+    row.append(button);
+  }
+  return row;
+}
+
+async function showSnapshots(view, trash, cursors = [], action = null, snapshot = null) {
+  if (!view || view !== storageView || view.snapshotBusy) return;
+  view.snapshotBusy = true;
+  const status = byId('snapshotStatus');
+  const title = trash ? '本机回收站' : '本机快照';
+  const items = byId('snapshotItems');
+  byId('snapshotPanel').hidden = false;
+  for (const id of snapshotControls) byId(id).disabled = true;
+  byId('snapshotPrev').hidden = byId('snapshotNext').hidden = true;
+  items.replaceChildren();
+  status.textContent = action ? '正在处理，请勿关闭应用…' : '正在读取' + title + '…';
+  let result = '';
+  try {
+    if (action) {
+      result = await invoke('change_snapshot', { id: view.id, action, snapshot });
+      if (view !== storageView) return;
+      toasts.success(result);
+    }
+    const page = await invoke('local_snapshots', { id: view.id, trash, before: cursors.at(-1) ?? null });
+    if (view !== storageView) return;
+    view.snapshotPage = { trash, cursors, next: page.next_before };
+    byId('snapshotPrev').hidden = !cursors.length;
+    byId('snapshotNext').hidden = !page.next_before;
+    items.scrollTop = 0;
+    items.replaceChildren(...page.items.map(item => snapshotRow(view, item)));
+    status.textContent = [result, title, page.items.length ? `第 ${cursors.length + 1} 页` : '暂无记录'].filter(Boolean).join(' · ');
+  } catch (error) {
+    if (storageView === view) status.textContent = (result ? result + ' 刷新列表失败，' : title + '操作失败，') + String(error);
+  } finally {
+    view.snapshotBusy = false;
+    if (storageView === view) for (const id of snapshotControls) byId(id).disabled = false;
+  }
+}
+
+byId('snapshotCreate').addEventListener('click', () => showSnapshots(storageView, false, [], 'create'));
+byId('snapshotList').addEventListener('click', () => showSnapshots(storageView, false));
+byId('snapshotTrash').addEventListener('click', () => showSnapshots(storageView, true));
+byId('snapshotPrev').addEventListener('click', () => {
+  const page = storageView?.snapshotPage;
+  if (page?.cursors.length) return showSnapshots(storageView, page.trash, page.cursors.slice(0, -1));
+});
+byId('snapshotNext').addEventListener('click', () => {
+  const page = storageView?.snapshotPage;
+  if (page?.next) return showSnapshots(storageView, page.trash, [...page.cursors, page.next]);
 });
 
 async function showHistory(view, action = 'list', version = null, cursors = []) {

@@ -1017,3 +1017,38 @@ test('共享路由消失时忽略历史邻居，路径恢复仅重启未取消�
   assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
     [{ command: 'download_file', id: 'A', path: 'keep' }]);
 });
+
+test('本机快照与回收站按仓库分页，恢复需确认，跨仓库忽略旧结果', async () => {
+  const ui = desktop([share('A', []), share('B', [])]);
+  const el = ui.byId;
+  const calls = [];
+  let release;
+  ui.core.invoke = async (command, args) => {
+    if (command === 'storage_options') return { block_store: true };
+    if (command === 'index_sizes') return [0, 0];
+    calls.push({ command, ...args });
+    if (command === 'change_snapshot') return '完成';
+    if (args.before) return new Promise(resolve => { release = resolve; });
+    return { items: [{id: 9, trash: args.trash, files: 2, first_path: '<a>.txt', bytes: 12, created_ms: 1}], next_before: 9 };
+  };
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  await el('snapshotCreate').listeners.click();
+  assert.equal(calls[0].action, 'create');
+  assert.equal(calls[1].trash, false);
+  await el('snapshotTrash').listeners.click();
+  const [label, recover] = el('snapshotItems').children[0].children;
+  assert.match(label.textContent, /<a>.txt/);
+  recover.listeners.click();
+  assert.equal(calls.length, 3);
+  await recover.listeners.click();
+  assert.equal(calls[3].action, 'recover');
+  assert.equal(calls[3].snapshot, 9);
+  const pending = el('snapshotNext').listeners.click();
+  assert.equal(calls.at(-1).before, 9);
+  assert.equal(calls.at(-1).trash, true);
+  await ui.openRepoSettings(ui.state.repos[1].id);
+  release({items: []});
+  await pending;
+  assert.equal(el('snapshotPanel').hidden, true);
+  assert.equal(el('snapshotList').disabled, false);
+});
