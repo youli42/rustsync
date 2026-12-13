@@ -429,9 +429,16 @@ impl FolderReplica {
     }
 
     pub async fn release(&self, path: &str) -> Result<u64> {
+        self.release_copy(path, false).await
+    }
+
+    async fn release_copy(&self, path: &str, automatic: bool) -> Result<u64> {
         let _guard = self.lock().await?;
         let mut catalog = Catalog::open(&self.receiver.state)?;
         let (peer, entry) = catalog.lookup(path)?;
+        if automatic && !catalog.load_storage()?.should_release(path) {
+            return Ok(0);
+        }
         ensure!(
             peer.is_repository() || !catalog.member_view()?.pending.contains_key(path),
             "文件变更尚未确认，暂不能释放本机副本"
@@ -459,9 +466,18 @@ impl FolderReplica {
         }
         if file.is_some() {
             self.index_local(std::slice::from_ref(&entry)).await?;
-            root.remove_file(path)?;
         }
-        let cached = catalog.release(path, &self.receiver.state)?;
+        let cached = catalog.release_checked(path, &self.receiver.state, |latest, storage| {
+            ensure!(latest.hash == entry.hash, "释放期间文件版本发生变化");
+            ensure!(
+                !automatic || storage.should_release(path),
+                "保留策略或访问时间已更新，跳过自动释放"
+            );
+            if file.is_some() {
+                remove_verified(&root, &self.receiver.state, path, &entry.hash)?;
+            }
+            Ok(())
+        })?;
         crate::blocks::forget(&self.receiver.state, path, None)?;
         Ok(cached.saturating_add(file.map_or(0, |_| entry.size)))
     }
@@ -898,16 +914,12 @@ impl FolderReplica {
         let mut unavailable = 0usize;
         for entry in &entries {
             let availability = policy.policy(&entry.path);
-            if availability == Some(Availability::Online)
-                || policy
-                    .expires(&entry.path)
-                    .is_some_and(|deadline| deadline <= storage::now())
-            {
+            if policy.should_release(&entry.path) {
                 if root
                     .symlink_metadata(&entry.path)
                     .is_ok_and(|meta| meta.is_file())
                 {
-                    let _ = self.release(&entry.path).await;
+                    let _ = self.release_copy(&entry.path, true).await;
                 }
                 continue;
             }
@@ -1134,6 +1146,56 @@ pub(crate) fn deletion_digest(path: &str, files: &BTreeMap<String, String>) -> R
         .to_string())
 }
 
+/// A path can be replaced during a peer lookup or thumbnail generation.
+/// Detach into a private slot and verify the detached body, so a replacement
+/// at the original path is never removed. Never recursively clean a failed slot.
+pub(crate) fn remove_verified(root: &Dir, state: &Path, path: &str, expected: &str) -> Result<()> {
+    crate::catalog::validate_path(path)?;
+    ensure!(
+        root.symlink_metadata(path)?.is_file() && root.canonicalize(path)? == Path::new(path),
+        "文件类型或路径已改变，已取消移除"
+    );
+    let slot = tempfile::Builder::new()
+        .prefix("pending-release-")
+        .tempdir_in(state)?
+        .keep();
+    let relative = Path::new(METADATA).join(slot.file_name().context("暂存目录无效")?);
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("文件名无效")?;
+    let staged = root.open_dir(&relative)?;
+    if let Err(error) = root.rename(path, &staged, name) {
+        drop(staged);
+        let _ = root.remove_dir(&relative);
+        return Err(error.into());
+    }
+    let outcome = (|| -> Result<()> {
+        ensure!(
+            hash_file(&staged, name)?.as_deref() == Some(expected),
+            "文件已发生变化，已取消移除"
+        );
+        staged.remove_file(name)?;
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        // A hard link fails if a new file already occupies the path. Never
+        // rename over that file, even on a volume without hard-link support.
+        if !staged.symlink_metadata(name).is_ok_and(|m| m.is_file())
+            || staged.hard_link(name, root, path).is_err()
+        {
+            return Err(error.context(format!("已保留暂存副本，请检查 {}", slot.display())));
+        }
+        let _ = staged.remove_file(name);
+        drop(staged);
+        let _ = root.remove_dir(&relative);
+        return Err(error);
+    }
+    drop(staged);
+    let _ = root.remove_dir(&relative);
+    Ok(())
+}
+
 /// Only remove verified regular files. Never recurse into unindexed directories.
 pub(crate) fn remove_copy(
     root: &Dir,
@@ -1184,7 +1246,7 @@ pub(crate) fn remove_copy(
             break;
         }
     } else {
-        root.remove_file(path)?;
+        remove_verified(root, state, path, expected)?;
     }
     for parent in file.ancestors().skip(1) {
         if parent.as_os_str().is_empty() || root.remove_dir(parent).is_err() {
@@ -1192,4 +1254,59 @@ pub(crate) fn remove_copy(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn late_edit_survives_verified_removal_and_disabled_backups() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = metadata_directory(dir.path())?;
+        let root = Dir::open_ambient_dir(dir.path(), ambient_authority())?;
+        root.create_dir("sub")?;
+        let path = "sub/本地.txt";
+        root.write(path, b"original")?;
+        let expected = hash_file(&root, path)?.unwrap();
+        root.write(path, b"new edit")?;
+        assert!(remove_copy(&root, &state, path, &expected, false).is_err());
+        assert_eq!(root.read(path)?, b"new edit");
+        assert!(fs::read_dir(&state)?.next().is_none());
+        let updated = hash_file(&root, path)?.unwrap();
+        remove_verified(&root, &state, path, &updated)?;
+        assert!(!dir.path().join(path).exists());
+        assert!(fs::read_dir(&state)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_directory_replacing_the_file_is_never_removed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = metadata_directory(dir.path())?;
+        let root = Dir::open_ambient_dir(dir.path(), ambient_authority())?;
+        root.create_dir("document")?;
+        root.write("document/new", b"unsynced")?;
+        assert!(remove_verified(&root, &state, "document", "hash").is_err());
+        assert_eq!(root.read("document/new")?, b"unsynced");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn automatic_release_rechecks_the_latest_policy_after_a_scan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let device = Receiver::open_device(&dir.path().join("state"))?;
+        let working = dir.path().join("repo");
+        fs::create_dir(&working)?;
+        fs::write(working.join("doc"), "local")?;
+        let repo = FolderReplica::open(&device, &working)?;
+        repo.create_repository().await?;
+        repo.set_policy("doc", Availability::Online)?;
+        let observed = Storage::load(&repo.receiver.state)?;
+        repo.pin_paths(vec!["doc".into()])?;
+        assert!(observed.should_release("doc"));
+        assert_eq!(repo.release_copy("doc", true).await?, 0);
+        assert_eq!(fs::read(working.join("doc"))?, b"local");
+        Ok(())
+    }
 }

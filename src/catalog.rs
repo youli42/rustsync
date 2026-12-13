@@ -1740,10 +1740,22 @@ impl Catalog {
     }
 
     pub fn release(&mut self, path: &str, state: &Path) -> Result<u64> {
+        self.release_checked(path, state, |_, _| Ok(()))
+    }
+
+    // Re-read both the version and retention policy under the same write lock
+    // as release bookkeeping. A remote verification can take several seconds.
+    pub fn release_checked(
+        &mut self,
+        path: &str,
+        state: &Path,
+        prepare: impl FnOnce(&FileEntry, &crate::storage::Storage) -> Result<()>,
+    ) -> Result<u64> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (_, entry) = lookup(&tx, path)?;
+        prepare(&entry, &read_storage(&tx)?)?;
         let basis: Option<String> = tx
             .query_row(
                 "DELETE FROM delta_bases WHERE path = ?1 RETURNING hash",

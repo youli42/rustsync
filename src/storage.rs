@@ -78,6 +78,11 @@ impl Storage {
         self.accessed.insert(path.to_owned(), now());
     }
 
+    pub fn should_release(&self, path: &str) -> bool {
+        self.policy(path) == Some(Availability::Online)
+            || self.expires(path).is_some_and(|deadline| deadline <= now())
+    }
+
     pub fn expires(&self, path: &str) -> Option<u64> {
         let (parent, _) = path.rsplit_once('/').unwrap_or(("", ""));
         let first = self
