@@ -68,6 +68,9 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS parts(
             version INTEGER REFERENCES versions ON DELETE CASCADE, seq INTEGER,
             hash TEXT REFERENCES blocks, PRIMARY KEY(version,seq));
+        CREATE TABLE IF NOT EXISTS range_index(
+            version INTEGER PRIMARY KEY REFERENCES versions ON DELETE CASCADE,
+            starts BLOB NOT NULL, plan BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS by_hash ON parts(hash);")?;
     db.execute_batch(include_str!("snapshots.sql"))?;
     Ok(db)
@@ -170,10 +173,18 @@ fn record(db: &mut Connection, entry: &FileEntry, source: File, limit: u32) -> R
         "INSERT INTO version_family VALUES(?1,?2)",
         [id, family.unwrap_or(id)],
     )?;
-    import(&tx, source, entry.size, &entry.hash, |seq, hash| {
+    let mut index =
+        crate::network::parts::supported(entry).then(crate::network::ranges::BlockIndex::default);
+    import(&tx, source, entry.size, &entry.hash, |seq, hash, data| {
+        if let Some(index) = index.as_mut() {
+            index.push(data)
+        }
         tx.execute("INSERT INTO parts VALUES(?1,?2,?3)", params![id, seq, hash])?;
         Ok(())
     })?;
+    if let Some(index) = index {
+        index.store(&tx, id, entry)?;
+    }
     if prune(&tx, &entry.path, limit)? {
         gc(&tx)?;
     }
@@ -186,7 +197,7 @@ pub(crate) fn import(
     source: File,
     expected_size: u64,
     expected_hash: &str,
-    mut link: impl FnMut(i64, &str) -> Result<()>,
+    mut link: impl FnMut(i64, &str, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let mut hasher = blake3::Hasher::new();
     let mut size = 0u64;
@@ -206,7 +217,7 @@ pub(crate) fn import(
             "INSERT INTO blocks VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET data=excluded.data WHERE blocks.data<>excluded.data",
             params![hash, part.data],
         )?;
-        link(i64::try_from(seq)?, &hash)?;
+        link(i64::try_from(seq)?, &hash, &part.data)?;
     }
     ensure!(
         size == expected_size && hasher.finalize().to_hex().as_str() == expected_hash,

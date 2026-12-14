@@ -1375,7 +1375,7 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
       calls.push([command, args]);
       if (command === 'choose_folder') return 'D:\\浏览';
       if (args.action === 'disable') return { path: null };
-      return { path: 'D:\\浏览', connected: args.action !== 'status', count: 7 };
+      return { path: 'D:\\浏览', connected: args.action !== 'status', count: 7, cache_bytes: args.action === 'clear_cache' ? 0 : 2097152 };
     },
   };
   const start = appSource.indexOf('async function explorerAction');
@@ -1393,6 +1393,9 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
   ui.byId('explorerCancel').listeners.click();
   assert.equal(ui.byId('explorerConfirm').hidden, true);
   assert.equal(calls.length, 3);
+  assert.equal(ui.byId('explorerCacheSize').textContent, '2.0 MiB');
+  await action(view, 'clear_cache');
+  assert.equal(ui.byId('explorerClear').hidden, true);
   await action(view, 'disable');
   assert.equal(ui.byId('explorerDetails').hidden, true);
   const pending = action(view);

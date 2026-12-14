@@ -86,6 +86,7 @@ pub struct FolderReplica {
     pub directory: PathBuf,
     receiver: Receiver,
     downloads: crate::transfer::Downloads,
+    range_reads: tokio::sync::Mutex<()>,
     local_index: Arc<Mutex<BTreeMap<String, FileEntry>>>,
 }
 
@@ -152,6 +153,7 @@ impl FolderReplica {
             directory,
             receiver,
             downloads: Default::default(),
+            range_reads: Default::default(),
             local_index: Default::default(),
         })
     }
@@ -159,6 +161,54 @@ impl FolderReplica {
     /// Catalog listing without scanning the working tree.
     pub fn cloud_index(&self) -> Result<Option<IndexSnapshot>> {
         self.receiver.index()
+    }
+
+    /// None selects the existing whole-file implementation for a local copy,
+    /// a short file, or a peer which explicitly lacks range support.
+    pub async fn cloud_range(
+        &self,
+        path: &str,
+        hash: &str,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let _guard = self.range_reads.lock().await;
+        let catalog = Catalog::open(&self.receiver.state)?;
+        let (peer, entry) = catalog.lookup(path)?;
+        ensure!(entry.hash == hash, "文件版本已变化");
+        if !peer.is_repository()
+            || !crate::network::parts::supported(&entry)
+            || self.local_path(path).is_ok()
+            || self.receiver.state.join("cache").join(hash).is_file()
+        {
+            return Ok(None);
+        }
+        let Some(replica) = catalog.download_sources(peer, &entry)?.0 else {
+            return Ok(None);
+        };
+        let client = self.receiver.replica_client(peer, replica)?;
+        let bytes = client.read_window(&entry, offset, len).await?;
+        ensure!(
+            catalog.lookup(path)?.1.hash == hash,
+            "读取期间文件版本已变化"
+        );
+        Ok(bytes)
+    }
+
+    pub fn range_cache_size(&self) -> u64 {
+        crate::network::ranges::cache_size(&self.receiver.state)
+    }
+
+    pub fn clear_range_cache(&self) -> Result<()> {
+        let _guard = self
+            .range_reads
+            .try_lock()
+            .context("文件读取中，请稍后再试")?;
+        crate::network::ranges::empty(&self.receiver.state)
+    }
+
+    pub fn clear_cloud_range(&self, hash: &str) -> Result<()> {
+        crate::network::ranges::forget(&self.receiver.state, hash)
     }
 
     /// Open a revision for the Explorer provider. The caller must verify the

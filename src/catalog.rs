@@ -1222,12 +1222,7 @@ impl Catalog {
         ))
     }
 
-    pub fn replica_file(
-        &self,
-        share: ShareId,
-        path: &str,
-        hash: &str,
-    ) -> Result<(FileEntry, File)> {
+    pub fn readable_entry(&self, share: ShareId, path: &str, hash: &str) -> Result<FileEntry> {
         let tx = self.0.unchecked_transaction()?;
         require_replica(&tx, share)?;
         let (_, entry) = lookup(&tx, path).map_err(|error| {
@@ -1245,6 +1240,16 @@ impl Catalog {
         if released || entry.hash != hash {
             return Err(StaleFile.into());
         }
+        Ok(entry)
+    }
+
+    pub fn replica_file(
+        &self,
+        share: ShareId,
+        path: &str,
+        hash: &str,
+    ) -> Result<(FileEntry, File)> {
+        let entry = self.readable_entry(share, path, hash)?;
         let Some(file) = local_body(&self.1, &entry)? else {
             return Err(StaleFile.into());
         };

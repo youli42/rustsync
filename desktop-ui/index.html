@@ -445,6 +445,14 @@
                         <button type="button" class="settings-button" id="explorerDisable">关闭</button>
                       </div>
                     </div>
+                    <div class="setting-row" id="explorerCache" hidden>
+                      <div class="min-w-0">
+                        <span>按需读取缓存 · <span id="explorerCacheSize"></span></span>
+                        <small>新版对端支持分段读取，断线后只补缺块。每个仓库最多保留 64 MiB 文件数据和 16 MiB 校验清单，旧版对端按整文件下载。</small>
+                        <small>清理会移除续传数据，保留资源管理器中已经下载或固定的文件。</small>
+                      </div>
+                      <button type="button" class="settings-button shrink-0" id="explorerClear">清理缓存</button>
+                    </div>
                     <div class="setting-row" id="explorerConfirm" hidden>
                       <span>关闭后将移除仅在线占位文件，保留已完整下载的文件。原工作目录和其他设备不受影响。</span>
                       <div class="flex gap-2 shrink-0">

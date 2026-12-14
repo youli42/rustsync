@@ -1224,6 +1224,11 @@ async function explorerAction(view, action = 'status') {
     panel.hidden = false;
     byId('explorerEnable').hidden = !!result.path;
     byId('explorerDetails').hidden = !result.path;
+    const cache = Number(result.cache_bytes || 0);
+    byId('explorerCache').hidden = !result.path && cache < 65536;
+    byId('explorerCacheSize').textContent = cache >= 1048576
+      ? (cache / 1048576).toFixed(1) + ' MiB' : Math.ceil(cache / 1024) + ' KiB';
+    byId('explorerClear').hidden = cache < 65536;
     if (!result.path) byId('explorerConfirm').hidden = true;
     byId('explorerPath').textContent = result.path ?? '';
     byId('explorerRefresh').textContent = result.connected ? '刷新' : '重连';
@@ -1240,7 +1245,7 @@ async function explorerAction(view, action = 'status') {
   }
 }
 
-for (const [button, action] of [['Enable', 'enable'], ['Open', 'open'], ['Refresh', 'refresh'], ['Remove', 'disable']]) {
+for (const [button, action] of [['Enable', 'enable'], ['Open', 'open'], ['Refresh', 'refresh'], ['Clear', 'clear_cache'], ['Remove', 'disable']]) {
   byId('explorer' + button).addEventListener('click', () => void explorerAction(storageView, action));
 }
 byId('explorerDisable').addEventListener('click', () => { byId('explorerConfirm').hidden = false; });

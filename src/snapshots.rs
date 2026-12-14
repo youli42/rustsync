@@ -158,7 +158,7 @@ fn scan(dir: &Dir, prefix: &str, files: &mut Manifest) -> Result<()> {
 }
 
 fn import_object(db: &Connection, source: std::fs::File, hash: &str, size: i64) -> Result<()> {
-    blocks::import(db, source, u64::try_from(size)?, hash, |seq, chunk| {
+    blocks::import(db, source, u64::try_from(size)?, hash, |seq, chunk, _| {
         db.execute(
             "INSERT INTO object_parts VALUES(?1,?2,?3)",
             params![hash, seq, chunk],

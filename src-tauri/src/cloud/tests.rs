@@ -38,7 +38,8 @@ fn explorer_roundtrip() {
     let view = view.canonicalize().unwrap();
     let dir = tmp.path().join("source");
     fs::create_dir(&dir).unwrap();
-    let data = vec![42u8; 2_100_003];
+    let mut data = vec![0u8; 2_100_003];
+    blake3::Hasher::new().finalize_xof().fill(&mut data);
     fs::create_dir(dir.join("资料")).unwrap();
     fs::write(dir.join("资料/example.bin"), &data).unwrap();
     let _apt = Apartment::enter().unwrap();
@@ -52,6 +53,12 @@ fn explorer_roundtrip() {
     tauri::async_runtime::block_on(async {
         let device = Receiver::open_device(&tmp.path().join("device")).unwrap();
         let folder = FolderReplica::open(&device, &dir).unwrap();
+        folder
+            .set_storage_options(rustsync::StorageOptions {
+                block_store: true,
+                ..Default::default()
+            })
+            .unwrap();
         let pairing = folder.create_repository().await.unwrap();
         let addr = "127.0.0.1:0".parse().unwrap();
         let _server = device.start_peer(addr).await.unwrap();
@@ -75,7 +82,8 @@ fn explorer_roundtrip() {
             },
         ));
         repo.sync(true).await.unwrap();
-        let connection = Connection::connect(&repo, view.clone(), true).unwrap();
+        register_policy(&view, "legacy", true, StorageProviderHydrationPolicy::Full).unwrap();
+        let connection = Connection::connect(&repo, view.clone(), false).unwrap();
         assert_eq!(connection.refresh(&repo).unwrap(), 1);
         let path = view.join("资料/example.bin");
         let check = || {
@@ -87,6 +95,16 @@ fn explorer_roundtrip() {
         };
         assert_eq!(check().OnDiskDataSize, 0);
         assert_eq!(fs::metadata(&path).unwrap().len(), data.len() as u64);
+        let before = client.transfer_status().received_bytes;
+        let mut reader = fs::File::open(&path).unwrap();
+        let mut bytes = [0; 4096];
+        reader.seek(SeekFrom::Start(1024 * 1024 + 4096)).unwrap();
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes[..], &data[1024 * 1024 + 4096..1024 * 1024 + 8192]);
+        let received = client.transfer_status().received_bytes - before;
+        eprintln!("4 KiB random read received {received} payload bytes");
+        assert!(received > 0 && received < data.len() as u64);
+        drop(reader);
         // A process without RustSync integration must be able to read it.
         use std::os::windows::process::CommandExt;
         let compare = std::process::Command::new(

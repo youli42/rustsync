@@ -82,6 +82,16 @@ fn shell_path(path: &Path) -> Result<HSTRING> {
 }
 
 fn register(root: &Path, name: &str, new: bool) -> Result<bool> {
+    register_policy(root, name, new, StorageProviderHydrationPolicy::Partial)
+}
+
+fn register_policy(
+    root: &Path,
+    name: &str,
+    new: bool,
+    policy: StorageProviderHydrationPolicy,
+) -> Result<bool> {
+    let mut upgrade = false;
     let id = root_id(root)?;
     let path = shell_path(root)?;
     // Explorer caches WinRT registrations. Query the file system as well,
@@ -114,23 +124,35 @@ fn register(root: &Path, name: &str, new: bool) -> Result<bool> {
                     .read_unaligned()
             } == *marker.as_bytes()
         {
-            return Ok(false);
+            if info.HydrationPolicy.Primary == CF_HYDRATION_POLICY_PARTIAL {
+                return Ok(false);
+            }
+            // Re-register the same identity in place. Unregister would delete
+            // online placeholders and disconnect pinned copies.
+            upgrade = true;
+        } else {
+            return Err("目录已属于其他云盘，请选择独立的本地空目录".into());
         }
-        return Err("目录已属于其他云盘，请选择独立的本地空目录".into());
     }
-    if let Ok(existing) = StorageProviderSyncRootManager::GetSyncRootInformationForId(&id) {
+    if !upgrade
+        && let Ok(existing) = StorageProviderSyncRootManager::GetSyncRootInformationForId(&id)
+    {
         if new || existing.Path().and_then(|p| p.Path()).map_err(message)? != path {
             return Err("该同步根已被注册，请选择另一个空目录".into());
         }
-        return Ok(false);
+        if existing.HydrationPolicy().map_err(message)? == policy {
+            return Ok(false);
+        }
+        upgrade = true;
     }
-    if !new && fs::read_dir(root).map_err(message)?.next().is_some() {
+    if !upgrade && !new && fs::read_dir(root).map_err(message)?.next().is_some() {
         return Err("系统注册记录已丢失，无法接管非空目录，请关闭后重新选择空目录。".into());
     }
     let folder = StorageFolder::GetFolderFromPathAsync(&path)
         .and_then(|a| a.join())
         .map_err(message)?;
-    if StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder).is_ok() {
+    if !upgrade && StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder).is_ok()
+    {
         return Err("目录已属于其他云盘，请选择独立的本地空目录".into());
     }
     let info = StorageProviderSyncRootInfo::new().map_err(message)?;
@@ -147,8 +169,7 @@ fn register(root: &Path, name: &str, new: bool) -> Result<bool> {
     )
     .map_err(message)?;
     info.SetVersion(&"1.0".into()).map_err(message)?;
-    info.SetHydrationPolicy(StorageProviderHydrationPolicy::Full)
-        .map_err(message)?;
+    info.SetHydrationPolicy(policy).map_err(message)?;
     info.SetPopulationPolicy(StorageProviderPopulationPolicy::AlwaysFull)
         .map_err(message)?;
     info.SetInSyncPolicy(
@@ -158,7 +179,7 @@ fn register(root: &Path, name: &str, new: bool) -> Result<bool> {
     .map_err(message)?;
     info.SetAllowPinning(true).map_err(message)?;
     StorageProviderSyncRootManager::Register(&info).map_err(message)?;
-    Ok(true)
+    Ok(!upgrade)
 }
 
 // Context is an opaque number, never a borrowed pointer. A late CF callback
@@ -271,6 +292,37 @@ impl Request {
                 .is_none_or(|n| n as u64 > file.size)
         {
             return Err("读取范围无效".into());
+        }
+        // A pinned revision being replaced already has a verified, staged body.
+        let staged = ctx.bodies.lock().unwrap().get(&id).and_then(Weak::upgrade);
+        if staged.is_none() {
+            let repo = ctx.repo.upgrade().ok_or("仓库已关闭")?;
+            while self.length > 0 {
+                let n = self.length.min(8 * 1024 * 1024) as usize;
+                let bytes = ctx
+                    .runtime
+                    .block_on(async {
+                        tokio::time::timeout(
+                            Duration::from_secs(120),
+                            repo.folder.cloud_range(
+                                &file.path,
+                                &file.content_hash,
+                                self.offset as u64,
+                                n,
+                            ),
+                        )
+                        .await
+                    })
+                    .map_err(message)?
+                    .map_err(message)?;
+                let Some(bytes) = bytes else { break };
+                self.send(Some(&bytes))?;
+                self.offset += n as i64;
+                self.length -= n as i64;
+            }
+            if self.length == 0 {
+                return Ok(());
+            }
         }
         let shared = ctx.verified(id, &file)?;
         let mut guard = shared.lock().unwrap();
@@ -646,6 +698,12 @@ fn project(ctx: &Context, root: &Path, file: &FileStatus, id: &Identity) -> Resu
         unsafe { CfHydratePlaceholder(handle.0, 0, -1, CF_HYDRATE_FLAG_NONE, None) }
             .map_err(|e| format!("固定下载失败 {e}"))?;
     } else if state.PinState == CF_PIN_STATE_UNPINNED && state.OnDiskDataSize > 0 && !changed {
+        ctx.repo
+            .upgrade()
+            .ok_or("仓库已关闭")?
+            .folder
+            .clear_cloud_range(&file.content_hash)
+            .map_err(message)?;
         unsafe { CfDehydratePlaceholder(handle.0, 0, -1, CF_DEHYDRATE_FLAG_NONE, None) }
             .map_err(message)?;
     }
@@ -818,6 +876,7 @@ pub fn schedule(repo: &Arc<Repository>) {
 
 #[derive(serde::Serialize)]
 pub struct View {
+    cache_bytes: u64,
     path: Option<String>,
     connected: bool,
     count: usize,
@@ -923,12 +982,21 @@ async fn handle_action(
         }
         "open" => open::that(shell_path(root.as_ref().ok_or("未启用按需浏览")?)?.to_string_lossy())
             .map_err(message)?,
+        "clear_cache" => {
+            let repo = repo.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                repo.folder.clear_range_cache().map_err(message)
+            })
+            .await
+            .map_err(message)??;
+        }
         "status" => {}
         _ => return Err("操作无效，请刷新设置".into()),
     }
     let connection = repo.cloud.connection.lock().unwrap();
     let (count, error) = repo.cloud.status.lock().unwrap().clone();
     Ok(View {
+        cache_bytes: repo.folder.range_cache_size(),
         path: root.map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string()),
         connected: connection.is_some(),
         count,
