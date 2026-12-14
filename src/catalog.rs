@@ -1533,9 +1533,17 @@ impl Catalog {
     }
 
     fn move_materialized(tx: &Connection, source: &str, destination: &str) -> Result<()> {
+        let mut storage = read_storage(tx)?;
         for (path, hash) in read_materialized(tx)? {
             if path == source || path.starts_with(&format!("{source}/")) {
                 let new_path = format!("{destination}{}", &path[source.len()..]);
+                if storage.kind == Some(crate::StorageKind::Blocks) {
+                    storage.view_moves.remove(&path);
+                    storage
+                        .view_moves
+                        .insert(new_path.clone(), (path.clone(), hash.clone()));
+                    storage.view_deletes.remove(&path);
+                }
                 tx.execute("DELETE FROM materialized_files WHERE path = ?1", [&path])?;
                 tx.execute(
                     "INSERT OR REPLACE INTO materialized_files VALUES (?1, ?2)",
@@ -1543,7 +1551,6 @@ impl Catalog {
                 )?;
             }
         }
-        let mut storage = read_storage(tx)?;
         storage.rename(source, destination);
         tx.execute(
             "INSERT OR REPLACE INTO storage_settings VALUES (1, ?1)",
@@ -1761,6 +1768,15 @@ impl Catalog {
 
     // The sync baseline also includes files deliberately released by the user.
     // Only resident revisions may be re-encoded or included in local snapshots.
+    pub fn is_resident(&self, entry: &FileEntry) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM materialized_files WHERE path=?1 AND hash=?2)
+        AND NOT EXISTS(SELECT 1 FROM released_files WHERE path=?1 AND hash=?2)",
+            params![entry.path, entry.hash],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn resident_files(&self) -> Result<BTreeMap<String, String>> {
         let mut query = self.0.prepare(
             "SELECT path, hash FROM materialized_files AS m WHERE NOT EXISTS

@@ -372,5 +372,158 @@ fn writable_blocks() {
         conn.refresh(&repo).unwrap();
         assert_eq!(fs::read(&doc).unwrap(), b"updated");
         assert_eq!(fs::read(&extra).unwrap(), b"created");
+        let moved = view.join("sub").join("改名.txt");
+        fs::create_dir(view.join("sub")).unwrap();
+        external_move(&doc, &moved);
+        tokio::task::block_in_place(|| conn.refresh(&repo)).unwrap();
+        assert_eq!(fs::read(&moved).unwrap(), b"updated");
+        assert!(!doc.exists());
+        assert_eq!(
+            rustsync::blocks::file_history_page(&work, "sub/改名.txt", None)
+                .unwrap()
+                .history_count,
+            1
+        );
+        let renamed = view.join("renamed.bin");
+        external_move(&binary, &renamed);
+        drop(conn);
+        let conn = Connection::connect(&repo, view.clone(), false).unwrap();
+        tokio::task::block_in_place(|| conn.refresh(&repo)).unwrap();
+        assert!(!binary.exists());
+        assert_eq!(
+            blake3::hash(&fs::read(&renamed).unwrap()),
+            blake3::hash(&bytes)
+        );
+        let h = Protected::open(&renamed, CF_OPEN_FILE_FLAG_NONE).unwrap();
+        unsafe { CfSetPinState(h.0, CF_PIN_STATE_UNPINNED, CF_SET_PIN_FLAG_NONE, None) }.unwrap();
+        drop(h);
+        conn.refresh(&repo).unwrap();
+        assert!(repo.folder.view_deletes().unwrap().is_empty());
+        assert!(renamed.exists());
+        assert_eq!(
+            Protected::open(&renamed, CF_OPEN_FILE_FLAG_NONE)
+                .unwrap()
+                .inspect()
+                .unwrap()
+                .1
+                .OnDiskDataSize,
+            0
+        );
+        external_delete(&renamed, &conn);
+        conn.refresh(&repo).unwrap();
+        let cancelled = repo.folder.view_deletes().unwrap();
+        assert!(cancelled.contains_key("renamed.bin"));
+        repo.folder
+            .resolve_view_deletes(&view, &cancelled, false)
+            .await
+            .unwrap();
+        *conn.last_check.lock().unwrap() = None;
+        conn.refresh(&repo).unwrap();
+        assert_eq!(
+            blake3::hash(&fs::read(&renamed).unwrap()),
+            blake3::hash(&bytes)
+        );
+        external_delete(&extra, &conn);
+        conn.refresh(&repo).unwrap();
+        let pending = repo.folder.view_deletes().unwrap();
+        assert!(pending.contains_key("new.txt"));
+        drop(conn);
+        let conn = Connection::connect(&repo, view.clone(), false).unwrap();
+        conn.refresh(&repo).unwrap();
+        assert_eq!(repo.folder.view_deletes().unwrap(), pending);
+        assert!(!extra.exists());
+        repo.folder
+            .resolve_view_deletes(&view, &pending, true)
+            .await
+            .unwrap();
+        conn.refresh(&repo).unwrap();
+        assert!(!extra.exists());
+        assert_eq!(
+            rustsync::snapshots::list(&work, true, None)
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        // A quick edit and move before the next watcher tick must preserve
+        // the edit and its previous versions, even for a case-only follow-up.
+        fs::write(&moved, b"before moving").unwrap();
+        let quick = view.join("Quick.txt");
+        external_move(&moved, &quick);
+        tokio::task::block_in_place(|| conn.refresh(&repo)).unwrap();
+        assert_eq!(fs::read(&quick).unwrap(), b"before moving");
+        let lower = view.join("quick.txt");
+        fs::rename(&quick, &lower).unwrap();
+        tokio::task::block_in_place(|| conn.refresh(&repo)).unwrap();
+        assert_eq!(
+            rustsync::blocks::file_history_page(&work, "quick.txt", None)
+                .unwrap()
+                .history_count,
+            2
+        );
+        // Simulate termination after the signed rename is committed but
+        // before Windows receives the destination identity.
+        let moved = view.join("recovered.txt");
+        external_move(&lower, &moved);
+        repo.folder
+            .move_view_file(
+                "quick.txt",
+                "recovered.txt",
+                &blake3::hash(b"before moving").to_string(),
+            )
+            .await
+            .unwrap();
+        drop(conn);
+        let conn = Connection::connect(&repo, view.clone(), false).unwrap();
+        tokio::task::block_in_place(|| conn.refresh(&repo)).unwrap();
+        assert_eq!(fs::read(&moved).unwrap(), b"before moving");
+        assert!(repo.folder.view_moves().unwrap().is_empty());
+        let outside = base.join("moved-out");
+        external_move(&moved, &outside);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(fs::read(&outside).unwrap(), b"before moving");
+        conn.refresh(&repo).unwrap();
+        assert!(
+            repo.folder
+                .view_deletes()
+                .unwrap()
+                .contains_key("recovered.txt")
+        );
+        assert!(!moved.exists());
+        assert_eq!(repo.folder.index().unwrap().unwrap().files.len(), 2);
     });
+}
+
+fn external_move(from: &Path, to: &Path) {
+    use std::os::windows::process::CommandExt;
+    assert!(std::process::Command::new("powershell.exe")
+        .creation_flags(0x08000000)
+        .env("RUSTSYNC_TEST_FROM",from).env("RUSTSYNC_TEST_TO",to)
+        .args(["-NoProfile","-NonInteractive","-Command","Move-Item -LiteralPath $env:RUSTSYNC_TEST_FROM -Destination $env:RUSTSYNC_TEST_TO -ErrorAction Stop"])
+        .status().unwrap().success());
+}
+
+fn external_delete(path: &Path, conn: &Connection) {
+    use std::os::windows::process::CommandExt;
+    assert!(
+        std::process::Command::new("powershell.exe")
+            .creation_flags(0x08000000)
+            .env("TEST_RUSTSYNC_PLACEHOLDER", path)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Remove-Item -LiteralPath $env:TEST_RUSTSYNC_PLACEHOLDER -ErrorAction Stop"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for _ in 0..40 {
+        if !conn.ctx.removed.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(conn.ctx.removed.lock().unwrap().len(), 1);
 }

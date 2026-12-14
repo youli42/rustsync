@@ -464,6 +464,19 @@ pub(crate) fn cached(state: &Path, entry: &FileEntry) -> Result<Option<tempfile:
     Ok(Some(temp))
 }
 
+pub(crate) fn verify_packed_head(db: &Connection, entry: &FileEntry) -> Result<()> {
+    let head = db
+        .query_row(
+            "SELECT id FROM versions WHERE path=?1 AND hash=?2 AND current=1
+         AND id NOT IN(SELECT version FROM plain_versions)",
+            rusqlite::params![entry.path, entry.hash],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .context("缺少分块版本")?;
+    read_version(db, head, std::io::sink())
+}
+
 pub(crate) fn read_version(db: &Connection, id: i64, out: impl Write) -> Result<()> {
     let (hash, size): (String, i64) =
         db.query_row("SELECT hash,size FROM versions WHERE id=?1", [id], |r| {

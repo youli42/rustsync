@@ -4,6 +4,112 @@ use super::*;
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 
 impl Connection {
+    pub(super) fn observe_deletes(&self, repo: &Repository) -> Result<BTreeMap<String, String>> {
+        let removed = self.ctx.removed.lock().unwrap().clone();
+        if removed.is_empty() && repo.folder.view_deletes().map_err(message)?.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let reports = {
+            let files = self.ctx.files.lock().unwrap();
+            removed
+                .iter()
+                .filter_map(|id| files.get(id))
+                .map(|f| (f.path.clone(), f.content_hash.clone()))
+                .collect()
+        };
+        let pending = repo
+            .folder
+            .observe_view_deletes(&self.root, &reports)
+            .map_err(message)?;
+        self.ctx
+            .removed
+            .lock()
+            .unwrap()
+            .retain(|id| !removed.contains(id));
+        Ok(pending)
+    }
+
+    // The identity travels with a renamed placeholder. It covers the original
+    // path AND content, so two equal files cannot be confused. After a crash
+    // between publication and CfUpdatePlaceholder use the durable move record.
+    fn move_placeholder(
+        &self,
+        repo: &Repository,
+        path: &Path,
+        relative: &str,
+        id: Identity,
+        dirty: bool,
+    ) -> Result<()> {
+        if path.canonicalize().map_err(message)? != path {
+            return Err("挂载路径已重定向".into());
+        }
+        let hash = blake3::Hash::from_bytes(id[32..].try_into().unwrap()).to_string();
+        let moves = repo.folder.view_moves().map_err(message)?;
+        let repair = moves
+            .get(relative)
+            .is_some_and(|(src, h)| identity(src, h).ok() == Some(id));
+        let handle = Protected::open(path, CF_OPEN_FILE_FLAG_EXCLUSIVE)?;
+        let (actual, now) = handle.details()?;
+        if actual != id
+            || (!dirty
+                && (now.InSyncState != CF_IN_SYNC_STATE_IN_SYNC || now.ModifiedDataSize != 0))
+        {
+            return Err("移动时文件已变化，请稍后重试".into());
+        }
+        if !repair {
+            let old = self
+                .ctx
+                .files
+                .lock()
+                .unwrap()
+                .get(&id)
+                .map(|f| f.path.clone());
+            let source = match old {
+                Some(src) => src,
+                None => {
+                    repo.folder
+                        .cloud_index()
+                        .map_err(message)?
+                        .ok_or("仓库索引不可用")?
+                        .files
+                        .into_iter()
+                        .find(|f| identity(&f.path, &f.content_hash).ok() == Some(id))
+                        .ok_or("源版本已变化，请先备份并检查冲突")?
+                        .path
+                }
+            };
+            let source_path = self.root.join(&source);
+            match source_path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_)
+                    if source.to_lowercase() == relative.to_lowercase()
+                        && source_path.canonicalize().is_ok_and(|p| p == path) => {}
+                _ => return Err("原文件仍存在或不可访问，已停止移动以保留双方".into()),
+            }
+            self.ctx
+                .runtime
+                .block_on(repo.folder.move_view_file(&source, relative, &hash))
+                .map_err(message)?;
+        }
+        if !dirty {
+            let updated = identity(relative, &hash)?;
+            unsafe {
+                CfUpdatePlaceholder(
+                    handle.0,
+                    None,
+                    Some(updated.as_ptr().cast()),
+                    64,
+                    None,
+                    CF_UPDATE_FLAG_VERIFY_IN_SYNC | CF_UPDATE_FLAG_MARK_IN_SYNC,
+                    None,
+                    None,
+                )
+            }
+            .map_err(message)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn flush_edits(&self, repo: &Repository) -> Result<()> {
         if repo.folder.pending_storage().map_err(message)?.is_some() {
             return Err("重建尚未完成，请先继续重建".into());
@@ -145,7 +251,10 @@ impl Connection {
             let (id, info) = h.details()?;
             pinned = info.PinState == CF_PIN_STATE_PINNED;
             if id[..32] != blake3::hash(relative.as_bytes()).as_bytes()[..] {
-                return Err("检测到改名，已保留文件。请在 RustSync 中改名".into());
+                drop(h);
+                let dirty =
+                    info.InSyncState != CF_IN_SYNC_STATE_IN_SYNC || info.ModifiedDataSize != 0;
+                self.move_placeholder(repo, path, relative, id, dirty)?;
             }
             if info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC && info.ModifiedDataSize == 0 {
                 return Ok(());
@@ -197,9 +306,15 @@ impl Connection {
         // publication, and the transition back to an online placeholder.
         unsafe {
             if placeholder {
+                // Without an explicit file size cldflt retains the original
+                // end of file and reports appended bytes as permanently dirty.
+                let metadata = CF_FS_METADATA {
+                    FileSize: file.metadata().map_err(message)?.len() as i64,
+                    ..Default::default()
+                };
                 CfUpdatePlaceholder(
                     handle,
-                    None,
+                    Some(&metadata),
                     Some(id.as_ptr().cast()),
                     64,
                     None,

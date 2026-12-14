@@ -43,8 +43,10 @@ fn validate(source: &str, destination: &str) -> Result<()> {
     crate::catalog::validate_path(source)?;
     crate::catalog::validate_path(destination)?;
     ensure!(
-        source != destination && Path::new(source).parent() == Path::new(destination).parent(),
-        "请选择同一文件夹中的新名称"
+        source != destination
+            && !destination.starts_with(&format!("{source}/"))
+            && !source.starts_with(&format!("{destination}/")),
+        "移动路径无效"
     );
     Ok(())
 }
@@ -178,7 +180,7 @@ fn recover(catalog: &Catalog, state: &Path, directory: &Path) -> Result<()> {
     validate(&plan.source, &plan.destination)?;
     if published {
         crate::blocks::rename(state, &plan.source, &plan.destination)?;
-    } else {
+    } else if catalog.load_storage()?.kind != Some(crate::StorageKind::Blocks) {
         let root = Dir::open_ambient_dir(directory, ambient_authority())?;
         // Before publication we can undo only a verified, unchanged move.
         // Never overwrite a newly created source or move a different target.
@@ -201,6 +203,20 @@ pub(crate) fn execute(
     source: &str,
     destination: &str,
 ) -> Result<()> {
+    ensure!(
+        Path::new(source).parent() == Path::new(destination).parent(),
+        "请选择同一文件夹中的新名称"
+    );
+    execute_checked(receiver, directory, source, destination, None)
+}
+
+pub(crate) fn execute_checked(
+    receiver: &Receiver,
+    directory: &Path,
+    source: &str,
+    destination: &str,
+    expected_hash: Option<&str>,
+) -> Result<()> {
     validate(source, destination)?;
     let state = &receiver.state;
     let _guard = Catalog::lock_replication(state)?;
@@ -216,6 +232,30 @@ pub(crate) fn execute(
     let files = catalog.replica_index(replica.ticket.share)?.1;
     let src = format!("{source}/");
     let dst = format!("{destination}/");
+    if let Some(hash) = expected_hash {
+        let saved = catalog.load_storage()?;
+        ensure!(
+            peer.is_repository()
+                && saved.kind == Some(crate::StorageKind::Blocks)
+                && saved.rebuilding.is_none(),
+            "分块仓库尚未就绪"
+        );
+        ensure!(
+            files.iter().any(|f| f.path == source && f.hash == hash)
+                && !files.iter().any(|f| f.path.starts_with(&src)),
+            "源文件已变更，保留挂载目录中的文件"
+        );
+        let target = destination.to_lowercase();
+        ensure!(
+            !files.iter().filter(|f| f.path != source).any(|f| {
+                let existing = f.path.to_lowercase();
+                existing == target
+                    || existing.starts_with(&format!("{target}/"))
+                    || target.starts_with(&format!("{existing}/"))
+            }),
+            "目标路径已被占用，已保留双方文件"
+        );
+    }
     ensure!(
         absent(&root, destination)?
             && !files
@@ -229,10 +269,15 @@ pub(crate) fn execute(
         .into_iter()
         .filter(|f| f.path == source || f.path.starts_with(&src))
     {
-        ensure!(
-            crate::catalog::local_body(state, &file)?.is_some(),
-            "请先下载需要重命名的文件"
-        );
+        if expected_hash.is_some() {
+            // Verify in place; never assemble a second full file for a move.
+            crate::blocks::verify_packed_head(&crate::blocks::open(state)?, &file)?;
+        } else {
+            ensure!(
+                crate::catalog::local_body(state, &file)?.is_some(),
+                "请先下载需要重命名的文件"
+            );
+        }
         let suffix = &file.path[source.len()..];
         expected.insert(suffix.to_owned(), file.hash.clone());
         edits.insert(file.path.clone(), None);

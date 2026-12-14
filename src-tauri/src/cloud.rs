@@ -4,7 +4,7 @@ use super::{Desktop, Repository, message};
 use rustsync::FileStatus;
 use rustsync::StorageKind;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::{Read, Seek, SeekFrom},
     mem::{offset_of, size_of, size_of_val},
@@ -188,7 +188,9 @@ fn register_policy(
 // cannot dereference a freed connection or silently use a new repository.
 type Identity = [u8; 64];
 struct Context {
+    volume_path: String,
     repo: Weak<Repository>,
+    removed: Mutex<std::collections::HashSet<Identity>>,
     hydrated: Mutex<HashMap<Identity, std::time::Instant>>,
     bodies: Mutex<HashMap<Identity, Weak<Body>>>,
     files: Mutex<HashMap<Identity, Arc<FileStatus>>>,
@@ -344,6 +346,91 @@ impl Request {
     }
 }
 
+// Windows reports a move out of the root (including moves to the shell
+// recycle bin) as a rename, sometimes with no completion callback. Acknowledge
+// promptly; the worker requires both disappearance and explicit user approval.
+unsafe extern "system" fn renaming(
+    info: *const CF_CALLBACK_INFO,
+    params: *const CF_CALLBACK_PARAMETERS,
+) {
+    let info = unsafe { &*info };
+    let rename = unsafe { (*params).Anonymous.Rename };
+    let mut status = STATUS_SUCCESS;
+    let mut leaving = None;
+    if rename
+        .Flags
+        .contains(CF_CALLBACK_RENAME_FLAG_SOURCE_IN_SCOPE)
+        && !rename.Flags.contains(CF_CALLBACK_RENAME_FLAG_IS_DIRECTORY)
+        && info.FileIdentityLength == 64
+        && !info.FileIdentity.is_null()
+        && let Some(ctx) = CONNECTIONS
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(info.CallbackContext as usize))?.upgrade())
+    {
+        let id = unsafe { info.FileIdentity.cast::<Identity>().read_unaligned() };
+        if !rename
+            .Flags
+            .contains(CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE)
+        {
+            leaving = Some((ctx, id));
+        } else if !rename.TargetPath.is_null()
+            && let Ok(target) = unsafe { rename.TargetPath.to_string() }
+            && let Some(relative) = target
+                .replace('\\', "/")
+                .to_lowercase()
+                .strip_prefix(&ctx.volume_path)
+                .and_then(|p| p.strip_prefix('/'))
+            && let Ok(files) = ctx.files.lock()
+            && files.contains_key(&id)
+            && files
+                .iter()
+                .any(|(other, f)| *other != id && f.path.to_lowercase() == relative)
+        {
+            status = STATUS_CLOUD_FILE_ACCESS_DENIED;
+        }
+    }
+    let op = CF_OPERATION_INFO {
+        StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+        Type: CF_OPERATION_TYPE_ACK_RENAME,
+        ConnectionKey: info.ConnectionKey,
+        TransferKey: info.TransferKey,
+        RequestKey: info.RequestKey,
+        ..Default::default()
+    };
+    let ack = CF_OPERATION_PARAMETERS_0_6 {
+        CompletionStatus: status,
+        ..Default::default()
+    };
+    let mut params = CF_OPERATION_PARAMETERS {
+        ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous) + size_of_val(&ack)) as u32,
+        Anonymous: CF_OPERATION_PARAMETERS_0 { AckRename: ack },
+    };
+    if unsafe { CfExecute(&op, &mut params) }.is_ok()
+        && let Some((ctx, id)) = leaving
+        && let Ok(mut removed) = ctx.removed.lock()
+    {
+        removed.insert(id);
+    }
+}
+
+// Eviction, directory scan misses and failed deletes never create requests.
+unsafe extern "system" fn deleted(info: *const CF_CALLBACK_INFO, _: *const CF_CALLBACK_PARAMETERS) {
+    let info = unsafe { &*info };
+    if info.FileIdentityLength != 64 || info.FileIdentity.is_null() {
+        return;
+    }
+    let id = unsafe { info.FileIdentity.cast::<Identity>().read_unaligned() };
+    if let Some(ctx) = CONNECTIONS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(info.CallbackContext as usize))?.upgrade())
+        && let Ok(mut removed) = ctx.removed.lock()
+    {
+        removed.insert(id);
+    }
+}
+
 unsafe extern "system" fn fetch_data(
     info: *const CF_CALLBACK_INFO,
     params: *const CF_CALLBACK_PARAMETERS,
@@ -449,7 +536,11 @@ impl Connection {
         let created = register(&root, &name, new)?;
         let token = NEXT.fetch_add(1, Ordering::Relaxed);
         let ctx = Arc::new(Context {
+            volume_path: path.to_string_lossy()[2..]
+                .replace('\\', "/")
+                .to_lowercase(),
             hydrated: Default::default(),
+            removed: Default::default(),
             bodies: Default::default(),
             repo: Arc::downgrade(repo),
             files: Default::default(),
@@ -464,6 +555,14 @@ impl Connection {
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_FETCH_DATA,
                 Callback: Some(fetch_data),
+            },
+            CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_NOTIFY_RENAME,
+                Callback: Some(renaming),
+            },
+            CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_NOTIFY_DELETE_COMPLETION,
+                Callback: Some(deleted),
             },
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_NONE,
@@ -810,12 +909,19 @@ impl Connection {
         }
         let writable =
             repo.folder.storage_kind().map_err(message)? == Some(rustsync::StorageKind::Blocks);
-        let notified = self.watch.as_ref().is_none_or(Watch::changed);
+        let notified = self.watch.as_ref().is_none_or(Watch::changed)
+            || !self.ctx.removed.lock().unwrap().is_empty();
         let last = *self.last_check.lock().unwrap();
         let due = notified || last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
         if writable && due {
             self.flush_edits(repo)?;
         }
+        let pending = if writable {
+            self.observe_deletes(repo)?
+        } else {
+            self.ctx.removed.lock().unwrap().clear();
+            BTreeMap::new()
+        };
         let Some(index) = repo.folder.cloud_index().map_err(message)? else {
             return Ok(0);
         };
@@ -856,6 +962,9 @@ impl Connection {
             error = Some(e)
         }
         for (id, file) in &items {
+            if pending.contains_key(&file.path) {
+                continue;
+            }
             if let Err(e) = project(&self.ctx, &self.root, file, id, writable) {
                 error.get_or_insert_with(|| format!("{} · {e}", file.path));
             }
@@ -863,7 +972,12 @@ impl Connection {
         *self.last_check.lock().unwrap() = Some(std::time::Instant::now());
         match error {
             Some(e) => Err(e),
-            None => Ok(items.len()),
+            None => {
+                if writable {
+                    repo.folder.finish_view_moves().map_err(message)?;
+                }
+                Ok(items.len().saturating_sub(pending.len()))
+            }
         }
     }
 }
@@ -872,7 +986,7 @@ impl Connection {
 pub struct Service {
     connection: Mutex<Option<Arc<Connection>>>,
     pub(super) gate: Arc<tokio::sync::Mutex<()>>,
-    status: Mutex<(usize, Option<String>)>,
+    pub(super) status: Mutex<(usize, Option<String>)>,
 }
 
 pub fn overlap(a: &Path, b: &Path) -> bool {
@@ -1036,6 +1150,7 @@ pub(super) async fn switch(
                 .clone()
                 .ok_or("请先重连挂载目录，以便保存本机修改")?;
             conn.flush_edits(&source)?;
+            conn.observe_deletes(&source)?;
         }
         source.folder.rebuild_storage(target).map_err(message)
     })
@@ -1082,6 +1197,38 @@ pub struct View {
     count: usize,
     error: Option<String>,
     busy: bool,
+}
+
+#[tauri::command]
+pub async fn resolve_explorer_deletes(
+    desktop: tauri::State<'_, Desktop>,
+    id: String,
+    expected: BTreeMap<String, String>,
+    delete: bool,
+) -> Result<()> {
+    let repo = desktop.repository(&id).await?;
+    let _sync = repo.mutation_guard().await?;
+    let _policy = repo.policy_changes.lock().await;
+    let gate = repo.cloud.gate.lock().await;
+    let conn = repo
+        .cloud
+        .connection
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("请先重连挂载目录")?;
+    if conn.root.canonicalize().map_err(message)? != conn.root {
+        return Err("挂载目录已被重定向".into());
+    }
+    let result = repo
+        .folder
+        .resolve_view_deletes(&conn.root, &expected, delete)
+        .await
+        .map_err(message);
+    *conn.last_check.lock().unwrap() = None;
+    drop(gate);
+    schedule(&repo);
+    result
 }
 
 #[tauri::command]

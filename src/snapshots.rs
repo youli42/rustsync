@@ -304,6 +304,32 @@ pub(crate) fn packed_snapshot(state: &Path, deleted: Option<(&str, &str)>) -> Re
     let local = catalog::Catalog::open(state)?.resident_files()?;
     let mut db = blocks::open(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = insert_packed(&tx, local, deleted)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+// One transaction for the entire reviewed set. A corrupt last file must not
+// leave an incomplete set of trash entries or a partially published batch.
+pub(crate) fn backup_view_deletes(state: &Path, files: &BTreeMap<String, String>) -> Result<()> {
+    let mut db = blocks::open(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (path, hash) in files {
+        insert_packed(
+            &tx,
+            std::iter::once((path.clone(), hash.clone())),
+            Some((path, hash)),
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn insert_packed(
+    tx: &Connection,
+    local: impl IntoIterator<Item = (String, String)>,
+    deleted: Option<(&str, &str)>,
+) -> Result<i64> {
     let mut files = Manifest::new();
     let mut ids = BTreeMap::new();
     for (path, hash) in local {
@@ -329,14 +355,13 @@ pub(crate) fn packed_snapshot(state: &Path, deleted: Option<(&str, &str)>) -> Re
         {
             tx.execute("INSERT INTO object_parts(object,seq,chunk) SELECT ?1,seq,hash FROM parts WHERE version=?2",params![hash,ids[hash]])?;
         }
-        read_object(&tx, hash, *size, io::sink())?;
+        read_object(tx, hash, *size, io::sink())?;
         tx.execute(
             "INSERT INTO snapshot_entries VALUES(?1,?2,?3)",
             params![id, path, hash],
         )?;
     }
-    ensure!(manifest(&tx, id)? == files, "快照清单不完整");
-    tx.commit()?;
+    ensure!(manifest(tx, id)? == files, "快照清单不完整");
     Ok(id)
 }
 

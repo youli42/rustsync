@@ -88,6 +88,10 @@ impl FolderReplica {
             "请先完成上一次重建"
         );
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        ensure!(
+            saved.view_deletes.is_empty(),
+            "请先处理挂载目录中的待确认删除"
+        );
         let manifest = cat.resident_files()?;
         let mut entries = Vec::new();
         for (path, hash) in &manifest {
@@ -158,6 +162,7 @@ impl FolderReplica {
             }
         }
         cat.update_storage(|s| {
+            s.view_moves.clear();
             s.kind = Some(target);
             s.options = options;
             s.rebuilding = None;
@@ -225,16 +230,7 @@ impl FolderReplica {
 }
 
 fn verify_block_head(db: &rusqlite::Connection, entry: &FileEntry) -> Result<()> {
-    let head = db
-        .query_row(
-            "SELECT id FROM versions WHERE path=?1 AND hash=?2 AND current=1
-         AND id NOT IN(SELECT version FROM plain_versions)",
-            rusqlite::params![entry.path, entry.hash],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-        .context("缺少分块版本")?;
-    blocks::read_version(db, head, io::sink())?;
+    blocks::verify_packed_head(db, entry)?;
     // Retire only this already-verified content address. Other downloads,
     // delta bases and in-flight cache entries retain their normal GC grace.
     let state = Path::new(db.path().context("缺少分块库路径")?)

@@ -121,7 +121,19 @@ function repository(backendId, directory, records, { peers = [], inventoryTimes 
   };
 }
 
+function showExplorerActions() {
+  const count = folders.reduce((n, f) => n + Object.keys(f.view_deletes ?? {}).length, 0);
+  const issue = folders.find(f => f.view_error);
+  byId('viewActions').hidden = !count && !issue;
+  byId('viewInspect').hidden = !issue;
+  byId('viewReview').hidden = !count;
+  byId('viewActionsText').textContent = count
+    ? '挂载目录中有 ' + count + ' 个文件等待确认删除，尚未从其他设备删除。'
+    : issue ? '挂载操作未完成 · ' + issue.view_error : '';
+}
+
 function updateRepositories(preferred) {
+  showExplorerActions();
   state.repos = folders.map(({ id, directory, index, backup_deleted, sync_mode }) =>
     repository(id, directory, index.files, {
       backupDeleted: backup_deleted, syncMode: sync_mode, directories: index.directories,
@@ -652,6 +664,57 @@ function openDelete(id) {
   toasts.attachToModal(deleteDialog);
 }
 
+let viewReview;
+const reviewDialog = byId('viewDeleteDialog');
+byId('viewInspect').addEventListener('click', () => {
+  const issue = folders.find(f => f.view_error);
+  if (issue) notices.error('挂载操作未完成', issue.directory + '\n' + issue.view_error +
+    '\n请先保留本机修改，检查名称冲突、文件占用和设备连接，然后在仓库设置中刷新挂载目录。', {blocking:true});
+});
+byId('viewReview').addEventListener('click', () => {
+  const target = folders.find(f => Object.keys(f.view_deletes ?? {}).length);
+  if (!target || viewReview?.busy) return;
+  const paths = Object.keys(target.view_deletes);
+  viewReview = { id: target.id, expected: {...target.view_deletes} };
+  byId('viewDeleteRepo').textContent = target.directory + ' · ' + paths.length + ' 个文件';
+  byId('viewDeleteList').replaceChildren(...paths.map(path => {
+    const li = document.createElement('li');
+    li.textContent = path;
+    return li;
+  }));
+  byId('viewDelete').textContent = '在所有设备中删除 ' + paths.length + ' 个文件';
+  reviewDialog.showModal();
+  toasts.attachToModal(reviewDialog);
+});
+reviewDialog.addEventListener('cancel', event => { if (viewReview?.busy) event.preventDefault(); });
+byId('viewLater').addEventListener('click', () => {
+  if (!viewReview?.busy) { viewReview = null; reviewDialog.close(); }
+});
+async function decideExplorerDeletes(remove) {
+  const request = viewReview;
+  if (!request || request.busy) return;
+  request.busy = true;
+  const buttons = ['viewLater','viewRestore','viewDelete'].map(byId);
+  buttons.forEach(button => button.disabled = true);
+  byId('viewDeleteStatus').hidden = !remove;
+  let issue;
+  try {
+    await invoke('resolve_explorer_deletes', {id: request.id, expected: request.expected, delete: remove});
+  } catch (error) {
+    issue = error;
+  } finally {
+    viewReview = null;
+    reviewDialog.close();
+    buttons.forEach(button => button.disabled = false);
+    byId('viewDeleteStatus').hidden = true;
+    await loadFolders().catch(console.error);
+  }
+  if (issue) notices.error('操作未完成，请重新核对', issue, {blocking:true});
+  else toasts.success(remove ? '已保存到本机回收站，其他设备将在同步时删除' : '已取消删除，正在恢复显示');
+}
+byId('viewRestore').addEventListener('click', () => decideExplorerDeletes(false));
+byId('viewDelete').addEventListener('click', () => decideExplorerDeletes(true));
+
 byId('deleteCancel').addEventListener('click', () => deleteDialog.close());
 deleteDialog.addEventListener('close', () => { deleting = null; });
 byId('deleteForm').addEventListener('submit', async event => {
@@ -1174,7 +1237,7 @@ function displayLayout(options) {
   byId('explorerAccess').textContent = packed ? '可编辑' : '只读';
   byId('explorerTitle').textContent = packed ? '分块仓库挂载目录' : '按需浏览';
   byId('explorerHint').textContent = packed
-    ? '在挂载目录打开、新建或修改文件，关闭后自动分块。请在应用内重命名或删除。本机已有分块的文件会自动释放临时读取缓存，固定文件除外。'
+    ? '可直接编辑、改名或在挂载目录内移动文件。删除或移出挂载目录后请回到 RustSync 核对，确认后才会同步删除。右键“释放空间”只清理挂载缓存，仓库分块仍保留。'
     : '请在原工作目录编辑文件。只读浏览目录中的下载内容会额外占用空间。';
   byId('layoutStatus').hidden = true;
   showLayoutWarning(options);

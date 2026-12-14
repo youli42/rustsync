@@ -1467,3 +1467,44 @@ test('Windows 重建中断后只允许继续同一目标，保留挂载路径', 
   assert.equal(el('explorerDisable').hidden,true);
   assert.match(el('historyMethod').textContent,/有变化的分块/);
 });
+
+test('挂载删除按仓库核对，稍后处理不提交，旧对话框不会包含后来删除的文件', async () => {
+  const a = share('A', []), b = share('B', []);
+  a.view_deletes = {'资料/会议.txt':'ticket-a'};
+  b.view_deletes = {'other.txt':'ticket-b'};
+  const ui = desktop([a,b],'Win32');
+  const el = ui.byId;
+  const click = name => el(name).listeners.click();
+  const calls = () => ui.calls.filter(c => c.command === 'resolve_explorer_deletes');
+  assert.equal(el('viewActions').hidden,false);
+  assert.match(el('viewActionsText').textContent,/2 个文件/);
+  click('viewReview');
+  click('viewLater');
+  assert.equal(calls().length,0);
+  click('viewReview');
+  assert.equal(el('viewDeleteList').children[0].textContent,'资料/会议.txt');
+  a.view_deletes['new.txt']='ticket-new';
+  await ui.loadFolders();
+  await click('viewDelete');
+  assert.equal(calls().length,1);
+  assert.equal(calls()[0].id,'A');
+  assert.equal(calls()[0].delete,true);
+  assert.deepEqual({...calls()[0].expected},{'资料/会议.txt':'ticket-a'});
+  click('viewReview');
+  await click('viewRestore');
+  assert.equal(calls()[1].delete,false);
+  assert.equal(Object.keys(calls()[1].expected).length,2);
+  assert.ok(!ui.calls.some(c => c.command === 'delete_everywhere'));
+});
+
+test('挂载冲突可查看原因且不触发全局删除', () => {
+  const repo = share('A',[]);
+  repo.view_error = '目标路径已被占用';
+  const ui = desktop([repo],'Win32');
+  assert.equal(ui.byId('viewInspect').hidden,false);
+  assert.equal(ui.byId('viewReview').hidden,true);
+  assert.match(ui.byId('viewActionsText').textContent,/目标路径/);
+  ui.byId('viewInspect').listeners.click();
+  assert.ok(ui.messages.includes('挂载操作未完成'));
+  assert.equal(ui.calls.length,0);
+});

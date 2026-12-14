@@ -1,4 +1,5 @@
 mod layout;
+mod view;
 use crate::StorageKind;
 use std::{
     collections::{BTreeMap, BTreeSet},

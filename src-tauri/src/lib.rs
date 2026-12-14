@@ -373,6 +373,10 @@ fn invitation_mode(pairing: String) -> Result<Option<SyncMode>, String> {
 
 #[derive(Serialize)]
 struct RepositoryInfo {
+    #[cfg(windows)]
+    view_deletes: BTreeMap<String, String>,
+    #[cfg(windows)]
+    view_error: Option<String>,
     id: String,
     directory: PathBuf,
     backup_deleted: bool,
@@ -388,6 +392,10 @@ async fn list_folders(desktop: State<'_, Desktop>) -> Result<Vec<RepositoryInfo>
         for (id, repo) in repositories {
             if let Some(index) = repo.folder.index().map_err(message)? {
                 result.push(RepositoryInfo {
+                    #[cfg(windows)]
+                    view_deletes: repo.folder.view_deletes().map_err(message)?,
+                    #[cfg(windows)]
+                    view_error: repo.cloud.status.lock().unwrap().1.clone(),
                     id,
                     directory: repo.config.directory.clone(),
                     backup_deleted: repo.folder.backup_deleted().map_err(message)?,
@@ -1402,6 +1410,8 @@ pub fn run() {
             is_android,
             #[cfg(windows)]
             cloud::explorer_view,
+            #[cfg(windows)]
+            cloud::resolve_explorer_deletes,
             device_id,
             watch_direct_peers,
             watch_shared_connections,
