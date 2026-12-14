@@ -1,4 +1,5 @@
 //! Independent Explorer view. Writable only for packed repositories. The working tree is never a sync root.
+mod directories;
 mod writeback;
 use super::{Desktop, Repository, message};
 use rustsync::FileStatus;
@@ -360,7 +361,6 @@ unsafe extern "system" fn renaming(
     if rename
         .Flags
         .contains(CF_CALLBACK_RENAME_FLAG_SOURCE_IN_SCOPE)
-        && !rename.Flags.contains(CF_CALLBACK_RENAME_FLAG_IS_DIRECTORY)
         && info.FileIdentityLength == 64
         && !info.FileIdentity.is_null()
         && let Some(ctx) = CONNECTIONS
@@ -925,7 +925,16 @@ impl Connection {
         let Some(index) = repo.folder.cloud_index().map_err(message)? else {
             return Ok(0);
         };
-        if !due {
+        if !due
+            && (!writable
+                || repo
+                    .folder
+                    .projected_directories()
+                    .map_err(message)?
+                    .iter()
+                    .map(|(p, (_, v))| (p, v))
+                    .eq(index.directory_versions.iter()))
+        {
             let files = self.ctx.files.lock().unwrap();
             if files.len() == index.files.len()
                 && index.files.iter().all(|f| {
@@ -961,6 +970,8 @@ impl Connection {
         if let Err(e) = prune_online(&self.root, &paths) {
             error = Some(e)
         }
+        let projected =
+            self.project_directories(repo, &index.directory_versions, &pending, writable)?;
         for (id, file) in &items {
             if pending.contains_key(&file.path) {
                 continue;
@@ -974,9 +985,16 @@ impl Connection {
             Some(e) => Err(e),
             None => {
                 if writable {
+                    // Never approve changes against a tree the user could not see.
+                    repo.folder
+                        .remember_directories(projected)
+                        .map_err(message)?;
                     repo.folder.finish_view_moves().map_err(message)?;
                 }
-                Ok(items.len().saturating_sub(pending.len()))
+                Ok(items
+                    .iter()
+                    .filter(|(_, f)| !pending.contains_key(&f.path))
+                    .count())
             }
         }
     }

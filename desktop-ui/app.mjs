@@ -121,14 +121,21 @@ function repository(backendId, directory, records, { peers = [], inventoryTimes 
   };
 }
 
+function deletionSummary(tickets) {
+  const dirs = tickets.filter(token => token.startsWith('dir:')).length;
+  const files = tickets.length - dirs;
+  return [dirs && dirs + ' 个文件夹', files && files + ' 个文件'].filter(Boolean).join('、');
+}
+
 function showExplorerActions() {
-  const count = folders.reduce((n, f) => n + Object.keys(f.view_deletes ?? {}).length, 0);
+  const tickets = folders.flatMap(f => Object.values(f.view_deletes ?? {}));
+  const count = tickets.length;
   const issue = folders.find(f => f.view_error);
   byId('viewActions').hidden = !count && !issue;
   byId('viewInspect').hidden = !issue;
   byId('viewReview').hidden = !count;
   byId('viewActionsText').textContent = count
-    ? '挂载目录中有 ' + count + ' 个文件等待确认删除，尚未从其他设备删除。'
+    ? '挂载目录中有 ' + deletionSummary(tickets) + ' 等待确认删除，尚未从其他设备删除。'
     : issue ? '挂载操作未完成 · ' + issue.view_error : '';
 }
 
@@ -676,13 +683,14 @@ byId('viewReview').addEventListener('click', () => {
   if (!target || viewReview?.busy) return;
   const paths = Object.keys(target.view_deletes);
   viewReview = { id: target.id, expected: {...target.view_deletes} };
-  byId('viewDeleteRepo').textContent = target.directory + ' · ' + paths.length + ' 个文件';
+  const summary = deletionSummary(Object.values(viewReview.expected));
+  byId('viewDeleteRepo').textContent = target.directory + ' · ' + summary;
   byId('viewDeleteList').replaceChildren(...paths.map(path => {
     const li = document.createElement('li');
-    li.textContent = path;
+    li.textContent = viewReview.expected[path].startsWith('dir:') ? path + '/' : path;
     return li;
   }));
-  byId('viewDelete').textContent = '在所有设备中删除 ' + paths.length + ' 个文件';
+  byId('viewDelete').textContent = '在所有设备中删除 ' + paths.length + ' 项';
   reviewDialog.showModal();
   toasts.attachToModal(reviewDialog);
 });
@@ -1237,7 +1245,7 @@ function displayLayout(options) {
   byId('explorerAccess').textContent = packed ? '可编辑' : '只读';
   byId('explorerTitle').textContent = packed ? '分块仓库挂载目录' : '按需浏览';
   byId('explorerHint').textContent = packed
-    ? '可直接编辑、改名或在挂载目录内移动文件。删除或移出挂载目录后请回到 RustSync 核对，确认后才会同步删除。右键“释放空间”只清理挂载缓存，仓库分块仍保留。'
+    ? '可直接编辑文件，新建、改名或移动文件和文件夹（含空文件夹）。删除或移出挂载目录后请回到 RustSync 核对，确认后才会同步删除。右键“释放空间”只清理挂载缓存，仓库分块仍保留。'
     : '请在原工作目录编辑文件。只读浏览目录中的下载内容会额外占用空间。';
   byId('layoutStatus').hidden = true;
   showLayoutWarning(options);

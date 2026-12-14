@@ -1508,3 +1508,32 @@ test('挂载冲突可查看原因且不触发全局删除', () => {
   assert.ok(ui.messages.includes('挂载操作未完成'));
   assert.equal(ui.calls.length,0);
 });
+
+test('挂载目录删除区分文件夹和内容，显示空目录并保留审批版本', async () => {
+  const repo = share('A',[]);
+  repo.view_deletes = {'资料':'dir:parent','资料/空':'dir:child','资料/文件.txt':'file'};
+  const ui = desktop([repo],'Win32');
+  const el = ui.byId;
+  assert.match(el('viewActionsText').textContent,/2 个文件夹、1 个文件/);
+  el('viewReview').listeners.click();
+  assert.equal(el('viewDeleteList').children[1].textContent, '资料/空/');
+  assert.match(el('viewDelete').textContent,/3 项/);
+  await el('viewRestore').listeners.click();
+  const call = ui.calls.find(c => c.command === 'resolve_explorer_deletes');
+  assert.deepEqual({...call.expected},repo.view_deletes);
+});
+
+test('多层空目录单独显示，移动后与同级文件共用目录节点', () => {
+  const tree = (files, directoryPaths) => indexTree(files, 'repo', (_, path) => path,
+    new Set(['dir:目标']), { directoryPaths });
+  const [empty] = tree([], ['资料/空/末级', '资料/空', '资料']);
+  assert.equal(empty.filesCount, 0);
+  assert.equal(empty.children[0].children[0].path, '资料/空/末级');
+  const [moved] = tree([{path:'目标/资料/file.txt', size:3, local:true}],
+    ['目标', '目标/资料', '目标/资料/空/末级']);
+  assert.equal(moved.expanded, true);
+  assert.equal(moved.children.length, 1);
+  assert.deepEqual(moved.children[0].children.map(item => item.name), ['空','file.txt']);
+  assert.equal(moved.filesCount, 1);
+  assert.equal(moved.totalSize, 3);
+});

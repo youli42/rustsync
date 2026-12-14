@@ -300,6 +300,8 @@ enum Request {
         announcement: Option<Announcement>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         compare_changes: bool,
+        #[serde(default)]
+        directories: bool,
     },
     WatchPresence {
         #[serde(default)]
@@ -1306,6 +1308,7 @@ async fn handle_replica(
         ticket,
         announcement,
         compare_changes,
+        directories,
     } = request
     else {
         bail!("expected peer introduction");
@@ -1322,7 +1325,10 @@ async fn handle_replica(
         match read_frame(&mut recv, REQUEST_LIMIT).await? {
             request @ (Request::Changes | Request::RepositoryChanges(_)) => {
                 let mut send = send;
-                let view = Catalog::open(state)?.member_view()?;
+                let mut view = Catalog::open(state)?.member_view()?;
+                if !directories {
+                    view.pending.retain(|_, e| !e.directory);
+                }
                 let changes = match request {
                     Request::RepositoryChanges(digest) if digest == view.digest() => Vec::new(),
                     Request::RepositoryChanges(digest)
@@ -2126,6 +2132,7 @@ impl ReplicaClient<'_> {
                 ticket: self.replica.ticket.clone(),
                 announcement,
                 compare_changes: self.origin.is_repository(),
+                directories: self.origin.is_repository(),
             },
         )
         .await?;

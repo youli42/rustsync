@@ -55,6 +55,8 @@ pub(crate) struct Storage {
     pub rebuilding: Option<StorageKind>,
     pub options: StorageOptions,
     // Explicit Explorer operations waiting for a decision or identity repair.
+    pub view_dirs: BTreeMap<String, (String, String)>,
+    pub managed_dirs: std::collections::BTreeSet<String>,
     pub view_deletes: BTreeMap<String, String>,
     pub view_moves: BTreeMap<String, (String, String)>,
     pub policies: BTreeMap<String, Availability>,

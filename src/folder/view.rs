@@ -4,7 +4,7 @@ use super::*;
 
 type Requests = BTreeMap<String, String>;
 
-fn packed(catalog: &Catalog) -> Result<Storage> {
+pub(super) fn packed(catalog: &Catalog) -> Result<Storage> {
     let s = catalog.load_storage()?;
     ensure!(
         s.kind == Some(StorageKind::Blocks) && s.rebuilding.is_none(),
@@ -34,7 +34,7 @@ fn missing(root: &Dir, path: &str) -> Result<bool> {
 impl FolderReplica {
     /// A move must remain serveable even if the old name disappears on all
     /// peers. Deletions need a verified local copy for the recycle bin.
-    async fn ensure_view_copy(&self, path: &str, hash: &str) -> Result<()> {
+    pub(super) async fn ensure_view_copy(&self, path: &str, hash: &str) -> Result<()> {
         let cat = Catalog::open(&self.receiver.state)?;
         packed(&cat)?;
         let entry = cat.lookup(path)?.1;
@@ -89,18 +89,49 @@ impl FolderReplica {
         let changes = cat.member_view()?;
         let mut next = BTreeMap::new();
         let (_, replica) = cat.replica_owner()?.context("未连接仓库")?;
+        let mut current = changes.trees();
         for file in cat.replica_index(replica.ticket.share)?.1 {
-            let path = &file.path;
-            if !pending.contains_key(path) && !reported.contains_key(path) {
+            ensure!(
+                current.insert(file.path, file.hash).is_none(),
+                "文件和文件夹名称冲突"
+            );
+        }
+        // A stale parent report invalidates every child callback in that
+        // subtree, even if the individual child's bytes have not changed.
+        let mut roots = BTreeMap::<&str, bool>::new();
+        for (path, token) in pending.iter().chain(reported) {
+            if token.starts_with("dir:") {
+                let valid = current
+                    .get(path)
+                    .is_some_and(|v| token == v || token.starts_with(&revision(&changes, path, v)))
+                    && missing(&root, path)?;
+                roots.insert(path, valid);
+            }
+        }
+        for (path, value) in &current {
+            let mut parent = path.as_str();
+            let mut covered = None;
+            loop {
+                if let Some(valid) = roots.get(parent) {
+                    covered = Some(*valid);
+                }
+                let Some((up, _)) = parent.rsplit_once('/') else {
+                    break;
+                };
+                parent = up;
+            }
+            if covered == Some(false)
+                || (covered.is_none()
+                    && !pending.contains_key(path)
+                    && !reported.contains_key(path))
+                || !missing(&root, path)?
+            {
                 continue;
             }
-            if !missing(&root, path)? {
-                continue;
-            }
-            let tag = revision(&changes, path, &file.hash);
+            let tag = revision(&changes, path, value);
             if let Some(token) = pending.get(path).filter(|t| t.starts_with(&tag)) {
                 next.insert(path.clone(), token.clone());
-            } else if reported.get(path) == Some(&file.hash) {
+            } else if covered == Some(true) || reported.get(path) == Some(value) {
                 next.insert(
                     path.clone(),
                     format!("{tag}-{}", iroh::SecretKey::generate().public()),
@@ -125,9 +156,15 @@ impl FolderReplica {
         );
         let state = &self.receiver.state;
         if delete {
+            let resident = Catalog::open(state)?.resident_files()?;
             for (path, ticket) in expected {
+                if ticket.starts_with("dir:") {
+                    continue;
+                }
                 let (hash, _) = ticket.split_once('-').context("删除记录无效")?;
-                self.ensure_view_copy(path, hash).await?;
+                if resident.get(path).is_none_or(|h| h != hash) {
+                    self.ensure_view_copy(path, hash).await?;
+                }
             }
         }
         let _guard = Catalog::lock_replication(state)?;
@@ -143,8 +180,19 @@ impl FolderReplica {
         let root = Dir::open_ambient_dir(mount, ambient_authority())?;
         let work = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let changes = cat.member_view()?;
+        let trees = changes.trees();
+        let mut dirs = BTreeSet::new();
         let mut verified = BTreeMap::new();
         for (path, ticket) in expected {
+            if ticket.starts_with("dir:") {
+                let version = trees.get(path).context("文件夹已移动或删除")?;
+                ensure!(
+                    ticket.starts_with(&revision(&changes, path, version)) && missing(&root, path)?,
+                    "「{path}」的内容已变化，已停止整批删除"
+                );
+                dirs.insert(path.clone());
+                continue;
+            }
             let (peer, entry) = cat.lookup(path)?;
             ensure!(
                 peer.is_repository() && ticket.starts_with(&revision(&changes, path, &entry.hash)),
@@ -158,7 +206,10 @@ impl FolderReplica {
         }
         // A failed backup aborts the whole publication. Even when ordinary
         // deletion backup is disabled, Explorer deletes always get a safety copy.
-        crate::snapshots::backup_view_deletes(state, &verified)?;
+        crate::snapshots::backup_view_deletes(state, &verified, &dirs)?;
+        for path in &dirs {
+            ensure!(missing(&root, path)?, "「{path}」已重新出现，取消删除");
+        }
         for path in verified.keys() {
             ensure!(
                 missing(&root, path)? && missing(&work, path)?,
@@ -167,11 +218,12 @@ impl FolderReplica {
         }
         let after = publish_locked(
             &self.receiver,
-            verified.keys().map(|p| (p.clone(), None)).collect(),
+            expected.keys().map(|p| (p.clone(), None)).collect(),
             None,
         )?;
+        let live: BTreeSet<_> = after.iter().map(|f| &f.path).collect();
         for (path, hash) in &verified {
-            if !after.iter().any(|f| &f.path == path) {
+            if !live.contains(path) {
                 self.remove_deleted(&work, &cat, path, hash, false)?;
             }
         }

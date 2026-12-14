@@ -939,10 +939,20 @@ impl Catalog {
             }
             IndexWrite::Update(None) => {}
             IndexWrite::Rename(plan) => {
-                plan.verify_result(entries)?;
+                let trees = view.trees();
+                for item in plan.items() {
+                    item.verify_result(entries, &trees)?;
+                }
                 ensure!(tx.execute("UPDATE pending_rename SET published=1 WHERE id=1 AND published=0 AND payload=?1",
                     [serde_json::to_string(plan)?])? == 1, "改名记录已改变");
-                Self::move_materialized(&tx, &plan.source, &plan.destination)?;
+                for item in plan.items() {
+                    Self::move_materialized(
+                        &tx,
+                        &item.source,
+                        &item.destination,
+                        item.projected.then_some(&trees),
+                    )?;
+                }
             }
         }
         tx.execute("DELETE FROM files", [])?;
@@ -1044,11 +1054,13 @@ impl Catalog {
                 }
             }
         }
+        let directory_versions = Self::read_view(&tx)?.trees();
         tx.commit()?;
         Ok(Some(IndexSnapshot {
             peer: peer.clone(),
             files,
-            directories: Vec::new(),
+            directories: directory_versions.keys().cloned().collect(),
+            directory_versions,
             predefined_hosts,
             peers,
             member_names: names,
@@ -1527,13 +1539,32 @@ impl Catalog {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::move_materialized(&tx, source, destination)?;
+        Self::move_materialized(&tx, source, destination, None)?;
         tx.commit()?;
         Ok(())
     }
 
-    fn move_materialized(tx: &Connection, source: &str, destination: &str) -> Result<()> {
+    fn move_materialized(
+        tx: &Connection,
+        source: &str,
+        destination: &str,
+        trees: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
         let mut storage = read_storage(tx)?;
+        if let Some(trees) = trees
+            && !storage.view_dirs.is_empty()
+        {
+            for (path, (id, version)) in std::mem::take(&mut storage.view_dirs) {
+                if path == source || path.starts_with(&format!("{source}/")) {
+                    let new = format!("{destination}{}", &path[source.len()..]);
+                    if let Some(version) = trees.get(&new) {
+                        storage.view_dirs.insert(new, (id, version.clone()));
+                    }
+                } else {
+                    storage.view_dirs.insert(path, (id, version));
+                }
+            }
+        }
         for (path, hash) in read_materialized(tx)? {
             if path == source || path.starts_with(&format!("{source}/")) {
                 let new_path = format!("{destination}{}", &path[source.len()..]);

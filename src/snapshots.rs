@@ -6,7 +6,7 @@ use cap_std::{ambient_authority, fs::Dir};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Write},
     path::Path,
 };
@@ -65,6 +65,29 @@ fn manifest_owner(db: &Connection, id: i64) -> Result<i64> {
     }
 }
 
+fn directory_manifest(db: &Connection, id: i64) -> Result<BTreeSet<String>> {
+    if !db.table_exists(None, "snapshot_directories")? {
+        return Ok(BTreeSet::new());
+    }
+    let paths = db
+        .prepare("SELECT path FROM snapshot_directories WHERE snapshot=?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    for path in &paths {
+        catalog::validate_path(path)?;
+    }
+    Ok(paths)
+}
+
+fn tree_digest(files: &Manifest, dirs: &BTreeSet<String>) -> Result<String> {
+    if dirs.is_empty() {
+        return digest(files);
+    }
+    let mut hash = blake3::Hasher::new_derive_key("RustSync local directory manifest v1");
+    serde_json::to_writer(&mut hash, &(files, dirs))?;
+    Ok(hash.finalize().to_string())
+}
+
 fn manifest(db: &Connection, id: i64) -> Result<Manifest> {
     let expected: String = db
         .query_row("SELECT digest FROM snapshots WHERE id=?1", [id], |r| {
@@ -79,8 +102,9 @@ fn manifest(db: &Connection, id: i64) -> Result<Manifest> {
             Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let dirs = directory_manifest(db, id)?;
     ensure!(
-        !files.is_empty() && digest(&files)? == expected,
+        (!files.is_empty() || !dirs.is_empty()) && tree_digest(&files, &dirs)? == expected,
         "快照清单校验失败"
     );
     for (path, (hash, size)) in &files {
@@ -304,21 +328,53 @@ pub(crate) fn packed_snapshot(state: &Path, deleted: Option<(&str, &str)>) -> Re
     let local = catalog::Catalog::open(state)?.resident_files()?;
     let mut db = blocks::open(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let id = insert_packed(&tx, local, deleted)?;
+    let id = insert_packed(&tx, local, deleted, &BTreeSet::new())?;
     tx.commit()?;
     Ok(id)
 }
 
 // One transaction for the entire reviewed set. A corrupt last file must not
 // leave an incomplete set of trash entries or a partially published batch.
-pub(crate) fn backup_view_deletes(state: &Path, files: &BTreeMap<String, String>) -> Result<()> {
+pub(crate) fn backup_view_deletes(
+    state: &Path,
+    files: &BTreeMap<String, String>,
+    dirs: &BTreeSet<String>,
+) -> Result<()> {
     let mut db = blocks::open(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Keep each reviewed top-level folder recoverable as one complete tree.
+    for path in dirs {
+        if path
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| dirs.contains(parent))
+        {
+            continue;
+        }
+        let prefix = format!("{path}/");
+        let mut subtree = BTreeSet::from([path.clone()]);
+        subtree.extend(
+            dirs.range(prefix.clone()..)
+                .take_while(|p| p.starts_with(&prefix))
+                .cloned(),
+        );
+        let children = files
+            .range(prefix.clone()..)
+            .take_while(|(p, _)| p.starts_with(&prefix))
+            .map(|(p, h)| (p.clone(), h.clone()));
+        insert_packed(&tx, children, None, &subtree)?;
+    }
     for (path, hash) in files {
+        if path
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| dirs.contains(parent))
+        {
+            continue;
+        }
         insert_packed(
             &tx,
             std::iter::once((path.clone(), hash.clone())),
             Some((path, hash)),
+            &BTreeSet::new(),
         )?;
     }
     tx.commit()?;
@@ -329,6 +385,7 @@ fn insert_packed(
     tx: &Connection,
     local: impl IntoIterator<Item = (String, String)>,
     deleted: Option<(&str, &str)>,
+    dirs: &BTreeSet<String>,
 ) -> Result<i64> {
     let mut files = Manifest::new();
     let mut ids = BTreeMap::new();
@@ -341,12 +398,25 @@ fn insert_packed(
         ids.insert(hash.clone(), version);
         files.insert(path, (hash, size));
     }
-    ensure!(!files.is_empty(), "本机没有可保存的分块文件");
+    ensure!(
+        !files.is_empty() || !dirs.is_empty(),
+        "本机没有可保存的分块文件"
+    );
     tx.execute(
         "INSERT INTO snapshots(created,trash,digest) VALUES(?1,?2,?3)",
-        params![storage::now() as i64, deleted.is_some(), digest(&files)?],
+        params![
+            storage::now() as i64,
+            deleted.is_some() || !dirs.is_empty(),
+            tree_digest(&files, dirs)?
+        ],
     )?;
     let id = tx.last_insert_rowid();
+    for path in dirs {
+        tx.execute(
+            "INSERT INTO snapshot_directories VALUES(?1,?2)",
+            params![id, path],
+        )?;
+    }
     for (path, (hash, size)) in &files {
         if tx.execute(
             "INSERT OR IGNORE INTO objects(hash,size) VALUES(?1,?2)",
@@ -527,7 +597,7 @@ pub fn list(directory: &Path, trash: bool, before: Option<i64>) -> Result<Page> 
          FROM snapshot_entries e JOIN objects o ON o.hash=e.object
          WHERE e.snapshot IN (SELECT root FROM page) GROUP BY e.snapshot
     )
-    SELECT p.id,p.created,p.trash,p.digest,coalesce(t.files,0),coalesce(t.bytes,0),coalesce(t.first_path,'')
+    SELECT p.id,p.created,p.trash,p.digest,coalesce(t.files,0),coalesce(t.bytes,0),coalesce((SELECT min(d.path)||'/' FROM snapshot_directories d WHERE d.snapshot=p.root),t.first_path,'')
     FROM page p LEFT JOIN totals t ON t.snapshot=p.root ORDER BY p.id DESC";
     let mut items = db
         .prepare(sql)?
@@ -686,6 +756,11 @@ fn materialize(
         files = Manifest::from([(path.to_string(), object)]);
     }
     publish_tree(id, staging, destination, |out| {
+        if selection.is_none() {
+            for path in directory_manifest(&tx, id)? {
+                out.create_dir_all(path)?;
+            }
+        }
         for (path, (hash, size)) in files {
             let path = Path::new(&path);
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

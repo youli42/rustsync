@@ -9,7 +9,7 @@ impl Connection {
         if removed.is_empty() && repo.folder.view_deletes().map_err(message)?.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let reports = {
+        let mut reports: BTreeMap<_, _> = {
             let files = self.ctx.files.lock().unwrap();
             removed
                 .iter()
@@ -17,6 +17,11 @@ impl Connection {
                 .map(|f| (f.path.clone(), f.content_hash.clone()))
                 .collect()
         };
+        for (path, (key, version)) in repo.folder.projected_directories().map_err(message)? {
+            if removed.contains(&directories::directory_id(&key)?) {
+                reports.insert(path, version);
+            }
+        }
         let pending = repo
             .folder
             .observe_view_deletes(&self.root, &reports)
@@ -39,12 +44,12 @@ impl Connection {
         relative: &str,
         id: Identity,
         dirty: bool,
+        moves: &BTreeMap<String, (String, String)>,
     ) -> Result<()> {
         if path.canonicalize().map_err(message)? != path {
             return Err("挂载路径已重定向".into());
         }
         let hash = blake3::Hash::from_bytes(id[32..].try_into().unwrap()).to_string();
-        let moves = repo.folder.view_moves().map_err(message)?;
         let repair = moves
             .get(relative)
             .is_some_and(|(src, h)| identity(src, h).ok() == Some(id));
@@ -114,6 +119,8 @@ impl Connection {
         if repo.folder.pending_storage().map_err(message)?.is_some() {
             return Err("重建尚未完成，请先继续重建".into());
         }
+        let mut folders = std::collections::BTreeSet::new();
+        let mut files = Vec::new();
         let mut stack = vec![self.root.clone()];
         let mut issue = None;
         while let Some(dir) = stack.pop() {
@@ -135,6 +142,13 @@ impl Connection {
                     continue;
                 }
                 if meta.is_dir() {
+                    folders.insert(
+                        path.strip_prefix(&self.root)
+                            .map_err(message)?
+                            .to_str()
+                            .ok_or("无效的目录路径")?
+                            .replace('\\', "/"),
+                    );
                     stack.push(path);
                     continue;
                 }
@@ -147,9 +161,16 @@ impl Connection {
                     .to_str()
                     .ok_or("无效路径")?
                     .replace('\\', "/");
-                if let Err(error) = self.save_view_file(repo, &path, &relative, &meta) {
-                    issue.get_or_insert_with(|| format!("{relative} · {error}"));
-                }
+                files.push((relative, path, meta));
+            }
+        }
+        self.flush_directories(repo, folders)?;
+        // The durable map can contain the entire subtree after one move.
+        // Read it once for this scan, before repairing individual identities.
+        let moves = repo.folder.view_moves().map_err(message)?;
+        for (relative, path, meta) in files {
+            if let Err(error) = self.save_view_file(repo, &path, &relative, &meta, &moves) {
+                issue.get_or_insert_with(|| format!("{relative} · {error}"));
             }
         }
         issue.map_or(Ok(()), Err)
@@ -243,6 +264,7 @@ impl Connection {
         path: &Path,
         relative: &str,
         meta: &fs::Metadata,
+        moves: &BTreeMap<String, (String, String)>,
     ) -> Result<()> {
         let placeholder = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
         let mut pinned = false;
@@ -254,7 +276,7 @@ impl Connection {
                 drop(h);
                 let dirty =
                     info.InSyncState != CF_IN_SYNC_STATE_IN_SYNC || info.ModifiedDataSize != 0;
-                self.move_placeholder(repo, path, relative, id, dirty)?;
+                self.move_placeholder(repo, path, relative, id, dirty, moves)?;
             }
             if info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC && info.ModifiedDataSize == 0 {
                 return Ok(());

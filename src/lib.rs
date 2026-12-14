@@ -98,6 +98,8 @@ pub struct IndexSnapshot {
     pub peer: String,
     pub files: Vec<FileStatus>,
     pub directories: Vec<String>,
+    #[serde(skip)]
+    pub directory_versions: BTreeMap<String, String>,
     pub predefined_hosts: Vec<String>,
     pub peers: Vec<String>,
     pub member_names: BTreeMap<String, String>,

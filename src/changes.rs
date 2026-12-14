@@ -16,6 +16,8 @@ pub(crate) struct Change {
     pub path: String,
     pub base: Option<String>,
     pub file: Option<FileEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directory: bool,
     revision: i64,
     clock: Clock,
     signature: Signature,
@@ -32,7 +34,11 @@ impl Change {
 
     fn payload(&self) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&(
-            "rustsync/change/1",
+            if self.directory {
+                "rustsync/directory/1"
+            } else {
+                "rustsync/change/1"
+            },
             self.ticket.share,
             self.ticket.member,
             &self.path,
@@ -45,6 +51,10 @@ impl Change {
     pub fn verify(&self, origin: EndpointId, share: ShareId) -> Result<()> {
         self.ticket.verify(origin, share, self.ticket.member)?;
         validate_path(&self.path)?;
+        ensure!(
+            !self.directory || (self.file.is_none() && origin.as_bytes() == &share),
+            "invalid directory change"
+        );
         if let Some(hash) = &self.base {
             validate_hash(hash)?;
         }
@@ -141,12 +151,47 @@ impl View {
             path,
             base,
             file,
+            directory: false,
             revision,
             clock,
             signature: key.sign(b""),
         };
         change.signature = key.sign(&change.payload()?);
         Ok(change)
+    }
+
+    pub fn sign_directory(&self, key: &SecretKey, ticket: &Ticket, path: String) -> Result<Change> {
+        let mut edit = self.sign(key, ticket, 0, path, None, None)?;
+        edit.directory = true;
+        edit.signature = key.sign(&edit.payload()?);
+        Ok(edit)
+    }
+
+    // Hash the signed events, including empty directories and identical-byte
+    // replacements. Implicit parents keep working with file-only peers.
+    pub fn trees(&self) -> BTreeMap<String, String> {
+        let mut nodes = BTreeMap::<&str, blake3::Hasher>::new();
+        for edit in self
+            .pending
+            .values()
+            .filter(|e| e.directory || e.file.is_some())
+        {
+            let path = edit.path.as_str();
+            if edit.directory {
+                nodes.entry(path).or_default().update(&edit.fingerprint());
+            } else if let Some((parent, _)) = path.rsplit_once('/') {
+                nodes.entry(parent).or_default().update(&edit.fingerprint());
+            }
+        }
+        let mut trees = BTreeMap::new();
+        while let Some((path, hash)) = nodes.pop_last() {
+            let version = hash.finalize();
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                nodes.entry(parent).or_default().update(version.as_bytes());
+            }
+            trees.insert(path.to_owned(), format!("dir:{}", version.to_hex()));
+        }
+        trees
     }
 
     // Merge by causality, breaking ties identically at every replica. A previously
@@ -302,6 +347,32 @@ mod tests {
         let digest = view.digest();
         assert!(view.merge(&[], 0, vec![original.unwrap()]).0.is_empty());
         assert_eq!(view.digest(), digest);
+    }
+
+    #[test]
+    fn directory_signatures_are_distinct_from_deletions_and_survive_replays() -> Result<()> {
+        let key = SecretKey::generate();
+        let share = *key.public().as_bytes();
+        let member = SecretKey::generate();
+        let ticket = Ticket::issue(&key, share, member.public())?;
+        let mut view = View::default();
+        let path = "parent/empty".to_string();
+        let dir = view.sign_directory(&member, &ticket, path.clone())?;
+        dir.verify(key.public(), share)?;
+        let mut forged = dir.clone();
+        forged.directory = false;
+        assert!(forged.verify(key.public(), share).is_err());
+        view.merge(&[], 0, vec![dir.clone()]);
+        assert_eq!(view.trees().len(), 2);
+        let deleted = view.sign(&member, &ticket, 0, path, None, None)?;
+        let mut forged = deleted.clone();
+        forged.directory = true;
+        assert!(forged.verify(key.public(), share).is_err());
+        view.merge(&[], 0, vec![deleted]);
+        let mut restored: View = serde_json::from_slice(&serde_json::to_vec(&view)?)?;
+        restored.merge(&[], 0, vec![dir]);
+        assert!(restored.trees().is_empty());
+        Ok(())
     }
 
     #[test]

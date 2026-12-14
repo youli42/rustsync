@@ -527,3 +527,111 @@ fn external_delete(path: &Path, conn: &Connection) {
     }
     assert_eq!(conn.ctx.removed.lock().unwrap().len(), 1);
 }
+
+#[test]
+#[ignore = "registers a temporary Windows Cloud Files sync root"]
+fn writable_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let work = base.join("repo");
+    let view = base.join("view");
+    fs::create_dir(&work).unwrap();
+    fs::create_dir(&view).unwrap();
+    let _apt = Apartment::enter().unwrap();
+    struct Cleanup(HSTRING);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = StorageProviderSyncRootManager::Unregister(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root_id(&view).unwrap());
+    tauri::async_runtime::block_on(async {
+        let device = Receiver::open_device(&base.join("state")).unwrap();
+        let folder = FolderReplica::open(&device, &work).unwrap();
+        folder.initialize_files().unwrap();
+        let pairing = folder.create_repository().await.unwrap();
+        folder
+            .rebuild_storage(rustsync::StorageKind::Blocks)
+            .unwrap();
+        let repo = Arc::new(Repository::new(
+            folder,
+            super::super::RepositoryConfig {
+                directory: work.clone(),
+                pairing,
+            },
+        ));
+        let conn = Connection::connect(&repo, view.clone(), true).unwrap();
+        conn.refresh(&repo).unwrap();
+        fs::create_dir_all(view.join("资料/空/末级")).unwrap();
+        fs::create_dir_all(view.join("资料/文档")).unwrap();
+        fs::create_dir_all(view.join("目标")).unwrap();
+        fs::write(view.join("资料/文档/doc.txt"), b"contents").unwrap();
+        tokio::task::block_in_place(|| conn.refresh(&repo)).unwrap();
+        assert_eq!(repo.folder.projected_directories().unwrap().len(), 5);
+        external_move(&view.join("资料"), &view.join("新名"));
+        drop(conn);
+        let conn = Connection::connect(&repo, view.clone(), false).unwrap();
+        tokio::task::block_in_place(|| conn.refresh(&repo)).unwrap();
+        assert!(
+            repo.folder
+                .cloud_index()
+                .unwrap()
+                .unwrap()
+                .directories
+                .contains(&"新名/空/末级".to_string())
+        );
+        external_move(&view.join("新名"), &view.join("目标/移动后"));
+        tokio::task::block_in_place(|| conn.refresh(&repo)).unwrap();
+        assert_eq!(
+            fs::read(view.join("目标/移动后/文档/doc.txt")).unwrap(),
+            b"contents"
+        );
+        let leaf = view.join("目标/移动后/空/末级");
+        external_delete(&leaf, &conn);
+        conn.refresh(&repo).unwrap();
+        let expected = repo.folder.view_deletes().unwrap();
+        assert_eq!(expected.len(), 1);
+        repo.folder
+            .resolve_view_deletes(&view, &expected, false)
+            .await
+            .unwrap();
+        conn.refresh(&repo).unwrap();
+        assert!(leaf.is_dir());
+
+        // External recursive delete generates overlapping parent and child
+        // completions. Only touch this test's verified temporary subtree.
+        use std::os::windows::process::CommandExt;
+        let tree = view.join("目标").join("移动后");
+        assert_eq!(tree.canonicalize().unwrap(), tree);
+        assert!(tree.starts_with(tmp.path().canonicalize().unwrap()));
+        assert!(std::process::Command::new("powershell.exe")
+            .creation_flags(0x08000000)
+            .env("TEST_RUSTSYNC_VIEW",view.to_str().unwrap().trim_start_matches(r"\\?\"))
+            .args(["-NoProfile","-NonInteractive","-Command",
+                "$ErrorActionPreference='Stop'; $root=(Resolve-Path -LiteralPath $env:TEST_RUSTSYNC_VIEW).ProviderPath; $tree=Join-Path $root '目标\\移动后'; if((Resolve-Path -LiteralPath $tree).ProviderPath -ne $tree){throw 'unexpected test target'}; Remove-Item -LiteralPath $tree -Recurse -Force"])
+            .status().unwrap().success());
+        std::thread::sleep(Duration::from_millis(100));
+        conn.refresh(&repo).unwrap();
+        let review = repo.folder.view_deletes().unwrap();
+        assert_eq!(review.len(), 5, "{review:?}");
+        assert!(!tree.exists());
+        repo.folder
+            .resolve_view_deletes(&view, &review, true)
+            .await
+            .unwrap();
+        conn.refresh(&repo).unwrap();
+        assert_eq!(
+            repo.folder.cloud_index().unwrap().unwrap().directories,
+            ["目标"]
+        );
+        assert!(!tree.exists());
+        let trash = rustsync::snapshots::list(&work, true, None).unwrap();
+        assert_eq!(trash.items.len(), 1);
+        let copy = work.join(rustsync::snapshots::recover(&work, trash.items[0].id).unwrap());
+        assert!(copy.join("目标/移动后/空/末级").is_dir());
+        assert_eq!(
+            fs::read(copy.join("目标/移动后/文档/doc.txt")).unwrap(),
+            b"contents"
+        );
+    });
+}

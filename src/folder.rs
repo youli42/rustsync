@@ -1,3 +1,4 @@
+mod directories_sync;
 mod layout;
 mod view;
 use crate::StorageKind;
@@ -277,7 +278,11 @@ impl FolderReplica {
         } else {
             Default::default()
         };
-        index.directories = directories(&root)?;
+        if !packed {
+            index.directories.extend(directories(&root)?);
+            index.directories.sort_unstable();
+            index.directories.dedup();
+        }
         let mut reports = catalog.reports(index.share_id.as_deref().unwrap_or(&index.peer))?;
         let local = self.receiver.device_id()?;
         reports.copies.remove(&local);
@@ -1003,6 +1008,11 @@ impl FolderReplica {
             Some((peer, replica)) => (peer, catalog.replica_index(replica.ticket.share)?.1),
             None => self.receiver.sync_connection(pairing, None, force).await?,
         };
+        if peer.is_repository() {
+            let _guard = self.lock().await?;
+            let _sync = Catalog::lock_sync(&self.receiver.state)?;
+            self.import_directories(&catalog)?;
+        }
         let mut contributions = Vec::new();
         let uploaded = self
             .upload_changes(peer, &mut entries, force, &mut contributions)
@@ -1031,6 +1041,9 @@ impl FolderReplica {
                 continue;
             }
             self.remove_deleted(&root, &catalog, path, previous, backup_deleted)?;
+        }
+        if peer.is_repository() {
+            self.install_directories(&mut catalog, &root)?;
         }
         drop(guard);
         let policy = catalog.load_storage()?;
@@ -1166,6 +1179,15 @@ pub(crate) fn publish_locked(
     edits: BTreeMap<String, Option<FileEntry>>,
     rename: Option<&crate::rename::Pending>,
 ) -> Result<Vec<FileEntry>> {
+    publish_tree_locked(receiver, edits, &BTreeSet::new(), rename)
+}
+
+pub(crate) fn publish_tree_locked(
+    receiver: &Receiver,
+    edits: BTreeMap<String, Option<FileEntry>>,
+    dirs: &BTreeSet<String>,
+    rename: Option<&crate::rename::Pending>,
+) -> Result<Vec<FileEntry>> {
     let mut catalog = Catalog::open(&receiver.state)?;
     let (peer, replica) = catalog.replica_owner()?.context("no active share")?;
     let key = Catalog::open(&receiver.identity_state)?.identity()?;
@@ -1181,6 +1203,11 @@ pub(crate) fn publish_locked(
         crate::catalog::validate_path(&path)?;
         let hash = versions.get(&path).copied().cloned();
         let change = view.sign(&key, &replica.ticket, replica.revision(), path, hash, file)?;
+        change.verify(peer.id, replica.ticket.share)?;
+        changes.push(change);
+    }
+    for path in dirs {
+        let change = view.sign_directory(&key, &replica.ticket, path.clone())?;
         change.verify(peer.id, replica.ticket.share)?;
         changes.push(change);
     }

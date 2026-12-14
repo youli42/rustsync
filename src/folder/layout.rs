@@ -161,6 +161,20 @@ impl FolderReplica {
                 }
             }
         }
+        // Only signed directories are safe to remove when compacting.
+        // Plain storage also needs the directories with no resident files.
+        let dirs = cat.member_view()?.trees();
+        if target == StorageKind::Blocks {
+            for path in dirs.keys().rev() {
+                if root.canonicalize(path).is_ok_and(|p| p == Path::new(path)) {
+                    let _ = root.remove_dir(path);
+                }
+            }
+        } else {
+            for path in dirs.keys() {
+                directories_sync::ensure_directory(&root, path)?;
+            }
+        }
         cat.update_storage(|s| {
             s.view_moves.clear();
             s.kind = Some(target);
@@ -380,6 +394,7 @@ impl FolderReplica {
         );
         let (peer, replica) = cat.replica_owner()?.context("未连接本机仓库")?;
         ensure!(peer.is_repository(), "需要 RS3 仓库");
+        directories_sync::check_file_path(&cat.member_view()?, path)?;
         let current = cat
             .replica_index(replica.ticket.share)?
             .1
