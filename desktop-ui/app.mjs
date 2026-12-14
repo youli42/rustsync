@@ -1178,6 +1178,8 @@ async function openRepoSettings(repoId, historyPath = null) {
   byId('historyItems').replaceChildren();
   renderRepoSettings();
   showSettings('repo');
+  byId('explorerPanel').hidden = byId('explorerConfirm').hidden = true;
+  if (/^Win/.test(globalThis.navigator?.platform)) void explorerAction(view);
   for (const id of ['indexTotalSizeLabel', 'indexMetaSizeText', 'indexThumbSizeText']) byId(id).textContent = '—';
   setStorageBusy(true);
   displayStorageOptions({ idle_days: 0, thumbnails: false, metadata: false });
@@ -1202,6 +1204,47 @@ async function openRepoSettings(repoId, historyPath = null) {
     }
   }
 }
+
+async function explorerAction(view, action = 'status') {
+  const current = () => storageView === view && state.settingsScope === 'repo';
+  if (!current() || view.explorerBusy) return;
+  clearTimeout(view.explorerTimer);
+  view.explorerBusy = true;
+  const panel = byId('explorerPanel');
+  const buttons = panel.querySelectorAll('button');
+  for (const button of buttons) button.disabled = true;
+  try {
+    let directory;
+    if (action === 'enable') {
+      directory = await invoke('choose_folder', { receiving: false, explorer: true });
+      if (!directory || !current()) return;
+    }
+    const result = await invoke('explorer_view', { id: view.id, action, directory });
+    if (!current()) return;
+    panel.hidden = false;
+    byId('explorerEnable').hidden = !!result.path;
+    byId('explorerDetails').hidden = !result.path;
+    if (!result.path) byId('explorerConfirm').hidden = true;
+    byId('explorerPath').textContent = result.path ?? '';
+    byId('explorerRefresh').textContent = result.connected ? '刷新' : '重连';
+    byId('explorerStatus').textContent = result.error ||
+      (!result.connected ? '未连接，请重连' : result.busy ? '正在更新…' : '已连接 · ' + result.count + ' 个文件');
+    if (result.path) {
+      view.explorerTimer = setTimeout(() => void explorerAction(view), result.busy ? 1200 : 6000);
+    }
+  } catch (error) {
+    if (current()) notices.error('资源管理器按需浏览操作失败', error);
+  } finally {
+    view.explorerBusy = false;
+    if (current()) for (const button of buttons) button.disabled = false;
+  }
+}
+
+for (const [button, action] of [['Enable', 'enable'], ['Open', 'open'], ['Refresh', 'refresh'], ['Remove', 'disable']]) {
+  byId('explorer' + button).addEventListener('click', () => void explorerAction(storageView, action));
+}
+byId('explorerDisable').addEventListener('click', () => { byId('explorerConfirm').hidden = false; });
+byId('explorerCancel').addEventListener('click', () => { byId('explorerConfirm').hidden = true; });
 
 function renderRepoSettings() {
   const repo = getActiveRepo();

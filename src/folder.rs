@@ -156,6 +156,41 @@ impl FolderReplica {
         })
     }
 
+    /// Catalog listing without scanning the working tree.
+    pub fn cloud_index(&self) -> Result<Option<IndexSnapshot>> {
+        self.receiver.index()
+    }
+
+    /// Open a revision for the Explorer provider. The caller must verify the
+    /// content hash before transfer, including for potentially edited files.
+    pub async fn cloud_body(&self, path: &str, hash: &str) -> Result<File> {
+        let mut catalog = Catalog::open(&self.receiver.state)?;
+        let (peer, entry) = catalog.lookup(path)?;
+        ensure!(entry.hash == hash, "文件版本已变化，请刷新后重试");
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Do not let a writer modify the body between verification and transfer.
+            options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+        }
+        if let Ok(local) = self.local_path(path)
+            && let Ok(file) = options.open(local)
+        {
+            return Ok(file);
+        }
+        if let Some(file) = crate::catalog::local_body(&self.receiver.state, &entry)? {
+            return Ok(file);
+        }
+        let (temp, _) = self.receiver.fetch_body(&mut catalog, peer, &entry).await?;
+        ensure!(
+            catalog.lookup(path)?.1.hash == hash,
+            "下载期间文件版本已变化"
+        );
+        Ok(temp.into_file())
+    }
+
     pub fn index(&self) -> Result<Option<IndexSnapshot>> {
         let Some(mut index) = self.receiver.index()? else {
             return Ok(None);

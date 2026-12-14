@@ -363,6 +363,7 @@ th[aria-sort]:not([aria-sort="none"]) .sort-heading { @apply text-rust-600 dark:
 }
 .setting-toggle[hidden] { display: none; }
 .setting-toggle:not(:last-child) { @apply border-b border-slate-100 dark:border-slate-800; }
+#explorerPanel small,
 .setting-toggle small { @apply mt-1 block text-[11px] font-normal leading-relaxed text-slate-500 dark:text-slate-400; }
 .setting-toggle:has(:disabled) { @apply cursor-wait opacity-60; }
 .switch {

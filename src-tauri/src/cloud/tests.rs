@@ -1,0 +1,231 @@
+use super::*;
+use rustsync::{FolderReplica, Receiver};
+#[test]
+fn root_boundaries() {
+    assert!(overlap(
+        Path::new(r"\\?\D:\Sync"),
+        Path::new(r"d:\sync\child")
+    ));
+    assert!(!overlap(Path::new(r"D:\Sync2"), Path::new(r"d:\sync")));
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for invalid in [
+        "../escape",
+        "drive:stream",
+        "a\\b",
+        "/absolute",
+        ".RustSync/index",
+        "dir./file",
+        "",
+    ] {
+        assert!(safe_parent(&root, invalid).is_err(), "{invalid}");
+    }
+    assert!(
+        safe_parent(&root, "资料/example.bin")
+            .unwrap()
+            .starts_with(&root)
+    );
+    let hash = blake3::hash(b"one").to_string();
+    assert_ne!(identity("a", &hash).unwrap(), identity("b", &hash).unwrap());
+}
+
+#[test]
+#[ignore = "registers a temporary Windows Cloud Files sync root"]
+fn explorer_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let view = tmp.path().join("view");
+    fs::create_dir(&view).unwrap();
+    let view = view.canonicalize().unwrap();
+    let dir = tmp.path().join("source");
+    fs::create_dir(&dir).unwrap();
+    let data = vec![42u8; 2_100_003];
+    fs::create_dir(dir.join("资料")).unwrap();
+    fs::write(dir.join("资料/example.bin"), &data).unwrap();
+    let _apt = Apartment::enter().unwrap();
+    struct Cleanup(HSTRING);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = StorageProviderSyncRootManager::Unregister(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root_id(&view).unwrap());
+    tauri::async_runtime::block_on(async {
+        let device = Receiver::open_device(&tmp.path().join("device")).unwrap();
+        let folder = FolderReplica::open(&device, &dir).unwrap();
+        let pairing = folder.create_repository().await.unwrap();
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let _server = device.start_peer(addr).await.unwrap();
+        let _share = folder.serve();
+        let client = Receiver::open_device(&tmp.path().join("second")).unwrap();
+        let _client = client.start_peer(addr).await.unwrap();
+        let work = tmp.path().join("selective");
+        fs::create_dir(&work).unwrap();
+        let peer = FolderReplica::open(&client, &work).unwrap();
+        peer.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
+        let invite = folder
+            .share_code(rustsync::ShareCodeKind::Temporary)
+            .await
+            .unwrap();
+        let membership = peer.join_repository(&invite).await.unwrap();
+        let repo = Arc::new(Repository::new(
+            peer,
+            super::super::RepositoryConfig {
+                directory: work.clone(),
+                pairing: membership,
+            },
+        ));
+        repo.sync(true).await.unwrap();
+        let connection = Connection::connect(&repo, view.clone(), true).unwrap();
+        assert_eq!(connection.refresh(&repo).unwrap(), 1);
+        let path = view.join("资料/example.bin");
+        let check = || {
+            Protected::open(&path, CF_OPEN_FILE_FLAG_NONE)
+                .unwrap()
+                .inspect()
+                .unwrap()
+                .1
+        };
+        assert_eq!(check().OnDiskDataSize, 0);
+        assert_eq!(fs::metadata(&path).unwrap().len(), data.len() as u64);
+        // A process without RustSync integration must be able to read it.
+        use std::os::windows::process::CommandExt;
+        let compare = std::process::Command::new(
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/fc.exe"),
+        )
+        .creation_flags(0x08000000)
+        .arg("/b")
+        .arg("/offline") // fc skips cloud files by default.
+        .arg(
+            shell_path(&path)
+                .unwrap()
+                .to_string_lossy()
+                .replace('/', "\\"),
+        )
+        .arg(dir.join("资料").join("example.bin"))
+        .output()
+        .unwrap();
+        assert!(
+            compare.status.success(),
+            "external read failed: {:?}",
+            compare
+        );
+        assert!(fs::read(&path).unwrap() == data);
+        assert!(check().OnDiskDataSize > 0);
+        let pin = |state| {
+            let h = Protected::open(&path, CF_OPEN_FILE_FLAG_NONE).unwrap();
+            unsafe { CfSetPinState(h.0, state, CF_SET_PIN_FLAG_NONE, None) }.unwrap();
+            drop(h);
+            connection.refresh(&repo).unwrap();
+        };
+        pin(CF_PIN_STATE_UNPINNED);
+        assert_eq!(check().OnDiskDataSize, 0);
+        pin(CF_PIN_STATE_PINNED);
+        assert!(check().OnDiskDataSize > 0);
+        assert!(fs::read(dir.join("资料/example.bin")).unwrap() == data);
+        assert!(!work.join("资料/example.bin").exists());
+        drop(connection);
+        let connection = Connection::connect(&repo, view.clone(), false).unwrap();
+        assert_eq!(connection.refresh(&repo).unwrap(), 1);
+        let replacement = b"next revision";
+        fs::write(dir.join("资料/example.bin"), replacement).unwrap();
+        folder.sync(&pairing, true, true).await.unwrap();
+        repo.sync(true).await.unwrap();
+        tokio::task::block_in_place(|| connection.refresh(&repo)).unwrap();
+        assert_eq!(fs::read(&path).unwrap().len(), replacement.len());
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+        assert_eq!(check().PinState, CF_PIN_STATE_PINNED);
+        let h = Protected::open(&path, CF_OPEN_FILE_FLAG_NONE).unwrap();
+        unsafe { CfSetPinState(h.0, CF_PIN_STATE_UNPINNED, CF_SET_PIN_FLAG_NONE, None) }.unwrap();
+        drop(h);
+        connection.refresh(&repo).unwrap();
+        assert_eq!(check().OnDiskDataSize, 0);
+        folder
+            .delete_everywhere(
+                "资料/example.bin",
+                &[(
+                    "资料/example.bin".into(),
+                    blake3::hash(replacement).to_string(),
+                )]
+                .into(),
+            )
+            .await
+            .unwrap();
+        folder.sync(&pairing, true, true).await.unwrap();
+        repo.sync(true).await.unwrap();
+        assert_eq!(connection.refresh(&repo).unwrap(), 0);
+        assert!(!path.exists());
+        assert!(!work.join("资料/example.bin").exists());
+    });
+}
+
+#[test]
+#[ignore = "registers a temporary Windows Cloud Files sync root"]
+fn explorer_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let view = root.join("view");
+    let state = root.join("state");
+    fs::create_dir(&work).unwrap();
+    fs::create_dir(&view).unwrap();
+    fs::write(work.join("offline.txt"), "local copy").unwrap();
+    fs::write(work.join("empty.txt"), b"").unwrap();
+    fs::write(work.join("online.txt"), "remote copy").unwrap();
+    let _apt = Apartment::enter().unwrap();
+    struct Cleanup(HSTRING);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = StorageProviderSyncRootManager::Unregister(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root_id(&view).unwrap());
+    tauri::async_runtime::block_on(async {
+        let device = Receiver::open_device(&state).unwrap();
+        let folder = FolderReplica::open(&device, &work).unwrap();
+        let pairing = folder.create_repository().await.unwrap();
+        let id = Receiver::repository_id(&pairing).unwrap();
+        let desktop = Desktop {
+            settings_path: state.join("desktop.json"),
+            preferences: Default::default(),
+            listener: Default::default(),
+            repositories: Default::default(),
+            folder_changes: Default::default(),
+            startup: tokio::sync::watch::channel(None).0,
+        };
+        desktop
+            .register_folder(id.clone(), folder, pairing)
+            .await
+            .unwrap();
+        let repo = desktop.repository(&id).await.unwrap();
+        repo.sync(true).await.unwrap();
+        let action = |name: &str, dir| handle_action(&desktop, id.clone(), name.to_owned(), dir);
+        assert!(action("enable", Some(work.clone())).await.is_err());
+        fs::write(view.join("foreign.txt"), "keep").unwrap();
+        assert!(action("enable", Some(view.clone())).await.is_err());
+        assert_eq!(fs::read(view.join("foreign.txt")).unwrap(), b"keep");
+        fs::remove_file(view.join("foreign.txt")).unwrap();
+        let status = action("enable", Some(view.clone())).await.unwrap();
+        assert!(status.connected);
+        drop(repo.cloud.gate.lock().await);
+        let status = action("status", None).await.unwrap();
+        assert_eq!(status.error, None);
+        assert_eq!(status.count, 3);
+        assert!(fs::read(view.join("empty.txt")).unwrap().is_empty());
+        let settings = || {
+            serde_json::from_slice::<super::super::Preferences>(
+                &fs::read(&desktop.settings_path).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(settings().cloud_roots[&id], view);
+        assert!(desktop.check_overlap(&view.join("sub")).is_err());
+        let offline = view.join("offline.txt");
+        assert_eq!(fs::read(&offline).unwrap(), b"local copy");
+        let status = action("disable", None).await.unwrap();
+        assert!(!status.connected && status.path.is_none());
+        assert!(settings().cloud_roots.is_empty());
+        assert_eq!(fs::read(&offline).unwrap(), b"local copy");
+        assert!(!view.join("online.txt").exists());
+        assert!(work.join("online.txt").exists());
+    });
+}

@@ -20,6 +20,8 @@ use tauri::{
 
 #[cfg(any(target_os = "android", test))]
 mod android;
+#[cfg(windows)]
+mod cloud;
 mod preview;
 
 #[derive(Default)]
@@ -30,6 +32,8 @@ struct SharedFeed(Mutex<Option<async_runtime::JoinHandle<()>>>);
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
+    #[cfg(windows)]
+    cloud_roots: BTreeMap<String, PathBuf>,
     bind: SocketAddr,
     hosts: Vec<SocketAddr>,
     relay: bool,
@@ -42,6 +46,8 @@ struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            #[cfg(windows)]
+            cloud_roots: Default::default(),
             bind: SocketAddr::from(([0, 0, 0, 0], 48222)),
             hosts: Vec::new(),
             name: std::env::var("COMPUTERNAME")
@@ -71,6 +77,8 @@ struct RepositoryConfig {
 }
 
 struct Repository {
+    #[cfg(windows)]
+    cloud: cloud::Service,
     config: RepositoryConfig,
     folder: FolderReplica,
     sync: async_runtime::Mutex<()>,
@@ -82,6 +90,8 @@ impl Repository {
     fn new(folder: FolderReplica, config: RepositoryConfig) -> Self {
         let registration = folder.serve();
         Self {
+            #[cfg(windows)]
+            cloud: Default::default(),
             config,
             folder,
             sync: async_runtime::Mutex::new(()),
@@ -139,6 +149,14 @@ impl Desktop {
 
     fn check_overlap(&self, directory: &Path) -> Result<(), String> {
         let config = self.preferences.lock().unwrap();
+        #[cfg(windows)]
+        if config
+            .cloud_roots
+            .values()
+            .any(|root| cloud::overlap(root, directory))
+        {
+            return Err("目录不能与资源管理器按需浏览目录重叠。".into());
+        }
         if config
             .repositories
             .values()
@@ -1028,11 +1046,14 @@ async fn choose_folder(
 async fn choose_folder(
     window: tauri::WebviewWindow,
     receiving: bool,
+    explorer: Option<bool>,
 ) -> Result<Option<PathBuf>, String> {
     async_runtime::spawn_blocking(move || {
         rfd::FileDialog::new()
             .set_parent(&window)
-            .set_title(if receiving {
+            .set_title(if explorer.unwrap_or(false) {
+                "选择独立的本地空目录用于按需浏览"
+            } else if receiving {
                 "选择接收文件的存放位置"
             } else {
                 "选择同步文件夹"
@@ -1085,6 +1106,16 @@ async fn get_share_code(
 #[tauri::command]
 async fn stop_share(desktop: State<'_, Desktop>, id: String) -> Result<(), String> {
     let _guard = desktop.folder_changes.lock().await;
+    #[cfg(windows)]
+    if desktop
+        .preferences
+        .lock()
+        .unwrap()
+        .cloud_roots
+        .contains_key(&id)
+    {
+        return Err("请先在仓库设置中关闭资源管理器按需浏览。".into());
+    }
     desktop.save(|prefs| {
         prefs.repositories.remove(&id);
     })?;
@@ -1128,11 +1159,14 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
             Ok(folder)
         }) {
             Ok(folder) => {
-                desktop
-                    .repositories
-                    .lock()
-                    .await
-                    .insert(id, Arc::new(Repository::new(folder, config)));
+                let repo = Arc::new(Repository::new(folder, config));
+                #[cfg(windows)]
+                if let Some(root) = prefs.cloud_roots.get(&id)
+                    && let Err(error) = cloud::start(repo.clone(), root.clone(), false).await
+                {
+                    issues.push(format!("按需浏览「{}」启动失败：{error}", root.display()));
+                }
+                desktop.repositories.lock().await.insert(id, repo);
             }
             Err(error) => issues.push(format!("「{}」\n{error:#}", config.directory.display())),
         }
@@ -1149,6 +1183,8 @@ async fn run_scheduler(handle: tauri::AppHandle) {
         interval.tick().await;
         while tasks.try_join_next().is_some() {}
         for repository in desktop.repositories.lock().await.values().cloned() {
+            #[cfg(windows)]
+            cloud::schedule(&repository);
             if repository.sync.try_lock().is_ok() {
                 tasks.spawn(async move {
                     if let Err(error) = repository.sync(false).await {
@@ -1221,6 +1257,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             is_android,
+            #[cfg(windows)]
+            cloud::explorer_view,
             device_id,
             watch_direct_peers,
             watch_shared_connections,

@@ -1363,3 +1363,40 @@ test('启动时仅提示未能打开的仓库，其他仓库仍可浏览', async
   assert.deepEqual(ui.messages,['部分同步文件夹未能打开']);
   assert.deepEqual(ui.visible(),['file.txt']);
 });
+
+test('资源管理器按需浏览区分启用、重连、取消和确认关闭，切换仓库后丢弃旧响应', async () => {
+  const ui = desktop([share('one', [])]);
+  const view = { id: 'one' };
+  const calls = [];
+  const ctx = {
+    state: { settingsScope: 'repo' }, storageView: view, byId: ui.byId,
+    clearTimeout() {}, setTimeout() {}, notices: { error: assert.fail },
+    async invoke(command, args) {
+      calls.push([command, args]);
+      if (command === 'choose_folder') return 'D:\\浏览';
+      if (args.action === 'disable') return { path: null };
+      return { path: 'D:\\浏览', connected: args.action !== 'status', count: 7 };
+    },
+  };
+  const start = appSource.indexOf('async function explorerAction');
+  const end = appSource.indexOf('function renderRepoSettings()', start);
+  const action = runInNewContext(appSource.slice(start, end) + '\nexplorerAction', ctx);
+  await action(view);
+  assert.equal(ui.byId('explorerRefresh').textContent, '重连');
+  await action(view, 'enable');
+  assert.equal(calls.at(-1)[1].directory, 'D:\\浏览');
+  assert.equal(calls.at(-1)[1].id, 'one');
+  assert.equal(ui.byId('explorerEnable').hidden, true);
+  assert.match(ui.byId('explorerStatus').textContent, /7 个文件/);
+  ui.byId('explorerDisable').listeners.click();
+  assert.equal(ui.byId('explorerConfirm').hidden, false);
+  ui.byId('explorerCancel').listeners.click();
+  assert.equal(ui.byId('explorerConfirm').hidden, true);
+  assert.equal(calls.length, 3);
+  await action(view, 'disable');
+  assert.equal(ui.byId('explorerDetails').hidden, true);
+  const pending = action(view);
+  ctx.storageView = { id: 'two' };
+  await pending;
+  assert.equal(ui.byId('explorerDetails').hidden, true);
+});

@@ -422,6 +422,38 @@
                     <div class="flex items-center gap-2"><input id="idleDays" type="number" min="1" max="3650" required class="field-input" style="width:6rem" /> 天</div>
                   </div>
                 </div>
+                <div id="explorerPanel" hidden>
+                  <h3 class="settings-caption mt-4">Windows 资源管理器</h3>
+                  <div class="settings-card">
+                    <div class="setting-row">
+                      <div class="min-w-0">
+                        <strong class="font-medium">按需浏览</strong>
+                        <span class="ml-2 text-xs text-slate-500 dark:text-slate-400">只读</span>
+                        <small>在独立目录显示仓库文件。打开时自动下载，右键可选择“始终保留在此设备上”或“释放空间”。下载时需运行 RustSync。</small>
+                        <small>需要编辑或上传时，请使用原工作目录。若只想按需下载，请将上方同步类型设为选择性同步。两处的文件占用分别计算。</small>
+                      </div>
+                      <button class="settings-button shrink-0" type="button" id="explorerEnable">选择空目录</button>
+                    </div>
+                    <div class="setting-row" id="explorerDetails" hidden>
+                      <div class="min-w-0">
+                        <div id="explorerPath" class="font-mono break-all select-all text-xs"></div>
+                        <small id="explorerStatus" role="status"></small>
+                      </div>
+                      <div class="flex gap-2 shrink-0 flex-wrap">
+                        <button type="button" class="settings-button" id="explorerOpen">打开目录</button>
+                        <button type="button" class="settings-button" id="explorerRefresh">刷新</button>
+                        <button type="button" class="settings-button" id="explorerDisable">关闭</button>
+                      </div>
+                    </div>
+                    <div class="setting-row" id="explorerConfirm" hidden>
+                      <span>关闭后将移除仅在线占位文件，保留已完整下载的文件。原工作目录和其他设备不受影响。</span>
+                      <div class="flex gap-2 shrink-0">
+                        <button type="button" class="settings-button" id="explorerCancel">取消</button>
+                        <button type="button" class="settings-button" id="explorerRemove">确认关闭</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </section>
 
               <section aria-labelledby="blockHeading">

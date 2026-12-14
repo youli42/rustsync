@@ -1437,6 +1437,20 @@ impl Receiver {
             return Ok((path, 0));
         }
 
+        let (body, received) = self.fetch_body(catalog, peer, entry).await?;
+        let path = catalog
+            .materialize(peer, entry, &self.state, Some(body))?
+            .context("downloaded file was not saved to the cache")?;
+        Ok((path, received))
+    }
+
+    // Explorer consumes a temporary file without publishing a local copy.
+    async fn fetch_body(
+        &self,
+        catalog: &mut Catalog,
+        peer: network::Peer,
+        entry: &catalog::FileEntry,
+    ) -> Result<(tempfile::NamedTempFile, u64)> {
         let (replica, basis) = catalog.download_sources(peer, entry)?;
         let mut cached = if catalog.load_storage()?.options.block_store {
             blocks::cached(&self.state, entry)
@@ -1492,10 +1506,7 @@ impl Receiver {
                 .await?
             }
         };
-        let path = catalog
-            .materialize(peer, entry, &self.state, Some(body))?
-            .context("downloaded file was not saved to the cache")?;
-        Ok((path, received))
+        Ok((body, received))
     }
 
     pub fn preview(&self, path: &str) -> Result<Preview> {
