@@ -1,0 +1,462 @@
+//! Local repository renames are journaled across the filesystem move, signed
+//! index commit, and the separate, idempotent block-history update.
+use crate::{Receiver, catalog::Catalog};
+use anyhow::{Context, Result, ensure};
+use cap_std::{ambient_authority, fs::Dir};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, io, path::Path};
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Pending {
+    pub source: String,
+    pub destination: String,
+    digest: String,
+}
+
+impl Pending {
+    // A merge can reject an individual edit. Never commit a partial rename.
+    pub fn verify_result(&self, entries: &[crate::catalog::FileEntry]) -> Result<()> {
+        let mut files = BTreeMap::new();
+        let old = format!("{}/", self.source);
+        let new = format!("{}/", self.destination);
+        for entry in entries {
+            ensure!(
+                entry.path != self.source && !entry.path.starts_with(&old),
+                "源文件有并发更改，请同步后重试"
+            );
+            if entry.path == self.destination || entry.path.starts_with(&new) {
+                files.insert(
+                    entry.path[self.destination.len()..].to_owned(),
+                    entry.hash.clone(),
+                );
+            }
+        }
+        ensure!(
+            digest(&files)? == self.digest,
+            "目标文件有并发更改，请同步后重试"
+        );
+        Ok(())
+    }
+}
+
+fn validate(source: &str, destination: &str) -> Result<()> {
+    crate::catalog::validate_path(source)?;
+    crate::catalog::validate_path(destination)?;
+    ensure!(
+        source != destination && Path::new(source).parent() == Path::new(destination).parent(),
+        "请选择同一文件夹中的新名称"
+    );
+    Ok(())
+}
+
+fn absent(root: &Dir, path: &str) -> Result<bool> {
+    match root.symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Keep both sides if another program creates the target after our checks.
+// std::fs::rename may silently replace that file.
+pub(crate) fn move_new(
+    root: &Dir,
+    directory: &Path,
+    source: &str,
+    destination: &str,
+) -> Result<()> {
+    validate(source, destination)?;
+    ensure!(
+        root.canonicalize(source)? == Path::new(source),
+        "源路径已变更"
+    );
+    ensure!(absent(root, destination)?, "目标名称已存在");
+    let parent = Path::new(source).parent().unwrap();
+    let parent = if parent.as_os_str().is_empty() {
+        root.try_clone()?
+    } else {
+        ensure!(root.canonicalize(parent)? == parent, "父目录已改变");
+        root.open_dir(parent)?
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |path: &str| {
+            directory
+                .join(path)
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        };
+        let old = wide(source);
+        let new = wide(destination);
+        // SAFETY: validated paths have no embedded NUL. Both buffers are
+        // NUL-terminated and live until the synchronous call returns.
+        if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(old.as_ptr(), new.as_ptr()) }
+            == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        // Keep the parent handle open until after MoveFileW.
+        drop(parent);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        let _ = directory;
+        let from = Path::new(source).file_name().unwrap();
+        let to = Path::new(destination).file_name().unwrap();
+        rustix::fs::renameat_with(
+            &parent,
+            from,
+            &parent,
+            to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )?;
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple"
+    )))]
+    {
+        let _ = (parent, directory);
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "此平台暂不支持安全改名").into());
+    }
+    Ok(())
+}
+
+fn digest(files: &BTreeMap<String, String>) -> Result<String> {
+    Ok(blake3::hash(&serde_json::to_vec(files)?)
+        .to_hex()
+        .to_string())
+}
+
+// The normal scanner can skip unreadable entries. Renames must fail closed:
+// every local file, including untracked children, must match the signed index.
+fn tree_digest(root: &Dir, base: &str) -> Result<String> {
+    let mut pending = vec![base.to_owned()];
+    let mut files = BTreeMap::new();
+    while let Some(path) = pending.pop() {
+        crate::catalog::validate_path(&path)?;
+        ensure!(root.canonicalize(&path)? == Path::new(&path), "路径已改变");
+        let meta = root.symlink_metadata(&path)?;
+        if meta.is_dir() {
+            for entry in root.read_dir(&path)? {
+                let name = entry?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("子文件名无效"))?;
+                pending.push(format!("{path}/{name}"));
+            }
+        } else {
+            ensure!(meta.is_file(), "目录中包含非常规文件，无法安全改名");
+            let hash = crate::folder::hash_file(root, &path)?.context("文件已变化，请先同步")?;
+            files.insert(path[base.len()..].to_owned(), hash);
+        }
+    }
+    digest(&files)
+}
+
+pub(crate) fn recover_if_needed(state: &Path, directory: &Path) -> Result<()> {
+    if !state.join("index.sqlite3").try_exists()? {
+        return Ok(());
+    }
+    let catalog = Catalog::open(state)?;
+    if catalog.pending_rename()?.is_some() {
+        let _guard = Catalog::try_lock_replication(state).context("正在处理改名，请稍后重试")?;
+        recover(&catalog, state, directory)?;
+    }
+    Ok(())
+}
+
+fn recover(catalog: &Catalog, state: &Path, directory: &Path) -> Result<()> {
+    let Some((plan, published)) = catalog.pending_rename()? else {
+        return Ok(());
+    };
+    validate(&plan.source, &plan.destination)?;
+    if published {
+        crate::blocks::rename(state, &plan.source, &plan.destination)?;
+    } else {
+        let root = Dir::open_ambient_dir(directory, ambient_authority())?;
+        // Before publication we can undo only a verified, unchanged move.
+        // Never overwrite a newly created source or move a different target.
+        if absent(&root, &plan.source)? && !absent(&root, &plan.destination)? {
+            ensure!(
+                tree_digest(&root, &plan.destination)? == plan.digest,
+                "上次改名中断且内容已变化。请核对并手动将「{}」改回「{}」后重试",
+                plan.destination,
+                plan.source
+            );
+            move_new(&root, directory, &plan.destination, &plan.source)?;
+        }
+    }
+    catalog.finish_rename()
+}
+
+pub(crate) fn execute(
+    receiver: &Receiver,
+    directory: &Path,
+    source: &str,
+    destination: &str,
+) -> Result<()> {
+    validate(source, destination)?;
+    let state = &receiver.state;
+    let _guard = Catalog::lock_replication(state)?;
+    let _sync = Catalog::lock_sync(state)?;
+    let catalog = Catalog::open(state)?;
+    recover(&catalog, state, directory)?;
+    let (peer, replica) = catalog.replica_owner()?.context("没有可用的文件夹")?;
+    ensure!(
+        peer.is_repository() || catalog.member_view()?.offline,
+        "同步状态已变化，请重试"
+    );
+    let root = Dir::open_ambient_dir(directory, ambient_authority())?;
+    let files = catalog.replica_index(replica.ticket.share)?.1;
+    let src = format!("{source}/");
+    let dst = format!("{destination}/");
+    ensure!(
+        absent(&root, destination)?
+            && !files
+                .iter()
+                .any(|f| f.path == destination || f.path.starts_with(&dst)),
+        "目标名称已存在"
+    );
+    let mut edits = BTreeMap::new();
+    let mut expected = BTreeMap::new();
+    for mut file in files
+        .into_iter()
+        .filter(|f| f.path == source || f.path.starts_with(&src))
+    {
+        ensure!(
+            crate::catalog::local_body(state, &file)?.is_some(),
+            "请先下载需要重命名的文件"
+        );
+        let suffix = &file.path[source.len()..];
+        expected.insert(suffix.to_owned(), file.hash.clone());
+        edits.insert(file.path.clone(), None);
+        file.path = format!("{destination}{suffix}");
+        edits.insert(file.path.clone(), Some(file));
+    }
+    ensure!(!expected.is_empty(), "找不到源文件");
+    let plan = Pending {
+        source: source.to_owned(),
+        destination: destination.to_owned(),
+        digest: digest(&expected)?,
+    };
+    ensure!(
+        tree_digest(&root, source).context("无法核对源文件，请确认文件已下载并完成同步")?
+            == plan.digest,
+        "存在未同步或未下载的文件，请同步后重试"
+    );
+    catalog.begin_rename(&plan)?;
+    if let Err(error) = move_new(&root, directory, source, destination) {
+        catalog.finish_rename()?;
+        return Err(error);
+    }
+    let result = (|| -> Result<()> {
+        ensure!(
+            absent(&root, source)? && tree_digest(&root, destination)? == plan.digest,
+            "移动期间文件已改变，未发布改名"
+        );
+        crate::folder::publish_locked(receiver, edits, Some(&plan))?;
+        Ok(())
+    })();
+    recover(&catalog, state, directory).context("改名未完成，已保留恢复记录")?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FolderReplica, StorageOptions, blocks};
+    use std::{fs, process::Command};
+
+    #[tokio::test]
+    async fn reopen_before_and_after_index_commit() -> Result<()> {
+        const CHILD: &str = "RUSTSYNC_RENAME_CHILD_PHASE";
+        const DIR: &str = "rename-child-share";
+        if let Ok(phase) = std::env::var(CHILD) {
+            let dir = std::env::current_dir()?.join(DIR);
+            let receiver =
+                Receiver::open(&std::env::current_dir()?.join("device"))?.in_folder(&dir)?;
+            let catalog = Catalog::open(&receiver.state)?;
+            let (_, replica) = catalog.replica_owner()?.unwrap();
+            let mut entry = catalog.replica_index(replica.ticket.share)?.1.remove(0);
+            let root = Dir::open_ambient_dir(&dir, ambient_authority())?;
+            let plan = Pending {
+                source: "old".into(),
+                destination: "new".into(),
+                digest: tree_digest(&root, "old")?,
+            };
+            catalog.begin_rename(&plan)?;
+            move_new(&root, &dir, "old", "new")?;
+            if phase == "published" {
+                entry.path = "new".into();
+                crate::folder::publish_locked(
+                    &receiver,
+                    BTreeMap::from([("old".into(), None), ("new".into(), Some(entry))]),
+                    Some(&plan),
+                )?;
+            }
+            std::process::exit(93);
+        }
+        for phase in ["moved", "published"] {
+            let tmp = tempfile::tempdir()?;
+            let dir = tmp.path().join(DIR);
+            fs::create_dir(&dir)?;
+            let device = Receiver::open(&tmp.path().join("device"))?;
+            let repo = FolderReplica::open(&device, &dir)?;
+            repo.set_storage_options(StorageOptions {
+                block_store: true,
+                history_limit: 3,
+                ..Default::default()
+            })?;
+            fs::write(dir.join("old"), b"first")?;
+            let pairing = repo.create_repository().await?;
+            fs::write(dir.join("old"), b"second")?;
+            repo.sync(&pairing, true, true).await?;
+            repo.pin_paths(vec!["old".into()])?;
+            drop(repo);
+            let child = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "rename::tests::reopen_before_and_after_index_commit",
+                ])
+                .env(CHILD, phase)
+                .current_dir(tmp.path())
+                .status()?;
+            assert_eq!(child.code(), Some(93));
+            assert!(dir.join("new").exists());
+            let (live, other) = if phase == "published" {
+                ("new", "old")
+            } else {
+                ("old", "new")
+            };
+            for _ in 0..2 {
+                let reopened = FolderReplica::open(&device, &dir)?;
+                let files = reopened.index()?.unwrap().files;
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].path, live);
+                assert!(files[0].pinned);
+                assert_eq!(fs::read(dir.join(live))?, b"second");
+                assert!(!dir.join(other).exists());
+                assert_eq!(
+                    blocks::file_history_page(&dir, live, None)?.history_count,
+                    1
+                );
+                assert!(
+                    Catalog::open(&dir.join(".RustSync"))?
+                        .pending_rename()?
+                        .is_none()
+                );
+                reopened.sync(&pairing, true, true).await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn locked_file_does_not_publish_or_leave_a_journal() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("repo");
+        fs::create_dir(&dir)?;
+        let device = Receiver::open(&temp.path().join("device"))?;
+        let repo = FolderReplica::open(&device, &dir)?;
+        let doc = dir.join("old");
+        fs::write(&doc, b"kept")?;
+        repo.create_repository().await?;
+        let lock = fs::OpenOptions::new().read(true).share_mode(3).open(&doc)?;
+        let error = repo.rename("old", "new").await.unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(32)
+        );
+        assert!(
+            Catalog::open(&dir.join(".RustSync"))?
+                .pending_rename()?
+                .is_none()
+        );
+        assert_eq!(repo.index()?.unwrap().files[0].path, "old");
+        assert_eq!(fs::read(&doc)?, b"kept");
+        assert!(!dir.join("new").exists());
+        drop(lock);
+        repo.rename("old", "new").await?;
+        assert_eq!(fs::read(dir.join("new"))?, b"kept");
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_never_overwrites_new_content() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let state = crate::folder::metadata_directory(dir)?;
+        let root = Dir::open_ambient_dir(dir, ambient_authority())?;
+        let catalog = Catalog::open(&state)?;
+        fs::write(dir.join("old"), "recorded")?;
+        let plan = Pending {
+            source: "old".into(),
+            destination: "new".into(),
+            digest: tree_digest(&root, "old")?,
+        };
+        catalog.begin_rename(&plan)?;
+        move_new(&root, dir, "old", "new")?;
+        fs::write(dir.join("new"), "edited")?;
+        assert!(recover_if_needed(&state, dir).is_err());
+        assert!(catalog.pending_rename()?.is_some());
+        assert!(!dir.join("old").exists());
+        fs::write(dir.join("old"), "recreated")?;
+        recover_if_needed(&state, dir)?;
+        assert_eq!(fs::read(dir.join("old"))?, b"recreated");
+        assert_eq!(fs::read(dir.join("new"))?, b"edited");
+        assert!(catalog.pending_rename()?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incomplete_tree_and_rejected_commit_do_not_publish_a_deletion() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("repo");
+        fs::create_dir_all(dir.join("docs"))?;
+        let device = Receiver::open(&temp.path().join("device"))?;
+        let repo = FolderReplica::open(&device, &dir)?;
+        let doc = dir.join("docs/one");
+        fs::write(&doc, "saved")?;
+        repo.create_repository().await?;
+        let rename = || repo.rename("docs", "next");
+        fs::write(dir.join("docs/extra"), "new")?;
+        assert!(rename().await.is_err());
+        fs::remove_file(dir.join("docs/extra"))?;
+        fs::write(&doc, "unpublished")?;
+        assert!(rename().await.is_err());
+        assert_eq!(fs::read(&doc)?, b"unpublished");
+        fs::write(&doc, "saved")?;
+        fs::write(dir.join("next"), "taken")?;
+        assert!(rename().await.is_err());
+        assert_eq!(fs::read(dir.join("next"))?, b"taken");
+        fs::remove_file(dir.join("next"))?;
+        let db = rusqlite::Connection::open(dir.join(".RustSync/index.sqlite3"))?;
+        db.execute_batch(
+            "CREATE TRIGGER fail_rename BEFORE INSERT ON files WHEN NEW.path='next/one'
+            BEGIN SELECT RAISE(ABORT,'test rollback'); END;",
+        )?;
+        assert!(format!("{:#}", rename().await.unwrap_err()).contains("test rollback"));
+        assert_eq!(fs::read(&doc)?, b"saved");
+        assert!(!dir.join("next").exists());
+        assert_eq!(repo.index()?.unwrap().files[0].path, "docs/one");
+        assert!(
+            Catalog::open(&dir.join(".RustSync"))?
+                .pending_rename()?
+                .is_none()
+        );
+        db.execute_batch("DROP TRIGGER fail_rename")?;
+        rename().await?;
+        assert_eq!(fs::read(dir.join("next/one"))?, b"saved");
+        Ok(())
+    }
+}

@@ -254,7 +254,12 @@ impl Downloads {
     }
 
     pub fn defer(&self, path: &str) {
-        self.0.lock().unwrap().paused.insert(path.to_owned());
+        let mut state = self.0.lock().unwrap();
+        // A policy change while a fetch is already running must not leave a
+        // permanent pause behind after it finishes.
+        if !state.active.contains_key(path) {
+            state.paused.insert(path.to_owned());
+        }
     }
 
     pub fn cancel(&self, path: &str, queued: bool) -> bool {
@@ -307,6 +312,18 @@ impl Drop for Download<'_> {
 #[cfg(test)]
 mod download_tests {
     use super::Downloads;
+
+    #[tokio::test]
+    async fn deferring_an_active_fetch_does_not_block_a_future_version() {
+        let downloads = Downloads::default();
+        let fetch = downloads.begin("doc", true).unwrap();
+        downloads.defer("doc");
+        assert_eq!(fetch.fetch(async { Ok(1) }).await.unwrap(), Some(1));
+        assert!(downloads.begin("doc", false).is_some());
+        downloads.defer("queued");
+        assert!(downloads.begin("queued", false).is_none());
+        assert!(downloads.begin("queued", true).is_some());
+    }
 
     #[tokio::test]
     async fn cancelling_one_fetch_drops_work_and_does_not_cancel_its_replacement() {

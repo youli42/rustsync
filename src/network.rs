@@ -614,7 +614,7 @@ impl Origin {
                 crate::folder::hash_file(&root, &key)?.as_ref() == Some(&hash),
                 "文件已变更"
             );
-            crate::folder::remove_copy(&root, &key, backup)?;
+            crate::folder::remove_copy(&root, &self.state, &key, &hash, backup)?;
         }
         self.share.refresh_since(std::time::Instant::now())?;
         Ok(())
@@ -647,7 +647,7 @@ impl Origin {
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             "a file or folder already uses that name"
         );
-        root.rename(path, &root, destination)?;
+        crate::rename::move_new(&root, folder, path, destination)?;
         self.share.refresh_since(std::time::Instant::now())?;
         Ok(())
     }

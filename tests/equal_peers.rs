@@ -344,3 +344,54 @@ async fn concurrent_writes_preserve_conflict_and_last_copy() -> anyhow::Result<(
     assert_eq!(fs::read(fc.directory.join("doc"))?, winner);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_policy_changes_survive_cancellation_and_member_restart() -> anyhow::Result<()> {
+    use rustsync::{Availability, SyncMode};
+    let temp = tempfile::tempdir()?;
+    let (a, owner) = device(temp.path(), "owner");
+    let (b, member) = device(temp.path(), "member");
+    let _node = a.start_peer("127.0.0.1:0".parse()?).await?;
+    fs::create_dir(owner.directory.join("dir"))?;
+    fs::write(owner.directory.join("dir/doc"), "first")?;
+    fs::write(owner.directory.join("dir/other"), "unselected")?;
+    let pairing = owner.create_repository().await?;
+    let _registration = owner.serve();
+    member.set_sync_mode(SyncMode::Selective)?;
+    member
+        .join_repository(&owner.share_code(ShareCodeKind::Temporary).await?)
+        .await?;
+    let path = "dir/doc";
+    member.pin_paths(vec![path.to_owned()])?;
+    assert!(member.cancel_download(path, true));
+    member.sync(&pairing, true, false).await?;
+    assert!(!member.directory.join(path).exists());
+    assert!(
+        member
+            .index()?
+            .unwrap()
+            .files
+            .iter()
+            .any(|f| f.path == path && f.pinned)
+    );
+    member.set_policy(path, Availability::Offline)?;
+    member.download_for_user(path, false).await?;
+    assert!(member.index()?.unwrap().files.iter().all(|f| !f.pinned));
+    member.pin_paths(vec![path.to_owned()])?;
+    drop((member, b));
+    let (_device, reopened) = device(temp.path(), "member");
+    fs::write(owner.directory.join(path), "new revision")?;
+    owner.sync(&pairing, true, true).await?;
+    reopened.sync(&pairing, true, true).await?;
+    assert_eq!(fs::read(reopened.directory.join(path))?, b"new revision");
+    assert!(!reopened.directory.join("dir/other").exists());
+    assert!(
+        reopened
+            .index()?
+            .unwrap()
+            .files
+            .iter()
+            .any(|f| f.path == path && f.pinned && f.local)
+    );
+    Ok(())
+}

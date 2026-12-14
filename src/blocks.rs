@@ -52,6 +52,10 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
             size INTEGER NOT NULL, recorded INTEGER NOT NULL, current INTEGER NOT NULL);
         CREATE UNIQUE INDEX IF NOT EXISTS head ON versions(path) WHERE current=1;
         CREATE INDEX IF NOT EXISTS by_path ON versions(path,id);
+        CREATE TABLE IF NOT EXISTS version_family(
+            version INTEGER PRIMARY KEY REFERENCES versions ON DELETE CASCADE,
+            family INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS by_family ON version_family(family,version);
         CREATE TABLE IF NOT EXISTS history_since(
             version INTEGER PRIMARY KEY REFERENCES versions ON DELETE CASCADE,
             retired_ms INTEGER NOT NULL);
@@ -65,12 +69,14 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
             version INTEGER REFERENCES versions ON DELETE CASCADE, seq INTEGER,
             hash TEXT REFERENCES blocks, PRIMARY KEY(version,seq));
         CREATE INDEX IF NOT EXISTS by_hash ON parts(hash);")?;
+    db.execute_batch(include_str!("snapshots.sql"))?;
     Ok(db)
 }
 
-fn gc(db: &Connection) -> Result<()> {
+pub(crate) fn gc(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM objects WHERE NOT EXISTS (SELECT 1 FROM snapshot_entries WHERE object=objects.hash)", [])?;
     db.execute(
-        "DELETE FROM blocks WHERE NOT EXISTS (SELECT 1 FROM parts WHERE parts.hash=blocks.hash)",
+        "DELETE FROM blocks WHERE NOT EXISTS (SELECT 1 FROM parts WHERE parts.hash=blocks.hash) AND NOT EXISTS (SELECT 1 FROM object_parts WHERE chunk=blocks.hash)",
         [],
     )?;
     Ok(())
@@ -114,13 +120,37 @@ pub(crate) fn apply_retention(state: &Path, options: StorageOptions) -> Result<(
 fn record(db: &mut Connection, entry: &FileEntry, source: File, limit: u32) -> Result<()> {
     entry.validate()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM versions WHERE current=1 AND path=?1 AND hash=?2)",
-        params![entry.path, entry.hash],
-        |r| r.get::<_, bool>(0),
-    )? {
+    let previous = tx
+        .query_row(
+            "SELECT id, hash, family FROM versions LEFT JOIN version_family ON version=id
+         WHERE current=1 AND path=?1",
+            [&entry.path],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if previous
+        .as_ref()
+        .is_some_and(|(_, hash, _)| hash == &entry.hash)
+    {
         return Ok(());
     }
+    // An observed replacement inherits the current file's identity. Old databases
+    // lack deletion boundaries, so only adopt the last live version, never infer
+    // ancestry from matching names or matching content.
+    let family = if let Some((head, _, family)) = previous {
+        if family.is_none() {
+            tx.execute("INSERT INTO version_family VALUES(?1,?1)", [head])?;
+        }
+        Some(family.unwrap_or(head))
+    } else {
+        None
+    };
     tx.execute(
         "UPDATE versions SET current=0 WHERE path=?1 AND current=1",
         [&entry.path],
@@ -135,9 +165,38 @@ fn record(db: &mut Connection, entry: &FileEntry, source: File, limit: u32) -> R
         ],
     )?;
     let id = tx.last_insert_rowid();
+    // The family number survives expiry of its first version (AUTOINCREMENT).
+    tx.execute(
+        "INSERT INTO version_family VALUES(?1,?2)",
+        [id, family.unwrap_or(id)],
+    )?;
+    import(&tx, source, entry.size, &entry.hash, |seq, hash| {
+        tx.execute("INSERT INTO parts VALUES(?1,?2,?3)", params![id, seq, hash])?;
+        Ok(())
+    })?;
+    if prune(&tx, &entry.path, limit)? {
+        gc(&tx)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn import(
+    tx: &Connection,
+    source: File,
+    expected_size: u64,
+    expected_hash: &str,
+    mut link: impl FnMut(i64, &str) -> Result<()>,
+) -> Result<()> {
     let mut hasher = blake3::Hasher::new();
     let mut size = 0u64;
-    for (seq, part) in StreamCDC::new(source.take(entry.size + 1), 16384, 65536, 262144).enumerate()
+    for (seq, part) in StreamCDC::new(
+        source.take(expected_size.saturating_add(1)),
+        16384,
+        65536,
+        262144,
+    )
+    .enumerate()
     {
         let part = part?;
         size += part.data.len() as u64;
@@ -147,19 +206,12 @@ fn record(db: &mut Connection, entry: &FileEntry, source: File, limit: u32) -> R
             "INSERT INTO blocks VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET data=excluded.data WHERE blocks.data<>excluded.data",
             params![hash, part.data],
         )?;
-        tx.execute(
-            "INSERT INTO parts VALUES(?1,?2,?3)",
-            params![id, i64::try_from(seq)?, hash],
-        )?;
+        link(i64::try_from(seq)?, &hash)?;
     }
     ensure!(
-        size == entry.size && hasher.finalize().to_hex().as_str() == entry.hash,
+        size == expected_size && hasher.finalize().to_hex().as_str() == expected_hash,
         "file changed during block import"
     );
-    if prune(&tx, &entry.path, limit)? {
-        gc(&tx)?;
-    }
-    tx.commit()?;
     Ok(())
 }
 
@@ -242,6 +294,49 @@ pub(crate) fn capture<'a>(
     Ok(())
 }
 
+/// Called only after an explicit local rename. Snapshots and deleted files
+/// sharing a former name retain their original paths.
+pub(crate) fn rename(state: &Path, source: &str, destination: &str) -> Result<()> {
+    if !state.join("blocks.sqlite3").is_file() {
+        return Ok(());
+    }
+    let mut db = open(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Binary range over the trailing slash, without LIKE wildcards or case folding.
+    let heads = tx
+        .prepare(
+            "SELECT path,id,family FROM versions LEFT JOIN version_family ON version=id
+        WHERE current=1 AND (path=?1 OR (path>=?2 AND path<?3))",
+        )?
+        .query_map(
+            params![source, format!("{source}/"), format!("{source}0")],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (path, head, family) in heads {
+        let next = format!("{destination}{}", &path[source.len()..]);
+        // The destination was vacant on disk. Retire any stale cached head,
+        // so it can never be mistaken for an ancestor of the incoming file.
+        tx.execute(
+            "UPDATE versions SET current=0 WHERE current=1 AND path=?1",
+            [&next],
+        )?;
+        tx.execute(
+            "UPDATE versions SET path=?1 WHERE path=?2 AND
+            (id=?3 OR id IN (SELECT version FROM version_family WHERE family=?4))",
+            params![next, path, head, family],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn forget(state: &Path, path: &str, retain: Option<u32>) -> Result<()> {
     if !state.join("blocks.sqlite3").is_file() {
         return Ok(());
@@ -297,7 +392,7 @@ pub(crate) fn cached(state: &Path, entry: &FileEntry) -> Result<Option<tempfile:
     Ok(Some(temp))
 }
 
-fn read_version(db: &Connection, id: i64, mut out: impl Write) -> Result<()> {
+fn read_version(db: &Connection, id: i64, out: impl Write) -> Result<()> {
     let (hash, size): (String, i64) =
         db.query_row("SELECT hash,size FROM versions WHERE id=?1", [id], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -305,7 +400,15 @@ fn read_version(db: &Connection, id: i64, mut out: impl Write) -> Result<()> {
     let mut stmt = db.prepare(
         "SELECT hash,data,seq FROM parts LEFT JOIN blocks USING(hash) WHERE version=?1 ORDER BY seq",
     )?;
-    let mut parts = stmt.query([id])?;
+    read_parts(stmt.query([id])?, &hash, size, out)
+}
+
+pub(crate) fn read_parts(
+    mut parts: rusqlite::Rows<'_>,
+    hash: &str,
+    size: i64,
+    mut out: impl Write,
+) -> Result<()> {
     let mut written = 0;
     let mut hasher = blake3::Hasher::new();
     let mut seq = 0_i64;
@@ -334,6 +437,7 @@ fn read_version(db: &Connection, id: i64, mut out: impl Write) -> Result<()> {
 pub struct IntegrityReport {
     pub blocks: i64,
     pub versions: usize,
+    pub objects: usize,
     pub damaged: usize,
     pub orphan_blocks: i64,
     pub issues: Vec<String>,
@@ -362,11 +466,13 @@ pub fn verify(directory: &Path) -> Result<IntegrityReport> {
         |r| r.get(0),
     )?;
     ensure!(!dangling, "分块清单引用了不存在的版本");
+    let has_objects = tx.table_exists(None, "object_parts")?;
     let mut report = IntegrityReport {
         blocks: tx.query_row("SELECT count(*) FROM blocks", [], |r| r.get(0))?,
         orphan_blocks: tx.query_row(
-            "SELECT count(*) FROM blocks WHERE NOT EXISTS
-            (SELECT 1 FROM parts WHERE parts.hash=blocks.hash)",
+            if has_objects {"SELECT count(*) FROM blocks WHERE NOT EXISTS
+            (SELECT 1 FROM parts WHERE parts.hash=blocks.hash) AND NOT EXISTS
+            (SELECT 1 FROM object_parts WHERE chunk=blocks.hash)"} else {"SELECT count(*) FROM blocks WHERE NOT EXISTS (SELECT 1 FROM parts WHERE parts.hash=blocks.hash)"},
             [],
             |r| r.get(0),
         )?,
@@ -393,6 +499,9 @@ pub fn verify(directory: &Path) -> Result<IntegrityReport> {
                     .push(format!("{path}（{kind}版本 #{id}）{error}"));
             }
         }
+    }
+    if has_objects {
+        crate::snapshots::verify(&tx, &mut report)?;
     }
     Ok(report)
 }
@@ -425,9 +534,15 @@ fn stats(directory: &Path, history_only: bool, before: Option<i64>) -> Result<Bl
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let logical_bytes = tx.query_row("SELECT coalesce(sum(size),0) FROM versions", [], |r| {
-        r.get(0)
-    })?;
+    let logical_bytes = tx.query_row(
+        "SELECT (SELECT coalesce(sum(size),0) FROM versions)
+        + (SELECT coalesce(sum(o.size*(1+coalesce(refs.extra,0))),0)
+           FROM snapshot_entries e JOIN objects o ON e.object=o.hash
+           LEFT JOIN (SELECT owner,count(*) AS extra FROM snapshot_aliases GROUP BY owner) refs
+           ON refs.owner=e.snapshot)",
+        [],
+        |r| r.get(0),
+    )?;
     let history_count = tx.query_row("SELECT count(*) FROM versions WHERE current=0", [], |r| {
         r.get(0)
     })?;
@@ -443,16 +558,7 @@ fn stats(directory: &Path, history_only: bool, before: Option<i64>) -> Result<Bl
         .prepare(sql)?
         .query_map(
             params![before.unwrap_or(i64::MAX), i64::try_from(limit + 1)?],
-            |r| {
-                Ok(Version {
-                    id: r.get(0)?,
-                    path: r.get(1)?,
-                    hash: r.get(2)?,
-                    size: r.get(3)?,
-                    recorded_ms: r.get(4)?,
-                    current: r.get(5)?,
-                })
-            },
+            read_version_row,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let next_before = (history_only && versions.len() > limit).then(|| versions[limit - 1].id);
@@ -465,6 +571,86 @@ fn stats(directory: &Path, history_only: bool, before: Option<i64>) -> Result<Bl
         next_before,
         versions,
     })
+}
+
+fn read_version_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Version> {
+    Ok(Version {
+        id: r.get(0)?,
+        path: r.get(1)?,
+        hash: r.get(2)?,
+        size: r.get(3)?,
+        recorded_ms: r.get(4)?,
+        current: r.get(5)?,
+    })
+}
+
+#[derive(Default, Serialize)]
+pub struct FileHistory {
+    pub history_count: i64,
+    pub next_before: Option<i64>,
+    pub versions: Vec<Version>,
+}
+
+/// Filter by the live file's family, not its name. This query only visits that
+/// family and does not sum the entire block and snapshot store on every page.
+pub fn file_history_page(directory: &Path, path: &str, before: Option<i64>) -> Result<FileHistory> {
+    catalog::validate_path(path)?;
+    let state = folder::metadata_directory(directory)?;
+    if !state.join("blocks.sqlite3").is_file() {
+        return Ok(FileHistory::default());
+    }
+    let mut db = open(&state)?;
+    let tx = db.transaction()?;
+    let Some(family) = tx.query_row(
+        "SELECT family FROM versions JOIN version_family ON version=id WHERE current=1 AND path=?1",
+        [path], |r| r.get::<_,i64>(0),
+    ).optional()? else { return Ok(FileHistory::default()); };
+    let history_count = tx.query_row(
+        "SELECT count(*) FROM version_family JOIN versions ON version=id
+         WHERE family=?1 AND current=0 AND path=?2",
+        params![family, path],
+        |r| r.get(0),
+    )?;
+    let mut versions = tx.prepare(
+        "SELECT id,path,hash,size,recorded,current FROM version_family JOIN versions ON version=id
+         WHERE family=?1 AND current=0 AND path=?2 AND version<?3 ORDER BY version DESC LIMIT 51"
+    )?.query_map(params![family,path,before.unwrap_or(i64::MAX)], read_version_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next_before = (versions.len() > 50).then(|| versions[49].id);
+    versions.truncate(50);
+    Ok(FileHistory {
+        history_count,
+        next_before,
+        versions,
+    })
+}
+
+pub fn recover_copy(directory: &Path, id: i64) -> Result<String> {
+    let state = folder::metadata_directory(directory)?;
+    let mut db = open(&state)?;
+    let tx = db.transaction()?;
+    let path: String = tx
+        .query_row(
+            "SELECT path FROM versions WHERE id=?1 AND current=0",
+            [id],
+            |r| r.get(0),
+        )
+        .context("找不到此历史版本")?;
+    catalog::validate_path(&path)?;
+    crate::snapshots::publish_tree(id, &state, directory, |out| {
+        let path = Path::new(&path);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            out.create_dir_all(parent)?;
+        }
+        let mut file = out.open_with(
+            path,
+            cap_std::fs::OpenOptions::new().create_new(true).write(true),
+        )?;
+        read_version(&tx, id, &mut file)?;
+        file.sync_all()?;
+        Ok(())
+    })
+    .map_err(crate::snapshots::storage_error)
 }
 
 pub fn remove_history(directory: &Path, id: i64) -> Result<()> {
@@ -480,21 +666,35 @@ pub fn remove_history(directory: &Path, id: i64) -> Result<()> {
 }
 
 pub fn restore(directory: &Path, id: i64) -> Result<()> {
+    restore_checked(directory, id, None)
+}
+
+pub fn restore_checked(directory: &Path, id: i64, expected: Option<&str>) -> Result<()> {
     let state = folder::metadata_directory(directory)?;
+    let _guard = catalog::Catalog::lock_replication(&state)?;
     let root = Dir::open_ambient_dir(directory, ambient_authority())?;
     let mut db = open(&state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let path: String = tx
-        .query_row("SELECT path FROM versions WHERE id=?1", [id], |r| r.get(0))
-        .context("找不到此版本")?;
+    let (path, family) = tx.query_row(
+        "SELECT path,family FROM versions LEFT JOIN version_family ON version=id WHERE id=?1 AND current=0",
+        [id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?)),
+    ).context("找不到此历史版本")?;
     catalog::validate_path(&path)?;
-    let current: Option<String> = tx
-        .query_row(
-            "SELECT hash FROM versions WHERE path=?1 AND current=1",
-            [&path],
-            |r| r.get(0),
-        )
-        .optional()?;
+    ensure!(
+        expected.is_none_or(|p| p == path),
+        "文件已改名，请重新查看版本"
+    );
+    let current = tx.query_row(
+        "SELECT hash,family FROM versions LEFT JOIN version_family ON version=id WHERE path=?1 AND current=1",
+        [&path], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?)),
+    ).optional()?;
+    if let Some((_, live)) = &current {
+        ensure!(
+            family.is_some() && family == *live,
+            "无法确认此版本属于当前文件，请使用恢复副本"
+        );
+    }
+    let current = current.map(|(hash, _)| hash);
     let (mut temp, slot) = folder::temporary_slot(&root, directory, "staging")?;
     read_version(&tx, id, temp.as_file_mut())?;
     temp.as_file().sync_all()?;

@@ -20,6 +20,7 @@ use tauri::{
 
 #[cfg(any(target_os = "android", test))]
 mod android;
+mod preview;
 
 #[derive(Default)]
 struct DirectFeed(Mutex<Option<async_runtime::JoinHandle<()>>>);
@@ -73,6 +74,7 @@ struct Repository {
     config: RepositoryConfig,
     folder: FolderReplica,
     sync: async_runtime::Mutex<()>,
+    policy_changes: async_runtime::Mutex<()>,
     _registration: ReplicaRegistration,
 }
 
@@ -83,6 +85,7 @@ impl Repository {
             config,
             folder,
             sync: async_runtime::Mutex::new(()),
+            policy_changes: async_runtime::Mutex::new(()),
             _registration: registration,
         }
     }
@@ -105,6 +108,7 @@ struct Desktop {
     listener: async_runtime::Mutex<Option<PeerNode>>,
     repositories: async_runtime::Mutex<BTreeMap<String, Arc<Repository>>>,
     folder_changes: async_runtime::Mutex<()>,
+    startup: tokio::sync::watch::Sender<Option<Vec<String>>>,
 }
 
 impl Desktop {
@@ -443,6 +447,37 @@ async fn card_thumbnail(
 }
 
 #[tauri::command]
+async fn preview_text(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+) -> Result<preview::Text, String> {
+    let repo = desktop.repository(&id).await?;
+    async_runtime::spawn_blocking(move || {
+        let local = repo.folder.local_path(&path).map_err(message)?;
+        preview::text(fs::File::open(local).map_err(message)?)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn preview_wav(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+) -> Result<Response, String> {
+    let repo = desktop.repository(&id).await?;
+    async_runtime::spawn_blocking(move || {
+        let local = repo.folder.local_path(&path).map_err(message)?;
+        let bytes = preview::wav(fs::File::open(local).map_err(message)?).map_err(message)?;
+        Ok(Response::new(bytes))
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
 async fn preview_file(
     desktop: State<'_, Desktop>,
     id: String,
@@ -500,20 +535,27 @@ async fn download_file(
     desktop: State<'_, Desktop>,
     id: String,
     path: String,
-    pinned: Option<bool>,
     inherit: Option<bool>,
 ) -> Result<u64, String> {
-    let policy = if pinned.unwrap_or(false) {
-        Availability::Pinned
-    } else {
-        Availability::Offline
-    };
     let repo = desktop.repository(&id).await?;
-    let bytes = repo.folder.download(&path).await.map_err(message)?;
-    if !inherit.unwrap_or(false) {
-        repo.folder.set_policy(&path, policy).map_err(message)?;
-    }
-    Ok(bytes)
+    repo.folder
+        .download_for_user(&path, !inherit.unwrap_or(false))
+        .await
+        .map_err(message)
+}
+
+#[tauri::command]
+async fn pin_paths(
+    desktop: State<'_, Desktop>,
+    id: String,
+    paths: Vec<String>,
+) -> Result<(), String> {
+    let repo = desktop.repository(&id).await?;
+    let _policy = repo.policy_changes.lock().await;
+    let repository = repo.clone();
+    async_runtime::spawn_blocking(move || repository.folder.pin_paths(paths).map_err(message))
+        .await
+        .map_err(message)?
 }
 
 #[tauri::command]
@@ -525,6 +567,7 @@ async fn set_availability(
     defer_downloads: Option<bool>,
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
+    let _policy = repo.policy_changes.lock().await;
     let prefix = format!("{path}/");
     if availability != Availability::Online {
         repo.folder
@@ -603,24 +646,213 @@ async fn verify_local_blocks(
 }
 
 #[tauri::command]
+async fn local_snapshots(
+    desktop: State<'_, Desktop>,
+    id: String,
+    trash: bool,
+    before: Option<i64>,
+) -> Result<rustsync::snapshots::Page, String> {
+    let directory = repository_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || {
+        rustsync::snapshots::list(&directory, trash, before).map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+// Retain only one report. A stale page request must never return paths
+// belonging to a newer comparison or a different repository.
+#[derive(Default)]
+struct ComparisonCache {
+    generation: u64,
+    current: Option<(String, rustsync::snapshots::Comparison)>,
+}
+
+#[derive(Serialize)]
+struct ComparisonResult {
+    generation: u64,
+    page: rustsync::snapshots::ComparisonPage,
+}
+
+#[tauri::command]
+async fn compare_snapshots(
+    desktop: State<'_, Desktop>,
+    cache: State<'_, async_runtime::Mutex<ComparisonCache>>,
+    id: String,
+    base: i64,
+    target: Option<i64>,
+) -> Result<ComparisonResult, String> {
+    let directory = repository_directory(&desktop, &id).await?;
+    let mut cache = cache
+        .try_lock()
+        .map_err(|_| "另一项快照比较正在进行，请稍后重试")?;
+    cache.current = None;
+    let report = async_runtime::spawn_blocking(move || {
+        rustsync::snapshots::compare(&directory, base, target).map_err(message)
+    })
+    .await
+    .map_err(message)??;
+    let page = report.page(0).map_err(message)?;
+    cache.generation += 1;
+    if page.more {
+        cache.current = Some((id, report));
+    }
+    Ok(ComparisonResult {
+        generation: cache.generation,
+        page,
+    })
+}
+
+#[tauri::command]
+async fn comparison_page(
+    desktop: State<'_, Desktop>,
+    cache: State<'_, async_runtime::Mutex<ComparisonCache>>,
+    id: String,
+    generation: u64,
+    offset: Option<usize>,
+) -> Result<Option<rustsync::snapshots::ComparisonPage>, String> {
+    if offset.is_some() {
+        desktop.repository(&id).await?;
+    }
+    let mut cache = cache.lock().await;
+    if generation != cache.generation || cache.current.as_ref().is_none_or(|(repo, _)| repo != &id)
+    {
+        return if offset.is_none() {
+            Ok(None)
+        } else {
+            Err("比较结果已失效，请重新比较".into())
+        };
+    }
+    if let Some(offset) = offset {
+        let (_, report) = cache.current.as_ref().ok_or("请重新比较")?;
+        report.page(offset).map(Some).map_err(message)
+    } else {
+        cache.current = None;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn snapshot_entries(
+    desktop: State<'_, Desktop>,
+    id: String,
+    snapshot: i64,
+    after: Option<String>,
+) -> Result<Vec<rustsync::snapshots::Entry>, String> {
+    let directory = repository_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || {
+        rustsync::snapshots::entries(&directory, snapshot, after.as_deref()).map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn export_snapshot(
+    window: tauri::WebviewWindow,
+    desktop: State<'_, Desktop>,
+    id: String,
+    snapshot: i64,
+    selection: Option<String>,
+) -> Result<Option<String>, String> {
+    let directory = repository_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || {
+        let Some(parent) = rfd::FileDialog::new()
+            .set_parent(&window)
+            .set_title("导出到 RustSync 仓库之外的目录")
+            .pick_folder()
+        else {
+            return Ok(None);
+        };
+        let name = rustsync::snapshots::export(&directory, snapshot, selection.as_deref(), &parent)
+            .map_err(message)?;
+        Ok(Some(format!("已导出到 {}", parent.join(name).display())))
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn change_snapshot(
+    desktop: State<'_, Desktop>,
+    id: String,
+    action: String,
+    snapshot: Option<i64>,
+    selection: Option<String>,
+) -> Result<String, String> {
+    let directory = repository_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || {
+        use rustsync::snapshots;
+        match action.as_str() {
+            "create" => snapshots::create(&directory)
+                .map(|id| format!("已创建本机快照 #{id}"))
+                .map_err(message),
+            "recover" => snapshots::recover_selection(
+                &directory,
+                snapshot.ok_or("请选择要恢复的记录")?,
+                selection.as_deref(),
+            )
+            .map(|path| format!("已恢复到 {path}，下次同步时将作为新文件提交。"))
+            .map_err(message),
+            "rescue" => snapshots::rescue(&directory, snapshot.ok_or("请选择暂存记录")?)
+                .map(|saved| format!("已核验暂存文件，内容保存在回收站 #{saved}。"))
+                .map_err(message),
+            "remove" => snapshots::remove(&directory, snapshot.ok_or("请选择要删除的记录")?)
+                .map(|()| "已永久删除本机记录。".to_owned())
+                .map_err(message),
+            _ => Err("未知快照操作".to_string()),
+        }
+    })
+    .await
+    .map_err(message)?
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum LocalVersions {
+    All(rustsync::blocks::BlockStats),
+    File(rustsync::blocks::FileHistory),
+    Copy(String),
+}
+
+#[tauri::command]
 async fn local_versions(
     desktop: State<'_, Desktop>,
     id: String,
     action: String,
     version: Option<i64>,
     before: Option<i64>,
-) -> Result<rustsync::blocks::BlockStats, String> {
+    path: Option<String>,
+    expected: Option<String>,
+) -> Result<LocalVersions, String> {
     let directory = repository_directory(&desktop, &id).await?;
     async_runtime::spawn_blocking(move || {
         match action.as_str() {
             "list" => {}
-            "restore" => rustsync::blocks::restore(&directory, version.ok_or("缺少版本")?)
-                .map_err(message)?,
+            "restore" => rustsync::blocks::restore_checked(
+                &directory,
+                version.ok_or("缺少版本")?,
+                Some(expected.as_deref().ok_or("缺少目标文件")?),
+            )
+            .map_err(message)?,
+            "copy" => {
+                return rustsync::blocks::recover_copy(&directory, version.ok_or("缺少版本")?)
+                    .map(LocalVersions::Copy)
+                    .map_err(message);
+            }
             "remove" => rustsync::blocks::remove_history(&directory, version.ok_or("缺少版本")?)
                 .map_err(message)?,
             _ => return Err("未知操作".to_string()),
         }
-        rustsync::blocks::history_page(&directory, before).map_err(message)
+        match path {
+            Some(path) => rustsync::blocks::file_history_page(&directory, &path, before)
+                .map(LocalVersions::File)
+                .map_err(message),
+            None => rustsync::blocks::history_page(&directory, before)
+                .map(LocalVersions::All)
+                .map_err(message),
+        }
     })
     .await
     .map_err(message)?
@@ -860,7 +1092,22 @@ async fn stop_share(desktop: State<'_, Desktop>, id: String) -> Result<(), Strin
     Ok(())
 }
 
+// The webview may subscribe before or after the native startup scan. Keep
+// the completed report available even when no webview was listening.
+async fn startup_report(
+    mut report: tokio::sync::watch::Receiver<Option<Vec<String>>>,
+) -> Result<Vec<String>, String> {
+    let ready = report.wait_for(Option::is_some).await.map_err(message)?;
+    Ok(ready.clone().unwrap_or_default())
+}
+
+#[tauri::command]
+async fn startup_issues(desktop: State<'_, Desktop>) -> Result<Vec<String>, String> {
+    startup_report(desktop.startup.subscribe()).await
+}
+
 async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
+    let mut issues = Vec::new();
     for (id, config) in prefs.repositories {
         #[cfg(target_os = "android")]
         if !desktop
@@ -868,6 +1115,10 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
             .can_restore(desktop.settings_path.parent().unwrap(), &config.directory)
             .await
         {
+            issues.push(format!(
+                "无法访问「{}」，请检查手机文件夹权限。",
+                config.directory.display()
+            ));
             continue;
         }
         match FolderReplica::open(receiver, &config.directory).and_then(|folder| {
@@ -883,9 +1134,10 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
                     .await
                     .insert(id, Arc::new(Repository::new(folder, config)));
             }
-            Err(error) => eprintln!("Restore {}: {error:#}", config.directory.display()),
+            Err(error) => issues.push(format!("「{}」\n{error:#}", config.directory.display())),
         }
     }
+    desktop.startup.send_replace(Some(issues));
 }
 
 async fn run_scheduler(handle: tauri::AppHandle) {
@@ -916,6 +1168,7 @@ pub fn run() {
     builder
         .manage(DirectFeed::default())
         .manage(SharedFeed::default())
+        .manage(async_runtime::Mutex::new(ComparisonCache::default()))
         .setup(|app| {
             let state = match std::env::var_os("RUSTSYNC_STATE_DIR") {
                 Some(path) => path.into(),
@@ -946,6 +1199,7 @@ pub fn run() {
                 listener: Default::default(),
                 repositories: Default::default(),
                 folder_changes: Default::default(),
+                startup: tokio::sync::watch::channel(None).0,
             });
             let handle = app.handle().clone();
             async_runtime::spawn(async move {
@@ -974,6 +1228,7 @@ pub fn run() {
             configure_listener,
             save_device,
             list_folders,
+            startup_issues,
             transfer_status,
             invitation_mode,
             set_sync_mode,
@@ -981,13 +1236,23 @@ pub fn run() {
             join_share,
             set_backup_deleted,
             preview_file,
+            preview_text,
+            preview_wav,
             card_thumbnail,
             download_file,
             cancel_download,
             set_availability,
+            pin_paths,
             refresh_index_only,
             storage_options,
             local_versions,
+            local_snapshots,
+            change_snapshot,
+            snapshot_entries,
+            compare_snapshots,
+            comparison_page,
+            #[cfg(desktop)]
+            export_snapshot,
             verify_local_blocks,
             save_storage_options,
             delete_everywhere,
@@ -1010,6 +1275,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_report_reaches_early_and_late_webviews() {
+        async_runtime::block_on(async {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            let waiting = async_runtime::spawn(startup_report(rx));
+            let expected = vec!["pending rename".to_owned()];
+            tx.send_replace(Some(expected.clone()));
+            assert_eq!(waiting.await.unwrap().unwrap(), expected);
+            assert_eq!(startup_report(tx.subscribe()).await.unwrap(), expected);
+        });
+    }
 
     #[test]
     fn startup_discards_publisher_config_and_mismatched_repository_ids() {

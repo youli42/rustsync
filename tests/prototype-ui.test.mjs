@@ -171,7 +171,7 @@ function desktop(folders) {
     localDeviceId = 'local';
     folders = __TAURI__.folders;
     updateRepositories();
-    return { updateSharedConnections, sampleTransfers, loadFolders, configureAndroid };
+    return { updateSharedConnections, sampleTransfers, loadFolders, configureAndroid, reportStartupIssues };
   })()`, window);
   return { ...window, ...api, state, byId, calls, messages, core,
     visible: () => Array.from(window.getVisibleFiles(), row => row.path) };
@@ -385,7 +385,7 @@ test('多选目录统计和批量下载递归去重，保留固定策略，跳�
   await ui.batchDownloadSelected();
   assert.deepEqual(ui.calls, [
     { command: 'download_file', id: 'A', path: 'dir/sub/a' },
-    { command: 'download_file', id: 'A', path: 'dir/b', pinned: true },
+    { command: 'download_file', id: 'A', path: 'dir/b', inherit: true },
     { command: 'list_folders' },
   ]);
   assert.ok(ui.messages.some(text => text.includes('跳过 1 个')));
@@ -570,12 +570,14 @@ test('只在对应持有设备上线后发起一次下载，等待中的文件�
   await ui.startDownload(x.id);
   await ui.setEntryAvailability(y.id, 'pinned');
   await ui.updateSharedConnections([{share:'A', first:'local', second:'other'}]);
-  assert.equal(ui.calls.length, 0);
+  assert.equal(ui.calls.filter(c => c.command === 'download_file').length, 0);
+  assert.deepEqual(ui.calls.find(c => c.command === 'set_availability'),
+    {command:'set_availability',id:'A',path:'y',availability:'pinned',deferDownloads:true});
   repo.index.files[0].content_hash = 'v2';
   const edges = [{share:'A', first:'local', second:'nas'}];
   await Promise.all([ui.updateSharedConnections(edges), ui.updateSharedConnections(edges)]);
   assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
-    [{command:'download_file', id:'A', path:'y', pinned:true}]);
+    [{command:'download_file', id:'A', path:'y', inherit:true}]);
   assert.ok(ui.messages.some(m => m.includes('已变更或移除')));
 });
 
@@ -719,7 +721,7 @@ test('分块设置独立保存，查看历史只列旧版本，恢复需确认�
   restore.listeners.click();
   assert.equal(actions.length,1);
   restore.listeners.click();
-  assert.deepEqual({...actions[1]}, {id:save.id,action:'restore',version:8});
+  assert.deepEqual({...actions[1]}, {id:save.id,action:'restore',version:8,expected:'旧文件.txt'});
 });
 
 test('分块完整性检查只读，显示异常详情，切换仓库后忽略旧结果', async () => {
@@ -866,7 +868,7 @@ test('下载文件夹保留子项的固定设置，整组停止后不会因上�
   assert.equal(ui.calls.some(c => c.command === 'download_file'), false);
   await ui.startDownload(dir.id);
   assert.equal(ui.calls.some(c => c.command === 'set_availability'), false);
-  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file').map(c => [c.path,!!c.pinned]).sort(),
+  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file').map(c => [c.path,!!c.inherit]).sort(),
     [['dir/b',false],['dir/sub/a',true]]);
 });
 
@@ -1016,4 +1018,348 @@ test('共享路由消失时忽略历史邻居，路径恢复仅重启未取消�
   await ui.sampleTransfers();
   assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
     [{ command: 'download_file', id: 'A', path: 'keep' }]);
+});
+
+test('本机快照与回收站按仓库分页，恢复需确认，跨仓库忽略旧结果', async () => {
+  const ui = desktop([share('A', []), share('B', [])]);
+  const el = ui.byId;
+  const calls = [];
+  let release;
+  ui.core.invoke = async (command, args) => {
+    if (command === 'storage_options') return { block_store: true };
+    if (command === 'index_sizes') return [0, 0];
+    calls.push({ command, ...args });
+    if (command === 'change_snapshot') return '完成';
+    if (args.before) return new Promise(resolve => { release = resolve; });
+    return { items: [{id: 9, trash: args.trash, files: 2, first_path: '<a>.txt', bytes: 12, created_ms: 1}], next_before: 9 };
+  };
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  await el('snapshotCreate').listeners.click();
+  assert.equal(calls[0].action, 'create');
+  assert.equal(calls[1].trash, false);
+  await el('snapshotTrash').listeners.click();
+  const [label, recover] = el('snapshotItems').children[0].children;
+  assert.match(label.textContent, /<a>.txt/);
+  recover.listeners.click();
+  assert.equal(calls.length, 3);
+  await recover.listeners.click();
+  assert.equal(calls[3].action, 'recover');
+  assert.equal(calls[3].snapshot, 9);
+  const pending = el('snapshotNext').listeners.click();
+  assert.equal(calls.at(-1).before, 9);
+  assert.equal(calls.at(-1).trash, true);
+  await ui.openRepoSettings(ui.state.repos[1].id);
+  release({items: []});
+  await pending;
+  assert.equal(el('snapshotPanel').hidden, true);
+  assert.equal(el('snapshotList').disabled, false);
+});
+
+test('始终离线按仓库合并父子选择，只下载远端文件，重复点击不重复提交', async () => {
+  const ui = desktop([share('A', [
+    { path: 'dir/a', size: 5, holders: ['nas'] },
+    { path: 'dir/b', size: 1, local: true },
+  ]), share('B', [{ path: 'dir/a', size: 4, local: true }])]);
+  ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
+  const [a, b] = ui.state.repos.map(r => r.files[0]);
+  for (const item of [a, a.children[0], b.children[0]]) ui.state.selectedIds.add(item.id);
+  await Promise.all([ui.batchPinSelected(), ui.batchPinSelected()]);
+  const pins = ui.calls.filter(c => c.command === 'pin_paths');
+  assert.deepEqual(pins.map(c => [c.id, ...c.paths]), [['A', 'dir'], ['B', 'dir/a']]);
+  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
+    [{command:'download_file', id:'A', path:'dir/a', inherit:true}]);
+  assert.equal(ui.state.selectedIds.size, 0);
+});
+
+test('一个仓库固定失败时其他仓库仍等待设备上线再下载', async () => {
+  const ui = desktop(['A','B'].map(id => share(id, [{path:'same', size:1, holders:['nas']}])));
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (command,args) => {
+    if (command === 'pin_paths' && args.id === 'A') throw new Error('old selection');
+    return invoke(command,args);
+  };
+  for (const repo of ui.state.repos) ui.state.selectedIds.add(repo.files[0].id);
+  await ui.batchPinSelected();
+  assert.ok(ui.messages.includes('部分仓库未能更新固定策略'));
+  assert.equal(ui.calls.filter(c => c.command === 'download_file').length, 0);
+  await ui.updateSharedConnections(['A','B'].map(share => ({ share, first:'local', second:'nas' })));
+  assert.deepEqual(ui.calls.filter(c => c.command === 'download_file'),
+    [{command:'download_file', id:'B', path:'same', inherit:true}]);
+});
+
+test('文本预览安全显示代码，切换文件忽略迟到结果，云端不自动取正文', async () => {
+  const ui = desktop([share('A', [
+    {path:'first.md', size: 10, local:true},
+    {path:'next.html', size: 10, local:true},
+    {path:'cloud.txt', size: 10, holders:['nas']},
+  ])]);
+  const [a,b,c] = ui.state.repos[0].files;
+  let finish;
+  const fetched = [];
+  ui.core.invoke = async (command,args) => {
+    fetched.push([command,args.path]);
+    if (args.path === a.path) return new Promise(resolve => { finish=resolve; });
+    return {content:'<b>你好</b>', truncated:true};
+  };
+  const inspect = item => { ui.state.inspectedId = item.id; ui.renderInspector(); };
+  inspect(c);
+  inspect(a);
+  inspect(b);
+  await new Promise(resolve => setImmediate(resolve));
+  finish({content:'old', truncated:false});
+  await new Promise(resolve => setImmediate(resolve));
+  const box = ui.byId('inspectorContent');
+  assert.match(box.innerHTML,/&lt;b&gt;你好/);
+  assert.match(box.innerHTML,/已截断/);
+  assert.doesNotMatch(box.innerHTML,/<b>你好/);
+  inspect(c);
+  assert.match(box.innerHTML,/下载文件后可预览/);
+  assert.deepEqual(fetched,[['preview_text','first.md'],['preview_text','next.html']]);
+});
+
+test('试听波形来自真实采样，左右声道都计入峰值', () => {
+  const wav = runInNewContext(appSource.slice(appSource.indexOf('function wavPreview'), appSource.indexOf('const drawInspector')) + '\nwavPreview',
+    { Blob, URL });
+  const data = new ArrayBuffer(44 + 32000);
+  const view = new DataView(data);
+  view.setUint16(22, 2, true);
+  view.setUint32(24, 8000, true);
+  view.setUint32(40, 32000, true);
+  view.setInt16(46, -32768, true);
+  const clip = wav(data);
+  assert.equal(clip.audio.duration, '1.0 秒');
+  assert.equal(clip.audio.peaks[0], 100);
+  assert.equal(clip.audio.peaks[1], 3);
+  URL.revokeObjectURL(clip.url);
+});
+
+test('从快照浏览单个文件，导出只传文件相对路径，不触发同步恢复', async () => {
+  const ui = desktop([share('A', [])]);
+  const calls = [];
+  ui.core.invoke = async (command, args) => {
+    calls.push({command, ...args});
+    if (command === 'storage_options') return { block_store: true };
+    if (command === 'index_sizes') return [0, 0];
+    if (command === 'local_snapshots') return {items:[{id:8, trash:false, files:51, created_ms:100, bytes:2048}]};
+    if (command === 'snapshot_entries') return args.after ? [{path:'sub/尾.txt',size:2}] :
+      Array.from({length:51},(_,i)=>({path:'dir/' + i, size:1}));
+    if (command === 'export_snapshot') return null;
+    throw Error(command);
+  };
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  await ui.byId('snapshotList').listeners.click();
+  const box = ui.byId('snapshotItems');
+  await box.children[0].children.at(-1).listeners.click();
+  assert.equal(box.children.at(-1).textContent,'下一页');
+  await box.children.at(-1).listeners.click();
+  assert.equal(calls.at(-1).after,'dir/49');
+  const [label, recover, save] = box.children[1].children;
+  assert.match(label.textContent,/尾.txt/);
+  assert.equal(recover.textContent,'恢复副本');
+  assert.equal(save.textContent,'导出到仓库外');
+  await save.listeners.click();
+  assert.deepEqual(calls.find(c=>c.command==='export_snapshot'),{command:'export_snapshot', id:'A',snapshot:8,selection:'sub/尾.txt'});
+  assert.ok(!calls.some(c=>c.command==='change_snapshot'));
+});
+
+test('回收站的未完成删除可保全，保全前不得直接清理，失败后仍可重试', async () => {
+  const ui = desktop([share('A', [])]);
+  const calls = [];
+  let pending = true;
+  ui.core.invoke = async (command,args) => {
+    if (command === 'storage_options') return { block_store:true };
+    if (command === 'index_sizes') return [0,0];
+    if (command === 'local_snapshots') {
+      return {items:[{id:15,trash:true,first_path:'文档.txt',pending,files:1,bytes:12,created_ms:5}]};
+    }
+    calls.push({command,...args});
+    if (calls.length === 1) throw new Error('写入失败');
+    pending = false;
+    return '已保全';
+  };
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  const load = ui.byId('snapshotTrash').listeners.click;
+  const row = () => ui.byId('snapshotItems').children[0].children;
+  await load();
+  assert.match(row()[0].textContent,/删除中断/);
+  assert.equal(row()[1].textContent,'保全暂存文件');
+  assert.ok(!row().some(b => b.textContent === '删除'));
+  await row()[1].listeners.click();
+  assert.match(ui.byId('snapshotStatus').textContent,/写入失败/);
+  await load();
+  await row()[1].listeners.click();
+  assert.equal(calls[1].command,'change_snapshot');
+  assert.equal(calls[1].action,'rescue');
+  assert.equal(calls[1].snapshot,15);
+  assert.ok(row().some(b => b.textContent === '删除'));
+  assert.ok(!row().some(b => b.textContent === '保全暂存文件'));
+});
+
+test('快照比较支持分页、空文件和按来源导出，退出后释放缓存', async () => {
+  const ui = desktop([share('A', [])]);
+  const el = ui.byId;
+  const calls = [];
+  const summary = { added:1, removed:1, modified:49, unchanged:10 };
+  ui.core.invoke = async (command, args) => {
+    if (command === 'storage_options') return { block_store:true };
+    if (command === 'index_sizes') return [0,0];
+    calls.push({ command, ...args });
+    if (command === 'local_snapshots') return { items: [20,19].map(id => ({ id, trash:false, files:60, bytes:10, created_ms:1 })) };
+    if (command === 'compare_snapshots') return { generation:7, page:{summary, more:true, items:[
+      {path:'empty',before:0,after:null}, {path:'new',before:null,after:0}, {path:'<title>',before:2,after:2},
+    ]}};
+    if (command === 'comparison_page') return args.offset === null ? null : {summary,more:false,items:[{path:'tail',before:3,after:4}]};
+    if (command === 'export_snapshot') return '完成';
+    throw Error(command);
+  };
+  const rows = () => el('snapshotItems').children;
+  const click = (children,text) => children.find(b => b.textContent === text).listeners.click();
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  await el('snapshotList').listeners.click();
+  await click(rows()[1].children,'比较');
+  await click(rows()[1].children,'与此快照比较');
+  assert.deepEqual(calls.at(-1),{command:'compare_snapshots',id:'A',base:19,target:20});
+  assert.match(el('snapshotStatus').textContent,/快照 #19 → 快照 #20/);
+  assert.match(rows()[0].children[0].textContent,/已移除.*来源 #19/);
+  assert.match(rows()[1].children[0].textContent,/新增.*来源 #20/);
+  assert.match(rows()[2].children[0].textContent,/已修改.*<title>/);
+  await click(rows(),'下一页');
+  assert.equal(calls.at(-1).offset,50);
+  assert.equal(calls.at(-1).generation,7);
+  await click(rows()[0].children,'导出到仓库外');
+  assert.ok(calls.some(c => c.command==='comparison_page' && c.offset===null && c.generation===7));
+  assert.deepEqual(calls.find(c => c.command==='export_snapshot'),{command:'export_snapshot',id:'A',snapshot:19,selection:'tail'});
+  await click(rows()[0].children,'比较');
+  await click(rows(),'与本机目录比较');
+  assert.equal(calls.at(-1).target,null);
+  assert.match(el('snapshotStatus').textContent,/缺少不代表远端已删除/);
+  assert.equal(rows()[1].children,undefined);
+  assert.match(rows()[1].textContent,/新增/);
+  ui.closeSettings();
+  assert.deepEqual(calls.at(-1),{command:'comparison_page',id:'A',generation:7,offset:null});
+  assert.ok(!calls.some(c => c.command==='change_snapshot'));
+});
+
+test('切换仓库后忽略迟到的快照比较并释放原结果', async () => {
+  const ui = desktop([share('A', []),share('B', [])]);
+  let finish, released;
+  ui.core.invoke = async (command,args) => {
+    if (command === 'storage_options') return {block_store:true};
+    if (command === 'index_sizes') return [0,0];
+    if (command === 'local_snapshots') return {items:[{id:5,trash:false,files:1,bytes:1,created_ms:1}]};
+    if (command === 'compare_snapshots') return new Promise(resolve => { finish=resolve; });
+    if (command === 'comparison_page') released={...args};
+  };
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  await ui.byId('snapshotList').listeners.click();
+  const box=ui.byId('snapshotItems');
+  await box.children[0].children.find(b=>b.textContent==='比较').listeners.click();
+  const pending=box.children[0].listeners.click();
+  await ui.openRepoSettings(ui.state.repos[1].id);
+  finish({generation:6,page:{more:true}});
+  await pending;
+  assert.deepEqual(released,{id:'A',generation:6,offset:null});
+  assert.equal(ui.byId('snapshotPanel').hidden,true);
+  assert.equal(box.children.length,0);
+});
+
+test('离线期间改为固定再取消固定，只更新策略并在上线后继承最新选择', async () => {
+  const repo=share('A',[{path:'doc',holders:['nas'],content_hash:'first'}]);
+  const ui=desktop([repo]);
+  const id=ui.getActiveRepo().files[0].id;
+  await ui.startDownload(id);
+  await ui.setEntryAvailability(id,'pinned');
+  await ui.setEntryAvailability(id,'offline');
+  assert.deepEqual(ui.calls.filter(c=>c.command==='set_availability').map(c=>c.availability),['pinned','offline']);
+  repo.index.files[0].content_hash='latest';
+  const edges=[{share:'A',first:'local',second:'nas'}];
+  await Promise.all([ui.updateSharedConnections(edges),ui.updateSharedConnections(edges)]);
+  assert.deepEqual(ui.calls.filter(c=>c.command==='download_file'),[{command:'download_file',id:'A',path:'doc',inherit:true}]);
+});
+
+test('批量固定返回时重新读取索引，已落盘文件不重复下载',async()=>{
+  const repo=share('A',[{path:'ready',holders:['nas']}]);
+  const ui=desktop([repo]);
+  await ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+  const invoke=ui.core.invoke;
+  ui.core.invoke=async(cmd,args)=>{
+    if(cmd==='pin_paths') repo.index.files[0].local=true;
+    return invoke(cmd,args);
+  };
+  ui.state.selectedIds.add(ui.getActiveRepo().files[0].id);
+  await ui.batchPinSelected();
+  assert.ok(!ui.calls.some(c=>c.command==='download_file'));
+  assert.equal(Object.keys(ui.state.activeDownloads).length,0);
+});
+
+test('无法停止正在保存的下载时不执行释放操作',async()=>{
+  const ui=desktop([share('A',[{path:'live',holders:['nas']}])]);
+  await ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+  const id=ui.getActiveRepo().files[0].id;
+  const invoke=ui.core.invoke;
+  let finish;
+  ui.core.invoke=async(cmd,args)=>{
+    if (cmd==='download_file') return new Promise(resolve=>{finish=resolve;});
+    if (cmd==='cancel_download') return false;
+    return invoke(cmd,args);
+  };
+  const download=ui.startDownload(id);
+  await ui.freeLocalSpace(id);
+  assert.ok(!ui.calls.some(c=>c.command==='set_availability'));
+  finish(0);
+  await download;
+  assert.equal(ui.state.activeDownloads[id],undefined);
+});
+
+test('文件菜单按仓库和文件浏览历史，翻页保持筛选，副本不覆盖原文件', async () => {
+  const path = '目录/记录.txt';
+  const ui = desktop([share('A', [{ path, local:true }]), share('B', [{ path, local:true }])]);
+  const el = ui.byId;
+  const invoke = ui.core.invoke;
+  const actions = [];
+  ui.core.invoke = async (command, args) => {
+    if (command === 'storage_options') return { block_store:true, history_limit:100 };
+    if (command === 'index_sizes') return [0,0];
+    if (command === 'local_versions') {
+      actions.push({...args});
+      if (args.action === 'copy') return 'Recovered-8-restore-abc';
+      return { stored_bytes:30, logical_bytes:60, history_count:51, next_before:args.before ? null : 9,
+        versions:[{ id:args.before ? 8 : 9, path, recorded_ms:1, size:5 }] };
+    }
+    return invoke(command, args);
+  };
+  const folder = ui.state.repos[1].files[0];
+  const file = folder.children[0];
+  for (const item of [folder,file]) {
+    ui.openContextMenu(item.id, ui.state.repos[1].id, {preventDefault(){},stopPropagation(){}});
+    assert.equal(el('contextMenu').innerHTML.includes('本机历史版本'), item === file);
+  }
+  await ui.openFileHistory(file.id);
+  assert.deepEqual(actions[0], {id:'B',action:'list',version:null,path});
+  assert.match(el('historyStats').textContent,/记录.txt/);
+  assert.doesNotMatch(el('historyStats').textContent,/块数据/);
+  await el('historyNext').listeners.click();
+  assert.deepEqual(actions[1], {id:'B',action:'list',version:null,path,before:9});
+  const copy = el('historyItems').children[0].children[2];
+  copy.listeners.click();
+  assert.equal(actions.length,2);
+  await copy.listeners.click();
+  assert.deepEqual(actions[2], {id:'B',action:'copy',version:8,path});
+  assert.match(el('historyStats').textContent,/Recovered-8/);
+  await el('showHistory').listeners.click();
+  assert.deepEqual(actions[3], {id:'B',action:'list',version:null});
+  assert.match(el('historyStats').textContent,/块数据/);
+});
+
+test('启动时仅提示未能打开的仓库，其他仓库仍可浏览', async () => {
+  const ui = desktop([share('A', [{path:'file.txt',local:true}])]);
+  let issues = [];
+  const invoke = ui.core.invoke;
+  ui.core.invoke = (command,args) => command === 'startup_issues' ? Promise.resolve(issues) : invoke(command,args);
+  await ui.reportStartupIssues();
+  assert.deepEqual(ui.messages,[]);
+  issues = ['改名中断，请核对原文件', '另一个目录暂时无法访问'];
+  await ui.reportStartupIssues();
+  assert.deepEqual(ui.messages,['部分同步文件夹未能打开']);
+  assert.deepEqual(ui.visible(),['file.txt']);
 });

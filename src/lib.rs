@@ -7,7 +7,9 @@ mod hosts;
 mod network;
 mod peer;
 mod presence;
+mod rename;
 mod share_code;
+pub mod snapshots;
 mod storage;
 mod thumbnail;
 pub use storage::{Availability, IndexQuality, StorageOptions};
@@ -550,10 +552,10 @@ impl HostedShare {
         };
         let catalog = Catalog::open(&self.state)?;
         catalog.set_evicted(&entry, holder)?;
-        if let Err(error) = root.remove_file(path) {
+        if let Err(error) = folder::remove_verified(&root, &self.state, path, &entry.hash) {
             catalog.clear_evicted(path)?;
             let _ = client.hold(holder, &entry, false).await;
-            return Err(error.into());
+            return Err(error);
         }
         blocks::forget(&self.state, path, None)?;
         Ok(entry.size)

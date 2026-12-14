@@ -257,30 +257,71 @@ byId('fileCardView').addEventListener('keydown', event => {
 
 function revokePreviews() {
   previewEpoch += 1;
-  for (const url of previews.values()) if (url) URL.revokeObjectURL(url);
+  const player = byId('audioPreview');
+  if (player.src) {
+    player.pause();
+    player.removeAttribute('src');
+    player.load();
+    player.hidden = true;
+  }
+  for (const preview of previews.values()) if (preview.url) URL.revokeObjectURL(preview.url);
   previews.clear();
   pendingPreviews.clear();
+}
+
+// The native command returns a bounded clip with a canonical 16-bit PCM header.
+function wavPreview(bytes) {
+  const view = new DataView(bytes);
+  const rate = view.getUint32(24, true);
+  const count = view.getUint32(40, true) / 2;
+  const seconds = count / (rate * view.getUint16(22, true));
+  const peaks = Array(48).fill(0);
+  for (let i = 0; i < count; i++) {
+    const bucket = Math.floor(i * peaks.length / count);
+    peaks[bucket] = Math.max(peaks[bucket], Math.abs(view.getInt16(44 + i * 2, true)));
+  }
+  return {
+    audio: { duration: seconds.toFixed(1) + ' 秒', codec: 'PCM 16 bit', sampleRate: rate + ' Hz',
+      peaks: peaks.map(value => Math.max(3, Math.round(value * 100 / 32768))) },
+    url: URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' })),
+  };
 }
 
 const drawInspector = window.renderInspector;
 window.renderInspector = function renderInspector() {
   const found = findItemAcrossRepos(state.inspectedId);
   const item = found?.item;
-  const key = item?.previewType ? item.id + '/' + item.contentHash + '/' + item.availability : null;
+  const kind = item?.availability === 'local' && item.contentPreview;
+  const command = kind === 'text' ? 'preview_text' : kind === 'wav' ? 'preview_wav' : item?.previewType ? 'preview_file' : null;
+  const key = command ? item.id + '/' + item.contentHash + '/' + item.availability : null;
   if (key !== inspectedPreview) {
     revokePreviews();
     inspectedPreview = key;
   }
-  if (item?.previewType) item.previewImage = previews.get(item.id);
+  if (command) {
+    const preview = previews.get(item.id);
+    item.previewImage = command === 'preview_file' ? preview?.url : null;
+    item.previewCode = preview?.text;
+    item.previewAudio = preview?.audio;
+    item.previewError = preview?.error;
+    const player = byId('audioPreview');
+    if (preview?.audio && player.src !== preview.url) {
+      player.src = preview.url;
+      player.hidden = false;
+    }
+  }
   drawInspector();
-  if (!item?.previewType || previews.has(item.id) || pendingPreviews.has(item.id)) return;
+  if (!command || previews.has(item.id) || pendingPreviews.has(item.id)) return;
   const epoch = previewEpoch;
   pendingPreviews.set(item.id, epoch);
-  void invoke('preview_file', { id: found.repo.backendId, path: item.path }).then((bytes) => {
+  void invoke(command, { id: found.repo.backendId, path: item.path }).then((bytes) => {
     if (epoch !== previewEpoch) return;
-    previews.set(item.id, URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: item.previewType })));
+    if (kind === 'text') previews.set(item.id, { text: bytes });
+    else if (kind === 'wav') previews.set(item.id, wavPreview(bytes));
+    else previews.set(item.id, { url: URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: item.previewType })) });
   }).catch(() => {
-    if (epoch === previewEpoch) previews.set(item.id, null);
+    if (epoch === previewEpoch) previews.set(item.id, { error: kind === 'wav' ? '仅支持本机 16 位 PCM WAV 单声道或双声道' :
+      kind === 'text' ? '无法读取文本，请检查文件或 UTF-8 编码' : '无法读取图片' });
   }).finally(() => {
     if (pendingPreviews.get(item.id) === epoch) pendingPreviews.delete(item.id);
     if (epoch === previewEpoch && state.inspectedId === item.id) window.renderInspector();
@@ -322,7 +363,10 @@ function reconcileDownloads() {
   for (const job of downloads.values()) {
     if (job.phase === 'running' || job.phase === 'stopping') continue;
     const found = current.get(job.id);
-    if (!found || found.item.contentHash !== job.item.contentHash || found.item.availability === 'local') {
+    // One-shot downloads bind to a version. Persistent availability requests
+    // follow the path to the latest version, including while all peers are offline.
+    const replaced = found && found.item.contentHash !== job.item.contentHash;
+    if (!found || (replaced && job.policy !== 'inherit') || found.item.availability === 'local') {
       if (!found || found.item.availability !== 'local') invalid++;
       removeJob(job);
       continue;
@@ -359,6 +403,19 @@ function enqueueDownloads(files, policy) {
   return runDownloads();
 }
 
+function enqueuePolicyDownloads(ids) {
+  const files = [];
+  for (const repo of state.repos) {
+    for (const item of collectAllFiles(repo.files)) {
+      if (!ids.has(item.id) || item.availability !== 'cloud') continue;
+      const job = downloads.get(item.id);
+      if (job) job.policy = 'inherit';
+      else if (!state.activeDownloads[item.id]) files.push({ repo, item });
+    }
+  }
+  if (files.length) return enqueueDownloads(files, 'inherit');
+}
+
 async function runDownloads() {
   let completed = 0, started = 0;
   const failures = [];
@@ -374,8 +431,7 @@ async function runDownloads() {
       started++;
       try {
         const args = { id: repo.backendId, path: item.path };
-        if (policy === 'inherit') args.inherit = true;
-        else if (policy === 'pinned' || (!policy && item.alwaysOffline)) args.pinned = true;
+        if (policy === 'inherit' || item.alwaysOffline) args.inherit = true;
         await invoke('download_file', args);
         completed++;
       } catch (error) {
@@ -423,12 +479,55 @@ function batchDownloadSelected() {
   return enqueueDownloads(files);
 }
 
+let pinningSelection = false;
+async function batchPinSelected() {
+  if (pinningSelection || !state.selectedIds.size) return;
+  const groups = [];
+  for (const repo of state.repos) {
+    const paths = [], files = [];
+    function visit(items, covered) {
+      for (const item of items) {
+        const selected = state.selectedIds.has(item.id);
+        if (selected && !covered) paths.push(item.path);
+        if (item.type === 'folder') visit(item.children, covered || selected);
+        else if (covered || selected) files.push(item.id);
+      }
+    }
+    visit(repo.files, false);
+    if (paths.length) groups.push({ repo, paths, files });
+  }
+  pinningSelection = true;
+  const downloadsToStart = new Set(), failures = [];
+  let saved = 0;
+  try {
+    clearSelection();
+    for (const { repo, paths, files } of groups) {
+      try {
+        await invoke('pin_paths', { id: repo.backendId, paths });
+        saved += paths.length;
+        for (const id of files) downloadsToStart.add(id);
+      } catch (error) {
+        failures.push(`${repo.name} · ${error}`);
+      }
+    }
+    if (failures.length) notices.error('部分仓库未能更新固定策略', failures.join('\n'));
+    if (saved) {
+      toasts.success(`已为 ${saved} 项设置始终离线`);
+      // Refresh policy badges even if all holders are offline.
+      await loadFolders().catch(error => notices.error('刷新文件列表失败', error));
+      return enqueuePolicyDownloads(downloadsToStart);
+    }
+  } finally {
+    pinningSelection = false;
+  }
+}
+
 async function cancelDownload(id, event, grouped = false) {
   event?.stopPropagation();
   const found = findItemAcrossRepos(id);
   const job = downloads.get(id);
   const active = state.activeDownloads[id];
-  if (!found || !active || active.phase === 'stopping') return;
+  if (!found || !active || active.phase === 'stopping') return false;
   const phase = job?.phase;
   const queued = phase === 'waiting' || phase === 'queued';
   // Change phase synchronously so an online event cannot start a cancelled job.
@@ -446,8 +545,10 @@ async function cancelDownload(id, event, grouped = false) {
       if (job) removeJob(job);
       else if (state.activeDownloads[id] === active) delete state.activeDownloads[id];
       if (!grouped) toasts.info('已停止下载 ' + found.item.name);
+      return true;
     } else {
       toasts.info('下载已结束或正在保存文件');
+      return false;
     }
   } catch (error) {
     if (job && downloads.get(id) === job) {
@@ -456,6 +557,7 @@ async function cancelDownload(id, event, grouped = false) {
       if (queued) void reconcileDownloads();
     } else delete active.phase;
     notices.error('停止下载失败', error);
+    return false;
   } finally {
     if (!grouped) redraw();
   }
@@ -479,9 +581,6 @@ function freeLocalSpace(id, event) {
 async function setEntryAvailability(id, availability) {
   const found = findItemAcrossRepos(id);
   if (!found) return;
-  if (found.item.type === 'file' && found.item.availability === 'cloud' && availability !== 'online') {
-    return enqueueDownloads([found], availability);
-  }
   return applyAvailability(found.repo, found.item.path, availability, id);
 }
 
@@ -499,13 +598,17 @@ async function applyAvailability(repo, path, availability, id) {
       (!path || item.path === path || item.path.startsWith(path + '/')));
     if (availability === 'online') {
       for (const item of files) {
-        if (state.activeDownloads[item.id]) await cancelDownload(item.id);
+        if (state.activeDownloads[item.id] && !await cancelDownload(item.id)) {
+          throw new Error('下载未能停止或正在保存，未执行释放。请刷新后重试。');
+        }
       }
     }
     const deferDownloads = availability !== 'online' && files.some(item => item.availability === 'cloud');
     await invoke('set_availability', { id: repo.backendId, path, availability, deferDownloads });
     if (deferDownloads) {
-      await enqueueDownloads(files.map(item => ({ repo, item })), 'inherit');
+      // The policy is persisted. Do not prevent another policy change for
+      // the whole duration of the data transfer.
+      void enqueuePolicyDownloads(new Set(files.map(item => item.id)));
     }
     toasts.success(availability === 'online' ? '已释放本地空间' : '已更新可用性');
   } catch (error) {
@@ -544,7 +647,7 @@ function openDelete(id) {
     expected: Object.fromEntries(files.map(file => [file.path, file.contentHash])) };
   byId('deleteTarget').textContent = `${repo.name} / ${item.path}（${files.length} 个文件）`;
   byId('deleteBackup').textContent = repo.backupDeleted
-    ? '本机已开启备份，文件保留在 .RustSync/backup。' : '本机未开启备份，删除后无法从本机备份恢复。';
+    ? '本机已开启备份。已下载的文件在启用分块保存时进入本机回收站，否则保留在 .RustSync/backup。' : '本机未开启备份，删除后无法从本机备份恢复。';
   deleteDialog.showModal();
   toasts.attachToModal(deleteDialog);
 }
@@ -979,6 +1082,7 @@ async function loadNetwork() {
 }
 
 function openAppSettings() {
+  releaseComparison();
   const { address, port } = socketParts(network.bind);
   listenAddressInput.value = address;
   listenAddressInput.setCustomValidity('');
@@ -1051,13 +1155,24 @@ async function readIndexSizes(view) {
   }
 }
 
-async function openRepoSettings(repoId) {
+function openFileHistory(id) {
+  const found = findItemAcrossRepos(id);
+  if (found?.item.type === 'file') return openRepoSettings(found.repo.id, found.item.path);
+}
+
+async function openRepoSettings(repoId, historyPath = null) {
   const repo = state.repos.find(item => item.id === repoId);
   if (!repo) return;
   closeRepoMenus();
   selectRepo(repoId);
-  const view = storageView = { id: repo.backendId, sizesRequest: 0 };
+  releaseComparison();
+  const view = storageView = { id: repo.backendId, sizesRequest: 0, historyPath };
+  byId('snapshotPanel').hidden = true;
+  byId('snapshotItems').replaceChildren();
+  for (const id of snapshotControls) byId(id).disabled = false;
   byId('historyPanel').hidden = true;
+  byId('historyPrev').hidden = byId('historyNext').hidden = true;
+  byId('showHistory').textContent = historyPath ? '查看全部版本' : '查看版本';
   byId('verifyPanel').hidden = true;
   byId('verifyBlocks').disabled = false;
   byId('historyItems').replaceChildren();
@@ -1067,6 +1182,7 @@ async function openRepoSettings(repoId) {
   setStorageBusy(true);
   displayStorageOptions({ idle_days: 0, thumbnails: false, metadata: false });
   byId('storageSaveStatus').textContent = '正在读取设置…';
+  const history = historyPath ? showHistory(view) : null;
   try {
     const [options] = await Promise.all([invoke('storage_options', { id: view.id }), readIndexSizes(view)]);
     if (storageView !== view) return;
@@ -1078,6 +1194,12 @@ async function openRepoSettings(repoId) {
     if (storageView !== view) return;
     byId('storageSaveStatus').textContent = '无法读取设置，请重新打开文件夹设置。';
     notices.error('读取存储设置失败', error);
+  }
+  if (history) {
+    await history;
+    if (storageView === view && state.settingsScope === 'repo') {
+      byId('historyPanel').scrollIntoView?.({ block: 'center' });
+    }
   }
 }
 
@@ -1211,9 +1333,9 @@ byId('verifyBlocks').addEventListener('click', async () => {
   try {
     const report = await invoke('verify_local_blocks', { id: view.id });
     if (storageView !== view) return;
-    const summary = report.versions + ' 个版本，' + report.blocks + ' 个数据块';
+    const summary = report.versions + ' 个版本，' + (report.objects ? report.objects + ' 个快照或回收站对象，' : '') + report.blocks + ' 个数据块';
     status.textContent = report.damaged ? summary + '，发现 ' + report.damaged + ' 个异常版本'
-      : report.versions ? '校验通过，' + summary : '尚无本机分块版本。';
+      : report.versions || report.objects ? '校验通过，' + summary : '尚无本机分块版本。';
     if (report.orphan_blocks) status.textContent += ' · ' + report.orphan_blocks + ' 个无引用块';
     if (report.damaged > report.issues.length) status.textContent += ' · 仅列出前 ' + report.issues.length + ' 项';
     byId('verifyIssues').replaceChildren(...report.issues.map(message => {
@@ -1228,7 +1350,212 @@ byId('verifyBlocks').addEventListener('click', async () => {
   }
 });
 
-async function showHistory(view, action = 'list', version = null, cursors = []) {
+const snapshotControls = ['snapshotCreate', 'snapshotTrash', 'snapshotList', 'snapshotPrev', 'snapshotNext'];
+
+function snapshotButton(text, onClick) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'settings-button';
+  button.textContent = text;
+  button.addEventListener('click', onClick);
+  return button;
+}
+
+async function showSnapshotFiles(view, item, cursors = []) {
+  if (view !== storageView || view.snapshotBusy) return;
+  view.snapshotBusy = true;
+  const box = byId('snapshotItems');
+  const status = byId('snapshotStatus');
+  byId('snapshotPrev').hidden = byId('snapshotNext').hidden = true;
+  const back = snapshotButton('返回快照', () => showSnapshots(view, false, view.snapshotPage.cursors));
+  box.replaceChildren(back);
+  status.textContent = '正在读取快照清单…';
+  try {
+    const entries = await invoke('snapshot_entries', { id: view.id, snapshot: item.id, after: cursors.at(-1) ?? null });
+    if (storageView !== view) return;
+    status.textContent = `快照 #${item.id} · ${item.files} 个文件 · 第 ${cursors.length + 1} 页`;
+    box.scrollTop = 0;
+    for (const entry of entries.slice(0, 50)) box.append(snapshotRow(view, item, entry));
+    if (cursors.length) box.append(snapshotButton('上一页', () => showSnapshotFiles(view, item, cursors.slice(0, -1))));
+    if (entries.length > 50) box.append(snapshotButton('下一页', () => showSnapshotFiles(view, item, [...cursors, entries[49].path])));
+  } catch (error) {
+    if (storageView === view) status.textContent = '读取快照清单失败，' + String(error);
+  } finally {
+    view.snapshotBusy = false;
+  }
+}
+
+function releaseComparison(view = storageView) {
+  const generation = view?.comparison;
+  if (!generation) return;
+  view.comparison = null;
+  void invoke('comparison_page', { id: view.id, generation, offset: null }).catch(console.error);
+}
+window.releaseSnapshotComparison = releaseComparison;
+
+function comparisonTarget(view, item, base) {
+  const row = document.createElement('div');
+  row.className = 'setting-row flex-wrap';
+  const label = document.createElement('span');
+  label.textContent = `快照 #${item.id} · ${new Date(item.created_ms).toLocaleString()} · ${item.files} 个文件`;
+  row.append(label);
+  if (item.id === base) row.append(snapshotButton('取消选择', () => showSnapshots(view, false)));
+  else row.append(snapshotButton('与此快照比较', () => showComparison(view, base, item.id)));
+  return row;
+}
+
+function differenceRow(view, base, target, change) {
+  const missing = target === null ? '本机缺少' : '已移除';
+  const kind = change.before === null ? '新增' : change.after === null ? missing : '已修改';
+  const size = value => value === null ? '无' : formatBytes(value);
+  const description = `${kind} · ${change.path} · ${size(change.before)} → ${size(change.after)}`;
+  const source = change.before === null ? target : base;
+  if (source !== null) {
+    return snapshotRow(view, { id: source, trash: false }, {
+      path: change.path, description: description + ` · 操作来源 #${source}`,
+    });
+  }
+  const label = document.createElement('div');
+  label.className = 'setting-row break-all';
+  label.textContent = description;
+  return label;
+}
+
+async function showComparison(view, base, target, offset = 0, generation = null) {
+  if (view !== storageView || view.snapshotBusy) return;
+  const status = byId('snapshotStatus');
+  const box = byId('snapshotItems');
+  view.snapshotBusy = true;
+  for (const id of snapshotControls) byId(id).disabled = true;
+  byId('snapshotPrev').hidden = byId('snapshotNext').hidden = true;
+  box.replaceChildren();
+  status.textContent = target === null && !generation
+    ? '正在读取并校验本机工作目录，文件较多时可能需要几分钟…' : '正在比较快照…';
+  const current = () => view === storageView && state.settingsScope === 'repo';
+  try {
+    let page;
+    if (generation === null) {
+      const result = await invoke('compare_snapshots', { id: view.id, base, target });
+      page = result.page;
+      generation = result.generation;
+      if (page.more) view.comparison = generation;
+    } else {
+      page = await invoke('comparison_page', { id: view.id, generation, offset });
+    }
+    if (!current()) return releaseComparison(view);
+    const { added, removed, modified, unchanged } = page.summary;
+    const dest = target === null ? '本机工作目录' : '快照 #' + target;
+    status.textContent = `快照 #${base} → ${dest} · 新增 ${added} · 修改 ${modified} · ${target === null ? '本机缺少' : '移除'} ${removed} · 未变 ${unchanged}`;
+    if (target === null) status.textContent += '。只比较本机已下载的文件，缺少不代表远端已删除。';
+    if (added + modified + removed === 0) status.textContent += ' 文件内容一致。';
+    else status.textContent += ` 第 ${offset / 50 + 1} 页`;
+    box.scrollTop = 0;
+    for (const change of page.items) box.append(differenceRow(view, base, target, change));
+    if (offset > 0) box.append(snapshotButton('上一页', () => showComparison(view, base, target, offset - 50, generation)));
+    if (page.more) box.append(snapshotButton('下一页', () => showComparison(view, base, target, offset + 50, generation)));
+  } catch (error) {
+    if (current()) status.textContent = '比较失败，' + String(error);
+  } finally {
+    view.snapshotBusy = false;
+    if (view === storageView) {
+      for (const id of snapshotControls) byId(id).disabled = false;
+      box.append(snapshotButton('返回快照', () => showSnapshots(view, false, view.snapshotPage.cursors)));
+    }
+  }
+}
+
+function snapshotRow(view, item, entry = null) {
+  const row = document.createElement('div');
+  row.className = 'setting-row flex-wrap';
+  const label = document.createElement('span');
+  label.className = 'break-all';
+  if (entry) {
+    label.textContent = entry.description ?? (entry.path + ' · ' + formatBytes(entry.size));
+    if (entry.hash) label.title = entry.hash;
+  } else {
+    const title = item.trash ? `#${item.id} · ${item.first_path}` : `快照 #${item.id} · ${item.files} 个文件`;
+    label.textContent = title + ' · ' + new Date(item.created_ms).toLocaleString() + ' · ' + formatBytes(item.bytes);
+  }
+  row.append(label);
+  if (item.pending) {
+    label.textContent += ' · 删除中断，暂存文件待核验';
+    row.append(snapshotButton('保全暂存文件', () => showSnapshots(view, true, [], { action: 'rescue', snapshot: item.id })));
+  }
+  for (const [action, text, confirm] of [['recover', '恢复副本', '确认恢复并同步'], ['remove', '删除', '确认永久删除']]) {
+    if ((entry || item.pending) && action === 'remove') continue;
+    const button = snapshotButton(text, () => {
+      if (button.textContent === confirm) return showSnapshots(view, item.trash, [], { action, snapshot: item.id, selection: entry?.path });
+      button.textContent = confirm;
+      button.addEventListener('blur', () => { button.textContent = text; }, { once: true });
+    });
+    row.append(button);
+  }
+  if (!state.android) row.append(snapshotButton('导出到仓库外', () =>
+    showSnapshots(view, item.trash, view.snapshotPage.cursors, { action: 'export', snapshot: item.id, selection: entry?.path })));
+  if (!entry && !item.trash) {
+    row.append(snapshotButton('比较', () => showSnapshots(view, false, view.snapshotPage.cursors, { base: item.id })));
+    row.append(snapshotButton('浏览文件', () => showSnapshotFiles(view, item)));
+  }
+  return row;
+}
+
+async function showSnapshots(view, trash, cursors = [], options = {}) {
+  const { action = null, snapshot = null, selection = null, base = null } = options;
+  if (!view || view !== storageView || view.snapshotBusy) return;
+  releaseComparison(view);
+  view.snapshotBusy = true;
+  const status = byId('snapshotStatus');
+  const title = trash ? '本机回收站' : '本机快照';
+  const items = byId('snapshotItems');
+  byId('snapshotPanel').hidden = false;
+  for (const id of snapshotControls) byId(id).disabled = true;
+  byId('snapshotPrev').hidden = byId('snapshotNext').hidden = true;
+  items.replaceChildren();
+  status.textContent = action ? '正在处理，请勿关闭应用…' : '正在读取' + title + '…';
+  let result = '';
+  try {
+    if (action) {
+      result = action === 'export'
+        ? await invoke('export_snapshot', { id: view.id, snapshot, selection })
+        : await invoke('change_snapshot', { id: view.id, action, snapshot, selection });
+      if (view !== storageView) return;
+      if (result) toasts.success(result);
+    }
+    const page = await invoke('local_snapshots', { id: view.id, trash, before: cursors.at(-1) ?? null });
+    if (view !== storageView) return;
+    view.snapshotPage = { trash, cursors, next: page.next_before, base };
+    byId('snapshotPrev').hidden = !cursors.length;
+    byId('snapshotNext').hidden = !page.next_before;
+    items.scrollTop = 0;
+    if (base !== null) {
+      status.textContent = `基准快照 #${base} · 选择另一份快照，或比较本机目录中的所有普通文件。`;
+      items.append(snapshotButton('与本机目录比较', () => showComparison(view, base, null)));
+      for (const item of page.items) items.append(comparisonTarget(view, item, base));
+      return;
+    }
+    items.replaceChildren(...page.items.map(item => snapshotRow(view, item)));
+    status.textContent = [result, title, page.items.length ? `第 ${cursors.length + 1} 页` : '暂无记录'].filter(Boolean).join(' · ');
+  } catch (error) {
+    if (storageView === view) status.textContent = (result ? result + ' 刷新列表失败，' : title + '操作失败，') + String(error);
+  } finally {
+    view.snapshotBusy = false;
+    if (storageView === view) for (const id of snapshotControls) byId(id).disabled = false;
+  }
+}
+
+byId('snapshotCreate').addEventListener('click', () => showSnapshots(storageView, false, [], { action: 'create' }));
+byId('snapshotList').addEventListener('click', () => showSnapshots(storageView, false));
+byId('snapshotTrash').addEventListener('click', () => showSnapshots(storageView, true));
+byId('snapshotPrev').addEventListener('click', () => {
+  const page = storageView?.snapshotPage;
+  if (page?.cursors.length) return showSnapshots(storageView, page.trash, page.cursors.slice(0, -1), { base: page.base });
+});
+byId('snapshotNext').addEventListener('click', () => {
+  const page = storageView?.snapshotPage;
+  if (page?.next) return showSnapshots(storageView, page.trash, [...page.cursors, page.next], { base: page.base });
+});
+
+async function showHistory(view, action = 'list', version = null, cursors = [], expected = null) {
   if (!view || view.readingHistory || storageView !== view) return;
   view.readingHistory = true;
   const stats = byId('historyStats');
@@ -1236,8 +1563,16 @@ async function showHistory(view, action = 'list', version = null, cursors = []) 
   stats.textContent = '正在读取本机版本…';
   try {
     const before = cursors.at(-1);
-    const data = await invoke('local_versions', { id: view.id, action, version, ...(before ? { before } : {}) });
+    const path = view.historyPath;
+    const data = await invoke('local_versions', {
+      id: view.id, action, version, ...(before ? { before } : {}), ...(path ? { path } : {}),
+      ...(expected ? { expected } : {}),
+    });
     if (storageView !== view) return;
+    if (action === 'copy') {
+      stats.textContent = '已恢复到 ' + data + '，下一轮同步将添加此副本。';
+      return;
+    }
     const rows = data.versions.filter(v => !v.current);
     view.historyCursors = cursors;
     view.nextBefore = data.next_before;
@@ -1245,8 +1580,9 @@ async function showHistory(view, action = 'list', version = null, cursors = []) 
     byId('historyNext').hidden = !data.next_before;
     byId('historyItems').scrollTop = 0;
     stats.textContent = (action === 'restore' ? '已恢复，下一轮同步将提交变更。' : '') +
-      '块数据 ' + formatBytes(data.stored_bytes) + ' / 原始内容 ' + formatBytes(data.logical_bytes) +
+      (path ? '本机文件 ' + path : '块数据 ' + formatBytes(data.stored_bytes) + ' / 原始内容 ' + formatBytes(data.logical_bytes)) +
       (data.history_count || rows.length ? ' · 共 ' + (data.history_count ?? rows.length) + ' 个历史版本 · 第 ' + (cursors.length + 1) + ' 页' : ' · 暂无历史版本');
+    if (path && !data.history_count && !rows.length) stats.textContent += '。更早或已删除的记录可在全部版本中查找。';
     byId('historyItems').replaceChildren(...rows.map(v => {
       const row = document.createElement('div');
       row.className = 'setting-row';
@@ -1254,16 +1590,19 @@ async function showHistory(view, action = 'list', version = null, cursors = []) 
       label.className = 'break-all';
       label.textContent = v.path + ' · ' + new Date(v.recorded_ms).toLocaleString() + ' · ' + formatBytes(v.size);
       row.append(label);
-      for (const [op, name] of [['restore', '恢复'], ['remove', '删除']]) {
+      for (const [op, name] of [['restore', '恢复'], ['copy', '恢复副本'], ['remove', '删除']]) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'settings-button';
         button.textContent = name;
         button.addEventListener('click', () => {
           if (button.textContent === name) {
-            button.textContent = op === 'restore' ? '确认覆盖本机文件' : '确认删除此版本';
+            button.textContent = { restore: '确认覆盖本机文件', copy: '确认新建同步副本', remove: '确认删除此版本' }[op];
             button.addEventListener('blur', () => { button.textContent = name; }, { once: true });
-          } else void showHistory(view, op, v.id);
+          } else {
+            button.textContent = name;
+            return showHistory(view, op, v.id, [], op === 'restore' ? v.path : null);
+          }
         });
         row.append(button);
       }
@@ -1273,7 +1612,13 @@ async function showHistory(view, action = 'list', version = null, cursors = []) 
     if (storageView === view) stats.textContent = '本机版本操作失败，' + String(error);
   } finally { view.readingHistory = false; }
 }
-byId('showHistory').addEventListener('click', () => showHistory(storageView));
+byId('showHistory').addEventListener('click', () => {
+  const view = storageView;
+  if (!view || view.readingHistory) return;
+  view.historyPath = null;
+  byId('showHistory').textContent = '查看版本';
+  return showHistory(view);
+});
 byId('historyPrev').addEventListener('click', () => {
   const view = storageView;
   if (view?.historyCursors?.length) return showHistory(view, 'list', null, view.historyCursors.slice(0, -1));
@@ -1454,10 +1799,10 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 });
 
 const actions = {
-  startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
+  startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, openFileHistory, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
   openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync,
   cancelDownload, stopFolderDownloads,
-  batchPinSelected: () => notices.pending('批量设为始终离线'),
+  batchPinSelected,
 };
 Object.assign(window, actions);
 
@@ -1510,6 +1855,18 @@ function configureAndroid() {
   }
 }
 
+async function reportStartupIssues() {
+  try {
+    const issues = await invoke('startup_issues');
+    if (issues?.length) {
+      notices.error('部分同步文件夹未能打开', issues.join('\n\n') +
+        '\n\n这些文件夹的设置已保留。请核对文件和路径，解决问题后重新启动应用。', { blocking: true });
+    }
+  } catch (error) {
+    notices.error('无法读取启动检查结果', error);
+  }
+}
+
 async function initialize() {
   initTheme();
   updateRepositories();
@@ -1528,6 +1885,7 @@ async function initialize() {
     byId('localNodeId').textContent = id;
     const view = localStorage.getItem('rustsync-file-view');
     if (['list', 'tiles', 'grid'].includes(view)) state.fileView = view;
+    void reportStartupIssues();
     await Promise.all([loadFolders(), sampleTransfers()]);
     setInterval(async () => {
       if (readingTransfers) return;
