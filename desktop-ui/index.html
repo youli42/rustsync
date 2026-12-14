@@ -815,7 +815,14 @@
       <span class="grow meta" id="reviewStatus" role="status"></span>
       <button id="reviewExport">导出到仓库外</button>
       <button id="reviewExportB">导出 B</button>
+      <button id="reviewCopy">恢复副本</button>
+      <button id="reviewRestore" class="primary">恢复此版本</button>
     </footer>
+    <div hidden class="confirm" id="reviewConfirm">
+      <p id="reviewQuestion"></p>
+      <button id="reviewCancel">取消</button>
+      <button id="reviewApply" class="primary">确认恢复</button>
+    </div>
   </dialog>
 </body>
 </html>

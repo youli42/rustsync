@@ -928,6 +928,7 @@ enum LocalVersions {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn local_versions(
     desktop: State<'_, Desktop>,
     id: String,
@@ -936,6 +937,7 @@ async fn local_versions(
     before: Option<i64>,
     path: Option<String>,
     expected: Option<String>,
+    head: Option<i64>,
 ) -> Result<LocalVersions, String> {
     let repo = desktop.repository(&id).await?;
     let _sync = repo.mutation_guard().await?;
@@ -948,9 +950,10 @@ async fn local_versions(
             "list" => {}
             "restore" => repository
                 .folder
-                .restore_version(
+                .restore_version_at(
                     version.ok_or("缺少版本")?,
                     expected.as_deref().ok_or("缺少目标文件")?,
+                    head,
                 )
                 .map_err(message)?,
             "copy" => {

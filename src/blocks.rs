@@ -762,12 +762,21 @@ pub fn restore(directory: &Path, id: i64) -> Result<()> {
 }
 
 pub fn restore_checked(directory: &Path, id: i64, expected: Option<&str>) -> Result<()> {
+    restore_file(directory, id, expected, None)
+}
+
+fn restore_file(
+    directory: &Path,
+    id: i64,
+    expected: Option<&str>,
+    head: Option<i64>,
+) -> Result<()> {
     let state = folder::metadata_directory(directory)?;
     let _guard = catalog::Catalog::lock_replication(&state)?;
     let root = Dir::open_ambient_dir(directory, ambient_authority())?;
     let mut db = open(&state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (path, current) = restore_target(&tx, id, expected)?;
+    let (path, current) = restore_target(&tx, id, expected, head)?;
     let (mut temp, slot) = folder::temporary_slot(&root, directory, "staging")?;
     read_version(&tx, id, temp.as_file_mut())?;
     temp.as_file().sync_all()?;
@@ -788,6 +797,7 @@ fn restore_target(
     tx: &Connection,
     id: i64,
     expected: Option<&str>,
+    head: Option<i64>,
 ) -> Result<(String, Option<String>)> {
     let (path, family) = tx.query_row(
         "SELECT path,family FROM versions LEFT JOIN version_family ON version=id WHERE id=?1 AND current=0",
@@ -802,6 +812,16 @@ fn restore_target(
         "SELECT hash,family FROM versions LEFT JOIN version_family ON version=id WHERE path=?1 AND current=1",
         [&path], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?)),
     ).optional()?;
+    if let Some(head) = head {
+        let latest = tx
+            .query_row(
+                "SELECT id FROM versions WHERE path=?1 AND current=1",
+                [&path],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        ensure!(latest == Some(head), "当前版本已更新，请刷新后重新比较");
+    }
     if let Some((_, live)) = &current {
         ensure!(
             family.is_some() && family == *live,
@@ -814,16 +834,20 @@ fn restore_target(
 
 impl crate::FolderReplica {
     pub fn restore_version(&self, id: i64, expected: &str) -> Result<()> {
+        self.restore_version_at(id, expected, None)
+    }
+
+    pub fn restore_version_at(&self, id: i64, expected: &str, head: Option<i64>) -> Result<()> {
         ensure!(self.pending_storage()?.is_none(), "请先完成重建");
         if self.storage_kind()? != Some(crate::StorageKind::Blocks) {
-            return restore_checked(&self.directory, id, Some(expected));
+            return restore_file(&self.directory, id, Some(expected), head);
         }
         let state = folder::metadata_directory(&self.directory)?;
         let mut file = tempfile::tempfile_in(&state)?;
         let (path, current) = {
             let mut db = open(&state)?;
             let tx = db.transaction()?;
-            let target = restore_target(&tx, id, Some(expected))?;
+            let target = restore_target(&tx, id, Some(expected), head)?;
             read_version(&tx, id, &mut file)?;
             target
         };

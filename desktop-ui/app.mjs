@@ -1341,7 +1341,12 @@ async function readIndexSizes(view) {
 }
 
 function reviewFile(id, path, anchor, compare) {
-  return openReview({ id, path, anchor, compare, invoke, formatBytes, android: state.android });
+  return openReview({ id, path, anchor, compare, invoke, formatBytes, android: state.android,
+    onChange() {
+      if (storageView?.id === id && !byId('historyPanel').hidden) void showHistory(storageView);
+      void loadFolders().catch(error => notices.error('刷新文件列表失败', error));
+    }
+  });
 }
 
 function openFileHistory(id, compare = false) {

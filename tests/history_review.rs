@@ -30,6 +30,7 @@ async fn review_reads_both_layouts_and_never_restores_during_export() -> anyhow:
     assert!(blocks::document(&work, name, old, true).is_err());
     assert!(blocks::document(&work, "another", old, false).is_err());
     assert!(blocks::export_version(&work, name, old, &work).is_err());
+    assert!(folder.restore_version_at(old, name, Some(head)).is_err());
     assert_eq!(fs::read(&path)?, b"unsynced");
     fs::write(&path, "second")?;
     folder.rebuild_storage(StorageKind::Blocks)?;
@@ -47,6 +48,7 @@ async fn review_reads_both_layouts_and_never_restores_during_export() -> anyhow:
     assert!(blocks::export_version(&work, name, head, &out).is_err());
     assert_eq!(fs::read_to_string(&file)?, "第一版");
     assert!(!path.exists());
+    assert!(folder.restore_version_at(old, name, Some(old)).is_err());
     Ok(())
 }
 

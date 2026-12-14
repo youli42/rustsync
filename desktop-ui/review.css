@@ -21,6 +21,7 @@
   background:var(--selected); color:var(--accent); border-color:transparent;
 }
 #review button:disabled { opacity:.45; cursor:default; }
+#review .primary { color:white; background:#0369a1; border-color:transparent; }
 #review .bar { display:flex; align-items:center; gap:7px; flex-wrap:wrap; padding:10px 16px; border-bottom:1px solid var(--edge); }
 #review .grow { flex:1; min-width:0; }
 #review .path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; user-select:text; }
@@ -53,6 +54,10 @@
 #review .fold { width:100%; border:0; color:var(--accent); background:var(--soft); margin-block:4px; }
 #review .jump { box-shadow:inset 3px 0 var(--accent); outline:1px solid var(--accent); outline-offset:-1px; }
 #review footer.bar { border-top:1px solid var(--edge); border-bottom:none; }
+#review .warning { color:#b45309; }
+.dark #review .warning { color:#fbbf24; }
+#review .confirm { padding:18px; background:var(--soft); border-top:1px solid var(--edge); }
+#review .confirm p { font-size:13px; line-height:1.8; margin-bottom:12px; overflow-wrap:anywhere; white-space:pre-line; }
 @media (max-width:680px) {
   #review .main { grid-template-columns:100%; grid-template-rows:auto 1fr; }
   #review .rail { display:flex; max-height:88px; padding:4px; border-bottom:1px solid var(--edge); }

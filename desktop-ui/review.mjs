@@ -79,20 +79,21 @@ function showLines(ui, model, split, preview) {
   paint(0);
 }
 
-export async function openReview({ id, path, anchor, compare, invoke, formatBytes, android }) {
+export async function openReview({ id, path, anchor, compare, invoke, formatBytes, android, onChange }) {
   const dialog = document.getElementById('review');
   if (dialog.open) return;
   const ui = {};
-  for (const name of 'Path Close Refresh Rail Tools Preview Compare Split Unified Ignore IgnoreLabel Choices A B Swap Info Body Pages Footer Status Export ExportB'.split(' ')) {
+  for (const name of 'Path Close Refresh Rail Tools Preview Compare Split Unified Ignore IgnoreLabel Choices A B Swap Info Body Pages Footer Status Export ExportB Copy Restore Confirm Question Cancel Apply'.split(' ')) {
     ui[name[0].toLowerCase()+name.slice(1)] = document.getElementById('review'+name);
   }
   const narrow = window.matchMedia('(max-width: 920px)');
   let split = !narrow.matches;
-  let versions = [], a, b, head, serial = 0, busy = false;
+  let versions = [], a, b, head, serial = 0, busy = false, changed = false;
   const cache = new Map();
   const active = n => dialog.open && n === serial;
   ui.path.textContent = ui.path.title = path;
   ui.ignore.checked = false;
+  ui.confirm.hidden = true;
   ui.status.textContent = '';
   dialog.showModal();
 
@@ -108,7 +109,7 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
     return cache.get(v.id);
   }
   function pick(v) {
-    if (busy) return;
+    if (busy || !ui.confirm.hidden) return;
     if (v === b) b = a;
     a = v;
     return render();
@@ -154,10 +155,14 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
       pressed(el, v === a);
       el.lastChild.textContent = !compare ? '' : v === a ? 'A' : v === b ? 'B' : '';
     });
+    ui.copy.hidden = a.current;
+    ui.restore.hidden = a.current || !head;
+    ui.restore.textContent = compare ? '恢复 A 版本' : '恢复此版本';
+    ui.copy.textContent = compare ? '恢复 A 副本' : '恢复副本';
     ui.export.hidden = android || a.current;
     ui.export.textContent = compare ? '导出 A' : '导出到仓库外';
     ui.exportB.hidden = android || !compare || b?.current;
-    ui.status.textContent = !head ? '该记录没有关联的当前版本。' :
+    ui.status.textContent = !head ? '该记录没有关联的当前版本，可恢复副本。' :
       !b ? '暂无旧版本，可在仓库设置中查看保留策略。' : '仅查看本机内容，不会自动下载。';
   }
   function describe(v, doc) {
@@ -168,15 +173,17 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
   }
 
   async function render() {
-    if (!a || busy) return;
+    if (!a || busy || !ui.confirm.hidden) return;
     const n = ++serial;
     updateControls();
     ui.info.replaceChildren();
+    ui.restore.disabled = ui.copy.disabled = true;
     message('正在读取版本…');
     const selected = compare ? [a,b] : [a];
     try {
       const docs = await Promise.all(selected.map(read));
       if (!active(n)) return;
+      ui.restore.disabled = ui.copy.disabled = false;
       const [left,right] = docs;
       const description = docs.map((doc,i) => describe(selected[i],doc)+' · '+formatBytes(doc.size));
       const summary = node('span','grow',description.join(' → '));
@@ -233,7 +240,7 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
   function lock(value) {
     busy = value;
     ui.close.disabled = ui.refresh.disabled = value;
-    ui.rail.inert = ui.tools.inert = ui.choices.inert = ui.footer.inert = value;
+    ui.rail.inert = ui.tools.inert = ui.choices.inert = ui.footer.inert = ui.confirm.inert = value;
   }
   async function save(v) {
     lock(true);
@@ -243,6 +250,46 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
     } catch (error) { ui.status.textContent = String(error); }
     finally { lock(false); }
   }
+  function cancel() {
+    ui.confirm.hidden = true;
+    ui.footer.hidden = false;
+    ui.rail.inert = ui.tools.inert = ui.choices.inert = ui.refresh.disabled = false;
+  }
+  function ask(copy) {
+    const v = a;
+    ui.confirm.hidden = false;
+    ui.footer.hidden = true;
+    ui.rail.inert = ui.tools.inert = ui.choices.inert = ui.refresh.disabled = true;
+    ui.question.textContent = path + ' · ' + title(v) + ' · ' + formatBytes(v.size) + '\n' +
+      (copy ? '将在仓库内新建副本并同步给其他设备，原文件保持不变。' :
+      '将覆盖当前文件（记录于 ' + date(head) + '），随后同步给其他设备。');
+    ui.apply.textContent = copy ? '确认新建同步副本' : '确认覆盖并同步';
+    ui.cancel.focus();
+    ui.apply.onclick = async () => {
+      lock(true);
+      ui.question.textContent = '正在校验并恢复…';
+      try {
+        const result = await invoke('local_versions',{ id,path,version:v.id, action:copy?'copy':'restore',
+          ...(!copy ? {expected:path,head:head.id} : {}) });
+        changed = true;
+        cancel();
+        ui.status.textContent = copy ? '已恢复到 '+result+'，将参与同步。' : '已恢复，下一轮同步将提交变更。';
+        if (!copy) {
+          cache.clear();
+          ui.tools.hidden = ui.choices.hidden = true;
+          ui.rail.replaceChildren();
+          ui.info.replaceChildren();
+          a = b = null;
+          message('已恢复此版本。请在同步后刷新版本列表。');
+          for (const el of [ui.copy,ui.restore,ui.export,ui.exportB]) el.hidden = true;
+        }
+      } catch (error) {
+        cancel();
+        ui.status.textContent = '恢复失败，'+String(error);
+      } finally { lock(false); }
+    };
+  }
+
   ui.close.onclick = () => dialog.close();
   ui.refresh.onclick = refresh;
   ui.preview.onclick = () => { compare = false; return render(); };
@@ -260,11 +307,15 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
   ui.swap.onclick = () => pick(b);
   ui.export.onclick = () => save(a);
   ui.exportB.onclick = () => save(b);
+  ui.copy.onclick = () => ask(true);
+  ui.restore.onclick = () => ask(false);
+  ui.cancel.onclick = cancel;
   dialog.oncancel = event => {
-    if (busy) event.preventDefault();
+    if (busy || !ui.confirm.hidden) event.preventDefault();
+    if (!busy && !ui.confirm.hidden) cancel();
   };
   dialog.onkeydown = event => {
-    if (busy || !a || event.target.tagName === 'SELECT') return;
+    if (busy || !a || !ui.confirm.hidden || event.target.tagName === 'SELECT') return;
     const step = {ArrowDown:1, ArrowUp:-1}[event.key];
     if (!step) return;
     event.preventDefault();
@@ -279,12 +330,15 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
     ++serial;
     versions = [];
     a = b = head = null;
+    ui.apply.onclick = null;
     narrow.onchange = null;
     cache.clear();
+    cancel();
     ui.rail.replaceChildren();
     ui.body.replaceChildren();
     ui.info.replaceChildren();
     ui.pages.replaceChildren();
+    if (changed) onChange();
   };
   await refresh();
 }
