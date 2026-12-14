@@ -292,6 +292,32 @@ impl ReadWindow {
     }
 }
 
+pub(crate) fn local_range(
+    state: &Path,
+    entry: &FileEntry,
+    offset: u64,
+    len: usize,
+) -> Result<Option<Vec<u8>>> {
+    ensure!(
+        (1..=WINDOW).contains(&len)
+            && offset
+                .checked_add(len as u64)
+                .is_some_and(|end| end <= entry.size),
+        "读取范围无效"
+    );
+    let first = (offset / UNIT as u64) as usize;
+    let window = Window {
+        first: first as u32,
+        count: (units(offset + len as u64) - first) as u32,
+        manifest: false,
+    };
+    if let Some(Source::Blocks { data, .. }) = window.load_store(state, entry)? {
+        let skip = (offset % UNIT as u64) as usize;
+        return Ok(Some(data[skip..skip + len].to_vec()));
+    }
+    Ok(None)
+}
+
 impl ReplicaClient<'_> {
     pub(crate) async fn read_window(
         &self,
@@ -416,7 +442,7 @@ impl Window {
         let tx = db.transaction()?;
         let Some(version) = tx
             .query_row(
-                "SELECT id FROM versions WHERE current=1 AND hash=?1 AND size=?2 LIMIT 1",
+                "SELECT id FROM versions WHERE current=1 AND hash=?1 AND size=?2 AND id NOT IN (SELECT version FROM plain_versions) LIMIT 1",
                 params![entry.hash, entry.size as i64],
                 |row| row.get::<_, i64>(0),
             )

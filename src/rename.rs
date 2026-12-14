@@ -245,6 +245,14 @@ pub(crate) fn execute(
         destination: destination.to_owned(),
         digest: digest(&expected)?,
     };
+    if catalog.load_storage()?.kind == Some(crate::StorageKind::Blocks) {
+        ensure!(absent(&root, source)?, "源路径存在尚未同步的内容");
+        catalog.begin_rename(&plan)?;
+        let result = crate::folder::publish_locked(receiver, edits, Some(&plan));
+        recover(&catalog, state, directory)?;
+        result?;
+        return Ok(());
+    }
     ensure!(
         tree_digest(&root, source).context("无法核对源文件，请确认文件已下载并完成同步")?
             == plan.digest,

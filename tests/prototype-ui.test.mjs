@@ -130,7 +130,7 @@ test('网格和平铺只为可预览的图片生成缩略图', () => {
 
 // Run the classic script and module in separate scopes, with the same global window.
 // Only the DOM, notification delivery, and Tauri boundary are simulated.
-function desktop(folders) {
+function desktop(folders, platform = '') {
   const calls = [], messages = [], nodes = new Map();
   function element() {
     return {
@@ -157,7 +157,7 @@ function desktop(folders) {
     },
   };
   const window = {
-    document, performance: { now: () => performance.now() }, localStorage: { setItem() {} },
+    navigator: { platform }, clearTimeout() {}, setTimeout() {}, document, performance: { now: () => performance.now() }, localStorage: { setItem() {} },
     indexTree, parseAttribute, __TAURI__: { core, folders: folders },
     lucide: { createIcons() {} }, IntersectionObserver: class { disconnect() {} },
     createToasts: () => ({ attachToModal() {}, info: notify, success: notify, warn: notify }),
@@ -690,13 +690,13 @@ test('细节视图按设备合并跨仓库的上行和下行，已结束的小�
   assert.match(drawer.children[1].innerHTML, /上传 0 B\/s/);
 });
 
-test('分块设置独立保存，查看历史只列旧版本，恢复需确认并绑定仓库', async () => {
+test('切换存储需确认，普通文件也可保存历史，查看历史只列旧版本，恢复需确认并绑定仓库', async () => {
   const ui = desktop([share('A', [])]);
   const el = ui.byId;
   const invoke = ui.core.invoke;
   const actions = [];
   ui.core.invoke = async (command, args) => {
-    if (command === 'storage_options') return {block_store:false, history_limit:3};
+    if (command === 'storage_options') return {kind:'files',supports_blocks:true,block_store:false, history_limit:3};
     if (command === 'index_sizes') return [0, 0];
     if (command === 'local_versions') {
       actions.push(args);
@@ -708,12 +708,20 @@ test('分块设置独立保存，查看历史只列旧版本，恢复需确认�
     return invoke(command, args);
   };
   await ui.openRepoSettings(ui.state.activeRepoId);
-  assert.equal(el('historyRow').hidden, true);
-  el('blockStore').checked = true;
-  await el('blockStore').listeners.change();
+  assert.equal(el('historyRow').hidden, false);
+  assert.match(el('historyMethod').textContent, /时间戳后缀/);
+  el('repoStorageKind').value = 'blocks';
+  el('repoStorageKind').listeners.change();
+  assert.equal(el('layoutConfirm').hidden, false);
+  assert.match(el('layoutWarning').textContent, /数小时/);
+  el('layoutCancel').listeners.click();
+  assert.equal(el('repoStorageKind').value, 'files');
+  assert.ok(!ui.calls.some(c => c.command === 'rebuild_storage'));
+  el('historyLimit').value = '4';
+  await el('historyLimit').listeners.change();
   const save = ui.calls.find(call => call.command === 'save_storage_options');
-  assert.equal(save.options.block_store, true);
-  assert.equal(save.options.history_limit, 3);
+  assert.equal(save.options.block_store, false);
+  assert.equal(save.options.history_limit, 4);
   await el('showHistory').listeners.click();
   assert.equal(el('historyItems').children.length,1);
   const [name,restore] = el('historyItems').children[0].children;
@@ -1337,7 +1345,7 @@ test('文件菜单按仓库和文件浏览历史，翻页保持筛选，副本�
   await ui.openFileHistory(file.id);
   assert.deepEqual(actions[0], {id:'B',action:'list',version:null,path});
   assert.match(el('historyStats').textContent,/记录.txt/);
-  assert.doesNotMatch(el('historyStats').textContent,/块数据/);
+  assert.doesNotMatch(el('historyStats').textContent,/本机版本数据/);
   await el('historyNext').listeners.click();
   assert.deepEqual(actions[1], {id:'B',action:'list',version:null,path,before:9});
   const copy = el('historyItems').children[0].children[2];
@@ -1348,7 +1356,7 @@ test('文件菜单按仓库和文件浏览历史，翻页保持筛选，副本�
   assert.match(el('historyStats').textContent,/Recovered-8/);
   await el('showHistory').listeners.click();
   assert.deepEqual(actions[3], {id:'B',action:'list',version:null});
-  assert.match(el('historyStats').textContent,/块数据/);
+  assert.match(el('historyStats').textContent,/本机版本数据/);
 });
 
 test('启动时仅提示未能打开的仓库，其他仓库仍可浏览', async () => {
@@ -1402,4 +1410,60 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
   ctx.storageView = { id: 'two' };
   await pending;
   assert.equal(ui.byId('explorerDetails').hidden, true);
+});
+
+test('Windows 分块创建需要确认和独立挂载路径，取消选择不会提交', async () => {
+  const ui = desktop([], 'Win32');
+  const el = ui.byId;
+  const invoke = ui.core.invoke;
+  let mount;
+  ui.core.invoke = async (cmd,args) => cmd === 'choose_folder' ? mount : invoke(cmd,args);
+  el('newRepoPathInput').value = 'D:/data';
+  el('createStorage').value = 'blocks';
+  el('createStorage').listeners.change();
+  assert.equal(el('createBlockNotice').hidden,false);
+  const submit = () => el('share-setup-form').listeners.submit({preventDefault() {}});
+  await submit();
+  el('createBlockConsent').checked = true;
+  await submit();
+  assert.ok(!ui.calls.some(c => c.command === 'start_share'));
+  mount = 'D:/view';
+  await submit();
+  const create = ui.calls.find(c => c.command === 'start_share');
+  assert.equal(create.storage,'blocks');
+  assert.equal(create.mount,mount);
+  assert.equal(create.directory,'D:/data');
+});
+
+test('Windows 重建中断后只允许继续同一目标，保留挂载路径', async () => {
+  const ui = desktop([share('A',[])], 'Win32');
+  const el = ui.byId;
+  let pending, kind = 'files', picks = 0;
+  const requests = [];
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd,args) => {
+    if (cmd === 'choose_folder') { picks++; return 'D:/view'; }
+    if (cmd === 'index_sizes') return [0,0];
+    if (cmd === 'explorer_view') return {path: pending || kind === 'blocks' ? 'D:/view' : null};
+    if (cmd === 'storage_options') return {kind, rebuilding:pending, supports_blocks:true, block_store:kind==='blocks'};
+    if (cmd === 'rebuild_storage') {
+      requests.push(args);
+      if (!pending) {pending=args.target; throw new Error('被占用');}
+      kind=pending; pending=null; return;
+    }
+    return invoke(cmd,args);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  el('repoStorageKind').value='blocks';
+  el('repoStorageKind').listeners.change();
+  await el('layoutApply').listeners.click();
+  assert.equal(el('repoStorageKind').disabled,true);
+  assert.equal(el('layoutApply').textContent,'继续重建');
+  await el('layoutApply').listeners.click();
+  assert.equal(requests.length,2);
+  assert.ok(requests.every(r => r.target === 'blocks' && r.confirmed && r.id===requests[0].id));
+  assert.equal(picks,1);
+  assert.equal(el('layoutCurrent').textContent,'分块存储');
+  assert.equal(el('explorerDisable').hidden,true);
+  assert.match(el('historyMethod').textContent,/有变化的分块/);
 });

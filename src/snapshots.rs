@@ -298,9 +298,56 @@ fn commit_manifest(
     Ok(id)
 }
 
+// A packed working tree is a set of immutable manifests. Pin their
+// existing chunks directly, with the same independent lifetime as a snapshot.
+pub(crate) fn packed_snapshot(state: &Path, deleted: Option<(&str, &str)>) -> Result<i64> {
+    let local = catalog::Catalog::open(state)?.resident_files()?;
+    let mut db = blocks::open(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut files = Manifest::new();
+    let mut ids = BTreeMap::new();
+    for (path, hash) in local {
+        if deleted.is_some_and(|(p, h)| p != path || h != hash) {
+            continue;
+        }
+        catalog::validate_path(&path)?;
+        let (version,size)=tx.query_row("SELECT id,size FROM versions WHERE current=1 AND path=?1 AND hash=?2 AND id NOT IN (SELECT version FROM plain_versions)",params![path,hash],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?))).with_context(||format!("缺少本机分块版本：{path}"))?;
+        ids.insert(hash.clone(), version);
+        files.insert(path, (hash, size));
+    }
+    ensure!(!files.is_empty(), "本机没有可保存的分块文件");
+    tx.execute(
+        "INSERT INTO snapshots(created,trash,digest) VALUES(?1,?2,?3)",
+        params![storage::now() as i64, deleted.is_some(), digest(&files)?],
+    )?;
+    let id = tx.last_insert_rowid();
+    for (path, (hash, size)) in &files {
+        if tx.execute(
+            "INSERT OR IGNORE INTO objects(hash,size) VALUES(?1,?2)",
+            params![hash, size],
+        )? == 1
+        {
+            tx.execute("INSERT INTO object_parts(object,seq,chunk) SELECT ?1,seq,hash FROM parts WHERE version=?2",params![hash,ids[hash]])?;
+        }
+        read_object(&tx, hash, *size, io::sink())?;
+        tx.execute(
+            "INSERT INTO snapshot_entries VALUES(?1,?2,?3)",
+            params![id, path, hash],
+        )?;
+    }
+    ensure!(manifest(&tx, id)? == files, "快照清单不完整");
+    tx.commit()?;
+    Ok(id)
+}
+
 /// Captures only regular files present on this device. No network reads.
 pub fn create(directory: &Path) -> Result<i64> {
     let state = folder::metadata_directory(directory)?;
+    if state.join("index.sqlite3").is_file()
+        && storage::Storage::load(&state)?.kind == Some(crate::StorageKind::Blocks)
+    {
+        return packed_snapshot(&state, None);
+    }
     let root = Dir::open_ambient_dir(directory, ambient_authority())?;
     let mut files = Manifest::new();
     scan(&root, "", &mut files)?;

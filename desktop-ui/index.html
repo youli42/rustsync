@@ -397,8 +397,32 @@
                 <div class="settings-card settings-info">
                   <dl>
                     <div class="setting-row"><dt>保存路径</dt><dd id="settingsRepoPath" class="font-mono break-all text-right select-all"></dd></div>
-                    <div class="setting-row"><dt>工作目录</dt><dd>按原始文件存储</dd></div>
+                    <div class="setting-row"><dt>本机存储</dt><dd id="layoutCurrent"></dd></div>
                   </dl>
+                </div>
+                <div id="layoutPanel" hidden>
+                  <h3 class="settings-caption mt-4">存储类型</h3>
+                  <div class="settings-card">
+                    <div class="setting-row">
+                      <label for="repoStorageKind">本机存储方式<small>只影响此设备。切换类型会重建仓库，大型仓库可能需要数小时。</small></label>
+                      <select id="repoStorageKind" class="field-input" style="width:auto">
+                        <option value="files">普通文件</option>
+                        <option value="blocks">分块存储</option>
+                        <option value="legacy" disabled hidden>原文件与分块副本（旧版）</option>
+                      </select>
+                    </div>
+                    <div id="layoutConfirm" class="setting-row" hidden>
+                      <div class="min-w-0">
+                        <strong id="layoutHeading" class="font-medium"></strong>
+                        <p class="mt-1 leading-relaxed" id="layoutWarning"></p>
+                        <div class="flex flex-wrap gap-2 mt-3">
+                          <button type="button" id="layoutCancel" class="settings-button">取消</button>
+                          <button type="button" id="layoutApply" class="rounded-lg px-3 py-1.5 text-xs text-white bg-rust-500 hover:bg-rust-600 disabled:opacity-50">确认重建</button>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="setting-row" id="layoutStatus" role="status" hidden></div>
+                  </div>
                 </div>
                 <h3 class="settings-caption mt-4">同步与空间管理</h3>
                 <div class="settings-card">
@@ -410,7 +434,7 @@
                     </select>
                   </div>
                   <label class="setting-toggle">
-                    <span>保留被远端删除的文件<small>全设备删除时也保留本机副本。开启分块保存时进入本机回收站，否则归档到 .RustSync/backup。关闭后不再生成新备份。</small></span>
+                    <span>保留被远端删除的文件<small>全设备删除时也保留本机副本。使用分块存储时进入本机回收站，否则归档到 .RustSync/backup。关闭后不再生成新备份。</small></span>
                     <input id="backupDeleted" class="switch" type="checkbox" role="switch" />
                   </label>
                   <label class="setting-toggle">
@@ -427,10 +451,10 @@
                   <div class="settings-card">
                     <div class="setting-row">
                       <div class="min-w-0">
-                        <strong class="font-medium">按需浏览</strong>
-                        <span class="ml-2 text-xs text-slate-500 dark:text-slate-400">只读</span>
+                        <strong class="font-medium" id="explorerTitle">按需浏览</strong>
+                        <span class="ml-2 text-xs text-slate-500 dark:text-slate-400" id="explorerAccess">只读</span>
                         <small>在独立目录显示仓库文件。打开时自动下载，右键可选择“始终保留在此设备上”或“释放空间”。下载时需运行 RustSync。</small>
-                        <small>需要编辑或上传时，请使用原工作目录。若只想按需下载，请将上方同步类型设为选择性同步。两处的文件占用分别计算。</small>
+                        <small id="explorerHint">需要编辑或上传时，请使用原工作目录。若只想按需下载，请将上方同步类型设为选择性同步。两处的文件占用分别计算。</small>
                       </div>
                       <button class="settings-button shrink-0" type="button" id="explorerEnable">选择空目录</button>
                     </div>
@@ -465,14 +489,11 @@
               </section>
 
               <section aria-labelledby="blockHeading">
-                <div class="settings-heading"><h2 id="blockHeading">本机分块与历史</h2>
+                <div class="settings-heading"><h2 id="blockHeading">本机版本历史</h2>
                   <button class="settings-button ml-auto" type="button" id="showHistory">查看版本</button>
                 </div>
                 <div class="settings-card">
-                  <label class="setting-toggle">
-                    <span>分块保存本机副本<small>按内容去重，保留工作目录中的原文件。首次扫描会占用额外空间。关闭后停止记录，已有版本保留。</small></span>
-                    <input id="blockStore" class="switch" type="checkbox" role="switch" />
-                  </label>
+                  <div class="setting-row"><span>版本保存方式<small id="historyMethod"></small></span></div>
                   <div class="setting-row" id="historyRow" hidden>
                     <label for="historyLimit">每个文件保留的旧版本数（0 为仅当前版）</label>
                     <input id="historyLimit" type="number" required min="0" max="1000" step="1" class="field-input" style="width:6rem" />
@@ -487,7 +508,7 @@
                     <button type="button" class="settings-button" id="retentionApply">确认保存并清理</button>
                   </div>
                   <div class="setting-row">
-                    <label for="verifyBlocks">本机分块库完整性<small>校验当前版、历史版、快照和回收站，不修改文件。大型仓库可能需要较长时间。</small></label>
+                    <label for="verifyBlocks">本机版本完整性<small>校验当前版、历史版、快照和回收站，不修改文件。大型仓库可能需要较长时间。</small></label>
                     <button type="button" class="settings-button" id="verifyBlocks">检查完整性</button>
                   </div>
                   <div id="verifyPanel" hidden>
@@ -600,7 +621,7 @@
 
   <!-- 打开共享弹窗 -->
   <div id="ipConnectModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-    <div class="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
+    <div class="w-full max-w-sm max-h-full overflow-y-auto bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
       <div class="flex items-center justify-between">
         <span class="text-sm font-semibold">打开其他人的共享</span>
         <button data-on-click="closeIpConnectModal()" class="text-slate-400 hover:text-slate-600"><i data-lucide="x" class="w-4 h-4"></i></button>
@@ -613,6 +634,18 @@
         <button id="receiveBrowse" type="button" class="settings-button shrink-0">浏览…</button>
       </div>
       <p id="receiveLocation" hidden class="text-xs text-slate-500 dark:text-slate-400 break-all"></p>
+      <div class="space-y-1" id="receiveStorageRow" hidden>
+        <label for="receiveStorage" class="block text-xs">本机存储类型</label>
+        <select class="field-input" id="receiveStorage">
+          <option value="files">普通文件 · 时间戳历史副本</option>
+          <option value="blocks">分块存储 · 去重与差异历史</option>
+        </select>
+        <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">以后切换类型需要重建仓库，可能耗时数小时。</p>
+        <div id="receiveBlockNotice" class="layout-caution" hidden>
+          <p>下一步请选择独立的本地空目录作为挂载目录。原目录里的同步文件经校验后会转为分块，只在挂载目录打开和编辑。请先备份，并预留额外空间。</p>
+          <label class="flex gap-2 items-center mt-2"><input type="checkbox" id="receiveBlockConsent">我已了解并同意转换原文件</label>
+        </div>
+      </div>
       <div class="space-y-1">
         <label for="receiveMode" class="block text-xs">同步类型</label>
         <select id="receiveMode" class="field-input">
@@ -667,6 +700,18 @@
           <button id="share-browse" type="button" class="settings-button shrink-0">浏览…</button>
         </div>
         <p id="shareLocation" hidden class="text-xs text-slate-500 dark:text-slate-400 break-all"></p>
+      </div>
+      <div class="space-y-1" id="createStorageRow" hidden>
+        <label for="createStorage" class="block text-xs">本机存储类型</label>
+        <select class="field-input" id="createStorage">
+          <option value="files">普通文件 · 时间戳历史副本</option>
+          <option value="blocks">分块存储 · 去重与差异历史</option>
+        </select>
+        <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">以后切换类型需要重建仓库，可能耗时数小时。</p>
+        <div id="createBlockNotice" class="layout-caution" hidden>
+          <p>下一步请选择独立的本地空目录作为挂载目录。原目录里的同步文件经校验后会转为分块，只在挂载目录打开和编辑。请先备份，并预留额外空间。</p>
+          <label class="flex gap-2 items-center mt-2"><input type="checkbox" id="createBlockConsent">我已了解并同意转换原文件</label>
+        </div>
       </div>
       <div class="space-y-1">
         <label for="createMode" class="block">本机同步类型</label>

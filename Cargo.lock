@@ -4136,6 +4136,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "cap-std",
+ "chrono",
  "clap",
  "fastcdc",
  "image",

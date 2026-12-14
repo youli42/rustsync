@@ -245,5 +245,132 @@ fn explorer_settings() {
         assert_eq!(fs::read(&offline).unwrap(), b"local copy");
         assert!(!view.join("online.txt").exists());
         assert!(work.join("online.txt").exists());
+        let view = root.join("packed");
+        fs::create_dir(&view).unwrap();
+        let _packed_cleanup = Cleanup(root_id(&view).unwrap());
+        let offline = view.join("offline.txt");
+        switch(&desktop, &id, StorageKind::Blocks, Some(view.clone()))
+            .await
+            .unwrap();
+        drop(repo.cloud.gate.lock().await);
+        assert!(action("disable", None).await.is_err());
+        assert!(!work.join("offline.txt").exists());
+        fs::write(&offline, "new data").unwrap();
+        switch(&desktop, &id, StorageKind::Files, None)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(work.join("offline.txt")).unwrap(), b"new data");
+        assert!(settings().cloud_roots.is_empty());
+    });
+}
+
+#[test]
+#[ignore = "registers a temporary Windows Cloud Files sync root"]
+fn writable_blocks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let work = base.join("repo");
+    let view = base.join("view");
+    fs::create_dir(&work).unwrap();
+    fs::create_dir(&view).unwrap();
+    fs::write(work.join("test.txt"), "initial").unwrap();
+    let mut bytes = vec![0u8; 4 * 1024 * 1024 + 17];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    fs::write(work.join("doc.bin"), &bytes).unwrap();
+    let _apt = Apartment::enter().unwrap();
+    struct Cleanup(HSTRING);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = StorageProviderSyncRootManager::Unregister(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root_id(&view).unwrap());
+    tauri::async_runtime::block_on(async {
+        let device = Receiver::open_device(&base.join("state")).unwrap();
+        let folder = FolderReplica::open(&device, &work).unwrap();
+        folder.initialize_files().unwrap();
+        let pairing = folder.create_repository().await.unwrap();
+        folder
+            .rebuild_storage(rustsync::StorageKind::Blocks)
+            .unwrap();
+        let repo = Arc::new(Repository::new(
+            folder,
+            super::super::RepositoryConfig {
+                directory: work.clone(),
+                pairing,
+            },
+        ));
+        let conn = Connection::connect(&repo, view.clone(), true).unwrap();
+        assert_eq!(conn.refresh(&repo).unwrap(), 2);
+        // Partial overwrite must keep every untouched, never-hydrated page.
+        let binary = view.join("doc.bin");
+        {
+            use std::io::Write;
+            let mut editor = fs::OpenOptions::new().write(true).open(&binary).unwrap();
+            editor.seek(SeekFrom::Start(65534)).unwrap();
+            editor.write_all(b"edit").unwrap();
+            editor.sync_all().unwrap();
+            bytes[65534..65538].copy_from_slice(b"edit");
+        }
+        tokio::task::block_in_place(|| conn.refresh(&repo)).unwrap();
+        let actual = fs::read(&binary).unwrap();
+        let h = repo
+            .folder
+            .cloud_index()
+            .unwrap()
+            .unwrap()
+            .files
+            .into_iter()
+            .find(|f| f.path == "doc.bin")
+            .unwrap()
+            .content_hash;
+        assert_eq!(h, blake3::hash(&bytes).to_string());
+        assert_eq!(blake3::hash(&actual), blake3::hash(&bytes));
+        assert_eq!(
+            rustsync::blocks::file_history_page(&work, "doc.bin", None)
+                .unwrap()
+                .history_count,
+            1
+        );
+        assert!(!work.join("doc.bin").exists());
+        let doc = view.join("test.txt");
+        assert_eq!(fs::read(&doc).unwrap(), b"initial");
+        *conn.last_check.lock().unwrap() = None;
+        conn.refresh(&repo).unwrap();
+        for t in conn.ctx.hydrated.lock().unwrap().values_mut() {
+            *t -= Duration::from_secs(70);
+        }
+        *conn.last_check.lock().unwrap() = None;
+        conn.refresh(&repo).unwrap();
+        assert_eq!(
+            Protected::open(&doc, CF_OPEN_FILE_FLAG_NONE)
+                .unwrap()
+                .inspect()
+                .unwrap()
+                .1
+                .OnDiskDataSize,
+            0
+        );
+        fs::write(&doc, "updated").unwrap();
+        tokio::task::block_in_place(|| conn.refresh(&repo)).unwrap();
+        assert_eq!(fs::read(&doc).unwrap(), b"updated");
+        let extra = view.join("new.txt");
+        fs::write(&extra, "created").unwrap();
+        assert_eq!(conn.refresh(&repo).unwrap(), 3);
+        assert_eq!(fs::read(&extra).unwrap(), b"created");
+        repo.sync(true).await.unwrap();
+        assert!(!work.join("new.txt").exists());
+        assert!(!work.join("test.txt").exists());
+        assert_eq!(
+            rustsync::blocks::file_history_page(&work, "test.txt", None)
+                .unwrap()
+                .history_count,
+            1
+        );
+        drop(conn);
+        let conn = Connection::connect(&repo, view.clone(), false).unwrap();
+        conn.refresh(&repo).unwrap();
+        assert_eq!(fs::read(&doc).unwrap(), b"updated");
+        assert_eq!(fs::read(&extra).unwrap(), b"created");
     });
 }

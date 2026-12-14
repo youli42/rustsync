@@ -1,6 +1,8 @@
-//! Independent, read-only Explorer view. The working tree is never a sync root.
+//! Independent Explorer view. Writable only for packed repositories. The working tree is never a sync root.
+mod writeback;
 use super::{Desktop, Repository, message};
 use rustsync::FileStatus;
+use rustsync::StorageKind;
 use std::{
     collections::HashMap,
     fs,
@@ -187,6 +189,7 @@ fn register_policy(
 type Identity = [u8; 64];
 struct Context {
     repo: Weak<Repository>,
+    hydrated: Mutex<HashMap<Identity, std::time::Instant>>,
     bodies: Mutex<HashMap<Identity, Weak<Body>>>,
     files: Mutex<HashMap<Identity, Arc<FileStatus>>>,
     error: Mutex<Option<String>>,
@@ -387,6 +390,8 @@ impl Watch {
                 path,
                 true,
                 FILE_NOTIFY_CHANGE_ATTRIBUTES
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_SIZE
                     | FILE_NOTIFY_CHANGE_FILE_NAME
                     | FILE_NOTIFY_CHANGE_DIR_NAME,
             )
@@ -444,6 +449,7 @@ impl Connection {
         let created = register(&root, &name, new)?;
         let token = NEXT.fetch_add(1, Ordering::Relaxed);
         let ctx = Arc::new(Context {
+            hydrated: Default::default(),
             bodies: Default::default(),
             repo: Arc::downgrade(repo),
             files: Default::default(),
@@ -529,6 +535,13 @@ impl Protected {
             .map_err(message)
     }
     fn inspect(&self) -> Result<(Identity, CF_PLACEHOLDER_STANDARD_INFO)> {
+        let (id, info) = self.details()?;
+        if info.InSyncState != CF_IN_SYNC_STATE_IN_SYNC || info.ModifiedDataSize != 0 {
+            return Err("文件已修改，保留本机内容".into());
+        }
+        Ok((id, info))
+    }
+    fn details(&self) -> Result<(Identity, CF_PLACEHOLDER_STANDARD_INFO)> {
         let mut buf = [0u64; 540];
         let mut len = 0;
         unsafe {
@@ -542,11 +555,7 @@ impl Protected {
             .map_err(message)?;
             let info = buf.as_ptr().cast::<CF_PLACEHOLDER_STANDARD_INFO>().read();
             let start = offset_of!(CF_PLACEHOLDER_STANDARD_INFO, FileIdentity);
-            if info.FileIdentityLength != 64
-                || (len as usize) < start + 64
-                || info.InSyncState != CF_IN_SYNC_STATE_IN_SYNC
-                || info.ModifiedDataSize != 0
-            {
+            if info.FileIdentityLength != 64 || (len as usize) < start + 64 {
                 return Err("文件已修改或不属于此视图，保留原文件".into());
             }
             Ok((
@@ -609,9 +618,18 @@ fn safe_parent(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn project(ctx: &Context, root: &Path, file: &FileStatus, id: &Identity) -> Result<()> {
+fn project(
+    ctx: &Context,
+    root: &Path,
+    file: &FileStatus,
+    id: &Identity,
+    writable: bool,
+) -> Result<()> {
     let path = safe_parent(root, &file.path)?;
-    let meta = metadata(file);
+    let mut meta = metadata(file);
+    if writable {
+        meta.BasicInfo.FileAttributes = FILE_ATTRIBUTE_NORMAL.0;
+    }
     let Ok(attrs) = fs::symlink_metadata(&path) else {
         let name = HSTRING::from(path.file_name().ok_or("无效文件名")?);
         let mut item = CF_PLACEHOLDER_CREATE_INFO {
@@ -643,13 +661,27 @@ fn project(ctx: &Context, root: &Path, file: &FileStatus, id: &Identity) -> Resu
     }
     let changed = old != *id;
     let pinned = state.PinState == CF_PIN_STATE_PINNED;
+    // Hydrated bytes are a transient Windows cache for locally backed files.
+    // Leave explicitly pinned files and remote-only data alone.
+    let reclaim = if writable && file.local && !changed && !pinned && state.OnDiskDataSize > 0 {
+        ctx.hydrated
+            .lock()
+            .unwrap()
+            .entry(*id)
+            .or_insert_with(std::time::Instant::now)
+            .elapsed()
+            >= Duration::from_secs(60)
+    } else {
+        ctx.hydrated.lock().unwrap().remove(id);
+        false
+    };
     // Never hold an exclusive oplock across a network download.
     let _staged = if changed && pinned {
         Some(ctx.verified(*id, file)?)
     } else {
         None
     };
-    if changed || (state.PinState == CF_PIN_STATE_UNPINNED && state.OnDiskDataSize > 0) {
+    if changed || reclaim || (state.PinState == CF_PIN_STATE_UNPINNED && state.OnDiskDataSize > 0) {
         drop(handle);
         handle = Protected::open(&path, CF_OPEN_FILE_FLAG_EXCLUSIVE)?;
         let (current, now) = handle.inspect()?;
@@ -697,7 +729,9 @@ fn project(ctx: &Context, root: &Path, file: &FileStatus, id: &Identity) -> Resu
     {
         unsafe { CfHydratePlaceholder(handle.0, 0, -1, CF_HYDRATE_FLAG_NONE, None) }
             .map_err(|e| format!("固定下载失败 {e}"))?;
-    } else if state.PinState == CF_PIN_STATE_UNPINNED && state.OnDiskDataSize > 0 && !changed {
+    } else if reclaim
+        || (state.PinState == CF_PIN_STATE_UNPINNED && state.OnDiskDataSize > 0 && !changed)
+    {
         ctx.repo
             .upgrade()
             .ok_or("仓库已关闭")?
@@ -771,19 +805,28 @@ impl Connection {
         if self.root.canonicalize().map_err(message)? != self.root {
             return Err("浏览目录已被重定向".into());
         }
+        if repo.folder.pending_storage().map_err(message)?.is_some() {
+            return Err("存储重建尚未完成，请在设置中继续".into());
+        }
+        let writable =
+            repo.folder.storage_kind().map_err(message)? == Some(rustsync::StorageKind::Blocks);
+        let notified = self.watch.as_ref().is_none_or(Watch::changed);
+        let last = *self.last_check.lock().unwrap();
+        let due = notified || last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if writable && due {
+            self.flush_edits(repo)?;
+        }
         let Some(index) = repo.folder.cloud_index().map_err(message)? else {
             return Ok(0);
         };
-        let notified = self.watch.as_ref().is_none_or(Watch::changed);
-        let last = *self.last_check.lock().unwrap();
-        if !notified && last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        if !due {
             let files = self.ctx.files.lock().unwrap();
             if files.len() == index.files.len()
                 && index.files.iter().all(|f| {
                     identity(&f.path, &f.content_hash).is_ok_and(|id| {
-                        files
-                            .get(&id)
-                            .is_some_and(|old| old.modified_ms == f.modified_ms)
+                        files.get(&id).is_some_and(|old| {
+                            old.modified_ms == f.modified_ms && old.local == f.local
+                        })
                     })
                 })
             {
@@ -798,6 +841,11 @@ impl Connection {
             entries.insert(identity(&f.path, &f.content_hash)?, Arc::new(f));
         }
         let items: Vec<_> = entries.iter().map(|(k, v)| (*k, v.clone())).collect();
+        self.ctx
+            .hydrated
+            .lock()
+            .unwrap()
+            .retain(|id, _| entries.contains_key(id));
         *self.ctx.files.lock().unwrap() = entries;
         let mut error = None;
         let paths: std::collections::HashSet<_> =
@@ -808,7 +856,7 @@ impl Connection {
             error = Some(e)
         }
         for (id, file) in &items {
-            if let Err(e) = project(&self.ctx, &self.root, file, id) {
+            if let Err(e) = project(&self.ctx, &self.root, file, id, writable) {
                 error.get_or_insert_with(|| format!("{} · {e}", file.path));
             }
         }
@@ -823,7 +871,7 @@ impl Connection {
 #[derive(Default)]
 pub struct Service {
     connection: Mutex<Option<Arc<Connection>>>,
-    gate: Arc<tokio::sync::Mutex<()>>,
+    pub(super) gate: Arc<tokio::sync::Mutex<()>>,
     status: Mutex<(usize, Option<String>)>,
 }
 
@@ -874,6 +922,158 @@ pub fn schedule(repo: &Arc<Repository>) {
     });
 }
 
+pub(super) fn validate_root(desktop: &Desktop, dir: &Path, work: &Path) -> Result<()> {
+    desktop.check_overlap(dir)?;
+    if overlap(dir, work) || overlap(dir, desktop.settings_path.parent().unwrap()) {
+        return Err("挂载目录与存储目录、应用数据目录不能重叠".into());
+    }
+    if fs::read_dir(dir).map_err(message)?.next().is_some() {
+        return Err("挂载目录必须是独立的本地空目录".into());
+    }
+    Ok(())
+}
+async fn attach(
+    desktop: &Desktop,
+    repo: &Arc<Repository>,
+    id: &str,
+    directory: PathBuf,
+) -> Result<PathBuf> {
+    let dir = directory.canonicalize().map_err(message)?;
+    validate_root(desktop, &dir, &repo.config.directory)?;
+    if overlap(&dir, desktop.settings_path.parent().unwrap())
+        || desktop
+            .preferences
+            .lock()
+            .unwrap()
+            .repositories
+            .values()
+            .any(|r| overlap(&dir, &r.directory))
+    {
+        return Err("浏览目录不能与仓库或应用数据目录重叠".into());
+    }
+    desktop.save(|prefs| {
+        prefs.cloud_roots.insert(id.to_owned(), dir.clone());
+    })?;
+    if let Err(e) = start(repo.clone(), dir.clone(), true).await {
+        desktop.save(|prefs| {
+            prefs.cloud_roots.remove(id);
+        })?;
+        return Err(e);
+    }
+    Ok(dir)
+}
+async fn detach(desktop: &Desktop, repo: &Repository, id: &str, dir: PathBuf) -> Result<()> {
+    let conn = repo.cloud.connection.lock().unwrap().take();
+    tauri::async_runtime::spawn_blocking(move || {
+        drop(conn);
+        let _apt = Apartment::enter()?;
+        let key = root_id(&dir)?;
+        match StorageProviderSyncRootManager::Unregister(&key) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if e.code() == ERROR_NOT_FOUND.to_hresult()
+                    || e.code() == ERROR_FILE_NOT_FOUND.to_hresult() =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(message(e)),
+        }
+    })
+    .await
+    .map_err(message)??;
+    desktop.save(|prefs| {
+        prefs.cloud_roots.remove(id);
+    })?;
+    *repo.cloud.status.lock().unwrap() = Default::default();
+    Ok(())
+}
+
+pub(super) async fn switch(
+    desktop: &Desktop,
+    id: &str,
+    target: StorageKind,
+    mount: Option<PathBuf>,
+) -> Result<()> {
+    let repo = desktop.repository(id).await?;
+    let _sync = repo.sync.lock().await;
+    let _policy = repo.policy_changes.lock().await;
+    let gate = repo.cloud.gate.lock().await;
+    let current = repo.folder.storage_kind().map_err(message)?;
+    let pending = repo.folder.pending_storage().map_err(message)?;
+    if pending.is_some_and(|p| p != target) {
+        return Err("请先完成上一次重建".into());
+    }
+    let mut root = desktop
+        .preferences
+        .lock()
+        .unwrap()
+        .cloud_roots
+        .get(id)
+        .cloned();
+    let mut attached = false;
+    if target == StorageKind::Blocks {
+        if let Some(dir) = &root {
+            if pending.is_none() && current != Some(target) {
+                return Err("请先在下方关闭只读按需浏览，再选择空目录作为可编辑挂载目录".into());
+            }
+            if repo.cloud.connection.lock().unwrap().is_none() {
+                start(repo.clone(), dir.clone(), false).await?
+            }
+        } else {
+            root = Some(attach(desktop, &repo, id, mount.ok_or("请选择挂载目录")?).await?);
+            attached = true;
+        }
+    }
+    let source = repo.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        if current == Some(StorageKind::Blocks) && pending.is_none() && target == StorageKind::Files
+        {
+            let conn = source
+                .cloud
+                .connection
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("请先重连挂载目录，以便保存本机修改")?;
+            conn.flush_edits(&source)?;
+        }
+        source.folder.rebuild_storage(target).map_err(message)
+    })
+    .await
+    .map_err(message)?;
+    if let Err(e) = result {
+        if attached
+            && repo.folder.pending_storage().map_err(message)?.is_none()
+            && let Some(dir) = root
+        {
+            detach(desktop, &repo, id, dir).await?;
+        }
+        return Err(e);
+    }
+    if target == StorageKind::Files
+        && current == Some(StorageKind::Blocks)
+        && let Some(dir) = root
+    {
+        detach(desktop, &repo, id, dir).await?;
+    }
+    drop(gate);
+    schedule(&repo);
+    Ok(())
+}
+
+pub(super) fn mounted(repo: &Repository) -> Result<Option<PathBuf>> {
+    if repo.folder.storage_kind().map_err(message)? != Some(StorageKind::Blocks) {
+        return Ok(None);
+    }
+    repo.cloud
+        .connection
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|conn| Some(conn.root.clone()))
+        .ok_or_else(|| "分块仓库未挂载，请在仓库设置中重连".into())
+}
+
 #[derive(serde::Serialize)]
 pub struct View {
     cache_bytes: u64,
@@ -911,31 +1111,7 @@ async fn handle_action(
         .cloned();
     match action.as_str() {
         "enable" if root.is_none() => {
-            let dir = directory
-                .ok_or("请选择浏览目录")?
-                .canonicalize()
-                .map_err(message)?;
-            desktop.check_overlap(&dir)?;
-            if overlap(&dir, desktop.settings_path.parent().unwrap())
-                || desktop
-                    .preferences
-                    .lock()
-                    .unwrap()
-                    .repositories
-                    .values()
-                    .any(|r| overlap(&dir, &r.directory))
-            {
-                return Err("浏览目录不能与仓库或应用数据目录重叠".into());
-            }
-            desktop.save(|prefs| {
-                prefs.cloud_roots.insert(id.clone(), dir.clone());
-            })?;
-            if let Err(e) = start(repo.clone(), dir.clone(), true).await {
-                desktop.save(|prefs| {
-                    prefs.cloud_roots.remove(&id);
-                })?;
-                return Err(e);
-            }
+            let dir = attach(desktop, &repo, &id, directory.ok_or("请选择浏览目录")?).await?;
             root = Some(dir);
             schedule(&repo);
         }
@@ -946,28 +1122,12 @@ async fn handle_action(
                 .gate
                 .try_lock()
                 .map_err(|_| "正在更新文件，请稍后重试")?;
-            let conn = repo.cloud.connection.lock().unwrap().take();
-            tauri::async_runtime::spawn_blocking(move || {
-                drop(conn);
-                let _apt = Apartment::enter()?;
-                let key = root_id(&dir)?;
-                match StorageProviderSyncRootManager::Unregister(&key) {
-                    Ok(()) => Ok(()),
-                    Err(e)
-                        if e.code() == ERROR_NOT_FOUND.to_hresult()
-                            || e.code() == ERROR_FILE_NOT_FOUND.to_hresult() =>
-                    {
-                        Ok(())
-                    }
-                    Err(e) => Err(message(e)),
-                }
-            })
-            .await
-            .map_err(message)??;
-            desktop.save(|prefs| {
-                prefs.cloud_roots.remove(&id);
-            })?;
-            *repo.cloud.status.lock().unwrap() = Default::default();
+            if repo.folder.storage_kind().map_err(message)? == Some(StorageKind::Blocks)
+                || repo.folder.pending_storage().map_err(message)?.is_some()
+            {
+                return Err("此目录用于分块存储。请先切换为普通文件。".into());
+            }
+            detach(desktop, &repo, &id, dir).await?;
             root = None;
         }
         "refresh" => {

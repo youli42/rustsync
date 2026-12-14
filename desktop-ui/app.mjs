@@ -647,7 +647,7 @@ function openDelete(id) {
     expected: Object.fromEntries(files.map(file => [file.path, file.contentHash])) };
   byId('deleteTarget').textContent = `${repo.name} / ${item.path}（${files.length} 个文件）`;
   byId('deleteBackup').textContent = repo.backupDeleted
-    ? '本机已开启备份。已下载的文件在启用分块保存时进入本机回收站，否则保留在 .RustSync/backup。' : '本机未开启备份，删除后无法从本机备份恢复。';
+    ? '本机已开启备份。已下载的文件在使用分块存储时进入本机回收站，否则保留在 .RustSync/backup。' : '本机未开启备份，删除后无法从本机备份恢复。';
   deleteDialog.showModal();
   toasts.attachToModal(deleteDialog);
 }
@@ -783,6 +783,11 @@ function indexTaskRow(job) {
 
 function renderIndexProgress(tasks = indexTasks()) {
   if (state.settingsScope !== 'repo' || !storageView) return;
+  const rebuild = tasks.find(job => job.id === storageView.id && ['重建仓库存储', '重建版本历史'].includes(job.phase));
+  if (rebuild) {
+    byId('layoutStatus').hidden = false;
+    byId('layoutStatus').textContent = '正在' + rebuild.phase + ' · 已校验 ' + rebuild.done + ' / ' + rebuild.total + ' 项';
+  }
   const rows = tasks.filter(job => job.id === storageView.id).map(indexTaskRow);
   byId('indexProgress').hidden = !rows.length;
   if (rows.length && byId('storageSaveStatus').textContent === '已更新可用索引。') {
@@ -980,14 +985,19 @@ async function submitIpConnect() {
   try {
     const mode = receiveModeEdited ? byId('receiveMode').value :
       (await invoke('invitation_mode', { pairing })) ?? byId('receiveMode').value;
-    await invoke('join_share', { pairing, directory: target.value.trim(), mode });
+    const choice = await storageChoice('receive');
+    if (!choice) return;
+    if (choice.storage === 'blocks') byId('connectSubmit').textContent = '正在建立分块仓库…';
+    await invoke('join_share', { pairing, directory: target.value.trim(), mode, ...choice });
     closeIpConnectModal();
     await loadFolders();
     toasts.success(mode === 'selective' ? '已同步文件列表' : '已载入文件列表，正在后台同步');
   } catch (error) {
+    if (String(error).includes('仓库已添加')) { closeIpConnectModal(); await loadFolders(); }
     notices.error('建立连接失败', error, { blocking: true });
   } finally {
     connecting = false;
+    byId('connectSubmit').textContent = '建立连接';
     byId('connectSubmit').disabled = false;
     byId('receiveBrowse').disabled = false;
     renderTransferBar();
@@ -1015,10 +1025,34 @@ async function forceSync(id = state.activeRepoId) {
   }
 }
 
+const windowsStorage = /^Win/.test(globalThis.navigator?.platform);
+for (const scope of ['create', 'receive']) {
+  byId(scope + 'Storage').addEventListener('change', () => {
+    byId(scope + 'BlockConsent').checked = false;
+    byId(scope + 'BlockNotice').hidden = byId(scope + 'Storage').value !== 'blocks';
+  });
+}
+
+function resetStorageChoice(scope) {
+  byId(scope + 'StorageRow').hidden = !windowsStorage;
+  byId(scope + 'Storage').value = 'files';
+  byId(scope + 'BlockNotice').hidden = true;
+  byId(scope + 'BlockConsent').checked = false;
+}
+
+async function storageChoice(scope) {
+  if (!windowsStorage) return {};
+  if (byId(scope + 'Storage').value !== 'blocks') return { storage: 'files' };
+  if (!byId(scope + 'BlockConsent').checked) throw new Error('请先阅读并确认原文件转换提示。');
+  const mount = await invoke('choose_folder', { receiving: false, explorer: true });
+  return mount ? { storage: 'blocks', mount } : null;
+}
+
 function openAddRepoModal() {
   closeRepoMenus();
   byId('share-setup-form').reset();
   if (state.android) describeLocation(byId('newRepoPathInput'), false);
+  resetStorageChoice('create');
   setup.showModal();
   toasts.attachToModal(setup);
 }
@@ -1117,16 +1151,92 @@ byId('deviceSettingsForm').addEventListener('submit', async (event) => {
   }
 });
 
-const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers', 'indexQuality', 'blockStore', 'historyLimit', 'historyDays'].map(byId);
+const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers', 'indexQuality', 'historyLimit', 'historyDays'].map(byId);
 let storageView;
 
+const layoutNames = { files: '普通文件', blocks: '分块存储', legacy: '原文件与分块副本（旧版）' };
+const layoutKind = options => options.kind || (options.block_store ? 'legacy' : 'files');
+
+function displayHistoryMethod(options) {
+  byId('historyMethod').textContent = options.history_limit === 0 ? '当前仅保留最新版。增加下方保留数量即可自动记录历史。' : options.block_store
+    ? '自动记录文件版本，仅保存有变化的分块。'
+    : '自动保存完整副本，文件名添加时间戳后缀，例如 报告_20261214_153000.docx。';
+}
+
+function displayLayout(options) {
+  const kind = layoutKind(options);
+  const packed = kind === 'blocks';
+  byId('layoutCurrent').textContent = layoutNames[kind];
+  byId('layoutPanel').hidden = !options.supports_blocks;
+  byId('repoStorageKind').value = options.rebuilding || kind;
+  displayHistoryMethod(options);
+  byId('explorerDisable').hidden = packed || !!options.rebuilding;
+  byId('explorerAccess').textContent = packed ? '可编辑' : '只读';
+  byId('explorerTitle').textContent = packed ? '分块仓库挂载目录' : '按需浏览';
+  byId('explorerHint').textContent = packed
+    ? '在挂载目录打开、新建或修改文件，关闭后自动分块。请在应用内重命名或删除。本机已有分块的文件会自动释放临时读取缓存，固定文件除外。'
+    : '请在原工作目录编辑文件。只读浏览目录中的下载内容会额外占用空间。';
+  byId('layoutStatus').hidden = true;
+  showLayoutWarning(options);
+}
+
+function showLayoutWarning(options) {
+  const target = byId('repoStorageKind').value;
+  byId('layoutConfirm').hidden = !options.rebuilding && target === layoutKind(options);
+  byId('layoutCancel').hidden = !!options.rebuilding;
+  byId('layoutApply').textContent = options.rebuilding ? '继续重建' : '确认重建';
+  byId('layoutHeading').textContent = (options.rebuilding ? '重建尚未完成，继续转换为' : '将本机存储切换为') + layoutNames[target];
+  byId('layoutWarning').textContent = '大型仓库可能需要数小时。请先备份并完成同步，为文件、版本历史和临时副本预留足够空间，可能需要原数据的数倍。重建期间暂停同步，请勿编辑文件、移动目录或退出应用。已有历史也将转换，版本仍可恢复。' +
+    (target === 'blocks' ? '转换后将移除已验证的工作文件，使用独立的空目录挂载访问。' :
+      '将还原本地文件并断开分块挂载，原挂载目录可能保留下载副本。');
+}
+byId('repoStorageKind').addEventListener('change', () => showLayoutWarning(storageView.options));
+byId('layoutCancel').addEventListener('click', () => displayLayout(storageView.options));
+byId('layoutApply').addEventListener('click', async () => {
+  const view = storageView;
+  if (!view?.options || view.saving) return;
+  const target = byId('repoStorageKind').value;
+  if (!view.options.rebuilding && target === layoutKind(view.options)) return;
+  setStorageBusy(true);
+  const status = byId('layoutStatus');
+  try {
+    let mount;
+    if (target === 'blocks' && !view.options.rebuilding) {
+      if (view.mountPath) throw new Error('请先关闭现有的只读按需浏览目录，再选择空目录。');
+      mount = await invoke('choose_folder', { receiving: false, explorer: true });
+      if (!mount || storageView !== view || state.settingsScope !== 'repo') return;
+    }
+    status.hidden = false;
+    status.textContent = '正在校验并重建仓库，请勿关闭应用…';
+    await invoke('rebuild_storage', { id: view.id, target, mount, confirmed: true });
+    toasts.success('本机存储已切换为' + layoutNames[target]);
+    await loadFolders();
+  } catch (error) {
+    notices.error('无法完成存储重建', error, { blocking: true });
+  } finally {
+    if (storageView === view) {
+      try {
+        view.options = await invoke('storage_options', { id: view.id });
+        if (storageView === view) {
+          displayStorageOptions(view.options);
+          if (windowsStorage) void explorerAction(view);
+        }
+      } catch (error) {
+        if (storageView === view) notices.error('请重新打开仓库设置检查存储状态', error);
+      } finally {
+        if (storageView === view) setStorageBusy(false);
+      }
+    }
+  }
+});
+
 function displayStorageOptions(options) {
-  byId('blockStore').checked = Boolean(options.block_store);
+  displayLayout(options);
   byId('historyLimit').value = options.history_limit ?? 5;
   byId('historyDays').value = options.history_days ?? 0;
-  byId('historyDaysRow').hidden = !options.block_store || Number(byId('historyLimit').value) === 0;
+  byId('historyDaysRow').hidden = Number(byId('historyLimit').value) === 0;
   byId('retentionConfirm').hidden = true;
-  byId('historyRow').hidden = !options.block_store;
+  byId('historyRow').hidden = false;
   byId('autoRelease').checked = options.idle_days > 0;
   byId('idleDaysRow').hidden = !byId('autoRelease').checked;
   byId('idleDays').value = options.idle_days || 30;
@@ -1137,7 +1247,10 @@ function displayStorageOptions(options) {
 }
 
 function setStorageBusy(busy) {
-  for (const field of storageFields) field.disabled = busy;
+  const pending = Boolean(storageView.options?.rebuilding);
+  for (const field of storageFields) field.disabled = busy || pending;
+  byId('repoStorageKind').disabled = busy || pending;
+  byId('layoutApply').disabled = byId('layoutCancel').disabled = busy;
   storageView.saving = busy;
   renderIndexProgress();
 }
@@ -1188,7 +1301,7 @@ async function openRepoSettings(repoId, historyPath = null) {
   try {
     const [options] = await Promise.all([invoke('storage_options', { id: view.id }), readIndexSizes(view)]);
     if (storageView !== view) return;
-    view.options = options;
+    view.options = { ...view.options, ...options };
     displayStorageOptions(options);
     setStorageBusy(false);
     byId('storageSaveStatus').textContent = '';
@@ -1221,6 +1334,7 @@ async function explorerAction(view, action = 'status') {
     }
     const result = await invoke('explorer_view', { id: view.id, action, directory });
     if (!current()) return;
+    view.mountPath = result.path;
     panel.hidden = false;
     byId('explorerEnable').hidden = !!result.path;
     byId('explorerDetails').hidden = !result.path;
@@ -1304,6 +1418,7 @@ byId('repoSyncMode').addEventListener('change', async event => {
 });
 
 function openReceiveDialog() {
+  resetStorageChoice('receive');
   if (state.android) {
     byId('receivePath').value = '';
     describeLocation(byId('receivePath'), true);
@@ -1377,13 +1492,13 @@ byId('verifyBlocks').addEventListener('click', async () => {
   button.disabled = true;
   byId('verifyPanel').hidden = false;
   byId('verifyIssues').replaceChildren();
-  status.textContent = '正在校验本机数据块和版本清单…';
+  status.textContent = '正在校验本机副本、数据块和版本清单…';
   try {
     const report = await invoke('verify_local_blocks', { id: view.id });
     if (storageView !== view) return;
     const summary = report.versions + ' 个版本，' + (report.objects ? report.objects + ' 个快照或回收站对象，' : '') + report.blocks + ' 个数据块';
     status.textContent = report.damaged ? summary + '，发现 ' + report.damaged + ' 个异常版本'
-      : report.versions || report.objects ? '校验通过，' + summary : '尚无本机分块版本。';
+      : report.versions || report.objects ? '校验通过，' + summary : '尚无本机版本。';
     if (report.orphan_blocks) status.textContent += ' · ' + report.orphan_blocks + ' 个无引用块';
     if (report.damaged > report.issues.length) status.textContent += ' · 仅列出前 ' + report.issues.length + ' 项';
     byId('verifyIssues').replaceChildren(...report.issues.map(message => {
@@ -1628,7 +1743,7 @@ async function showHistory(view, action = 'list', version = null, cursors = [], 
     byId('historyNext').hidden = !data.next_before;
     byId('historyItems').scrollTop = 0;
     stats.textContent = (action === 'restore' ? '已恢复，下一轮同步将提交变更。' : '') +
-      (path ? '本机文件 ' + path : '块数据 ' + formatBytes(data.stored_bytes) + ' / 原始内容 ' + formatBytes(data.logical_bytes)) +
+      (path ? '本机文件 ' + path : '本机版本数据 ' + formatBytes(data.stored_bytes) + ' / 原始内容 ' + formatBytes(data.logical_bytes)) +
       (data.history_count || rows.length ? ' · 共 ' + (data.history_count ?? rows.length) + ' 个历史版本 · 第 ' + (cursors.length + 1) + ' 页' : ' · 暂无历史版本');
     if (path && !data.history_count && !rows.length) stats.textContent += '。更早或已删除的记录可在全部版本中查找。';
     byId('historyItems').replaceChildren(...rows.map(v => {
@@ -1702,10 +1817,9 @@ for (const field of storageFields) {
       displayStorageOptions(view.options);
       return;
     }
-    const blocks = byId('blockStore').checked;
-    byId('historyRow').hidden = !blocks;
-    byId('historyDaysRow').hidden = !blocks || Number(byId('historyLimit').value) === 0;
-    if (blocks && (!byId('historyLimit').reportValidity() || !byId('historyDays').reportValidity())) {
+    const blocks = Boolean(view.options.block_store);
+    byId('historyDaysRow').hidden = Number(byId('historyLimit').value) === 0;
+    if ((!byId('historyLimit').reportValidity() || !byId('historyDays').reportValidity())) {
       displayStorageOptions(view.options);
       return;
     }
@@ -1720,7 +1834,7 @@ for (const field of storageFields) {
       generate_for_peers: byId('generateForPeers').checked,
     };
     const oldDays = view.options.history_days || Infinity;
-    if (blocks && (options.history_limit < view.options.history_limit ||
+    if ((options.history_limit < view.options.history_limit ||
         (options.history_limit > 0 && (options.history_days || Infinity) < oldDays))) {
       view.pendingOptions = options;
       setStorageBusy(true);
@@ -1747,7 +1861,8 @@ async function saveStorage(view, options) {
     if (storageView === view) setStorageBusy(false);
   }
   if (storageView !== view) return;
-  view.options = options;
+  view.options = { ...view.options, ...options };
+  displayHistoryMethod(view.options);
   byId('storageSaveStatus').textContent = '已保存设置。';
   if (!byId('historyPanel').hidden) await showHistory(view);
   if (enabledIndex) return refreshIndex(view);
@@ -1815,15 +1930,20 @@ byId('share-setup-form').addEventListener('submit', async (event) => {
   shareStart.disabled = true;
   byId('share-back').disabled = true;
   try {
-    const id = await invoke('start_share', { directory, mode: byId('createMode').value });
+    const choice = await storageChoice('create');
+    if (!choice) return;
+    if (choice.storage === 'blocks') shareStart.textContent = '正在建立分块仓库…';
+    const id = await invoke('start_share', { directory, mode: byId('createMode').value, ...choice });
     setup.close();
     if (state.settingsScope) closeSettings();
     await loadFolders(id);
     toasts.success('已创建同步文件夹');
   } catch (error) {
+    if (String(error).includes('仓库已添加')) { setup.close(); await loadFolders(); }
     notices.error('创建同步文件夹失败', error, { blocking: true });
   } finally {
     starting = false;
+    shareStart.textContent = '创建文件夹';
     shareBrowse.disabled = false;
     shareStart.disabled = false;
     byId('share-back').disabled = false;

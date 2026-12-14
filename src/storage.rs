@@ -41,9 +41,18 @@ pub struct StorageOptions {
     pub generate_for_peers: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageKind {
+    Files,
+    Blocks,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Storage {
+    pub kind: Option<StorageKind>,
+    pub rebuilding: Option<StorageKind>,
     pub options: StorageOptions,
     pub policies: BTreeMap<String, Availability>,
     pub accessed: BTreeMap<String, u64>,
@@ -141,10 +150,18 @@ pub(crate) fn set_options(state: &Path, options: StorageOptions) -> Result<()> {
         options.idle_days <= 3650,
         "retention must be within 3650 days"
     );
-    let previous = Storage::load(state)?.options;
+    let layout = Storage::load(state)?;
+    ensure!(layout.rebuilding.is_none(), "正在重建存储");
+    if let Some(kind) = layout.kind {
+        ensure!(
+            options.block_store == (kind == StorageKind::Blocks),
+            "更改存储类型需要单独确认重建"
+        );
+    }
+    let previous = layout.options;
     Storage::update(state, |storage| storage.options = options)?;
-    if options.block_store
-        && (!previous.block_store
+    if (options.block_store || layout.kind.is_some())
+        && (options.block_store != previous.block_store
             || previous.history_limit != options.history_limit
             || previous.history_days != options.history_days)
         && let Err(error) = crate::blocks::apply_retention(state, options)

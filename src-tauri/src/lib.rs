@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use rustsync::StorageKind;
 use rustsync::{
     Availability, FolderReplica, FolderSyncReport, IndexSnapshot, PeerNode, Receiver,
     ReplicaRegistration, ShareCodeKind, SharedConnection, StorageOptions, SyncMode,
@@ -100,8 +101,18 @@ impl Repository {
         }
     }
 
+    async fn mutation_guard(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        let guard = self.sync.lock().await;
+        if self.folder.pending_storage().map_err(message)?.is_some() {
+            return Err("请在设置中继续上一次存储重建".into());
+        }
+        Ok(guard)
+    }
+
     async fn sync(&self, force: bool) -> Result<FolderSyncReport, String> {
         let _guard = self.sync.lock().await;
+        #[cfg(windows)]
+        let _projection = self.cloud.gate.lock().await;
         let backup_deleted = self.folder.backup_deleted().map_err(message)?;
         self.folder
             .sync(&self.config.pairing, backup_deleted, force)
@@ -404,6 +415,8 @@ async fn join_share(
     pairing: String,
     directory: PathBuf,
     mode: SyncMode,
+    storage: Option<StorageKind>,
+    mount: Option<PathBuf>,
 ) -> Result<(), String> {
     let _guard = desktop.folder_changes.lock().await;
     let id = Receiver::repository_invitation_id(&pairing).map_err(message)?;
@@ -412,10 +425,15 @@ async fn join_share(
         return Err("此共享文件夹已添加。".into());
     }
     desktop.check_overlap(&directory)?;
+    validate_mount(&desktop, &directory, storage, mount.as_deref())?;
     let folder = FolderReplica::open(&receiver, &directory).map_err(message)?;
+    if folder.repository_pairing().map_err(message)?.is_none() {
+        folder.initialize_files().map_err(message)?;
+    }
     let pairing = folder.join_repository(&pairing).await.map_err(message)?;
     folder.set_sync_mode(mode).map_err(message)?;
-    desktop.register_folder(id, folder, pairing).await
+    desktop.register_folder(id.clone(), folder, pairing).await?;
+    finish_creation(&desktop, &id, storage, mount).await
 }
 
 #[tauri::command]
@@ -799,7 +817,11 @@ async fn change_snapshot(
     snapshot: Option<i64>,
     selection: Option<String>,
 ) -> Result<String, String> {
-    let directory = repository_directory(&desktop, &id).await?;
+    let repo = desktop.repository(&id).await?;
+    let _sync = repo.mutation_guard().await?;
+    #[cfg(windows)]
+    let _projection = repo.cloud.gate.lock().await;
+    let directory = repo.config.directory.clone();
     async_runtime::spawn_blocking(move || {
         use rustsync::snapshots;
         match action.as_str() {
@@ -844,16 +866,22 @@ async fn local_versions(
     path: Option<String>,
     expected: Option<String>,
 ) -> Result<LocalVersions, String> {
-    let directory = repository_directory(&desktop, &id).await?;
+    let repo = desktop.repository(&id).await?;
+    let _sync = repo.mutation_guard().await?;
+    #[cfg(windows)]
+    let _projection = repo.cloud.gate.lock().await;
+    let directory = repo.config.directory.clone();
+    let repository = repo.clone();
     async_runtime::spawn_blocking(move || {
         match action.as_str() {
             "list" => {}
-            "restore" => rustsync::blocks::restore_checked(
-                &directory,
-                version.ok_or("缺少版本")?,
-                Some(expected.as_deref().ok_or("缺少目标文件")?),
-            )
-            .map_err(message)?,
+            "restore" => repository
+                .folder
+                .restore_version(
+                    version.ok_or("缺少版本")?,
+                    expected.as_deref().ok_or("缺少目标文件")?,
+                )
+                .map_err(message)?,
             "copy" => {
                 return rustsync::blocks::recover_copy(&directory, version.ok_or("缺少版本")?)
                     .map(LocalVersions::Copy)
@@ -876,17 +904,92 @@ async fn local_versions(
     .map_err(message)?
 }
 
+fn validate_mount(
+    _desktop: &Desktop,
+    _directory: &Path,
+    storage: Option<StorageKind>,
+    _mount: Option<&Path>,
+) -> Result<(), String> {
+    if storage == Some(StorageKind::Blocks) {
+        #[cfg(windows)]
+        cloud::validate_root(
+            _desktop,
+            &_mount
+                .ok_or("请选择独立空目录用于挂载")?
+                .canonicalize()
+                .map_err(message)?,
+            _directory,
+        )?;
+        #[cfg(not(windows))]
+        return Err("此设备不支持 Windows 挂载目录".into());
+    }
+    Ok(())
+}
+
+async fn finish_creation(
+    desktop: &Desktop,
+    id: &str,
+    storage: Option<StorageKind>,
+    _mount: Option<PathBuf>,
+) -> Result<(), String> {
+    let repo = desktop.repository(id).await?;
+    repo.folder.enable_file_history().map_err(message)?;
+    let current = repo.folder.storage_kind().map_err(message)?;
+    if current == Some(StorageKind::Blocks) && storage != current {
+        return Err("该目录已有分块仓库，请到仓库设置中重新挂载".into());
+    }
+    #[cfg(windows)]
+    if storage == Some(StorageKind::Blocks) {
+        cloud::switch(desktop, id, StorageKind::Blocks, _mount)
+            .await
+            .map_err(|e| format!("仓库已添加，分块存储尚未就绪。请在仓库设置中重试。{e}"))?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct StorageSettings {
+    #[serde(flatten)]
+    options: StorageOptions,
+    kind: Option<StorageKind>,
+    rebuilding: Option<StorageKind>,
+    supports_blocks: bool,
+}
 #[tauri::command]
 async fn storage_options(
     desktop: State<'_, Desktop>,
     id: String,
-) -> Result<StorageOptions, String> {
-    desktop
-        .repository(&id)
-        .await?
-        .folder
-        .storage_options()
-        .map_err(message)
+) -> Result<StorageSettings, String> {
+    let repo = desktop.repository(&id).await?;
+    Ok(StorageSettings {
+        options: repo.folder.storage_options().map_err(message)?,
+        kind: repo.folder.storage_kind().map_err(message)?,
+        rebuilding: repo.folder.pending_storage().map_err(message)?,
+        supports_blocks: cfg!(windows),
+    })
+}
+
+#[tauri::command]
+async fn rebuild_storage(
+    desktop: State<'_, Desktop>,
+    id: String,
+    target: StorageKind,
+    mount: Option<PathBuf>,
+    confirmed: bool,
+) -> Result<(), String> {
+    if !confirmed {
+        return Err("需要确认耗时的存储重建操作".into());
+    }
+    let _guard = desktop.folder_changes.lock().await;
+    #[cfg(windows)]
+    {
+        cloud::switch(&desktop, &id, target, mount).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, target, mount);
+        Err("此设备不支持更改挂载类型".into())
+    }
 }
 
 #[tauri::command]
@@ -896,7 +999,18 @@ async fn save_storage_options(
     options: StorageOptions,
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
-    async_runtime::spawn_blocking(move || repo.folder.set_storage_options(options))
+    let _guard = repo.policy_changes.lock().await;
+    let repository = repo.clone();
+    if repository
+        .folder
+        .storage_options()
+        .map_err(message)?
+        .block_store
+        != options.block_store
+    {
+        return Err("请通过存储类型切换并确认重建".into());
+    }
+    async_runtime::spawn_blocking(move || repository.folder.set_storage_options(options))
         .await
         .map_err(message)?
         .map_err(message)
@@ -910,7 +1024,9 @@ async fn delete_everywhere(
     expected: BTreeMap<String, String>,
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
-    let _guard = repo.sync.lock().await;
+    let _sync = repo.mutation_guard().await?;
+    #[cfg(windows)]
+    let _projection = repo.cloud.gate.lock().await;
     repo.folder
         .delete_everywhere(&path, &expected)
         .await
@@ -934,7 +1050,9 @@ async fn rename_entry(
         return Ok(());
     }
     let repository = desktop.repository(&id).await?;
-    let _sync = repository.sync.lock().await;
+    let _sync = repository.mutation_guard().await?;
+    #[cfg(windows)]
+    let _projection = repository.cloud.gate.lock().await;
     repository
         .folder
         .rename(&path, &destination)
@@ -981,6 +1099,8 @@ async fn reveal_entry(
     folder: bool,
 ) -> Result<(), String> {
     let root = repository_directory(&desktop, &id).await?;
+    #[cfg(windows)]
+    let root = cloud::mounted(desktop.repository(&id).await?.as_ref())?.unwrap_or(root);
     async_runtime::spawn_blocking(move || {
         let directory = reveal_directory(&root, &path, folder)?;
         open::that_detached(directory).map_err(message)
@@ -990,6 +1110,21 @@ async fn reveal_entry(
 }
 
 async fn local_file(desktop: &Desktop, id: &str, path: &str) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    if let Some(root) = cloud::mounted(desktop.repository(id).await?.as_ref())? {
+        if path.split('/').any(|p| {
+            matches!(p, "" | "." | "..")
+                || p.contains([':', '\\'])
+                || p.eq_ignore_ascii_case(".RustSync")
+        }) {
+            return Err("文件路径无效".into());
+        }
+        let local = root.join(path);
+        if local.canonicalize().map_err(message)? != local || !local.is_file() {
+            return Err("文件尚未挂载，请刷新后重试".into());
+        }
+        return Ok(local);
+    }
     desktop
         .repository(id)
         .await?
@@ -1070,11 +1205,17 @@ async fn start_share(
     receiver: State<'_, Receiver>,
     directory: PathBuf,
     mode: SyncMode,
+    storage: Option<StorageKind>,
+    mount: Option<PathBuf>,
 ) -> Result<String, String> {
     let _guard = desktop.folder_changes.lock().await;
     let directory = desktop.sync_directory(&directory, false).await?;
     desktop.check_overlap(&directory)?;
+    validate_mount(&desktop, &directory, storage, mount.as_deref())?;
     let folder = FolderReplica::open(&receiver, &directory).map_err(message)?;
+    if folder.repository_pairing().map_err(message)?.is_none() {
+        folder.initialize_files().map_err(message)?;
+    }
     if let Some(pairing) = folder.repository_pairing().map_err(message)? {
         let existing = Receiver::repository_id(&pairing).map_err(message)?;
         if desktop.repositories.lock().await.contains_key(&existing) {
@@ -1085,6 +1226,7 @@ async fn start_share(
     let pairing = folder.create_repository().await.map_err(message)?;
     let id = Receiver::repository_id(&pairing).map_err(message)?;
     desktop.register_folder(id.clone(), folder, pairing).await?;
+    finish_creation(&desktop, &id, storage, mount).await?;
     Ok(id)
 }
 
@@ -1114,7 +1256,7 @@ async fn stop_share(desktop: State<'_, Desktop>, id: String) -> Result<(), Strin
         .cloud_roots
         .contains_key(&id)
     {
-        return Err("请先在仓库设置中关闭资源管理器按需浏览。".into());
+        return Err("请先在仓库设置中关闭按需浏览。分块仓库需先重建为普通文件。".into());
     }
     desktop.save(|prefs| {
         prefs.repositories.remove(&id);
@@ -1156,6 +1298,7 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
             if folder.repository_pairing()?.as_deref() != Some(&config.pairing) {
                 return Err(std::io::Error::other("本机仓库与设置不匹配").into());
             }
+            folder.enable_file_history()?;
             Ok(folder)
         }) {
             Ok(folder) => {
@@ -1293,6 +1436,7 @@ pub fn run() {
             export_snapshot,
             verify_local_blocks,
             save_storage_options,
+            rebuild_storage,
             delete_everywhere,
             rename_entry,
             #[cfg(desktop)]

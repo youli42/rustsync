@@ -12,6 +12,7 @@ default-members = ["."]
 anyhow = "1"
 base64 = "0.22"
 blake3 = "1"
+chrono = "0.4"
 cap-std = "4"
 clap = { version = "4", features = ["derive"] }
 fastcdc = { version = "5", features = ["tokio"] }

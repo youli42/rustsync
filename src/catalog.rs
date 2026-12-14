@@ -56,7 +56,7 @@ pub(crate) struct FileTimestamp {
 }
 
 impl FileTimestamp {
-    fn from_system(time: SystemTime) -> Option<Self> {
+    pub(crate) fn from_system(time: SystemTime) -> Option<Self> {
         let duration = time.duration_since(UNIX_EPOCH).ok()?;
         Some(Self {
             seconds: duration.as_secs(),
@@ -1759,6 +1759,18 @@ impl Catalog {
         Ok(())
     }
 
+    // The sync baseline also includes files deliberately released by the user.
+    // Only resident revisions may be re-encoded or included in local snapshots.
+    pub fn resident_files(&self) -> Result<BTreeMap<String, String>> {
+        let mut query = self.0.prepare(
+            "SELECT path, hash FROM materialized_files AS m WHERE NOT EXISTS
+             (SELECT 1 FROM released_files WHERE path=m.path AND hash=m.hash)",
+        )?;
+        Ok(query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn materialized_files(&self) -> Result<BTreeMap<String, String>> {
         read_materialized(&self.0)
     }
@@ -1891,7 +1903,16 @@ impl Catalog {
                 WHERE released_files.path = files.path AND released_files.hash = files.hash
             ) UNION SELECT hash FROM delta_bases UNION SELECT hash FROM replica_holds",
         )?;
-        if read_storage(&tx)?.options.block_store {
+        let storage = read_storage(&tx)?;
+        if storage.kind == Some(crate::StorageKind::Files) && state.join("blocks.sqlite3").is_file()
+        {
+            let versions = crate::blocks::open(state)?;
+            bodies.extend(query_hashes(
+                &versions,
+                "SELECT hash FROM versions JOIN plain_versions ON version=id WHERE current=1",
+            )?);
+        }
+        if storage.options.block_store {
             let stored = crate::blocks::cached_hashes(state)?;
             let protected = query_hashes(
                 &tx,
