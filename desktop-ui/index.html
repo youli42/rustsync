@@ -7,6 +7,7 @@
 
   <link rel="stylesheet" href="prototype.css">
   <link rel="stylesheet" href="notifications.css">
+  <link rel="stylesheet" href="review.css">
   <script defer src="assets/lucide.min.js"></script>
   <script defer src="coverage.js"></script>
   <script defer src="prototype.js"></script>
@@ -780,6 +781,25 @@
         <button type="submit" class="settings-button">保存</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="review" aria-labelledby="reviewPath">
+    <div class="bar">
+      <button id="reviewClose" autofocus>← 返回</button>
+      <strong>版本历史</strong>
+      <div class="path grow" id="reviewPath"></div>
+      <button id="reviewRefresh">刷新</button>
+    </div>
+    <div class="main">
+      <div class="rail" id="reviewRail" aria-label="本机版本时间线"></div>
+      <div class="work">
+        <div class="bar meta" id="reviewInfo" role="status"></div>
+        <div class="body" id="reviewBody" tabindex="0" aria-label="版本内容"></div>
+        <div class="bar" id="reviewPages"></div>
+      </div>
+    </div>
+    <footer class="bar" id="reviewFooter">
+      <span class="grow meta" id="reviewStatus" role="status"></span>
+    </footer>
   </dialog>
 </body>
 </html>

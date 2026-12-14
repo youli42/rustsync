@@ -856,6 +856,37 @@ async fn change_snapshot(
     .map_err(message)?
 }
 
+#[tauri::command]
+async fn version_timeline(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    anchor: Option<i64>,
+) -> Result<Vec<rustsync::blocks::Version>, String> {
+    let dir = repository_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || {
+        rustsync::blocks::timeline(&dir, &path, anchor).map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn version_document(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    version: i64,
+    working: bool,
+) -> Result<rustsync::blocks::Document, String> {
+    let dir = repository_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || {
+        rustsync::blocks::document(&dir, &path, version, working).map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 enum LocalVersions {
@@ -1436,6 +1467,8 @@ pub fn run() {
             pin_paths,
             refresh_index_only,
             storage_options,
+            version_timeline,
+            version_document,
             local_versions,
             local_snapshots,
             change_snapshot,

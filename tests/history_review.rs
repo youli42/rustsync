@@ -1,0 +1,81 @@
+use rustsync::{FolderReplica, Receiver, StorageKind, blocks};
+use std::fs;
+
+#[tokio::test]
+async fn review_reads_both_layouts_without_overwriting_edits() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let work = tmp.path().join("repo");
+    fs::create_dir(&work)?;
+    let dev = Receiver::open_device(&tmp.path().join("dev"))?;
+    let folder = FolderReplica::open(&dev, &work)?;
+    folder.initialize_files()?;
+    let name = "配置.txt";
+    let path = work.join(name);
+    fs::write(&path, "第一版")?;
+    let key = folder.create_repository().await?;
+    fs::write(&path, "second")?;
+    folder.sync(&key, true, true).await?;
+    let list = blocks::timeline(&work, name, None)?;
+    assert_eq!(list.len(), 2);
+    let (head, old) = (list[0].id, list[1].id);
+    fs::write(&path, "unsynced")?;
+    assert_eq!(
+        blocks::document(&work, name, head, true)?.text.unwrap(),
+        "unsynced"
+    );
+    assert_eq!(
+        blocks::document(&work, name, head, false)?.text.unwrap(),
+        "second"
+    );
+    assert!(blocks::document(&work, name, old, true).is_err());
+    assert!(blocks::document(&work, "another", old, false).is_err());
+    assert_eq!(fs::read(&path)?, b"unsynced");
+    fs::write(&path, "second")?;
+    folder.rebuild_storage(StorageKind::Blocks)?;
+    assert!(!path.exists());
+    let body = blocks::document(&work, name, head, true)?;
+    assert!(!body.working);
+    assert_eq!(body.text.unwrap(), "second");
+    assert_eq!(
+        blocks::document(&work, name, old, false)?.text.unwrap(),
+        "第一版"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleted_lineage_binary_and_damaged_history() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let work = tmp.path().join("repo");
+    fs::create_dir(&work)?;
+    let dev = Receiver::open_device(&tmp.path().join("dev"))?;
+    let folder = FolderReplica::open(&dev, &work)?;
+    folder.initialize_files()?;
+    let path = work.join("data");
+    fs::write(&path, b"\0bin")?;
+    let key = folder.create_repository().await?;
+    let old = blocks::timeline(&work, "data", None)?[0].id;
+    folder
+        .delete_everywhere(
+            "data",
+            &[("data".into(), blake3::hash(b"\0bin").to_string())].into(),
+        )
+        .await?;
+    fs::write(&path, "new")?;
+    folder.sync(&key, true, true).await?;
+    let rows = blocks::timeline(&work, "data", Some(old))?;
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].current);
+    assert!(
+        blocks::document(&work, "data", old, false)?
+            .reason
+            .is_some()
+    );
+    let archive = fs::read_dir(work.join(".RustSync/history").join(old.to_string()))?
+        .next()
+        .unwrap()?
+        .path();
+    fs::write(archive, "bad!")?;
+    assert!(blocks::document(&work, "data", old, false).is_err());
+    Ok(())
+}

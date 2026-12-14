@@ -1,3 +1,4 @@
+import { openReview } from './review.mjs';
 import { createNotices } from './notices.mjs';
 import { createToasts } from './toast.mjs';
 import { indexTree, parseAttribute } from './prototype-bridge.mjs';
@@ -1339,9 +1340,13 @@ async function readIndexSizes(view) {
   }
 }
 
+function reviewFile(id, path, anchor) {
+  return openReview({ id, path, anchor, invoke, formatBytes });
+}
+
 function openFileHistory(id) {
   const found = findItemAcrossRepos(id);
-  if (found?.item.type === 'file') return openRepoSettings(found.repo.id, found.item.path);
+  if (found?.item.type === 'file') return reviewFile(found.repo.backendId, found.item.path, null);
 }
 
 async function openRepoSettings(repoId, historyPath = null) {
@@ -1840,6 +1845,12 @@ async function showHistory(view, action = 'list', version = null, cursors = [], 
         });
         row.append(button);
       }
+      const preview = document.createElement('button');
+      preview.type = 'button';
+      preview.className = 'settings-button';
+      preview.textContent = '预览版本';
+      preview.addEventListener('click', () => reviewFile(view.id, v.path, v.id));
+      row.append(preview);
       return row;
     }));
   } catch (error) {

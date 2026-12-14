@@ -1,6 +1,7 @@
 //! Device-local version store. An ordered manifest and its chunks are
 //! committed together. Version IDs never get reused after retention cleanup.
 mod plain;
+mod review;
 use crate::{
     StorageOptions,
     catalog::{self, FileEntry},
@@ -10,6 +11,7 @@ use anyhow::{Context, Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
 use fastcdc::v2020::StreamCDC;
 pub(crate) use plain::{convert_history, copy_checked};
+pub use review::{Document, document, timeline};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{

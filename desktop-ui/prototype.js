@@ -1064,6 +1064,10 @@
             <div class="text-[11px] text-slate-400 mt-0.5">${escapeText(repo.name)} · 修改于 ${item.modified || '—'}</div>
           </div>
 
+          ${item.type === 'file' ? `<div class="flex flex-wrap gap-2">
+            <button class="settings-button" data-on-click="openFileHistory('${item.id}')">版本历史</button>
+          </div>` : ''}
+
           ${activeDlSection}
 
           ${availabilityControl(item)}

@@ -158,6 +158,7 @@ function desktop(folders, platform = '') {
   };
   const window = {
     navigator: { platform }, clearTimeout() {}, setTimeout() {}, document, performance: { now: () => performance.now() }, localStorage: { setItem() {} },
+    openReview: ({id,path,anchor}) => calls.push({command:'openReview',id,path,anchor}),
     indexTree, parseAttribute, __TAURI__: { core, folders: folders },
     lucide: { createIcons() {} }, IntersectionObserver: class { disconnect() {} },
     createToasts: () => ({ attachToModal() {}, info: notify, success: notify, warn: notify }),
@@ -1343,6 +1344,8 @@ test('文件菜单按仓库和文件浏览历史，翻页保持筛选，副本�
     assert.equal(el('contextMenu').innerHTML.includes('本机历史版本'), item === file);
   }
   await ui.openFileHistory(file.id);
+  assert.deepEqual(ui.calls.at(-1), {command:'openReview',id:'B',path,anchor:null});
+  await ui.openRepoSettings(ui.state.repos[1].id, path);
   assert.deepEqual(actions[0], {id:'B',action:'list',version:null,path});
   assert.match(el('historyStats').textContent,/记录.txt/);
   assert.doesNotMatch(el('historyStats').textContent,/本机版本数据/);
@@ -1357,6 +1360,8 @@ test('文件菜单按仓库和文件浏览历史，翻页保持筛选，副本�
   await el('showHistory').listeners.click();
   assert.deepEqual(actions[3], {id:'B',action:'list',version:null});
   assert.match(el('historyStats').textContent,/本机版本数据/);
+  await el('historyItems').children[0].children.at(-1).listeners.click();
+  assert.deepEqual(ui.calls.at(-1), {command:'openReview',id:'B',path,anchor:9});
 });
 
 test('启动时仅提示未能打开的仓库，其他仓库仍可浏览', async () => {
