@@ -102,13 +102,14 @@ pub(super) async fn request_changes(conn: &Connection, view: &View) -> Result<Re
                 if ids.is_empty() {
                     break;
                 }
-                count += ids.len() / 32;
+                let (fingerprints, remainder) = ids.as_chunks::<32>();
+                count += fingerprints.len();
                 ensure!(
-                    ids.len() % 32 == 0 && count <= INDEX_MAX_ENTRIES,
+                    remainder.is_empty() && count <= INDEX_MAX_ENTRIES,
                     "invalid change fingerprint batch"
                 );
-                let mask: Vec<_> = ids
-                    .chunks_exact(32)
+                let mask: Vec<_> = fingerprints
+                    .iter()
                     .map(|id| u8::from(!known.contains(id)))
                     .collect();
                 write_frame(&mut send, &mask).await?;
