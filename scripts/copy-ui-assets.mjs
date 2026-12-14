@@ -16,3 +16,6 @@ for (const [family, sizes] of [['inter', [400, 500, 600, 700]], ['jetbrains-mono
   }
   await copyFile(new URL('LICENSE', font), new URL(`${family}-LICENSE.txt`, output));
 }
+
+await copyFile(new URL('diff/dist/diff.min.js', modules), new URL('diff.min.js', output));
+await copyFile(new URL('diff/LICENSE', modules), new URL('diff-LICENSE.txt', output));

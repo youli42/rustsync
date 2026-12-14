@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="prototype.css">
   <link rel="stylesheet" href="notifications.css">
   <link rel="stylesheet" href="review.css">
+  <script defer src="assets/diff.min.js"></script>
   <script defer src="assets/lucide.min.js"></script>
   <script defer src="coverage.js"></script>
   <script defer src="prototype.js"></script>
@@ -792,6 +793,19 @@
     <div class="main">
       <div class="rail" id="reviewRail" aria-label="本机版本时间线"></div>
       <div class="work">
+        <div class="bar" id="reviewTools">
+          <button id="reviewPreview">预览</button>
+          <button id="reviewCompare">比较</button>
+          <span class="grow"></span>
+          <button id="reviewSplit">并排</button>
+          <button id="reviewUnified">统一</button>
+          <label id="reviewIgnoreLabel"><input type="checkbox" id="reviewIgnore"> 忽略空白</label>
+        </div>
+        <div class="bar controls" id="reviewChoices">
+          <label for="reviewA">A</label><select id="reviewA"></select>
+          <button id="reviewSwap" title="交换比较方向" aria-label="交换比较方向">⇄</button>
+          <label for="reviewB">B</label><select id="reviewB"></select>
+        </div>
         <div class="bar meta" id="reviewInfo" role="status"></div>
         <div class="body" id="reviewBody" tabindex="0" aria-label="版本内容"></div>
         <div class="bar" id="reviewPages"></div>

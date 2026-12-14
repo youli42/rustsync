@@ -1,3 +1,5 @@
+import { compareText, displayRows, highlight } from './review-diff.mjs';
+
 const node = (tag, cls, text) => {
   const el = document.createElement(tag);
   el.className = cls;
@@ -14,14 +16,55 @@ const title = v => v.current ? '当前版本' : date(v) + ' · #' + v.id;
 const pressed = (el, yes) => el.setAttribute('aria-pressed', String(yes));
 const pageSize = 400;
 
-function showLines(ui, rows) {
-  function paint(page) {
+function cell(number, value, kind = '', peer) {
+  const el = node('div', 'cell ' + (value == null ? 'blank' : kind));
+  if (value == null) return el;
+  const sign = kind === 'add' ? '+' : kind === 'del' ? '−' : '';
+  el.append(node('span','num', number + ' ' + sign));
+  const [before, change, after] = highlight(value, peer);
+  const src = node('span','source',before);
+  if (change) src.append(node('mark','',change));
+  if (after) src.append(after);
+  el.append(src);
+  return el;
+}
+
+function showLines(ui, model, split, preview) {
+  const expanded = new Set(preview ? model.groups : []);
+  let { rows, jumps } = displayRows(model, split, expanded);
+  let page = 0, jump = -1;
+  ui.body.classList.toggle('split', split);
+  function move(index) {
+    jump = (index + jumps.length) % jumps.length;
+    paint(Math.floor(jumps[jump] / pageSize));
+    const line = ui.body.children[jumps[jump] % pageSize];
+    line.classList.add('jump');
+    line.scrollIntoView({block:'center'});
+    counter.textContent = (jump + 1) + ' / ' + jumps.length;
+  }
+  const counter = node('span', '', jumps.length + ' 处变化');
+  if (jumps.length) {
+    ui.info.append(counter, button('↑ 上一处', () => move(jump < 0 ? -1 : jump - 1)),
+      button('↓ 下一处', () => move(jump + 1)));
+  }
+  function paint(index) {
+    page = index;
     ui.body.scrollTop = 0;
-    ui.body.replaceChildren(...rows.slice(page * pageSize, (page+1)*pageSize).map((text, i) => {
+    ui.body.replaceChildren(...rows.slice(page * pageSize, (page+1)*pageSize).map(row => {
+      if (row.fold) return button('展开 ' + (row.fold.old - 6) + ' 行相同内容', () => {
+        const top = ui.body.scrollTop;
+        expanded.add(row.fold);
+        ({ rows, jumps } = displayRows(model, split, expanded));
+        paint(page);
+        ui.body.scrollTop = top;
+      }, 'fold');
       const el = node('div','line');
-      const cell = node('div','cell');
-      cell.append(node('span','num',page * pageSize + i + 1), node('span','source',text));
-      el.append(cell);
+      const { i,j } = row;
+      if (split || i !== null) {
+        const number = !preview && !split && !row.edit ? (i+1) + '·' + (j+1) : i+1;
+        el.append(cell(number,model.a[i],row.edit ? 'del':'',row.edit ? model.b[row.peerB] : null));
+      }
+      if (split || i === null) el.append(cell(j+1,model.b[j],row.edit ? 'add':'',row.edit ? model.a[row.peerA] : null));
       return el;
     }));
     ui.pages.hidden = rows.length <= pageSize;
@@ -36,17 +79,20 @@ function showLines(ui, rows) {
   paint(0);
 }
 
-export async function openReview({ id, path, anchor, invoke, formatBytes }) {
+export async function openReview({ id, path, anchor, compare, invoke, formatBytes }) {
   const dialog = document.getElementById('review');
   if (dialog.open) return;
   const ui = {};
-  for (const name of 'Path Close Refresh Rail Info Body Pages Footer Status'.split(' ')) {
+  for (const name of 'Path Close Refresh Rail Tools Preview Compare Split Unified Ignore IgnoreLabel Choices A B Swap Info Body Pages Footer Status'.split(' ')) {
     ui[name[0].toLowerCase()+name.slice(1)] = document.getElementById('review'+name);
   }
+  const narrow = window.matchMedia('(max-width: 920px)');
+  let split = !narrow.matches;
   let versions = [], a, b, head, serial = 0;
   const cache = new Map();
   const active = n => dialog.open && n === serial;
   ui.path.textContent = ui.path.title = path;
+  ui.ignore.checked = false;
   ui.status.textContent = '';
   dialog.showModal();
 
@@ -62,6 +108,7 @@ export async function openReview({ id, path, anchor, invoke, formatBytes }) {
     return cache.get(v.id);
   }
   function pick(v) {
+    if (v === b) b = a;
     a = v;
     return render();
   }
@@ -74,14 +121,37 @@ export async function openReview({ id, path, anchor, invoke, formatBytes }) {
       const text = node('span','',v.current ? '当前版本' : date(v));
       text.append(node('small','',formatBytes(v.size)+' · #'+v.id));
       el.append(text,node('b',''));
+      el.ondblclick = () => {
+        if (versions.length < 2) return;
+        compare = true;
+        b = v === head ? versions[1] : head ?? versions.find(other => other !== v);
+        void pick(v);
+      };
       ui.rail.append(el);
+    }
+    for (const select of [ui.a,ui.b]) {
+      select.replaceChildren(...versions.map(v => {
+        const option = node('option','',title(v));
+        option.value = v.id;
+        return option;
+      }));
     }
   }
 
   function updateControls() {
+    ui.choices.hidden = ui.ignoreLabel.hidden = ui.split.hidden = ui.unified.hidden = !compare;
+    pressed(ui.preview,!compare);
+    pressed(ui.compare,compare);
+    ui.compare.disabled = !b;
+    ui.split.disabled = narrow.matches;
+    pressed(ui.split,split && !narrow.matches);
+    pressed(ui.unified,!split || narrow.matches);
+    ui.a.value = a.id;
+    if (b) ui.b.value = b.id;
     versions.forEach((v,i) => {
       const el = ui.rail.children[i+1];
       pressed(el, v === a);
+      el.lastChild.textContent = !compare ? '' : v === a ? 'A' : v === b ? 'B' : '';
     });
     ui.status.textContent = !head ? '该记录没有关联的当前版本。' :
       !b ? '暂无旧版本，可在仓库设置中查看保留策略。' : '仅查看本机内容，不会自动下载。';
@@ -99,11 +169,11 @@ export async function openReview({ id, path, anchor, invoke, formatBytes }) {
     updateControls();
     ui.info.replaceChildren();
     message('正在读取版本…');
-    const selected = [a];
+    const selected = compare ? [a,b] : [a];
     try {
       const docs = await Promise.all(selected.map(read));
       if (!active(n)) return;
-      const [left] = docs;
+      const [left,right] = docs;
       const description = docs.map((doc,i) => describe(selected[i],doc)+' · '+formatBytes(doc.size));
       const summary = node('span','grow',description.join(' → '));
       ui.info.append(summary);
@@ -111,11 +181,20 @@ export async function openReview({ id, path, anchor, invoke, formatBytes }) {
         message(docs.map((d,i) => description[i] + '  ' + (d.reason || '文本') + '  ' + (d.hash || '')).join('\n\n'));
         return;
       }
-      if (!left.text) return message('空文件');
-      const lines = left.text.split('\n', 100002);
-      if (lines.at(-1) === '') lines.pop();
-      if (lines.length > 100000) return message('超过 10 万行，无法完整预览。');
-      showLines(ui, lines);
+      if (!compare) {
+        if (!left.text) return message('空文件');
+        const lines = left.text.split('\n', 100002);
+        if (lines.at(-1) === '') lines.pop();
+        if (lines.length > 100000) return message('超过 10 万行，无法完整预览。');
+        showLines(ui, { a:lines, b:[], groups:[{ i:0,j:0,old:lines.length,next:0,edit:false }] }, false, true);
+        return;
+      }
+      const model = compareText(window.Diff.diffArrays,left.text,right.text,ui.ignore.checked);
+      if (!model.plus && !model.minus) {
+        return message(ui.ignore.checked && left.text !== right.text ? '忽略空白后内容相同' : '两个版本内容相同');
+      }
+      summary.textContent += '  ·  +' + model.plus + '  −' + model.minus;
+      showLines(ui,model,split && !narrow.matches,false);
     } catch (error) {
       if (active(n)) message('无法查看版本，' + String(error));
     }
@@ -126,7 +205,7 @@ export async function openReview({ id, path, anchor, invoke, formatBytes }) {
     versions = [];
     cache.clear();
     a = b = head = null;
-    ui.footer.hidden = true;
+    ui.tools.hidden = ui.choices.hidden = ui.footer.hidden = true;
     ui.rail.replaceChildren();
     ui.info.replaceChildren();
     message('正在读取本机版本…');
@@ -137,7 +216,8 @@ export async function openReview({ id, path, anchor, invoke, formatBytes }) {
       head = versions.find(v => v.current);
       a = versions.find(v => v.id === anchor) ?? versions.find(v => !v.current) ?? head;
       b = versions.find(v => v !== a);
-      ui.footer.hidden = false;
+      compare = Boolean(compare && b);
+      ui.tools.hidden = ui.footer.hidden = false;
       timeline();
       await render();
       if (active(n+1)) ui.rail.children[versions.indexOf(a)+1].scrollIntoView({block:'nearest',inline:'nearest'});
@@ -148,6 +228,19 @@ export async function openReview({ id, path, anchor, invoke, formatBytes }) {
 
   ui.close.onclick = () => dialog.close();
   ui.refresh.onclick = refresh;
+  ui.preview.onclick = () => { compare = false; return render(); };
+  ui.compare.onclick = () => { compare = true; return render(); };
+  ui.split.onclick = () => { split = true; return render(); };
+  ui.unified.onclick = () => { split = false; return render(); };
+  ui.ignore.onchange = render;
+  ui.a.onchange = () => pick(versions.find(v => v.id === Number(ui.a.value)));
+  ui.b.onchange = () => {
+    const v = versions.find(v => v.id === Number(ui.b.value));
+    if (v === a) a = b;
+    b = v;
+    return render();
+  };
+  ui.swap.onclick = () => pick(b);
   dialog.onkeydown = event => {
     if (!a || event.target.tagName === 'SELECT') return;
     const step = {ArrowDown:1, ArrowUp:-1}[event.key];
@@ -159,10 +252,12 @@ export async function openReview({ id, path, anchor, invoke, formatBytes }) {
       ui.rail.children[i+1].scrollIntoView({block:'nearest',inline:'nearest'});
     }
   };
+  narrow.onchange = () => { if (compare) void render(); };
   dialog.onclose = () => {
     ++serial;
     versions = [];
     a = b = head = null;
+    narrow.onchange = null;
     cache.clear();
     ui.rail.replaceChildren();
     ui.body.replaceChildren();

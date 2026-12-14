@@ -4,12 +4,13 @@
   "scripts": {
     "android:build": "npm run build:ui && tauri android build --apk --target aarch64",
     "build:ui": "tailwindcss -c tailwind.config.cjs -i desktop-ui/styles.css -o desktop-ui/prototype.css --minify && node scripts/copy-ui-assets.mjs",
-    "test:ui": "node --test tests/prototype-ui.test.mjs tests/notifications.test.mjs"
+    "test:ui": "node --test tests/prototype-ui.test.mjs tests/notifications.test.mjs tests/review.test.mjs"
   },
   "devDependencies": {
     "@fontsource/inter": "5.3.1",
     "@fontsource/jetbrains-mono": "5.3.1",
     "@tauri-apps/cli": "2.13.0",
+    "diff": "9.0.0",
     "lucide": "1.89.0",
     "tailwindcss": "3.4.19"
   }

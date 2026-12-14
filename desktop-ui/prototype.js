@@ -1066,6 +1066,7 @@
 
           ${item.type === 'file' ? `<div class="flex flex-wrap gap-2">
             <button class="settings-button" data-on-click="openFileHistory('${item.id}')">版本历史</button>
+            <button class="settings-button" data-on-click="openFileHistory('${item.id}', true)">与上一版比较</button>
           </div>` : ''}
 
           ${activeDlSection}

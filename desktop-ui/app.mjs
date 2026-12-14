@@ -1340,13 +1340,13 @@ async function readIndexSizes(view) {
   }
 }
 
-function reviewFile(id, path, anchor) {
-  return openReview({ id, path, anchor, invoke, formatBytes });
+function reviewFile(id, path, anchor, compare) {
+  return openReview({ id, path, anchor, compare, invoke, formatBytes });
 }
 
-function openFileHistory(id) {
+function openFileHistory(id, compare = false) {
   const found = findItemAcrossRepos(id);
-  if (found?.item.type === 'file') return reviewFile(found.repo.backendId, found.item.path, null);
+  if (found?.item.type === 'file') return reviewFile(found.repo.backendId, found.item.path, null, compare);
 }
 
 async function openRepoSettings(repoId, historyPath = null) {
@@ -1848,8 +1848,8 @@ async function showHistory(view, action = 'list', version = null, cursors = [], 
       const preview = document.createElement('button');
       preview.type = 'button';
       preview.className = 'settings-button';
-      preview.textContent = '预览版本';
-      preview.addEventListener('click', () => reviewFile(view.id, v.path, v.id));
+      preview.textContent = '预览与比较';
+      preview.addEventListener('click', () => reviewFile(view.id, v.path, v.id, false));
       row.append(preview);
       return row;
     }));
