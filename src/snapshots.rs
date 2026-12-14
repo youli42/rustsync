@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Serialize, Debug)]
@@ -691,6 +691,11 @@ pub fn export(
     destination: &Path,
 ) -> Result<String> {
     let state = folder::metadata_directory(directory)?;
+    let destination = export_directory(destination)?;
+    materialize(&state, id, selection, &destination, &destination)
+}
+
+pub(crate) fn export_directory(destination: &Path) -> Result<PathBuf> {
     let destination = destination.canonicalize()?;
     ensure!(destination.is_dir(), "请选择现有文件夹");
     for ancestor in destination.ancestors() {
@@ -700,7 +705,7 @@ pub fn export(
             Err(e) => return Err(e.into()),
         }
     }
-    materialize(&state, id, selection, &destination, &destination)
+    Ok(destination)
 }
 
 #[derive(Serialize, Debug)]

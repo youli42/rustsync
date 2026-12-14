@@ -887,6 +887,38 @@ async fn version_document(
     .map_err(message)?
 }
 
+#[cfg(desktop)]
+#[tauri::command]
+async fn export_version(
+    window: tauri::WebviewWindow,
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    version: i64,
+) -> Result<Option<String>, String> {
+    let dir = repository_directory(&desktop, &id).await?;
+    let Some(parent) = async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_parent(&window)
+            .set_title("选择仓库外的导出目录")
+            .pick_folder()
+    })
+    .await
+    .map_err(message)?
+    else {
+        return Ok(None);
+    };
+    let parent = parent.canonicalize().map_err(message)?;
+    desktop.check_overlap(&parent)?;
+    async_runtime::spawn_blocking(move || {
+        rustsync::blocks::export_version(&dir, &path, version, &parent)
+            .map(|p| Some(format!("已导出到 {}", p.display())))
+            .map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 enum LocalVersions {
@@ -1469,6 +1501,8 @@ pub fn run() {
             storage_options,
             version_timeline,
             version_document,
+            #[cfg(desktop)]
+            export_version,
             local_versions,
             local_snapshots,
             change_snapshot,

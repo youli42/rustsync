@@ -1341,7 +1341,7 @@ async function readIndexSizes(view) {
 }
 
 function reviewFile(id, path, anchor, compare) {
-  return openReview({ id, path, anchor, compare, invoke, formatBytes });
+  return openReview({ id, path, anchor, compare, invoke, formatBytes, android: state.android });
 }
 
 function openFileHistory(id, compare = false) {

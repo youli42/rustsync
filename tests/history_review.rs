@@ -2,7 +2,7 @@ use rustsync::{FolderReplica, Receiver, StorageKind, blocks};
 use std::fs;
 
 #[tokio::test]
-async fn review_reads_both_layouts_without_overwriting_edits() -> anyhow::Result<()> {
+async fn review_reads_both_layouts_and_never_restores_during_export() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let work = tmp.path().join("repo");
     fs::create_dir(&work)?;
@@ -29,6 +29,7 @@ async fn review_reads_both_layouts_without_overwriting_edits() -> anyhow::Result
     );
     assert!(blocks::document(&work, name, old, true).is_err());
     assert!(blocks::document(&work, "another", old, false).is_err());
+    assert!(blocks::export_version(&work, name, old, &work).is_err());
     assert_eq!(fs::read(&path)?, b"unsynced");
     fs::write(&path, "second")?;
     folder.rebuild_storage(StorageKind::Blocks)?;
@@ -40,6 +41,12 @@ async fn review_reads_both_layouts_without_overwriting_edits() -> anyhow::Result
         blocks::document(&work, name, old, false)?.text.unwrap(),
         "第一版"
     );
+    let out = tmp.path().join("out");
+    fs::create_dir(&out)?;
+    let file = blocks::export_version(&work, name, old, &out)?;
+    assert!(blocks::export_version(&work, name, head, &out).is_err());
+    assert_eq!(fs::read_to_string(&file)?, "第一版");
+    assert!(!path.exists());
     Ok(())
 }
 
@@ -77,5 +84,7 @@ async fn deleted_lineage_binary_and_damaged_history() -> anyhow::Result<()> {
         .path();
     fs::write(archive, "bad!")?;
     assert!(blocks::document(&work, "data", old, false).is_err());
+    assert!(blocks::export_version(&work, "data", old, tmp.path()).is_err());
+    assert!(!tmp.path().join("data").exists());
     Ok(())
 }

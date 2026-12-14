@@ -1,5 +1,6 @@
 //! Read local revisions without checking them out or recalling online files.
 use super::*;
+use std::path::PathBuf;
 
 const MAX_TEXT: u64 = 5 * 1024 * 1024;
 
@@ -135,4 +136,24 @@ pub fn document(directory: &Path, path: &str, id: i64, working: bool) -> Result<
         _ => result.reason = Some("二进制文件或非 UTF-8 文本，无法逐行比较"),
     }
     Ok(result)
+}
+
+pub fn export_version(
+    directory: &Path,
+    path: &str,
+    id: i64,
+    destination: &Path,
+) -> Result<PathBuf> {
+    let destination = crate::snapshots::export_directory(destination)?;
+    let mut db = database(directory)?.context("版本库不存在")?;
+    let tx = db.transaction()?;
+    checked_row(&tx, path, id)?;
+    let name = Path::new(path).file_name().context("文件名无效")?;
+    let target = destination.join(name);
+    let mut temp = tempfile::NamedTempFile::new_in(&destination)?;
+    read_version(&tx, id, temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(&target)
+        .context("导出失败，请检查权限或选择没有同名文件的目录")?;
+    Ok(target)
 }

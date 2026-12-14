@@ -79,16 +79,16 @@ function showLines(ui, model, split, preview) {
   paint(0);
 }
 
-export async function openReview({ id, path, anchor, compare, invoke, formatBytes }) {
+export async function openReview({ id, path, anchor, compare, invoke, formatBytes, android }) {
   const dialog = document.getElementById('review');
   if (dialog.open) return;
   const ui = {};
-  for (const name of 'Path Close Refresh Rail Tools Preview Compare Split Unified Ignore IgnoreLabel Choices A B Swap Info Body Pages Footer Status'.split(' ')) {
+  for (const name of 'Path Close Refresh Rail Tools Preview Compare Split Unified Ignore IgnoreLabel Choices A B Swap Info Body Pages Footer Status Export ExportB'.split(' ')) {
     ui[name[0].toLowerCase()+name.slice(1)] = document.getElementById('review'+name);
   }
   const narrow = window.matchMedia('(max-width: 920px)');
   let split = !narrow.matches;
-  let versions = [], a, b, head, serial = 0;
+  let versions = [], a, b, head, serial = 0, busy = false;
   const cache = new Map();
   const active = n => dialog.open && n === serial;
   ui.path.textContent = ui.path.title = path;
@@ -108,6 +108,7 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
     return cache.get(v.id);
   }
   function pick(v) {
+    if (busy) return;
     if (v === b) b = a;
     a = v;
     return render();
@@ -153,6 +154,9 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
       pressed(el, v === a);
       el.lastChild.textContent = !compare ? '' : v === a ? 'A' : v === b ? 'B' : '';
     });
+    ui.export.hidden = android || a.current;
+    ui.export.textContent = compare ? '导出 A' : '导出到仓库外';
+    ui.exportB.hidden = android || !compare || b?.current;
     ui.status.textContent = !head ? '该记录没有关联的当前版本。' :
       !b ? '暂无旧版本，可在仓库设置中查看保留策略。' : '仅查看本机内容，不会自动下载。';
   }
@@ -164,7 +168,7 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
   }
 
   async function render() {
-    if (!a) return;
+    if (!a || busy) return;
     const n = ++serial;
     updateControls();
     ui.info.replaceChildren();
@@ -185,7 +189,7 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
         if (!left.text) return message('空文件');
         const lines = left.text.split('\n', 100002);
         if (lines.at(-1) === '') lines.pop();
-        if (lines.length > 100000) return message('超过 10 万行，无法完整预览。');
+        if (lines.length > 100000) return message('超过 10 万行，请导出后查看。');
         showLines(ui, { a:lines, b:[], groups:[{ i:0,j:0,old:lines.length,next:0,edit:false }] }, false, true);
         return;
       }
@@ -226,6 +230,19 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
     }
   }
 
+  function lock(value) {
+    busy = value;
+    ui.close.disabled = ui.refresh.disabled = value;
+    ui.rail.inert = ui.tools.inert = ui.choices.inert = ui.footer.inert = value;
+  }
+  async function save(v) {
+    lock(true);
+    ui.status.textContent = '请选择仓库外的目录…';
+    try {
+      ui.status.textContent = await invoke('export_version',{ id,path,version:v.id }) ?? '已取消导出。';
+    } catch (error) { ui.status.textContent = String(error); }
+    finally { lock(false); }
+  }
   ui.close.onclick = () => dialog.close();
   ui.refresh.onclick = refresh;
   ui.preview.onclick = () => { compare = false; return render(); };
@@ -241,8 +258,13 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
     return render();
   };
   ui.swap.onclick = () => pick(b);
+  ui.export.onclick = () => save(a);
+  ui.exportB.onclick = () => save(b);
+  dialog.oncancel = event => {
+    if (busy) event.preventDefault();
+  };
   dialog.onkeydown = event => {
-    if (!a || event.target.tagName === 'SELECT') return;
+    if (busy || !a || event.target.tagName === 'SELECT') return;
     const step = {ArrowDown:1, ArrowUp:-1}[event.key];
     if (!step) return;
     event.preventDefault();

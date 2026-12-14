@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
 use fastcdc::v2020::StreamCDC;
 pub(crate) use plain::{convert_history, copy_checked};
-pub use review::{Document, document, timeline};
+pub use review::{Document, document, export_version, timeline};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
