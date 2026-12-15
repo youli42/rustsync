@@ -16,7 +16,14 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets
-      - run: TMPDIR="$PWD/target" sh scripts/debian/smoke.sh target/debug/rustsync
+        env:
+          # Keep the daemon's 3 GiB free-space reserve after linking the test binaries.
+          CARGO_PROFILE_TEST_DEBUG: "0"
+      - name: Debian CLI and HTTPS smoke test
+        run: |
+          df -h target
+          du -sh target
+          TMPDIR="$PWD/target" sh scripts/debian/smoke.sh target/debug/rustsync
 
   msrv:
     runs-on: ubuntu-latest
