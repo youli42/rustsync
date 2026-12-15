@@ -16,7 +16,8 @@ test('软件设置从侧栏进入，仓库设置从各自菜单进入', () => {
   assert.match(html, /data-settings-scope="app"[\s\S]*?id="listenStatus"/);
   assert.match(html, /data-settings-scope="repo"[\s\S]*?id="backupDeleted"/);
   assert.match(html, /创建共享文件夹/);
-  assert.match(html, /统一监听状态[\s\S]*?id="listenStatus"/);
+  assert.match(html, /网络监听[\s\S]*?id="listenStatus"/);
+  assert.doesNotMatch(html, /实际监听地址|实际监听端口|id="repoNodeId"|id="layoutCurrent"/);
   assert.doesNotMatch(html, /发布文件夹|networkIndicator|P2P · 本机|storageFormatModal/);
   assert.doesNotMatch(html, /\son(?:click|input|change|scroll)=|src="https:/);
 });
@@ -172,7 +173,7 @@ function desktop(folders, platform = '') {
     localDeviceId = 'local';
     folders = __TAURI__.folders;
     updateRepositories();
-    return { updateSharedConnections, sampleTransfers, loadFolders, configureAndroid, reportStartupIssues };
+    return { loadNetwork, updateSharedConnections, sampleTransfers, loadFolders, configureAndroid, reportStartupIssues };
   })()`, window);
   return { ...window, ...api, state, byId, calls, messages, core,
     visible: () => Array.from(window.getVisibleFiles(), row => row.path) };
@@ -226,6 +227,76 @@ test('安卓发送和接收均通过原生选择目录，取消时保留输入',
     assert.equal(ui.byId(input).value, path);
     assert.equal(ui.byId(button).disabled, false);
   }
+});
+
+test('网络监听在输入框旁只提示与填写值不同的实际值', async () => {
+  const ui = desktop([]);
+  const el = ui.byId;
+  const current = { bind: '[::1]:0', actual: '[::1]:48222', hosts: [], name: '测试设备' };
+  ui.core.invoke = async () => current;
+  ui.openAppSettings();
+  await ui.loadNetwork();
+  assert.equal(el('configuredListenAddress').value, '::1');
+  assert.equal(el('activeListenAddress').hidden, true);
+  assert.equal(el('configuredListenPort').value, '0');
+  assert.equal(el('activeListenPort').hidden, false);
+  assert.match(el('activeListenPort').textContent, /48222/);
+  el('configuredListenPort').value = '48222';
+  el('configuredListenPort').listeners.input();
+  assert.equal(el('activeListenPort').hidden, true);
+  current.actual = null;
+  await ui.loadNetwork();
+  assert.equal(el('listenStatus').textContent, '未监听');
+  assert.equal(el('configuredListenPort').value, '48222');
+  assert.equal(el('activeListenPort').textContent, '');
+});
+
+test('中继开关立即保存，保留其他字段的草稿，失败时恢复开关', async () => {
+  const ui = desktop([]);
+  const el = ui.byId;
+  const saved = { bind: '0.0.0.0:0', name: '原名称', hosts: ['192.168.1.9:48222'], relay_kib: 128, relay: true };
+  let request;
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd === 'network_settings') return { ...saved };
+    assert.equal(cmd, 'save_device');
+    if (request) throw new Error('写入失败');
+    request = args;
+  };
+  await ui.loadNetwork();
+  ui.openAppSettings();
+  el('deviceNameInput').value = '草稿';
+  el('predefinedHostsInput').value = '';
+  el('relayLimit').value = '500';
+  const target = el('relayEnabled');
+  target.checked = false;
+  await target.listeners.change({ target });
+  assert.deepEqual({ ...request }, { name: saved.name, hosts: saved.hosts, relay: false, relayKib: 128 });
+  saved.relay = false;
+  target.checked = true;
+  await target.listeners.change({ target });
+  assert.equal(target.checked, false);
+  assert.equal(el('saveDevice').disabled, false);
+  assert.equal(el('deviceNameInput').value, '草稿');
+  assert.equal(el('predefinedHostsInput').value, '');
+  assert.equal(el('relayLimit').value, '500');
+});
+
+test('仓库路径在桌面打开根目录，安卓提供复制路径', async () => {
+  const ui = desktop([share('A', [])]);
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd === 'index_sizes') return [0, 0];
+    if (cmd === 'storage_options') return { idle_days: 0 };
+    return invoke(cmd, args);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  const button = ui.byId('repoPathAction');
+  assert.equal(button.textContent, '打开目录');
+  await button.listeners.click();
+  assert.deepEqual(ui.calls.at(-1), { command: 'reveal_entry', id: 'A', path: '', folder: true });
+  ui.configureAndroid();
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  assert.equal(button.textContent, '复制路径');
 });
 
 test('软件设置打开时左栏仍会刷新设备连接，不重置正在编辑的设置', () => {
@@ -1528,7 +1599,7 @@ test('Windows 重建中断后只允许继续同一目标，保留挂载路径', 
   assert.equal(requests.length,2);
   assert.ok(requests.every(r => r.target === 'blocks' && r.confirmed && r.id===requests[0].id));
   assert.equal(picks,1);
-  assert.equal(el('layoutCurrent').textContent,'分块存储');
+  assert.equal(el('repoStorageKind').value, 'blocks');
   assert.equal(el('explorerDisable').hidden,true);
   assert.match(el('historyMethod').textContent,/有变化的分块/);
 });

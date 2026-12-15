@@ -1181,7 +1181,24 @@ function validateListenAddress() {
   }
 }
 
+function renderListener() {
+  if (!network.bind) return;
+  const status = byId('listenStatus');
+  status.textContent = network.actual ? '监听中' : '未监听';
+  status.dataset.active = String(Boolean(network.actual));
+  const { address, port } = socketParts(network.actual ?? '');
+  for (const [id, actual, input] of [
+    ['activeListenAddress', address, listenAddressInput],
+    ['activeListenPort', port, listenPortInput],
+  ]) {
+    const hint = byId(id);
+    hint.hidden = !actual || actual === input.value;
+    hint.textContent = hint.hidden ? '' : '当前生效：' + actual;
+  }
+}
+
 listenAddressInput.addEventListener('input', validateListenAddress);
+for (const input of [listenAddressInput, listenPortInput]) input.addEventListener('input', renderListener);
 byId('listenSettingsForm').addEventListener('submit', async (event) => {
   event.preventDefault();
   const host = validateListenAddress();
@@ -1200,15 +1217,13 @@ byId('listenSettingsForm').addEventListener('submit', async (event) => {
 });
 
 async function loadNetwork() {
+  const initializing = !network.bind;
   network = await invoke('network_settings');
-  const { address, port } = socketParts(network.actual ?? '');
-  byId('listenStatus').textContent = network.actual ? '监听中' : '未监听';
-  byId('listenAddress').textContent = address || '—';
-  byId('listenPort').textContent = port || '—';
+  if (initializing && state.settingsScope === 'app') fillNetworkFields();
+  renderListener();
 }
 
-function openAppSettings() {
-  releaseComparison();
+function fillNetworkFields() {
   const { address, port } = socketParts(network.bind);
   listenAddressInput.value = address;
   listenAddressInput.setCustomValidity('');
@@ -1217,13 +1232,40 @@ function openAppSettings() {
   byId('deviceNameInput').value = network.name;
   byId('relayEnabled').checked = network.relay !== false;
   byId('relayLimit').value = network.relay_kib ?? 0;
+}
+
+function openAppSettings() {
+  releaseComparison();
+  fillNetworkFields();
+  renderListener();
   showSettings('app');
 }
+
+// save_device writes the entire record. A relay toggle must not submit other drafts.
+byId('relayEnabled').addEventListener('change', async (event) => {
+  const toggle = event.target;
+  const save = byId('saveDevice');
+  const relay = toggle.checked;
+  toggle.disabled = save.disabled = true;
+  try {
+    const saved = await invoke('network_settings');
+    await invoke('save_device', {
+      name: saved.name, hosts: saved.hosts, relay, relayKib: saved.relay_kib ?? 0,
+    });
+    network.relay = toggle.checked = relay;
+    toasts.success(relay ? '已开启中继' : '已关闭中继');
+  } catch (error) {
+    toggle.checked = network.relay !== false;
+    notices.error('保存中继设置失败', error);
+  } finally {
+    toggle.disabled = save.disabled = false;
+  }
+});
 
 byId('deviceSettingsForm').addEventListener('submit', async (event) => {
   event.preventDefault();
   const save = event.submitter;
-  save.disabled = true;
+  byId('relayEnabled').disabled = save.disabled = true;
   try {
     const hosts = [...new Set(byId('predefinedHostsInput').value.split(/\r?\n/).map(line => line.trim()).filter(Boolean))];
     const relayKib = Number(byId('relayLimit').value);
@@ -1239,7 +1281,35 @@ byId('deviceSettingsForm').addEventListener('submit', async (event) => {
   } catch (error) {
     notices.error('保存设备设置失败', error);
   } finally {
-    save.disabled = false;
+    byId('relayEnabled').disabled = save.disabled = false;
+  }
+});
+
+async function copySetting(id, label) {
+  const element = byId(id);
+  const text = element.textContent;
+  if (!text || text === '—') return;
+  try {
+    await navigator.clipboard.writeText(text);
+    toasts.success('已复制' + label);
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    toasts.info('已选中' + label + '，请手动复制');
+  }
+}
+
+byId('copyNodeId').addEventListener('click', () => copySetting('localNodeId', '本机节点 ID'));
+byId('copyRepoId').addEventListener('click', () => copySetting('settingsPeerAddress', '仓库 ID'));
+byId('repoPathAction').addEventListener('click', async () => {
+  if (state.android || storageView?.options?.kind === 'blocks') return copySetting('settingsRepoPath', '保存路径');
+  try {
+    await invoke('reveal_entry', { id: getActiveRepo().backendId, path: '', folder: true });
+  } catch (error) {
+    notices.error('打开目录失败', error);
   }
 });
 
@@ -1275,7 +1345,8 @@ function renderExplorerMode(options, explorer) {
 
 function displayLayout(options) {
   const kind = layoutKind(options);
-  byId('layoutCurrent').textContent = layoutNames[kind];
+  const packed = kind === 'blocks';
+  byId('repoPathAction').textContent = state.android || packed ? '复制路径' : '打开目录';
   byId('layoutPanel').hidden = !options.supports_blocks;
   byId('repoStorageKind').value = options.rebuilding || kind;
   displayHistoryMethod(options);
@@ -1289,7 +1360,7 @@ function showLayoutWarning(options) {
   byId('layoutConfirm').hidden = !options.rebuilding && target === layoutKind(options);
   byId('layoutCancel').hidden = !!options.rebuilding;
   byId('layoutApply').textContent = options.rebuilding ? '继续重建' : '确认重建';
-  byId('layoutHeading').textContent = (options.rebuilding ? '重建尚未完成，继续转换为' : '将本机存储切换为') + layoutNames[target];
+  byId('layoutHeading').textContent = (options.rebuilding ? '重建尚未完成，继续转换为' : '从' + layoutNames[layoutKind(options)] + '切换为') + layoutNames[target];
   byId('layoutWarning').textContent = '大型仓库可能需要数小时。请先备份并完成同步，为文件、版本历史和临时副本预留足够空间，可能需要原数据的数倍。重建期间暂停同步，请勿编辑文件、移动目录或退出应用。已有历史也将转换，版本仍可恢复。' +
     (target === 'blocks' ? '转换后将移除已验证的工作文件，使用独立的空目录挂载访问。' :
       '将还原本地文件并断开分块挂载，原挂载目录可能保留下载副本。');
@@ -1508,7 +1579,6 @@ function renderRepoSettings() {
     }
   }
   byId('settingsRepoPath').textContent = repo.localPath;
-  byId('repoNodeId').textContent = localDeviceId ?? '—';
   byId('settingsPeerAddress').textContent = repo.pairing || '—';
   if (!byId('repoSyncMode').disabled) byId('repoSyncMode').value = repo.syncMode ?? 'full';
   if (!byId('backupDeleted').disabled) byId('backupDeleted').checked = repo.backupDeleted ?? false;

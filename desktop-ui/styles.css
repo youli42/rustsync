@@ -11,7 +11,7 @@
 }
 
 .settings-card {
-  @apply rounded-xl border border-slate-200/80 bg-white dark:border-slate-800 dark:bg-slate-900;
+  @apply overflow-clip rounded-xl border border-slate-200/80 bg-white dark:border-slate-800 dark:bg-slate-900;
 }
 
 .setting-row {
@@ -40,14 +40,6 @@
 [data-settings-scope][hidden],
 .setting-row[hidden] {
   display: none;
-}
-
-.setting-row > dt {
-  @apply shrink-0;
-}
-
-.setting-unavailable {
-  @apply shrink-0 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300;
 }
 
 .settings-button {
@@ -360,7 +352,7 @@ th[aria-sort]:not([aria-sort="none"]) .sort-heading { @apply text-rust-600 dark:
 
 /* Native checkboxes retain keyboard, focus and label behavior. */
 .setting-toggle:not([hidden]) {
-  @apply flex cursor-pointer items-center justify-between gap-5 rounded-xl px-4 py-3 text-xs font-medium text-slate-800 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800/60;
+  @apply flex cursor-pointer items-center justify-between gap-5 px-4 py-3 text-xs font-medium text-slate-800 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800/60;
 }
 .setting-toggle[hidden] { display: none; }
 .setting-toggle:not(:last-child) { @apply border-b border-slate-100 dark:border-slate-800; }
@@ -385,15 +377,62 @@ th[aria-sort]:not([aria-sort="none"]) .sort-heading { @apply text-rust-600 dark:
   .switch { appearance: auto; }
   .switch::after { display: none; }
 }
-.settings-info { @apply bg-slate-50/80 dark:bg-slate-900/60; }
-.settings-info dt { @apply text-slate-500 dark:text-slate-400; }
 .settings-caption { @apply mb-2 text-xs font-medium text-slate-600 dark:text-slate-300; }
 .settings-help, .index-summary { @apply text-[11px] leading-relaxed text-slate-500 dark:text-slate-400; }
 .settings-help { @apply mt-2 px-1; }
-.index-summary { @apply border-t border-slate-200/70 px-4 py-2.5 dark:border-slate-800; }
-.index-metrics { @apply grid grid-cols-3 gap-2 px-4 py-4 text-[11px]; }
-.index-metrics dd { @apply mt-1 font-mono text-sm font-semibold text-slate-800 dark:text-slate-100; }
-.index-metrics div:first-child dd { @apply text-rust-600 dark:text-orange-400; }
+.index-summary { @apply border-b border-slate-100 px-4 py-3 leading-relaxed dark:border-slate-800; }
+.index-summary strong { @apply text-slate-800 dark:text-slate-100; }
+.index-summary :is(strong, span) { white-space: nowrap; }
+
+#settingsView { container-type: inline-size; }
+.settings-nav { display: grid; }
+#settingsScrollContainer { overflow-wrap: anywhere; }
+#settingsScrollContainer :is(.field-input, .settings-button):focus-visible {
+  @apply outline-none ring-2 ring-orange-400;
+}
+.settings-apply { @apply bg-orange-700 font-medium text-white hover:bg-orange-800 dark:bg-orange-700 dark:hover:bg-orange-800; }
+.listen-status { @apply rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300; }
+.listen-status[data-active="true"] { @apply bg-emerald-50 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300; }
+.setting-row small, .setting-note { @apply text-[11px] font-normal leading-relaxed text-slate-500 dark:text-slate-400; }
+.setting-row label small { @apply mt-1 block; }
+.setting-field:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(13rem, 46%);
+  row-gap: .25rem;
+}
+.setting-field .field-input { min-width: 0; }
+.setting-field > .setting-note { grid-column: 2; }
+.setting-reference { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
+.setting-reference > :nth-child(2) { @apply break-all text-right text-slate-500 dark:text-slate-400; }
+#layoutPanel > :first-child { border-bottom: none; }
+#layoutPanel:not([hidden]) { @apply border-b border-slate-100 dark:border-slate-800; }
+#retentionConfirm { @apply bg-amber-50 p-3 dark:bg-amber-950/40; }
+#retentionConfirm p { @apply mb-2 mt-0 text-amber-950 dark:text-amber-100; }
+#settingsScrollContainer input[type="number"] { flex-shrink: 0; }
+:is(#historyRow, #historyDaysRow) input { width: 6rem; }
+@container (max-width: 46rem) {
+  .settings-nav { display: none; }
+}
+@container (max-width: 34rem) {
+  #settingsScrollContainer { padding: 1rem .75rem max(1.5rem, env(safe-area-inset-bottom)); }
+  .settings-bar { padding-inline: .75rem; gap: .625rem; }
+  .settings-bar button, #settingsScrollContainer .settings-button { min-height: 2.75rem; font-size: .8125rem; }
+  #settingsScrollContainer :is(.setting-row, .setting-toggle) { padding: .75rem; gap: .625rem; font-size: .875rem; }
+  #settingsScrollContainer :is(.setting-note, small, .settings-help, .index-summary) { font-size: .75rem; }
+  #settingsScrollContainer .field-input { min-height: 2.75rem; max-width: 100%; font-size: .875rem; }
+  .setting-field:not([hidden]) { grid-template-columns: minmax(0, 1fr); }
+  .setting-field > .setting-note { grid-column: 1; }
+  .setting-reference > :nth-child(2) { grid-row: 2; grid-column: 1 / 3; text-align: left; }
+  .setting-reference button { grid-column: 2; grid-row: 1; }
+  .setting-reference { grid-template-columns: minmax(0, 1fr) auto; }
+  #settingsScrollContainer :is(#historyRow, #historyDaysRow, #explorerPanel .setting-row) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  #settingsScrollContainer :is(#historyRow, #historyDaysRow) input { width: 100%; }
+  #settingsScrollContainer .setting-row > button { flex-shrink: 0; }
+  #settingsScrollContainer #historyItems .setting-row > span { flex-basis: 100%; }
+}
 
 /* Keep the file browser at full width when a phone drawer opens. */
 .android #workspace { position: relative; }
