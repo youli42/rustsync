@@ -50,6 +50,31 @@ async fn missing_plain_head_is_reconstructed_before_edit_and_restart() -> Result
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_file_requires_a_fresh_peer_check_before_release() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (a, fa) = device(temp.path(), "a")?;
+    let (b, fb) = device(temp.path(), "b")?;
+    let an = a.start_peer("127.0.0.1:0".parse()?).await?;
+    let _bn = b.start_peer("127.0.0.1:0".parse()?).await?;
+    fs::write(fa.directory.join("doc"), "v1")?;
+    fa.create_repository().await?;
+    let sa = fa.serve();
+    sync(&fb, &fa.share_code(ShareCodeKind::Temporary).await?, false).await?;
+    let _sb = fb.serve();
+    let doc = fb.directory.join("doc");
+    fb.release("doc").await?;
+    assert!(!doc.exists());
+    drop(sa);
+    an.stop().await?;
+    drop((fa, a));
+    assert_eq!(fb.release("doc").await?, 0);
+    fs::write(&doc, "v1")?;
+    assert!(fb.release("doc").await.is_err());
+    assert_eq!(fs::read(doc)?, b"v1");
+    Ok(())
+}
+
 #[tokio::test]
 async fn edit_before_cache_repair_preserves_the_missing_version_identity() -> Result<()> {
     let temp = tempfile::tempdir()?;

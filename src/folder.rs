@@ -611,16 +611,21 @@ impl FolderReplica {
             "文件变更尚未确认，暂不能释放本机副本"
         );
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+        let file = hash_file(&root, path)?;
+        // A user may have put the same bytes back since the last release.
+        // Only a genuinely absent working copy makes a retry a no-op.
+        if file.is_none() && catalog.is_released(&entry)? {
+            return Ok(0);
+        }
         ensure!(
-            !catalog.is_held(&entry.hash)? || catalog.is_released(&entry)?,
+            !catalog.is_held(&entry.hash)?,
             "这是另一台设备保留的可恢复副本，请先在那台设备下载原文件。"
         );
-        let file = hash_file(&root, path)?;
         ensure!(
             file.as_ref().is_none_or(|hash| hash == &entry.hash),
             "本机文件有尚未同步的修改"
         );
-        if peer.is_repository() && !catalog.is_released(&entry)? {
+        if peer.is_repository() {
             let replica = catalog.replica(peer)?.context("missing membership")?;
             self.receiver
                 .replica_client(peer, replica)?
