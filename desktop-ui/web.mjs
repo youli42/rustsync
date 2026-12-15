@@ -5,19 +5,23 @@ export function webBridge() {
   const channels = new Map();
   let token = '';
   const headers = () => ({ Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' });
-  const login = document.createElement('dialog');
-  login.style.cssText = 'border:0;border-radius:16px;padding:0;width:min(390px,92vw);box-shadow:0 16px 80px #0f172a30;margin:auto';
-  login.innerHTML = `<form style="display:grid;gap:16px;padding:28px;color:#334155;background:white">
+  // Native modal dialogs make extension overlays outside the dialog inert.
+  // Only hide application elements, leaving password-manager UI interactive.
+  const shell = [...document.querySelectorAll('body > header, #workspace, #viewActions')];
+  const previous = shell.map(element => element.style.display);
+  shell.forEach(element => { element.style.display = 'none'; });
+  const login = document.createElement('main');
+  login.style.cssText = 'display:grid;place-items:center;overflow:auto;min-height:100%;background:#f8fafc;padding:16px';
+  login.innerHTML = `<form id="server-login" method="post" autocomplete="on" style="width:min(390px,100%);display:grid;gap:16px;padding:28px;color:#334155;background:white;border-radius:16px;box-shadow:0 16px 80px #0f172a20">
     <strong style="color:#c2410c;font-size:14px">RustSync　/　服务器管理</strong>
     <h1 style="font-size:22px;font-weight:650">连接同步服务</h1>
-    <label style="font-size:13px">管理令牌
-    <input type="password" required autocomplete="off" autofocus placeholder="输入服务器管理令牌" style="display:block;width:100%;margin-top:6px;padding:10px;border:1px solid #cbd5e1;border-radius:8px"></label>
+    <input type="hidden" name="username" autocomplete="username" value="rustsync">
+    <label for="server-token" style="font-size:13px">管理令牌
+    <input id="server-token" name="password" type="password" required autocomplete="current-password" autocapitalize="none" spellcheck="false" placeholder="输入服务器管理令牌" style="display:block;width:100%;margin-top:6px;padding:10px 42px 10px 10px;border:1px solid #cbd5e1;border-radius:8px"></label>
     <button type="submit" style="background:#c2410c;color:white;border-radius:8px;padding:10px">登录</button>
     <small role="status">令牌仅在当前页面有效，刷新页面后需重新登录。</small>
   </form>`;
   document.body.append(login);
-  login.addEventListener('cancel', e => e.preventDefault());
-  login.showModal();
   const badge = document.createElement('button');
   badge.type = 'button';
   badge.style.cssText = 'font-size:12px;color:#c2410c;white-space:nowrap';
@@ -57,6 +61,12 @@ export function webBridge() {
           const state = repo.paused ? '已暂停' : repo.busy ? '正在同步' : '等待下次同步';
           const time = repo.last_run ? ' · ' + new Date(repo.last_run.finished_at).toLocaleTimeString() : '';
           line(repo.directory.split('/').pop() + '　' + state + time);
+          const peers = repo.last_run?.peers;
+          if (peers && !repo.paused) {
+            const summary = peers.attempted ? '上次索引查询成功 ' + peers.succeeded + '/' + peers.attempted + ' · 复用连接 ' + peers.reused : '暂无可查询的对端';
+            line(summary + (!peers.succeeded ? ' · 仅使用本地索引' : peers.succeeded < peers.attempted ? ' · 部分对端未响应' : ''),
+              peers.succeeded && peers.succeeded === peers.attempted ? '#475569' : '#b45309');
+          }
           if (repo.last_run?.error) line(repo.last_run.error, '#b91c1c');
         }
         for (const issue of issues) line(issue, '#b91c1c');
@@ -71,7 +81,7 @@ export function webBridge() {
   const ready = new Promise(resolve => {
     login.querySelector('form').onsubmit = async event => {
       event.preventDefault();
-      const input = login.querySelector('input');
+      const input = byId('server-token');
       const submit = login.querySelector('button');
       submit.disabled = true;
       token = input.value.trim();
@@ -80,8 +90,8 @@ export function webBridge() {
         if (!res.ok) throw Error(res.status === 401 ? '令牌无效，请重新输入。' : '无法读取服务器状态。');
         const status = await res.json();
         input.value = '';
-        login.close();
         login.remove();
+        shell.forEach((element, i) => { element.style.display = previous[i]; });
         for (const id of ['newRepoPathInput', 'receivePath']) {
           byId(id).placeholder = status.root + ' 下的文件夹名';
         }
@@ -153,5 +163,5 @@ export function webBridge() {
     if (command === 'refresh_index_only') args.finished.onmessage(null);
     return res.json();
   }
-  return { server: true, Channel: class {}, invoke };
+  return { server: true, ready, Channel: class {}, invoke };
 }

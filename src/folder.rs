@@ -1032,7 +1032,10 @@ impl FolderReplica {
     /// Refresh the signed file list and enabled image details without materializing files.
     pub async fn sync_index_only(&self, pairing: &str) -> Result<()> {
         ensure!(self.pending_storage()?.is_none(), "请先在设置中继续重建");
-        let (_, entries) = self.receiver.sync_connection(pairing, None, false).await?;
+        let (_, entries, peers) = self.receiver.sync_connection(pairing, None, false).await?;
+        if peers.attempted > 0 && peers.succeeded == 0 {
+            anyhow::bail!("无法更新索引，对端均未响应");
+        }
         self.index_local(&entries).await
     }
 
@@ -1059,8 +1062,12 @@ impl FolderReplica {
                     .is_ok_and(|id| id == peer.folder_id())
         });
         let scan_first = local.is_some();
-        let (peer, mut entries) = match local {
-            Some((peer, replica)) => (peer, catalog.replica_index(replica.ticket.share)?.1),
+        let (peer, mut entries, mut peers) = match local {
+            Some((peer, replica)) => (
+                peer,
+                catalog.replica_index(replica.ticket.share)?.1,
+                crate::PeerSync::default(),
+            ),
             None => self.receiver.sync_connection(pairing, None, force).await?,
         };
         if peer.is_repository() {
@@ -1075,13 +1082,12 @@ impl FolderReplica {
         if scan_first {
             catalog.accept_local_copies(&contributions)?;
             self.track_local(&contributions)?;
-            entries = self.receiver.sync_connection(pairing, None, force).await?.1;
+            (_, entries, peers) = self.receiver.sync_connection(pairing, None, force).await?;
         } else if uploaded {
-            entries = self
+            (_, entries, peers) = self
                 .receiver
                 .sync_connection(&peer.to_string(), None, false)
-                .await?
-                .1;
+                .await?;
         }
         let relative_paths: BTreeSet<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
         if !scan_first {
@@ -1224,6 +1230,7 @@ impl FolderReplica {
                 .context(format!("已同步可用内容，另有 {unavailable} 个文件等待重试")));
         }
         Ok(FolderSyncReport {
+            peers,
             files: entries.len(),
             downloaded_bytes,
         })

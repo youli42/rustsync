@@ -72,6 +72,7 @@ struct Repository {
     sync: async_runtime::Mutex<()>,
     policy_changes: async_runtime::Mutex<()>,
     registration: Mutex<Option<ReplicaRegistration>>,
+    backoff: Mutex<rustsync::SyncBackoff>,
     #[cfg(not(any(desktop, mobile)))]
     last_run: Mutex<Option<SyncOutcome>>,
 }
@@ -91,6 +92,7 @@ impl Repository {
             sync: async_runtime::Mutex::new(()),
             policy_changes: async_runtime::Mutex::new(()),
             registration,
+            backoff: Mutex::default(),
             #[cfg(not(any(desktop, mobile)))]
             last_run: Mutex::default(),
         }
@@ -122,9 +124,11 @@ impl Repository {
         let _projection = self.cloud.gate.lock().await;
         self.require_running()?;
         let result = self.run_sync(force).await;
+        self.backoff.lock().unwrap().record(result.as_ref().ok());
         #[cfg(not(any(desktop, mobile)))]
         {
             *self.last_run.lock().unwrap() = Some(SyncOutcome {
+                peers: result.as_ref().ok().map(|report| report.peers),
                 finished_at: chrono::Utc::now().to_rfc3339(),
                 error: result.as_ref().err().cloned(),
             });
@@ -429,6 +433,7 @@ async fn change_pause(desktop: &Desktop, id: &str, paused: bool) -> Result<(), S
     // Dropping the registration also removes inbound service and presence
     // for this repository. Keep the Explorer registration and all local data.
     *repo.registration.lock().unwrap() = (!paused).then(|| repo.folder.serve());
+    *repo.backoff.lock().unwrap() = Default::default();
     #[cfg(windows)]
     {
         drop(gate);
@@ -1297,7 +1302,7 @@ async fn schedule(desktop: &Desktop) {
             }
             #[cfg(windows)]
             cloud::schedule(&repository);
-            if repository.sync.try_lock().is_ok() {
+            if repository.backoff.lock().unwrap().due() && repository.sync.try_lock().is_ok() {
                 tasks.spawn(async move {
                     if let Err(error) = repository.sync(false).await {
                         eprintln!("Sync {}: {error}", repository.folder.directory.display());

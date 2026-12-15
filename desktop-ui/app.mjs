@@ -1107,6 +1107,12 @@ async function forceSync(id = state.activeRepoId) {
   try {
     const report = await invoke('sync_folder', { id: repo.backendId });
     await loadFolders();
+    if (report.peers && (!report.peers.succeeded || report.peers.succeeded < report.peers.attempted)) {
+      const { succeeded, attempted } = report.peers;
+      toasts.warn(succeeded ? '部分对端未响应，已查询 ' + succeeded + '/' + attempted + ' 台设备' :
+        (attempted ? '对端均未响应' : '暂无可查询的对端') + '，仅使用本地索引');
+      return false;
+    }
     toasts.success(repo.syncMode === 'selective' ? '已重新检查文件索引' :
       '强制同步完成，共 ' + report.files + ' 个文件');
     return true;
@@ -2172,6 +2178,7 @@ async function reportStartupIssues() {
 }
 
 async function initialize() {
+  if (bridge.server) await bridge.ready;
   initTheme();
   updateRepositories();
   renderTransferBar();

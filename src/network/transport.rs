@@ -259,9 +259,9 @@ pub(super) async fn serve_presence(
     };
     write_frame(&mut send, &encode(&ready, REQUEST_LIMIT)?).await?;
     if mesh {
-        tokio::select! { r=group.forward(conn)=>r, r=exchange_presence(send,recv,group,fast)=>r }?;
+        tokio::select! { r=group.forward(conn)=>r, r=exchange_presence(send,recv,group,fast,conn)=>r }?;
     } else {
-        exchange_presence(send, recv, group, fast).await?;
+        exchange_presence(send, recv, group, fast, conn).await?;
     }
     Ok(())
 }
@@ -271,6 +271,7 @@ async fn exchange_presence(
     mut recv: RecvStream,
     group: &Group,
     fast: bool,
+    conn: &Connection,
 ) -> Result<()> {
     // Older peers send keepalives once every ten seconds.
     let heartbeat = Duration::from_secs(if fast { 2 } else { 10 });
@@ -299,8 +300,17 @@ async fn exchange_presence(
     };
     let incoming = async {
         loop {
-            let report: Option<Report> =
-                read_frame_within(&mut recv, REPORT_LIMIT, heartbeat * 3).await?;
+            // Retain fast disconnect detection on healthy links, particularly
+            // for outbound-only replicas whose reverse RPCs depend on this watch.
+            let stats = conn.stats();
+            let lossy = stats.sent_packets >= 8
+                && stats.lost_packets.saturating_mul(20) >= stats.sent_packets;
+            let wait = if fast && lossy {
+                Duration::from_secs(15)
+            } else {
+                heartbeat * 3
+            };
+            let report: Option<Report> = read_frame_within(&mut recv, REPORT_LIMIT, wait).await?;
             if let Some(report) = report {
                 group.receive(report)?;
             }
@@ -332,15 +342,35 @@ pub(super) async fn routed_dial(
     let Some(share) = scope.or(peer.share) else {
         return dial(endpoint, peer, hosts, peers).await;
     };
-    // A newly discovered route must be usable even while a UDP dial is pending.
-    // Once selected, the inner session survives subsequent next-hop changes.
-    let (mesh, addr) = tokio::select! {
-        biased;
-        ready = peers.presence.wait_target(share, peer.id) => ready,
-        result = dial(endpoint, peer, hosts, peers) => return result,
+    // Prefer an established mesh path, but keep the physical fallback alive
+    // until an authenticated handshake succeeds on either path.
+    let ready = peers.presence.target(share, peer.id).is_some();
+    let physical = async {
+        if ready {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        dial(endpoint, peer, hosts, peers).await
     };
-    let conn = timeout(IO_TIMEOUT, mesh.connect(addr, presence::mesh::ALPN)).await??;
-    select_share(conn, peer).await
+    let mesh = async {
+        let (mesh, addr) = peers.presence.wait_target(share, peer.id).await;
+        let conn = timeout(IO_TIMEOUT, mesh.connect(addr, presence::mesh::ALPN)).await??;
+        select_share(conn, peer).await
+    };
+    // Both handshakes carry large QUIC futures. Keep them off the caller's
+    // stack, especially when several repository polls run concurrently.
+    let mut mesh = Box::pin(mesh);
+    let mut physical = Box::pin(physical);
+    tokio::select! {
+        biased;
+        result = &mut mesh => match result {
+            Ok(conn) => Ok(conn),
+            Err(_) => physical.await,
+        },
+        result = &mut physical => match result {
+            Err(_) if peers.presence.target(share, peer.id).is_some() => timeout(IO_TIMEOUT, mesh).await?,
+            other => other,
+        }
+    }
 }
 
 pub(super) async fn dial(
@@ -363,7 +393,7 @@ pub(super) async fn dial(
     for resolved in hosts::resolve(predefined_hosts, peer.addr.port()).await {
         addr = addr.with_ip_addr(resolved);
     }
-    let conn = timeout(IO_TIMEOUT, endpoint.connect(addr, PROTOCOL))
+    let conn = timeout(Duration::from_secs(15), endpoint.connect(addr, PROTOCOL))
         .await
         .context("connection timed out")?
         .with_context(|| format!("connect to {peer}"))?;
@@ -415,7 +445,7 @@ pub(crate) async fn follow_presence(
         let _presence = direct_peers.track_presence(&group, peer.id);
         let exchange = async {
             tokio::select! {
-                r = exchange_presence(send, recv, &group, fast) => r,
+                r = exchange_presence(send, recv, &group, fast, &conn) => r,
                 r = group.forward(&conn), if mesh => r,
             }
         };

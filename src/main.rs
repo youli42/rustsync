@@ -118,14 +118,18 @@ async fn run() -> Result<()> {
             eprintln!("Syncing {pairing}. Press Ctrl+C to stop.");
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut backoff = rustsync::SyncBackoff::default();
             let stopped = tokio::signal::ctrl_c();
             tokio::pin!(stopped);
             loop {
                 tokio::select! {
                     result = &mut stopped => { result?; break; }
                     _ = interval.tick() => {
+                        if !backoff.due() { continue; }
                         let sync = folder.sync(&pairing, folder.backup_deleted()?, false);
-                        if let Err(error) = Box::pin(sync).await {
+                        let result = Box::pin(sync).await;
+                        backoff.record(result.as_ref().ok());
+                        if let Err(error) = result {
                             eprintln!("Sync will retry: {error:#}");
                         }
                     }
@@ -154,8 +158,14 @@ async fn run() -> Result<()> {
             } else {
                 let report =
                     Box::pin(folder.sync(&pairing, folder.backup_deleted()?, false)).await?;
+                if let Some(warning) = report.peers.warning() {
+                    eprintln!(
+                        "{warning} ({}/{})",
+                        report.peers.succeeded, report.peers.attempted
+                    );
+                }
                 println!(
-                    "Synced {} file(s), downloaded {} file bytes",
+                    "Indexed {} file(s), downloaded {} file bytes",
                     report.files, report.downloaded_bytes
                 );
             }
