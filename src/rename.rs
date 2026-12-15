@@ -238,6 +238,15 @@ pub(crate) fn execute(
     execute_checked(receiver, directory, source, destination, None)
 }
 
+pub(crate) fn case_destination(source: &str) -> String {
+    // Include the original spelling so concurrent renames of both variants
+    // cannot choose the same name on a case-insensitive volume.
+    let tag = blake3::hash(source.as_bytes()).to_hex();
+    let (parent, name) = source.split_at(source.rfind('/').map_or(0, |i| i + 1));
+    let (stem, ext) = name.split_at(name.rfind('.').filter(|&i| i != 0).unwrap_or(name.len()));
+    format!("{parent}{stem} (冲突-{}){ext}", &tag[..12])
+}
+
 pub(crate) fn execute_checked(
     receiver: &Receiver,
     directory: &Path,

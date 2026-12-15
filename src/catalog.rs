@@ -155,6 +155,59 @@ pub(crate) fn validate_hash(hash: &str) -> Result<()> {
     Ok(())
 }
 
+/// A rejected merge can be retried after the local owner has journaled a
+/// real rename. Never rewrite a peer's signed path or invent an index alias.
+#[derive(Debug)]
+pub(crate) struct CaseConflicts(pub Vec<[String; 2]>);
+
+impl std::fmt::Display for CaseConflicts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [a, b] = &self.0[0];
+        write!(f, "「{a}」与「{b}」仅大小写不同，无法同时写入，请先改名")
+    }
+}
+
+impl std::error::Error for CaseConflicts {}
+
+// Use the same portable namespace for every member, including implicit
+// parent directories. Otherwise a Linux author can create an unusable Windows tree.
+fn check_namespace<'a>(
+    files: impl Iterator<Item = &'a str>,
+    directories: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    let mut names = BTreeMap::new();
+    let mut conflicts = Vec::new();
+    for (path, directory) in directories
+        .map(|p| (p, true))
+        .chain(files.map(|p| (p, false)))
+    {
+        let parents = path.match_indices('/').map(|(i, _)| (&path[..i], true));
+        for (part, dir) in parents.chain(std::iter::once((path, directory))) {
+            if let Some((old, was_dir)) = names.insert(part.to_lowercase(), (part, dir)) {
+                if !dir && !was_dir && old != part {
+                    conflicts.push([old.to_owned(), part.to_owned()]);
+                } else {
+                    ensure!(
+                        dir && was_dir && old == part,
+                        "「{old}」与「{part}」路径冲突，已取消合并"
+                    );
+                }
+            }
+        }
+    }
+    if !conflicts.is_empty() {
+        for source in conflicts.iter().flatten() {
+            let target = crate::rename::case_destination(source);
+            ensure!(
+                !names.contains_key(&target.to_lowercase()),
+                "冲突副本「{target}」已存在，请手动改名"
+            );
+        }
+        return Err(CaseConflicts(conflicts).into());
+    }
+    Ok(())
+}
+
 pub(crate) struct Share {
     root: Dir,
     state: PathBuf,
@@ -946,6 +999,13 @@ impl Catalog {
         view.offline = !repository && offline;
         let (merged, conflicts) =
             view.merge(entries, replica.map_or(0, Replica::revision), changes);
+        check_namespace(
+            merged.iter().map(|file| file.path.as_str()),
+            view.pending
+                .values()
+                .filter(|change| change.directory)
+                .map(|change| change.path.as_str()),
+        )?;
         for file in conflicts {
             if let Some(mut source) = local_body(&self.1, &file)? {
                 let directory = self.1.parent().context("missing local root")?;
@@ -1120,6 +1180,10 @@ impl Catalog {
             }
         }
         let directory_versions = Self::read_view(&tx)?.trees();
+        check_namespace(
+            files.iter().map(|file| file.path.as_str()),
+            directory_versions.keys().map(String::as_str),
+        )?;
         tx.commit()?;
         Ok(Some(IndexSnapshot {
             peer: peer.clone(),
@@ -1286,9 +1350,13 @@ impl Catalog {
              FROM files LEFT JOIN file_previews ON file_previews.path = files.path
              LEFT JOIN file_times ON file_times.path = files.path ORDER BY files.path",
         )?;
-        let entries = statement
+        let entries: Vec<_> = statement
             .query_map([], read_entry)?
             .collect::<rusqlite::Result<_>>()?;
+        check_namespace(
+            entries.iter().map(|file| file.path.as_str()),
+            std::iter::empty(),
+        )?;
         Ok((
             replica,
             if original {

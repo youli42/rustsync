@@ -1041,6 +1041,35 @@ impl FolderReplica {
         self.index_local(&entries).await
     }
 
+    async fn merge_repository(
+        &self,
+        pairing: &str,
+        force: bool,
+        local: &[FileEntry],
+    ) -> Result<Vec<FileEntry>> {
+        let error = match self.receiver.sync_connection(pairing, None, force).await {
+            Ok((_, entries)) => return Ok(entries),
+            Err(error) => error,
+        };
+        let Some(conflicts) = error.downcast_ref::<crate::catalog::CaseConflicts>() else {
+            return Err(error);
+        };
+        // The failed merge rolled back. Only move a file we already own,
+        // using the normal verified, no-clobber rename and its recovery log.
+        let paths: BTreeSet<_> = local.iter().map(|entry| entry.path.as_str()).collect();
+        for pair in &conflicts.0 {
+            let Some(source) = pair.iter().find(|p| paths.contains(p.as_str())) else {
+                return Err(error);
+            };
+            let target = crate::rename::case_destination(source);
+            Box::pin(self.rename(source, &target))
+                .await
+                .with_context(|| format!("无法保留大小写冲突副本「{target}」"))?;
+        }
+        // One retry only. A new collision must go through a fresh local scan.
+        Ok(self.receiver.sync_connection(pairing, None, force).await?.1)
+    }
+
     pub async fn sync(
         &self,
         pairing: &str,
@@ -1080,7 +1109,7 @@ impl FolderReplica {
         if scan_first {
             catalog.accept_local_copies(&contributions)?;
             self.track_local(&contributions)?;
-            entries = self.receiver.sync_connection(pairing, None, force).await?.1;
+            entries = Box::pin(self.merge_repository(pairing, force, &entries)).await?;
         } else if uploaded {
             entries = self
                 .receiver

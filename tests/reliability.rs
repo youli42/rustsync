@@ -105,6 +105,49 @@ async fn edit_before_cache_repair_preserves_the_missing_version_identity() -> Re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn case_conflicts_keep_two_distinct_readable_files_on_both_peers() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (a, fa) = device(temp.path(), "a")?;
+    let (b, fb) = device(temp.path(), "b")?;
+    let _an = a.start_peer("127.0.0.1:0".parse()?).await?;
+    let _bn = b.start_peer("127.0.0.1:0".parse()?).await?;
+    let key = fa.create_repository().await?;
+    let _sa = fa.serve();
+    sync(&fb, &fa.share_code(ShareCodeKind::Temporary).await?, false).await?;
+    let _sb = fb.serve();
+    fs::write(fa.directory.join("Doc.txt"), "A")?;
+    fs::write(fb.directory.join("doc.txt"), "B")?;
+    for force in [false, false, false, true] {
+        for f in [&fa, &fb] {
+            sync(f, &key, force).await?;
+        }
+        if fa.index()?.unwrap().files.len() == 2 {
+            let mut previous = None;
+            for f in [&fa, &fb] {
+                let files = f.index()?.unwrap().files;
+                assert_eq!(files.len(), 2);
+                assert_ne!(files[0].path.to_lowercase(), files[1].path.to_lowercase());
+                let mut contents = Vec::new();
+                for file in &files {
+                    assert!(file.local);
+                    let data = fs::read(f.directory.join(&file.path))?;
+                    assert_eq!(blake3::hash(&data).to_string(), file.content_hash);
+                    contents.push(data);
+                }
+                contents.sort();
+                assert_eq!(contents, [b"A", b"B"]);
+                let paths: Vec<_> = files.into_iter().map(|e| e.path).collect();
+                if let Some(first) = previous.replace(paths.clone()) {
+                    assert_eq!(first, paths);
+                }
+            }
+        }
+    }
+    assert_eq!(fa.index()?.unwrap().files.len(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ordinary_sync_detects_same_length_edit_with_restored_mtime() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (a, fa) = device(temp.path(), "a")?;
