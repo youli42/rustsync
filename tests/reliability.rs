@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rustsync::{FolderReplica, Receiver, ShareCodeKind};
+use rustsync::{FolderReplica, Receiver, ShareCodeKind, blocks};
 use std::{fs, path::Path};
 
 fn device(root: &Path, name: &str) -> Result<(Receiver, FolderReplica)> {
@@ -15,6 +15,67 @@ fn device(root: &Path, name: &str) -> Result<(Receiver, FolderReplica)> {
 
 async fn sync(folder: &FolderReplica, key: &str, force: bool) -> Result<()> {
     Box::pin(folder.sync(key, true, force)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_plain_head_is_reconstructed_before_edit_and_restart() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (a, folder) = device(temp.path(), "a")?;
+    let doc = folder.directory.join("doc");
+    fs::write(&doc, "v1")?;
+    let key = folder.create_repository().await?;
+    let body = folder
+        .directory
+        .join(".RustSync/cache")
+        .join(blake3::hash(b"v1").to_string());
+    fs::remove_file(&body)?;
+    sync(&folder, &key, false).await?;
+    assert_eq!(fs::read(&body)?, b"v1");
+    fs::write(&body, "xx")?;
+    sync(&folder, &key, true).await?;
+    assert_eq!(fs::read(&body)?, b"v1");
+    fs::write(&doc, "v2")?;
+    sync(&folder, &key, true).await?;
+    drop((a, folder));
+    let (_a, folder) = device(temp.path(), "a")?;
+    for force in [false, true] {
+        sync(&folder, &key, force).await?;
+    }
+    assert_eq!(fs::read(&doc)?, b"v2");
+    let history = blocks::file_history_page(&folder.directory, "doc", None)?;
+    assert_eq!(history.history_count, 1);
+    assert_eq!(history.versions[0].hash, blake3::hash(b"v1").to_string());
+    assert_eq!(blocks::verify(&folder.directory)?.damaged, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn edit_before_cache_repair_preserves_the_missing_version_identity() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (a, folder) = device(temp.path(), "a")?;
+    let doc = folder.directory.join("doc");
+    fs::write(&doc, "old")?;
+    let key = folder.create_repository().await?;
+    let hash = blake3::hash(b"old").to_string();
+    let cache = folder.directory.join(".RustSync/cache").join(&hash);
+    fs::remove_file(&cache)?;
+    fs::write(&doc, "new")?;
+    sync(&folder, &key, true).await?;
+    drop((a, folder));
+    let (_a, folder) = device(temp.path(), "a")?;
+    sync(&folder, &key, false).await?;
+    let history = blocks::file_history_page(&folder.directory, "doc", None)?;
+    assert_eq!(history.versions[0].hash, hash);
+    assert_eq!(blocks::verify(&folder.directory)?.damaged, 1);
+    assert!(blocks::recover_copy(&folder.directory, history.versions[0].id).is_err());
+    assert_eq!(fs::read(&doc)?, b"new");
+    // Another file can later bring back the exact missing body.
+    fs::write(folder.directory.join("copy"), "old")?;
+    sync(&folder, &key, false).await?;
+    assert_eq!(blocks::verify(&folder.directory)?.damaged, 0);
+    folder.rebuild_storage(rustsync::StorageKind::Blocks)?;
+    assert_eq!(blocks::verify(&folder.directory)?.damaged, 0);
     Ok(())
 }
 

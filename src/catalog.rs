@@ -2026,14 +2026,18 @@ impl Catalog {
                 [&hash],
                 |row| row.get(0),
             )?;
-            if !retained {
-                let path = state.join("cache").join(hash);
-                let size = fs::metadata(&path).map_or(0, |metadata| metadata.len());
-                match fs::remove_file(path) {
-                    Ok(()) => freed += size,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error).context("remove local file cache"),
-                }
+            if retained
+                || (state.join("blocks.sqlite3").is_file()
+                    && crate::blocks::needed_by_plain_history(&crate::blocks::open(state)?, &hash)?)
+            {
+                continue;
+            }
+            let path = state.join("cache").join(hash);
+            let size = fs::metadata(&path).map_or(0, |metadata| metadata.len());
+            match fs::remove_file(path) {
+                Ok(()) => freed += size,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("remove local file cache"),
             }
         }
         tx.commit()?;
@@ -2059,7 +2063,7 @@ impl Catalog {
             let versions = crate::blocks::open(state)?;
             bodies.extend(query_hashes(
                 &versions,
-                "SELECT hash FROM versions JOIN plain_versions ON version=id WHERE current=1",
+                "SELECT hash FROM versions JOIN plain_versions ON version=id WHERE name IS NULL",
             )?);
         }
         if storage.options.block_store {
@@ -2297,7 +2301,7 @@ fn require_replica(db: &Connection, share: ShareId) -> Result<Replica> {
     Ok(replica)
 }
 
-fn body_is_valid(path: &Path, entry: &FileEntry) -> Result<bool> {
+pub(crate) fn body_is_valid(path: &Path, entry: &FileEntry) -> Result<bool> {
     Ok(verified_body(path, entry)?.is_some())
 }
 

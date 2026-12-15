@@ -56,6 +56,7 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
             size INTEGER NOT NULL, recorded INTEGER NOT NULL, current INTEGER NOT NULL);
         CREATE UNIQUE INDEX IF NOT EXISTS head ON versions(path) WHERE current=1;
         CREATE INDEX IF NOT EXISTS by_path ON versions(path,id);
+        CREATE INDEX IF NOT EXISTS retired_hash ON versions(hash) WHERE current=0;
         CREATE TABLE IF NOT EXISTS version_family(
             version INTEGER PRIMARY KEY REFERENCES versions ON DELETE CASCADE,
             family INTEGER NOT NULL);
@@ -94,6 +95,15 @@ pub(crate) fn gc(db: &Connection) -> Result<()> {
         [],
     )?;
     Ok(())
+}
+
+pub(crate) fn needed_by_plain_history(db: &Connection, hash: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM versions JOIN plain_versions ON version=id
+         WHERE current=0 AND name IS NULL AND hash=?1)",
+        [hash],
+        |row| row.get(0),
+    )?)
 }
 
 fn expire(db: &Connection, days: u32) -> Result<bool> {

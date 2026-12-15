@@ -798,7 +798,7 @@ impl FolderReplica {
         let manifest = catalog.materialized_files()?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let state = self.receiver.state.clone();
-        self.seed_history(entries, &manifest, &root)?;
+        self.seed_history(entries, &manifest, &root, force)?;
         let local = self.scan_local(&root, force).await?;
         let mut uploaded = false;
         let view = catalog.member_view()?;

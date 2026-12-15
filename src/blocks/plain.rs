@@ -1,6 +1,8 @@
 //! Plain-file revisions share version IDs, families and retention with block
 //! revisions. A live head refers to the immutable serving cache. Only a
 //! superseded head gets a user-readable, timestamp-suffixed history file.
+//! If the old bytes were already lost, retain the cache reference for
+//! integrity reporting and recovery if the same body becomes available again.
 use super::*;
 use chrono::Local;
 use std::{fs, io, path::PathBuf};
@@ -108,6 +110,14 @@ pub(super) fn archive(db: &Connection, path: &str) -> Result<()> {
     else {
         return Ok(());
     };
+    catalog::validate_hash(&hash)?;
+    let cache = state(db)?.join("cache").join(&hash);
+    if !cache.try_exists()? {
+        // A local edit may predate the first repair scan. Never archive the
+        // new bytes as the old version or block every subsequent sync.
+        eprintln!("「{path}」历史版本 #{id} 缺少正文，已保留版本记录");
+        return Ok(());
+    }
     write_archive(db, id, path, &hash, size, Local::now())
 }
 
@@ -190,12 +200,16 @@ pub(crate) fn convert_history(db: &mut Connection, packed: bool) -> Result<()> {
         )?;
         catalog::validate_path(&path)?;
         if packed {
-            let name: String = tx.query_row(
+            let name: Option<String> = tx.query_row(
                 "SELECT name FROM plain_versions WHERE version=?1",
                 [id],
                 |r| r.get(0),
             )?;
-            let src = checked_path(&root.join("history"), &name)?;
+            let src = match &name {
+                Some(name) => checked_path(&root.join("history"), name)?,
+                None => checked_path(&root.join("cache"), &hash)
+                    .with_context(|| format!("「{path}」历史版本 #{id} 缺少正文"))?,
+            };
             import(
                 &tx,
                 File::open(src)?,
@@ -210,10 +224,12 @@ pub(crate) fn convert_history(db: &mut Connection, packed: bool) -> Result<()> {
                 },
             )?;
             tx.execute("DELETE FROM plain_versions WHERE version=?1", [id])?;
-            tx.execute(
-                "INSERT OR IGNORE INTO expired_plain VALUES(?1,?2)",
-                params![name, hash],
-            )?;
+            if let Some(name) = name {
+                tx.execute(
+                    "INSERT OR IGNORE INTO expired_plain VALUES(?1,?2)",
+                    params![name, hash],
+                )?;
+            }
         } else {
             let stamp = chrono::DateTime::from_timestamp_millis(stamp)
                 .context("版本时间超出范围")?

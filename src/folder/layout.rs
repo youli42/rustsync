@@ -35,6 +35,7 @@ impl FolderReplica {
         entries: &[FileEntry],
         manifest: &BTreeMap<String, String>,
         root: &Dir,
+        force: bool,
     ) -> Result<()> {
         let state = &self.receiver.state;
         let saved = Storage::load(state)?;
@@ -48,17 +49,30 @@ impl FolderReplica {
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
         for e in entries {
-            if resident.get(&e.path) != Some(&e.hash) || heads.get(&e.path) == Some(&e.hash) {
+            if resident.get(&e.path) != Some(&e.hash) {
                 continue;
             }
+            let current = heads.get(&e.path) == Some(&e.hash);
             let cache = state.join("cache").join(&e.hash);
-            if !cache.try_exists()? {
+            // A plain head is only a reference. Check the body independently,
+            // while the working file can still repair it before the next edit.
+            if current
+                && !force
+                && cache
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == e.size)
+            {
+                continue;
+            }
+            if !crate::catalog::body_is_valid(&cache, e)? {
                 if hash_file(root, &e.path)?.as_ref() != Some(&e.hash) {
                     continue;
                 }
                 ensure_body(state, e, root.open(&e.path)?.into_std())?;
             }
-            blocks::save_head(&mut db, e, None, saved.options.history_limit)?;
+            if !current {
+                blocks::save_head(&mut db, e, None, saved.options.history_limit)?;
+            }
         }
         Ok(())
     }
@@ -257,6 +271,7 @@ fn verify_block_head(db: &rusqlite::Connection, entry: &FileEntry) -> Result<()>
         hash.update_reader(File::open(&path)?)?;
         if hash.finalize().to_hex().as_str() == entry.hash
             && !Catalog::open(&state)?.is_held(&entry.hash)?
+            && !blocks::needed_by_plain_history(db, &entry.hash)?
         {
             let _ = fs::remove_file(&path);
         }
