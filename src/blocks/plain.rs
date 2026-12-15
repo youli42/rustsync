@@ -148,12 +148,10 @@ fn write_archive(
         }
         base.push(ch)
     }
-    let mut tmp = NamedTempFile::new_in(&parent)?;
-    read_version(db, id, tmp.as_file_mut())?;
-    tmp.as_file().sync_all()?;
     let name = format!("{base}{suffix}");
     let target = parent.join(&name);
     if target.try_exists()? {
+        read_version(db, id, io::sink())?;
         copy_checked(
             File::open(checked_path(&parent, &name)?)?,
             io::sink(),
@@ -161,13 +159,42 @@ fn write_archive(
             size as u64,
         )?;
     } else {
-        tmp.persist_noclobber(target)?;
+        create_archive(&parent, &name, cfg!(target_os = "android"), |out| {
+            read_version(db, id, out)
+        })?;
     }
     db.execute(
         "INSERT INTO plain_versions(version,name) VALUES(?1,?2)
          ON CONFLICT(version) DO UPDATE SET name=excluded.name",
         params![id, format!("{id}/{name}")],
     )?;
+    Ok(())
+}
+
+fn create_archive(
+    parent: &Path,
+    name: &str,
+    direct: bool,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    // Android shared storage can deny both RENAME_NOREPLACE and hard links.
+    // Reserve the exact name with create_new. The database only publishes
+    // this revision after the verified write and sync succeed.
+    let mut tmp = if direct {
+        tempfile::Builder::new()
+            .prefix(name)
+            .rand_bytes(0)
+            .tempfile_in(parent)?
+    } else {
+        NamedTempFile::new_in(parent)?
+    };
+    write(tmp.as_file_mut())?;
+    tmp.as_file().sync_all()?;
+    if direct {
+        tmp.keep()?;
+    } else {
+        tmp.persist_noclobber(parent.join(name))?;
+    }
     Ok(())
 }
 
@@ -275,4 +302,44 @@ pub(super) fn cleanup(db: &Connection) -> Result<()> {
         db.execute("DELETE FROM expired_plain WHERE name=?1", [name])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_storage_archive_never_overwrites_an_existing_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let name = "资料 ①_20261215_212129.json";
+        create_archive(dir.path(), name, true, |out| {
+            out.write_all(b"original")?;
+            Ok(())
+        })?;
+        let second = create_archive(dir.path(), name, true, |_| panic!("name already taken"));
+        assert_eq!(
+            second.unwrap_err().downcast::<io::Error>()?.kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(dir.path().join(name))?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn shared_storage_archive_removes_partial_file_before_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let name = "old.txt";
+        let failed = create_archive(dir.path(), name, true, |out| {
+            out.write_all(b"partial")?;
+            anyhow::bail!("simulated integrity failure")
+        });
+        assert!(failed.is_err());
+        assert!(!dir.path().join(name).try_exists()?);
+        create_archive(dir.path(), name, true, |out| {
+            out.write_all(b"complete")?;
+            Ok(())
+        })?;
+        assert_eq!(fs::read(dir.path().join(name))?, b"complete");
+        Ok(())
+    }
 }
