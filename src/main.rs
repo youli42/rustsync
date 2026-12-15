@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod daemon;
 use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result};
@@ -19,6 +21,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(target_os = "linux")]
+    #[command(flatten)]
+    Service(daemon::Service),
     /// Print this device's public ID for pairing.
     Id,
     /// Create, reopen or join an equal-peer repository and sync until Ctrl+C.
@@ -81,9 +86,15 @@ async fn run() -> Result<()> {
         command,
         hosts,
     } = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if let Command::Service(service) = command {
+        return daemon::run(service).await;
+    }
     let receiver = Receiver::open_device(&state)?;
     receiver.set_direct_hosts(&hosts)?;
     match command {
+        #[cfg(target_os = "linux")]
+        Command::Service(_) => unreachable!(),
         Command::Repo {
             directory,
             join: joining,

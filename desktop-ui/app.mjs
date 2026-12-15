@@ -1,10 +1,12 @@
+import { webBridge } from './web.mjs';
 import { openReview } from './review.mjs';
 import { createNotices } from './notices.mjs';
 import { createToasts } from './toast.mjs';
 import { indexTree, parseAttribute } from './prototype-bridge.mjs';
 
 const byId = (id) => document.getElementById(id);
-const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
+const bridge = window.__TAURI__?.core ?? webBridge();
+const invoke = (command, args) => bridge.invoke(command, args);
 const toasts = createToasts(byId('toastContainer'));
 const notices = createNotices(byId('notice'), toasts);
 // 原型脚本是经典脚本，通过 window 复用同一套 toast。
@@ -1117,7 +1119,7 @@ async function forceSync(id = state.activeRepoId) {
   }
 }
 
-const windowsStorage = /^Win/.test(globalThis.navigator?.platform);
+const windowsStorage = !bridge.server && /^Win/.test(globalThis.navigator?.platform);
 for (const scope of ['create', 'receive']) {
   byId(scope + 'Storage').addEventListener('change', () => {
     byId(scope + 'BlockConsent').checked = false;
@@ -1584,7 +1586,7 @@ async function refreshIndex(view = storageView) {
   indexUpdates.set(id, job);
   if (storageView?.id === id) byId('storageSaveStatus').textContent = '已在后台更新索引，可继续使用其他功能。';
   renderTransferBar();
-  const finished = new window.__TAURI__.core.Channel();
+  const finished = new bridge.Channel();
   const complete = async error => {
     if (indexUpdates.get(id) !== job) return;
     indexUpdates.delete(id);
@@ -2175,9 +2177,9 @@ async function initialize() {
   renderTransferBar();
   try {
     if (await invoke('is_android')) configureAndroid();
-    const updates = new window.__TAURI__.core.Channel();
+    const updates = new bridge.Channel();
     updates.onmessage = updateDirectPeers;
-    const topology = new window.__TAURI__.core.Channel();
+    const topology = new bridge.Channel();
     topology.onmessage = updateSharedConnections;
     const [id] = await Promise.all([
       invoke('device_id'), loadNetwork(), invoke('watch_direct_peers', { updates }),

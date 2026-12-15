@@ -1,0 +1,157 @@
+// Browser adapter for the same commands as the native app. Keep the token
+// entirely in memory, including for authenticated event streams.
+export function webBridge() {
+  const byId = id => document.getElementById(id);
+  const channels = new Map();
+  let token = '';
+  const headers = () => ({ Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' });
+  const login = document.createElement('dialog');
+  login.style.cssText = 'border:0;border-radius:16px;padding:0;width:min(390px,92vw);box-shadow:0 16px 80px #0f172a30;margin:auto';
+  login.innerHTML = `<form style="display:grid;gap:16px;padding:28px;color:#334155;background:white">
+    <strong style="color:#c2410c;font-size:14px">RustSync　/　服务器管理</strong>
+    <h1 style="font-size:22px;font-weight:650">连接同步服务</h1>
+    <label style="font-size:13px">管理令牌
+    <input type="password" required autocomplete="off" autofocus placeholder="输入服务器管理令牌" style="display:block;width:100%;margin-top:6px;padding:10px;border:1px solid #cbd5e1;border-radius:8px"></label>
+    <button type="submit" style="background:#c2410c;color:white;border-radius:8px;padding:10px">登录</button>
+    <small role="status">令牌仅在当前页面有效，刷新页面后需重新登录。</small>
+  </form>`;
+  document.body.append(login);
+  login.addEventListener('cancel', e => e.preventDefault());
+  login.showModal();
+  const badge = document.createElement('button');
+  badge.type = 'button';
+  badge.style.cssText = 'font-size:12px;color:#c2410c;white-space:nowrap';
+  badge.title = '查看服务器状态';
+  badge.onclick = () => {
+    const panel = document.createElement('dialog');
+    panel.style.cssText = 'width:min(510px,94vw);max-height:85vh;margin:auto;padding:22px;border:none;border-radius:14px;color:#334155;background:white;box-shadow:0 16px 80px #0f172a30';
+    panel.innerHTML = `<section style="display:flex;justify-content:space-between;align-items:center">
+      <strong>服务器状态</strong><button type="button" style="padding:5px 10px">关闭</button>
+      </section><div role="status" style="padding:16px 0;line-height:1.8;font-size:13px;overflow-wrap:anywhere">正在读取…</div>
+      <button type="button" style="color:#c2410c;font-size:13px">退出登录</button>`;
+    panel.querySelector('button').onclick = () => panel.close();
+    panel.lastElementChild.onclick = () => { token = ''; location.reload(); };
+    document.body.append(panel);
+    panel.showModal();
+    const body = panel.querySelector('[role=status]');
+    const gib = bytes => bytes == null ? '—' : (bytes / 2 ** 30).toFixed(1) + ' GiB';
+    const line = (text, color = '#334155') => {
+      const row = document.createElement('p');
+      row.style.color = color;
+      row.textContent = text;
+      body.append(row);
+      return row;
+    };
+    let timer;
+    async function refresh() {
+      try {
+        const { host, network, repositories, free_bytes, root, issues } = await invoke('status');
+        body.replaceChildren();
+        line(network.name + ' · ' + network.actual, '#c2410c');
+        line('CPU ' + (host.cpus ?? '—') + ' 核　最近一分钟负载 ' + (host.load_1m ?? '—'));
+        line('可用内存 ' + gib(host.memory_available) + ' / ' + gib(host.memory_total));
+        line(root + '　可用空间 ' + gib(free_bytes));
+        if (free_bytes < 3 * 2 ** 30) line('可用空间不足 3 GiB，已暂停自动同步。', '#b91c1c');
+        line('同步文件夹 · ' + repositories.length).style.cssText = 'margin-top:16px;font-weight:600';
+        for (const repo of repositories) {
+          const state = repo.paused ? '已暂停' : repo.busy ? '正在同步' : '等待下次同步';
+          const time = repo.last_run ? ' · ' + new Date(repo.last_run.finished_at).toLocaleTimeString() : '';
+          line(repo.directory.split('/').pop() + '　' + state + time);
+          if (repo.last_run?.error) line(repo.last_run.error, '#b91c1c');
+        }
+        for (const issue of issues) line(issue, '#b91c1c');
+      } catch (error) { body.textContent = error.message; }
+      if (panel.open) timer = setTimeout(refresh, 5000);
+    }
+    panel.onclose = () => { clearTimeout(timer); panel.remove(); };
+    void refresh();
+  };
+  document.querySelector('header > div').append(badge);
+  byId('configuredListenAddress').readOnly = true;
+  const ready = new Promise(resolve => {
+    login.querySelector('form').onsubmit = async event => {
+      event.preventDefault();
+      const input = login.querySelector('input');
+      const submit = login.querySelector('button');
+      submit.disabled = true;
+      token = input.value.trim();
+      try {
+        const res = await fetch('/api/status', { method: 'POST', headers: headers(), body: '{}' });
+        if (!res.ok) throw Error(res.status === 401 ? '令牌无效，请重新输入。' : '无法读取服务器状态。');
+        const status = await res.json();
+        input.value = '';
+        login.close();
+        login.remove();
+        for (const id of ['newRepoPathInput', 'receivePath']) {
+          byId(id).placeholder = status.root + ' 下的文件夹名';
+        }
+        for (const id of ['share-browse','receiveBrowse']) byId(id).hidden = true;
+        badge.textContent = '服务已连接';
+        resolve(status);
+      } catch (error) {
+        token = '';
+        login.querySelector('small').textContent = error.message;
+      } finally { submit.disabled = false; }
+    };
+  });
+
+  async function stream() {
+    while (true) {
+      try {
+        const response = await fetch('/events', { headers: headers() });
+        if (response.status === 401) return location.reload();
+        if (!response.ok) throw Error('连接中断');
+        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+        let buffer = '';
+        badge.textContent = '服务在线 · 状态';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += value;
+          const lines = buffer.split('\n');
+          buffer = lines.pop();
+          for (const line of lines) if (line.startsWith('data:')) {
+            const [name, data] = JSON.parse(line.slice(5));
+            channels.get(name)?.onmessage(data);
+          }
+        }
+      } catch { /* Retry after the tunnel reconnects. */ }
+      badge.textContent = '连接中断 · 状态';
+      await new Promise(resolve => setTimeout(resolve, 2500));
+    }
+  }
+
+  async function invoke(command, args = {}) {
+    const status = await ready;
+    if (command.startsWith('watch_')) {
+      channels.set(command, args.updates);
+      if (channels.size === 2) void stream();
+      return;
+    }
+    if (command === 'choose_folder') return prompt('请输入 ' + status.root + ' 下的文件夹名');
+    if (command === 'reveal_entry') {
+      const folders = await invoke('list_folders');
+      const root = folders.find(repo => repo.id === args.id)?.directory;
+      if (root) prompt('服务器路径', root + (args.path ? '/' + args.path : ''));
+      return;
+    }
+    if (['export_snapshot','export_version','explorer_view'].includes(command)) {
+      throw Error('此操作需要在桌面客户端完成。');
+    }
+    const res = await fetch('/api/' + command, { method: 'POST', headers: headers(), body: JSON.stringify(args) });
+    if (res.status === 401) return location.reload();
+    if (!res.ok) throw Error(await res.text());
+    if (['card_thumbnail','preview_file','preview_wav'].includes(command)) return res.arrayBuffer();
+    if (command === 'open_file') {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(await res.blob());
+      a.download = args.path.split('/').pop();
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      return;
+    }
+    if (command === 'refresh_index_only') args.finished.onmessage(null);
+    return res.json();
+  }
+  return { server: true, Channel: class {}, invoke };
+}
