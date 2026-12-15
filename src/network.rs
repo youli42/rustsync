@@ -3060,8 +3060,7 @@ mod tests {
             hash: "a".repeat(64),
             preview_hash: None,
             times: None,
-            mtime: None,
-            created: None,
+            scan: None,
         }
     }
 

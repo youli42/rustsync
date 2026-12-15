@@ -35,12 +35,50 @@ pub(crate) struct FileEntry {
     pub preview_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub times: Option<FileTimestamps>,
-    /// Local scan timestamps, also retained at full precision for change detection.
+    /// Local hints only. Never sign or trust another device's scan stamp.
     #[serde(skip)]
-    pub mtime: Option<SystemTime>,
-    /// 创建时间也参与"是否复用旧哈希"的判断，换文件但保留 mtime 时能识别出来。
-    #[serde(skip)]
-    pub created: Option<SystemTime>,
+    pub scan: Option<ScanStamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScanStamp {
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    changed: i128,
+}
+
+// Restoring mtime after a same-length write still changes the OS status time.
+// If it cannot be obtained, never reuse the previous content hash.
+#[cfg(windows)]
+fn change_time(dir: &Dir, name: &std::ffi::OsStr, _: &cap_std::fs::Metadata) -> Option<i128> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    let file = dir.open(name).ok()?;
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the handle lives through the call and the output buffer matches FileBasicInfo.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    (ok != 0 && info.ChangeTime != 0).then_some(i128::from(info.ChangeTime))
+}
+
+#[cfg(unix)]
+fn change_time(_: &Dir, _: &std::ffi::OsStr, meta: &cap_std::fs::Metadata) -> Option<i128> {
+    use cap_std::fs::MetadataExt;
+    let stamp = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    (stamp != 0).then_some(stamp)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn change_time(_: &Dir, _: &std::ffi::OsStr, _: &cap_std::fs::Metadata) -> Option<i128> {
+    None
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -418,18 +456,17 @@ fn scan_dir(
             }
             let mtime = metadata.modified().ok().map(|time| time.into_std());
             let created = metadata.created().ok().map(|time| time.into_std());
+            let scan = mtime.and_then(|modified| {
+                Some(ScanStamp {
+                    modified,
+                    created,
+                    changed: change_time(dir, &filename, &metadata)?,
+                })
+            });
             let reused = previous
                 .and_then(|previous| previous.get(&path))
                 .filter(|old| {
-                    let same_created = match (old.created, created) {
-                        (Some(old), Some(new)) => old == new,
-                        _ => true,
-                    };
-                    !force
-                        && old.mtime.is_some()
-                        && old.mtime == mtime
-                        && same_created
-                        && old.size == metadata.len()
+                    !force && scan.is_some() && old.scan == scan && old.size == metadata.len()
                 });
             let entry = match reused {
                 Some(old) => old.clone(),
@@ -458,8 +495,7 @@ fn scan_dir(
                         hash: hasher.finalize().to_hex().to_string(),
                         preview_hash: None,
                         times,
-                        mtime,
-                        created,
+                        scan,
                     };
                     entry.validate()?;
                     entry
@@ -2310,7 +2346,6 @@ fn read_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileEntry> {
                 })
             })
             .transpose()?,
-        mtime: None,
-        created: None,
+        scan: None,
     })
 }

@@ -163,8 +163,7 @@ async fn one_tombstone_out_of_512_paths_crosses_the_wire() -> Result<()> {
             size: 1,
             preview_hash: None,
             times: None,
-            mtime: None,
-            created: None,
+            scan: None,
         };
         edits.push(view.sign(&key, &owner.ticket, 0, path, None, Some(file))?);
     }

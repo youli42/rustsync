@@ -417,8 +417,7 @@ impl FolderReplica {
             path: path.into(),
             hash: hash.clone(),
             size: meta.len(),
-            mtime,
-            created,
+            scan: None,
             preview_hash: None,
             times: Some(FileTimestamps {
                 modified: mtime.and_then(FileTimestamp::from_system),

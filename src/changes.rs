@@ -272,8 +272,7 @@ mod tests {
             size: data.len() as u64,
             preview_hash: None,
             times: None,
-            created: None,
-            mtime: None,
+            scan: None,
         }
     }
     #[test]
