@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod cloud_install;
 mod directories_sync;
 mod layout;
 mod view;
@@ -162,18 +164,34 @@ impl FolderReplica {
         })
     }
 
+    #[cfg(windows)]
+    pub fn explorer_bases(&self) -> Result<BTreeMap<String, String>> {
+        Catalog::open(&self.receiver.state)?.explorer_bases()
+    }
+
+    #[cfg(windows)]
+    pub fn update_explorer_bases(&self, next: &BTreeMap<String, String>) -> Result<()> {
+        Catalog::open(&self.receiver.state)?.update_explorer_bases(next)
+    }
+
     /// Catalog listing without scanning the working tree.
     pub fn cloud_index(&self) -> Result<Option<IndexSnapshot>> {
         let mut index = self.receiver.index()?;
-        if let Some(snapshot) = &mut index
-            && self.storage_kind()? == Some(StorageKind::Blocks)
-        {
+        if let Some(snapshot) = &mut index {
             let state = &self.receiver.state;
-            let stored = crate::blocks::cached_hashes(state)?;
-            let manifest = Catalog::open(state)?.resident_files()?;
+            let catalog = Catalog::open(state)?;
+            let storage = catalog.load_storage()?;
+            let manifest = catalog.resident_files()?;
+            let packed = storage.kind == Some(StorageKind::Blocks);
+            let stored = if packed {
+                crate::blocks::cached_hashes(state)?
+            } else {
+                Default::default()
+            };
             for file in &mut snapshot.files {
-                file.local = stored.contains(&file.content_hash)
-                    && manifest.get(&file.path) == Some(&file.content_hash);
+                file.pinned = storage.policy(&file.path) == Some(Availability::Pinned);
+                file.local = manifest.get(&file.path) == Some(&file.content_hash)
+                    && (!packed || stored.contains(&file.content_hash));
             }
         }
         Ok(index)
@@ -292,7 +310,7 @@ impl FolderReplica {
             entry.local = materialized.get(&entry.path) == Some(&entry.content_hash)
                 && root
                     .symlink_metadata(&entry.path)
-                    .is_ok_and(|meta| meta.is_file())
+                    .is_ok_and(|meta| meta.is_file() && !crate::catalog::needs_recall(&meta))
                 && root
                     .canonicalize(&entry.path)
                     .is_ok_and(|relative| relative == Path::new(&entry.path));
@@ -436,6 +454,12 @@ impl FolderReplica {
                 {
                     break;
                 }
+                if root
+                    .symlink_metadata(&entry.path)
+                    .is_ok_and(|m| crate::catalog::needs_recall(&m))
+                {
+                    continue;
+                }
                 if current.metadata {
                     catalog.index_image(&root, &entry)?;
                 }
@@ -486,9 +510,11 @@ impl FolderReplica {
                         .metadata()
                         .is_ok_and(|meta| meta.is_file() && meta.len() == entry.size)
                     || (materialized.get(&entry.path) == Some(&entry.hash)
-                        && root
-                            .symlink_metadata(&entry.path)
-                            .is_ok_and(|meta| meta.is_file() && meta.len() == entry.size)))
+                        && root.symlink_metadata(&entry.path).is_ok_and(|meta| {
+                            meta.is_file()
+                                && !crate::catalog::needs_recall(&meta)
+                                && meta.len() == entry.size
+                        })))
             {
                 available.push(entry.clone());
             }
@@ -548,7 +574,10 @@ impl FolderReplica {
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let relative = root.canonicalize(&entry.path)?;
         ensure!(
-            relative == Path::new(&entry.path) && root.symlink_metadata(&relative)?.is_file(),
+            relative == Path::new(&entry.path)
+                && root
+                    .symlink_metadata(&relative)
+                    .is_ok_and(|m| m.is_file() && !crate::catalog::needs_recall(&m)),
             "the local file is not available"
         );
         Ok(self.directory.join(relative))
@@ -557,6 +586,12 @@ impl FolderReplica {
     async fn lock(&self) -> Result<CatalogLock> {
         let state = self.receiver.state.clone();
         tokio::task::spawn_blocking(move || Catalog::lock_replication(&state)).await?
+    }
+
+    async fn lock_sync(&self) -> Result<CatalogLock> {
+        // Android's process-local lock must not block a Tokio worker.
+        let state = self.receiver.state.clone();
+        tokio::task::spawn_blocking(move || Catalog::lock_sync(&state)).await?
     }
 
     pub async fn release(&self, path: &str) -> Result<u64> {
@@ -686,7 +721,21 @@ impl FolderReplica {
         io::copy(&mut File::open(cached)?, temp.as_file_mut())?;
         apply_times(temp.as_file(), entry)?;
         temp.as_file_mut().sync_all()?;
-        if let Ok(meta) = root.symlink_metadata(target)
+        let meta = match root.symlink_metadata(target) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        #[cfg(windows)]
+        if meta.as_ref().is_some_and(crate::catalog::needs_recall) {
+            // A partial body is neither an ordinary conflict nor a missing
+            // file. Never replace an unverified or locally modified placeholder.
+            ensure!(root.canonicalize(target)? == target, "文件路径已改变");
+            cloud_install::retire(&self.directory.join(target), path)?;
+            temp.persist_noclobber(self.directory.join(target))?;
+            return Ok(());
+        }
+        if let Some(meta) = meta
             && (!meta.is_file() || hash_file(root, path)?.as_ref() != previous)
         {
             archive(root, &self.directory, path, "conflicts")?;
@@ -722,8 +771,7 @@ impl FolderReplica {
         &self,
         edits: BTreeMap<String, Option<FileEntry>>,
     ) -> Result<Vec<FileEntry>> {
-        let state = self.receiver.state.clone();
-        let _sync = tokio::task::spawn_blocking(move || Catalog::lock_sync(&state)).await??;
+        let _sync = self.lock_sync().await?;
         publish_locked(&self.receiver, edits, None)
     }
 
@@ -784,11 +832,18 @@ impl FolderReplica {
                 }
             }
         }
+        #[cfg(windows)]
+        let projected = catalog.explorer_bases()?;
         for entry in local {
             let current = versions.get(entry.path.as_str()).copied();
             let baseline = manifest.get(&entry.path).map(String::as_str);
+            // An editor can atomically replace a placeholder before the first
+            // complete download has been observed by a regular folder scan.
+            #[cfg(windows)]
+            let baseline = projected.get(&entry.path).map(String::as_str).or(baseline);
             if current == Some(&entry.hash)
-                && (baseline != current || catalog.is_released(&entry)?)
+                && (manifest.get(&entry.path) != Some(&entry.hash)
+                    || catalog.is_released(&entry)?)
             {
                 // A local addition can already exist remotely after a lost upload reply.
                 contributions.push(entry);
@@ -1010,7 +1065,7 @@ impl FolderReplica {
         };
         if peer.is_repository() {
             let _guard = self.lock().await?;
-            let _sync = Catalog::lock_sync(&self.receiver.state)?;
+            let _sync = self.lock_sync().await?;
             self.import_directories(&catalog)?;
         }
         let mut contributions = Vec::new();
@@ -1073,7 +1128,7 @@ impl FolderReplica {
                 if (packed && stored.contains(&entry.hash))
                     || root
                         .symlink_metadata(&entry.path)
-                        .is_ok_and(|meta| meta.is_file())
+                        .is_ok_and(|meta| meta.is_file() && !crate::catalog::needs_recall(&meta))
                 {
                     let _ = self.release_copy(&entry.path, true).await;
                 }
@@ -1105,6 +1160,7 @@ impl FolderReplica {
                 && previous == Some(&entry.hash)
                 && let Ok(meta) = root.symlink_metadata(&entry.path)
                 && meta.is_file()
+                && !crate::catalog::needs_recall(&meta)
             {
                 // A timestamp-only refresh must preserve locally edited bodies.
                 if times_need_update(&meta, entry)
@@ -1274,7 +1330,7 @@ pub(crate) fn apply_times(file: &File, entry: &FileEntry) -> Result<()> {
 
 pub(crate) fn hash_file(root: &Dir, path: &str) -> Result<Option<String>> {
     match root.symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => {}
+        Ok(meta) if meta.is_file() && !crate::catalog::needs_recall(&meta) => {}
         Ok(_) => return Ok(None),
         Err(error)
             if matches!(

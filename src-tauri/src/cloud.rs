@@ -1,5 +1,7 @@
-//! Independent Explorer view. Writable only for packed repositories. The working tree is never a sync root.
+//! Files use their existing working tree. Packed stores have a separate
+//! writable mount. Old independent read-only views stay until explicitly closed.
 mod directories;
+mod working;
 mod writeback;
 use super::{Desktop, Repository, message};
 use rustsync::FileStatus;
@@ -84,15 +86,12 @@ fn shell_path(path: &Path) -> Result<HSTRING> {
     Ok(text.into())
 }
 
-fn register(root: &Path, name: &str, new: bool) -> Result<bool> {
-    register_policy(root, name, new, StorageProviderHydrationPolicy::Partial)
-}
-
 fn register_policy(
     root: &Path,
     name: &str,
     new: bool,
     policy: StorageProviderHydrationPolicy,
+    working_tree: bool,
 ) -> Result<bool> {
     let mut upgrade = false;
     let id = root_id(root)?;
@@ -148,7 +147,7 @@ fn register_policy(
         }
         upgrade = true;
     }
-    if !upgrade && !new && fs::read_dir(root).map_err(message)?.next().is_some() {
+    if !working_tree && !upgrade && !new && fs::read_dir(root).map_err(message)?.next().is_some() {
         return Err("系统注册记录已丢失，无法接管非空目录，请关闭后重新选择空目录。".into());
     }
     let folder = StorageFolder::GetFolderFromPathAsync(&path)
@@ -189,6 +188,7 @@ fn register_policy(
 // cannot dereference a freed connection or silently use a new repository.
 type Identity = [u8; 64];
 struct Context {
+    working_tree: bool,
     volume_path: String,
     repo: Weak<Repository>,
     removed: Mutex<std::collections::HashSet<Identity>>,
@@ -471,20 +471,19 @@ unsafe extern "system" fn fetch_data(
 // Keep a periodic reconciliation as a fallback for dropped notifications.
 struct Watch(isize);
 impl Watch {
-    fn new(path: &HSTRING) -> Option<Self> {
-        unsafe {
-            FindFirstChangeNotificationW(
-                path,
-                true,
-                FILE_NOTIFY_CHANGE_ATTRIBUTES
-                    | FILE_NOTIFY_CHANGE_LAST_WRITE
-                    | FILE_NOTIFY_CHANGE_SIZE
-                    | FILE_NOTIFY_CHANGE_FILE_NAME
-                    | FILE_NOTIFY_CHANGE_DIR_NAME,
-            )
+    fn new(path: &HSTRING, working_tree: bool) -> Option<Self> {
+        // SQLite journals in .RustSync change on every sync. FolderReplica
+        // already detects file writes and names in a normal working tree.
+        let mut events = FILE_NOTIFY_CHANGE_ATTRIBUTES;
+        if !working_tree {
+            events |= FILE_NOTIFY_CHANGE_LAST_WRITE
+                | FILE_NOTIFY_CHANGE_SIZE
+                | FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_DIR_NAME;
         }
-        .ok()
-        .map(|h| Self(h.0 as isize))
+        unsafe { FindFirstChangeNotificationW(path, true, events) }
+            .ok()
+            .map(|h| Self(h.0 as isize))
     }
     fn changed(&self) -> bool {
         let handle = HANDLE(self.0 as *mut _);
@@ -533,9 +532,24 @@ impl Connection {
             .unwrap_or_default()
             .to_string_lossy();
         let path = shell_path(&root)?;
-        let created = register(&root, &name, new)?;
+        let working_tree = root == repo.folder.directory;
+        if working_tree
+            && (new
+                || repo.folder.storage_kind().map_err(message)? != Some(StorageKind::Files)
+                || repo.folder.pending_storage().map_err(message)?.is_some())
+        {
+            return Err("工作目录仅限普通文件仓库自动连接".into());
+        }
+        let created = register_policy(
+            &root,
+            &name,
+            new,
+            StorageProviderHydrationPolicy::Partial,
+            working_tree,
+        )?;
         let token = NEXT.fetch_add(1, Ordering::Relaxed);
         let ctx = Arc::new(Context {
+            working_tree,
             volume_path: path.to_string_lossy()[2..]
                 .replace('\\', "/")
                 .to_lowercase(),
@@ -551,7 +565,7 @@ impl Connection {
             .lock()
             .unwrap()
             .insert(token, Arc::downgrade(&ctx));
-        let table = [
+        let mut table = [
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_FETCH_DATA,
                 Callback: Some(fetch_data),
@@ -569,17 +583,26 @@ impl Connection {
                 Callback: None,
             },
         ];
+        if working_tree {
+            // Ordinary files and editor saves use normal filesystem semantics.
+            // Only block mounts need rename approval and delete tracking.
+            table[1] = table[3];
+        }
         let key = unsafe {
             CfConnectSyncRoot(
                 &path,
                 table.as_ptr(),
                 Some(token as *const _),
-                CF_CONNECT_FLAG_NONE,
+                if working_tree {
+                    CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION
+                } else {
+                    CF_CONNECT_FLAG_NONE
+                },
             )
         };
         match key {
             Ok(key) => Ok(Self {
-                watch: Watch::new(&path),
+                watch: Watch::new(&path, working_tree),
                 last_check: Default::default(),
                 root,
                 key,
@@ -726,39 +749,79 @@ fn project(
 ) -> Result<()> {
     let path = safe_parent(root, &file.path)?;
     let mut meta = metadata(file);
-    if writable {
+    if writable || ctx.working_tree {
         meta.BasicInfo.FileAttributes = FILE_ATTRIBUTE_NORMAL.0;
     }
-    let Ok(attrs) = fs::symlink_metadata(&path) else {
-        let name = HSTRING::from(path.file_name().ok_or("无效文件名")?);
-        let mut item = CF_PLACEHOLDER_CREATE_INFO {
-            RelativeFileName: PCWSTR(name.as_ptr()),
-            FsMetadata: meta,
-            FileIdentity: id.as_ptr().cast(),
-            FileIdentityLength: id.len() as u32,
-            Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
-            ..Default::default()
-        };
-        unsafe {
-            CfCreatePlaceholders(
-                &HSTRING::from(path.parent().unwrap().as_os_str()),
-                std::slice::from_mut(&mut item),
-                CF_CREATE_FLAG_NONE,
-                None,
-            )
+    let attrs = match fs::symlink_metadata(&path) {
+        Ok(attrs) => attrs,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(message(e)),
+        Err(_) => {
+            let name = HSTRING::from(path.file_name().ok_or("无效文件名")?);
+            let mut item = CF_PLACEHOLDER_CREATE_INFO {
+                RelativeFileName: PCWSTR(name.as_ptr()),
+                FsMetadata: meta,
+                FileIdentity: id.as_ptr().cast(),
+                FileIdentityLength: id.len() as u32,
+                Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+                ..Default::default()
+            };
+            unsafe {
+                CfCreatePlaceholders(
+                    &HSTRING::from(path.parent().unwrap().as_os_str()),
+                    std::slice::from_mut(&mut item),
+                    CF_CREATE_FLAG_NONE,
+                    None,
+                )
+            }
+            .map_err(message)?;
+            return item.Result.ok().map_err(message);
         }
-        .map_err(message)?;
-        return item.Result.ok().map_err(message);
     };
-    if !attrs.is_file() || attrs.is_symlink() || path.canonicalize().map_err(message)? != path {
+    if !attrs.is_file() || attrs.is_symlink() {
+        return Err("路径冲突，保留原文件".into());
+    }
+    if ctx.working_tree && attrs.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+        if file.local {
+            working::mark_verified(&path, file, id, false)?;
+        }
+        return Ok(());
+    }
+    if path.canonicalize().map_err(message)? != path {
         return Err("路径冲突，保留原文件".into());
     }
     let mut handle = Protected::open(&path, CF_OPEN_FILE_FLAG_NONE)?;
-    let (old, state) = handle.inspect()?;
-    if old[..32] != id[..32] {
-        return Err("文件身份不匹配".into());
+    let (old, state) = handle.details()?;
+    let dirty = state.InSyncState != CF_IN_SYNC_STATE_IN_SYNC || state.ModifiedDataSize != 0;
+    if ctx.working_tree && (dirty || old[..32] != id[..32]) {
+        if attrs.len() > 0 && attrs.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 != 0
+        {
+            if old != *id {
+                return Err("文件版本已变化，已保留未完成的本地编辑".into());
+            }
+            unsafe { CfHydratePlaceholder(handle.0, 0, -1, CF_HYDRATE_FLAG_NONE, None) }
+                .map_err(|e| format!("无法补齐已编辑的文件，保留本机修改 · {e}"))?;
+        }
+        drop(handle);
+        if file.local {
+            working::mark_verified(&path, file, id, true)?;
+        }
+        return Ok(());
+    }
+    if old[..32] != id[..32] || dirty {
+        return Err("文件身份变化或有本地修改，保留本机内容".into());
     }
     let changed = old != *id;
+    if ctx.working_tree
+        && changed
+        && attrs.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 == 0
+    {
+        // The normal sync loop owns complete bodies, including concurrent edits.
+        drop(handle);
+        if file.local {
+            working::mark_verified(&path, file, id, true)?;
+        }
+        return Ok(());
+    }
     let pinned = state.PinState == CF_PIN_STATE_PINNED;
     // Hydrated bytes are a transient Windows cache for locally backed files.
     // Leave explicitly pinned files and remote-only data alone.
@@ -780,7 +843,12 @@ fn project(
     } else {
         None
     };
-    if changed || reclaim || (state.PinState == CF_PIN_STATE_UNPINNED && state.OnDiskDataSize > 0) {
+    if changed
+        || reclaim
+        || (!ctx.working_tree
+            && state.PinState == CF_PIN_STATE_UNPINNED
+            && state.OnDiskDataSize > 0)
+    {
         drop(handle);
         handle = Protected::open(&path, CF_OPEN_FILE_FLAG_EXCLUSIVE)?;
         let (current, now) = handle.inspect()?;
@@ -829,7 +897,10 @@ fn project(
         unsafe { CfHydratePlaceholder(handle.0, 0, -1, CF_HYDRATE_FLAG_NONE, None) }
             .map_err(|e| format!("固定下载失败 {e}"))?;
     } else if reclaim
-        || (state.PinState == CF_PIN_STATE_UNPINNED && state.OnDiskDataSize > 0 && !changed)
+        || (!ctx.working_tree
+            && state.PinState == CF_PIN_STATE_UNPINNED
+            && state.OnDiskDataSize > 0
+            && !changed)
     {
         ctx.repo
             .upgrade()
@@ -885,6 +956,26 @@ fn prune_online(root: &Path, live: &std::collections::HashSet<&str>) -> Result<(
 }
 
 impl Connection {
+    fn retire_missing(&self, relative: &str) -> Result<()> {
+        let path = self.root.join(relative);
+        let attrs = match fs::symlink_metadata(&path) {
+            Ok(attrs) => attrs,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(message(e)),
+        };
+        if !attrs.is_file() || attrs.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+            return Ok(());
+        }
+        if !path.starts_with(&self.root) || path.canonicalize().map_err(message)? != path {
+            return Err("工作目录中的文件已重定向".into());
+        }
+        let h = Protected::open(
+            &path,
+            CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_DELETE_ACCESS,
+        )?;
+        h.delete_online(relative)
+    }
+
     fn refresh(&self, repo: &Repository) -> Result<usize> {
         let result = self.reconcile(repo);
         let status = if result.is_ok() {
@@ -909,6 +1000,9 @@ impl Connection {
         }
         let writable =
             repo.folder.storage_kind().map_err(message)? == Some(rustsync::StorageKind::Blocks);
+        if self.ctx.working_tree && writable {
+            return Err("仓库存储方式已变化，请重连".into());
+        }
         let notified = self.watch.as_ref().is_none_or(Watch::changed)
             || !self.ctx.removed.lock().unwrap().is_empty();
         let last = *self.last_check.lock().unwrap();
@@ -922,6 +1016,9 @@ impl Connection {
             self.ctx.removed.lock().unwrap().clear();
             BTreeMap::new()
         };
+        if self.ctx.working_tree {
+            working::exclude_metadata(&self.root).map_err(|e| format!(".RustSync · {e}"))?;
+        }
         let Some(index) = repo.folder.cloud_index().map_err(message)? else {
             return Ok(0);
         };
@@ -940,7 +1037,9 @@ impl Connection {
                 && index.files.iter().all(|f| {
                     identity(&f.path, &f.content_hash).is_ok_and(|id| {
                         files.get(&id).is_some_and(|old| {
-                            old.modified_ms == f.modified_ms && old.local == f.local
+                            old.modified_ms == f.modified_ms
+                                && old.local == f.local
+                                && old.pinned == f.pinned
                         })
                     })
                 })
@@ -961,24 +1060,65 @@ impl Connection {
             .lock()
             .unwrap()
             .retain(|id, _| entries.contains_key(id));
-        *self.ctx.files.lock().unwrap() = entries;
+        let previous = std::mem::replace(&mut *self.ctx.files.lock().unwrap(), entries);
         let mut error = None;
         let paths: std::collections::HashSet<_> =
             items.iter().map(|(_, f)| f.path.as_str()).collect();
         // Also reconcile deletions that happened before a disconnect or crash.
         // Only clean, online placeholders with matching path identities qualify.
-        if let Err(e) = prune_online(&self.root, &paths) {
+        if !self.ctx.working_tree
+            && let Err(e) = prune_online(&self.root, &paths)
+        {
             error = Some(e)
         }
-        let projected =
-            self.project_directories(repo, &index.directory_versions, &pending, writable)?;
+        let projected = if self.ctx.working_tree {
+            for path in index.directory_versions.keys() {
+                if let Err(e) = working::mark_directory(&self.root, path) {
+                    error.get_or_insert_with(|| format!("{path} · {e}"));
+                }
+            }
+            BTreeMap::new()
+        } else {
+            self.project_directories(repo, &index.directory_versions, &pending, writable)?
+        };
+        let mut bases = if self.ctx.working_tree {
+            repo.folder.explorer_bases().map_err(message)?
+        } else {
+            BTreeMap::new()
+        };
+        // Never recursively walk the repository's .RustSync cache or touch
+        // untracked reparse points. Visit only previously projected paths.
+        bases.retain(|p, _| {
+            if paths.contains(p.as_str()) {
+                return true;
+            }
+            if let Err(e) = self.retire_missing(p) {
+                error.get_or_insert_with(|| format!("{p} · {e}"));
+                return true;
+            }
+            false
+        });
         for (id, file) in &items {
             if pending.contains_key(&file.path) {
                 continue;
             }
             if let Err(e) = project(&self.ctx, &self.root, file, id, writable) {
                 error.get_or_insert_with(|| format!("{} · {e}", file.path));
+            } else if self.ctx.working_tree {
+                let path = self.root.join(&file.path);
+                match self.sync_pin(repo, &path, file, id, previous.get(id).map(|v| v.pinned)) {
+                    Ok(true) => {
+                        bases.insert(file.path.clone(), file.content_hash.clone());
+                    }
+                    Ok(false) => {} // Keep the original ancestor of pending local edits.
+                    Err(e) => {
+                        error.get_or_insert_with(|| format!("{} · {e}", file.path));
+                    }
+                }
             }
+        }
+        if self.ctx.working_tree {
+            repo.folder.update_explorer_bases(&bases).map_err(message)?;
         }
         *self.last_check.lock().unwrap() = Some(std::time::Instant::now());
         match error {
@@ -1019,8 +1159,44 @@ pub fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(&b) || b.starts_with(&a)
 }
 
+// Only separate mounts are persisted. A Files root is derived from the
+// canonical repository path even if registration failed on a previous launch.
+fn root_for(
+    kind: Option<StorageKind>,
+    pending: Option<StorageKind>,
+    work: &Path,
+    saved: Option<PathBuf>,
+) -> Option<PathBuf> {
+    saved.or_else(|| {
+        (kind == Some(StorageKind::Files) && pending.is_none()).then(|| work.to_owned())
+    })
+}
+
+fn configured_root(repo: &Repository, saved: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    Ok(root_for(
+        repo.folder.storage_kind().map_err(message)?,
+        repo.folder.pending_storage().map_err(message)?,
+        &repo.folder.directory,
+        saved,
+    ))
+}
+
+pub(super) async fn restore_root(repo: &Arc<Repository>, saved: Option<PathBuf>) -> Result<()> {
+    let Some(root) = configured_root(repo, saved)? else {
+        return Ok(());
+    };
+    let gate = repo.cloud.gate.lock().await;
+    if repo.cloud.connection.lock().unwrap().is_none() {
+        start(repo.clone(), root, false).await?;
+    }
+    drop(gate);
+    schedule(repo);
+    Ok(())
+}
+
 pub async fn start(repo: Arc<Repository>, root: PathBuf, new: bool) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let owner = repo.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
         if !root.is_dir() || root.canonicalize().map_err(message)? != root {
             return Err("请选择未重定向的本地目录".into());
         }
@@ -1032,7 +1208,17 @@ pub async fn start(repo: Arc<Repository>, root: PathBuf, new: bool) -> Result<()
         Ok(())
     })
     .await
-    .map_err(message)?
+    .map_err(message)?;
+    *owner.cloud.status.lock().unwrap() = (0, result.as_ref().err().cloned());
+    result
+}
+
+pub(super) fn resume(repo: &Arc<Repository>) {
+    if let Some(conn) = repo.cloud.connection.lock().unwrap().as_ref() {
+        *conn.last_check.lock().unwrap() = None;
+        *conn.ctx.error.lock().unwrap() = None;
+    }
+    schedule(repo);
 }
 
 pub fn schedule(repo: &Arc<Repository>) {
@@ -1045,6 +1231,11 @@ pub fn schedule(repo: &Arc<Repository>) {
     let repo = repo.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
+        // Policy changes use the opposite lock order during a rebuild. Skip
+        // this tick instead of racing the user's pin selection or waiting.
+        let Ok(_policy) = repo.policy_changes.try_lock() else {
+            return;
+        };
         let result = conn.refresh(&repo);
         let mut status = repo.cloud.status.lock().unwrap();
         match result {
@@ -1096,6 +1287,15 @@ async fn attach(
 }
 async fn detach(desktop: &Desktop, repo: &Repository, id: &str, dir: PathBuf) -> Result<()> {
     let conn = repo.cloud.connection.lock().unwrap().take();
+    unregister(conn, dir).await?;
+    desktop.save(|prefs| {
+        prefs.cloud_roots.remove(id);
+    })?;
+    *repo.cloud.status.lock().unwrap() = Default::default();
+    Ok(())
+}
+
+async fn unregister(conn: Option<Arc<Connection>>, dir: PathBuf) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         drop(conn);
         let _apt = Apartment::enter()?;
@@ -1112,12 +1312,68 @@ async fn detach(desktop: &Desktop, repo: &Repository, id: &str, dir: PathBuf) ->
         }
     })
     .await
-    .map_err(message)??;
-    desktop.save(|prefs| {
-        prefs.cloud_roots.remove(id);
-    })?;
+    .map_err(message)?
+}
+
+async fn disconnect_files(repo: &Repository) -> Result<()> {
+    let folder = repo.folder.explorer_bases().map_err(message)?;
+    let conn = repo.cloud.connection.lock().unwrap().clone();
+    if let Some(conn) = conn {
+        // Never unregister a foreign provider on a failed connection.
+        if !conn.ctx.working_tree {
+            return Err("请先关闭原独立浏览目录".into());
+        }
+        let check = conn.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+            for path in folder.keys() {
+                let file = check.root.join(path);
+                if !file.try_exists().map_err(message)? {
+                    continue;
+                }
+                let attrs = fs::symlink_metadata(&file).map_err(message)?;
+                if attrs.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                    Protected::open(&file, CF_OPEN_FILE_FLAG_NONE)?
+                        .inspect()
+                        .map_err(|e| format!("{path} · {e}，请先同步"))?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(message)??;
+        repo.cloud.connection.lock().unwrap().take();
+        let dir = conn.root.clone();
+        let result = unregister(Some(conn), dir).await;
+        if result.is_err() {
+            *repo.cloud.status.lock().unwrap() = (0, result.as_ref().err().cloned());
+        }
+        result?;
+    } else if !folder.is_empty() {
+        return Err("请先重连云文件目录并完成同步，以便核对本机修改".into());
+    }
+    repo.folder
+        .update_explorer_bases(&BTreeMap::new())
+        .map_err(message)?;
     *repo.cloud.status.lock().unwrap() = Default::default();
     Ok(())
+}
+
+pub(super) async fn stop(desktop: &Desktop, id: &str) -> Result<()> {
+    let repo = desktop.repository(id).await?;
+    let _sync = repo.sync.lock().await;
+    let _gate = repo.cloud.gate.lock().await;
+    if desktop
+        .preferences
+        .lock()
+        .unwrap()
+        .cloud_roots
+        .contains_key(id)
+        || repo.folder.storage_kind().map_err(message)? == Some(StorageKind::Blocks)
+        || repo.folder.pending_storage().map_err(message)?.is_some()
+    {
+        return Err("请先关闭旧版独立浏览目录，或将分块仓库重建为普通文件。".into());
+    }
+    disconnect_files(&repo).await
 }
 
 pub(super) async fn switch(
@@ -1152,7 +1408,23 @@ pub(super) async fn switch(
                 start(repo.clone(), dir.clone(), false).await?
             }
         } else {
-            root = Some(attach(desktop, &repo, id, mount.ok_or("请选择挂载目录")?).await?);
+            let mount = mount.ok_or("请选择挂载目录")?;
+            validate_root(
+                desktop,
+                &mount.canonicalize().map_err(message)?,
+                &repo.folder.directory,
+            )?;
+            if current == Some(StorageKind::Files) {
+                disconnect_files(&repo).await?;
+            }
+            match attach(desktop, &repo, id, mount).await {
+                Ok(dir) => root = Some(dir),
+                Err(e) => {
+                    drop(gate);
+                    let _ = restore_root(&repo, None).await;
+                    return Err(e);
+                }
+            }
             attached = true;
         }
     }
@@ -1180,6 +1452,8 @@ pub(super) async fn switch(
             && let Some(dir) = root
         {
             detach(desktop, &repo, id, dir).await?;
+            drop(gate);
+            let _ = restore_root(&repo, None).await;
         }
         return Err(e);
     }
@@ -1190,7 +1464,13 @@ pub(super) async fn switch(
         detach(desktop, &repo, id, dir).await?;
     }
     drop(gate);
-    schedule(&repo);
+    drop(_policy);
+    if target == StorageKind::Files {
+        // Rebuilding succeeded even when this volume lacks Cloud Files.
+        let _ = restore_root(&repo, None).await;
+    } else {
+        schedule(&repo);
+    }
     Ok(())
 }
 
@@ -1209,6 +1489,7 @@ pub(super) fn mounted(repo: &Repository) -> Result<Option<PathBuf>> {
 
 #[derive(serde::Serialize)]
 pub struct View {
+    automatic: bool,
     cache_bytes: u64,
     path: Option<String>,
     connected: bool,
@@ -1267,13 +1548,14 @@ async fn handle_action(
 ) -> Result<View> {
     let _change = desktop.folder_changes.lock().await;
     let repo = desktop.repository(&id).await?;
-    let mut root = desktop
+    let saved = desktop
         .preferences
         .lock()
         .unwrap()
         .cloud_roots
         .get(&id)
         .cloned();
+    let mut root = configured_root(&repo, saved)?;
     match action.as_str() {
         "enable" if root.is_none() => {
             let dir = attach(desktop, &repo, &id, directory.ok_or("请选择浏览目录")?).await?;
@@ -1287,23 +1569,26 @@ async fn handle_action(
                 .gate
                 .try_lock()
                 .map_err(|_| "正在更新文件，请稍后重试")?;
+            if dir == repo.folder.directory {
+                return Err("普通文件仓库自动连接工作目录".into());
+            }
             if repo.folder.storage_kind().map_err(message)? == Some(StorageKind::Blocks)
                 || repo.folder.pending_storage().map_err(message)?.is_some()
             {
                 return Err("此目录用于分块存储。请先切换为普通文件。".into());
             }
             detach(desktop, &repo, &id, dir).await?;
-            root = None;
+            drop(_guard);
+            root = configured_root(&repo, None)?;
+            restore_root(&repo, None).await?;
         }
         "refresh" => {
+            let gate = repo.cloud.gate.lock().await;
             if repo.cloud.connection.lock().unwrap().is_none() {
                 start(repo.clone(), root.clone().ok_or("未启用按需浏览")?, false).await?;
             }
-            if let Some(conn) = repo.cloud.connection.lock().unwrap().as_ref() {
-                *conn.last_check.lock().unwrap() = None;
-                *conn.ctx.error.lock().unwrap() = None;
-            }
-            schedule(&repo)
+            drop(gate);
+            resume(&repo)
         }
         "open" => open::that(shell_path(root.as_ref().ok_or("未启用按需浏览")?)?.to_string_lossy())
             .map_err(message)?,
@@ -1321,6 +1606,7 @@ async fn handle_action(
     let connection = repo.cloud.connection.lock().unwrap();
     let (count, error) = repo.cloud.status.lock().unwrap().clone();
     Ok(View {
+        automatic: root.as_ref() == Some(&repo.folder.directory),
         cache_bytes: repo.folder.range_cache_size(),
         path: root.map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string()),
         connected: connection.is_some(),

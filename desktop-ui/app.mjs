@@ -1235,19 +1235,31 @@ function displayHistoryMethod(options) {
     : '自动保存完整副本，文件名添加时间戳后缀，例如 报告_20261214_153000.docx。';
 }
 
-function displayLayout(options) {
+function renderExplorerMode(options, explorer) {
   const kind = layoutKind(options);
   const packed = kind === 'blocks';
+  const automatic = explorer?.automatic ?? kind === 'files';
+  const legacy = !packed && !automatic;
+  byId('explorerEnable').hidden = !!explorer?.path || automatic || !!options.rebuilding;
+  byId('explorerDisable').hidden = !legacy || !explorer?.path || !!options.rebuilding;
+  byId('explorerAccess').textContent = legacy ? '只读' : automatic ? '自动连接' : '可编辑';
+  byId('explorerTitle').textContent = packed ? '分块仓库挂载目录' : automatic ? '工作目录云文件' : '旧版独立浏览目录';
+  byId('explorerHint').textContent = packed
+    ? '可直接编辑、新建、改名或移动文件和文件夹。删除或移出后，请在 RustSync 核对。释放空间只清理挂载缓存。'
+    : automatic
+      ? '直接在本机目录打开和编辑。选择性同步时，未下载的文件显示为云文件，打开或预览时按需读取。'
+      : kind === 'files'
+        ? '关闭旧版独立目录后，RustSync 会自动在原工作目录启用云文件。'
+        : '请在原工作目录编辑。只读浏览目录中的下载内容会额外占用空间。';
+}
+
+function displayLayout(options) {
+  const kind = layoutKind(options);
   byId('layoutCurrent').textContent = layoutNames[kind];
   byId('layoutPanel').hidden = !options.supports_blocks;
   byId('repoStorageKind').value = options.rebuilding || kind;
   displayHistoryMethod(options);
-  byId('explorerDisable').hidden = packed || !!options.rebuilding;
-  byId('explorerAccess').textContent = packed ? '可编辑' : '只读';
-  byId('explorerTitle').textContent = packed ? '分块仓库挂载目录' : '按需浏览';
-  byId('explorerHint').textContent = packed
-    ? '可直接编辑文件，新建、改名或移动文件和文件夹（含空文件夹）。删除或移出挂载目录后请回到 RustSync 核对，确认后才会同步删除。右键“释放空间”只清理挂载缓存，仓库分块仍保留。'
-    : '请在原工作目录编辑文件。只读浏览目录中的下载内容会额外占用空间。';
+  renderExplorerMode(options, storageView?.explorer);
   byId('layoutStatus').hidden = true;
   showLayoutWarning(options);
 }
@@ -1274,7 +1286,7 @@ byId('layoutApply').addEventListener('click', async () => {
   try {
     let mount;
     if (target === 'blocks' && !view.options.rebuilding) {
-      if (view.mountPath) throw new Error('请先关闭现有的只读按需浏览目录，再选择空目录。');
+      if (view.explorer?.path && !view.explorer.automatic) throw new Error('请先关闭现有的只读按需浏览目录，再选择空目录。');
       mount = await invoke('choose_folder', { receiving: false, explorer: true });
       if (!mount || storageView !== view || state.settingsScope !== 'repo') return;
     }
@@ -1401,7 +1413,11 @@ async function openRepoSettings(repoId, historyPath = null) {
 
 async function explorerAction(view, action = 'status') {
   const current = () => storageView === view && state.settingsScope === 'repo';
-  if (!current() || view.explorerBusy) return;
+  if (!current()) return;
+  if (view.explorerBusy) {
+    if (action === 'status') view.reloadExplorer = true;
+    return;
+  }
   clearTimeout(view.explorerTimer);
   view.explorerBusy = true;
   const panel = byId('explorerPanel');
@@ -1415,16 +1431,16 @@ async function explorerAction(view, action = 'status') {
     }
     const result = await invoke('explorer_view', { id: view.id, action, directory });
     if (!current()) return;
-    view.mountPath = result.path;
+    view.explorer = result;
+    renderExplorerMode(view.options || {}, result);
     panel.hidden = false;
-    byId('explorerEnable').hidden = !!result.path;
     byId('explorerDetails').hidden = !result.path;
     const cache = Number(result.cache_bytes || 0);
     byId('explorerCache').hidden = !result.path && cache < 65536;
     byId('explorerCacheSize').textContent = cache >= 1048576
       ? (cache / 1048576).toFixed(1) + ' MiB' : Math.ceil(cache / 1024) + ' KiB';
     byId('explorerClear').hidden = cache < 65536;
-    if (!result.path) byId('explorerConfirm').hidden = true;
+    if (!result.path || result.automatic) byId('explorerConfirm').hidden = true;
     byId('explorerPath').textContent = result.path ?? '';
     byId('explorerRefresh').textContent = result.connected ? '刷新' : '重连';
     byId('explorerStatus').textContent = result.error ||
@@ -1437,6 +1453,10 @@ async function explorerAction(view, action = 'status') {
   } finally {
     view.explorerBusy = false;
     if (current()) for (const button of buttons) button.disabled = false;
+    if (current() && view.reloadExplorer) {
+      view.reloadExplorer = false;
+      void explorerAction(view);
+    }
   }
 }
 

@@ -343,6 +343,28 @@ impl Share {
     }
 }
 
+/// A partial Cloud Files placeholder has a logical length but is not a
+/// local file body. Opening it for hashing would call back into our provider.
+pub(crate) fn needs_recall(meta: &cap_std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let bits = meta.file_attributes();
+        bits & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && bits
+                & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                    | FILE_ATTRIBUTE_OFFLINE)
+                != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 pub(crate) fn scan_tree(
     root: &Dir,
     previous: Option<&BTreeMap<String, FileEntry>>,
@@ -391,6 +413,9 @@ fn scan_dir(
                 keep_previous(entries, previous, &path, false);
                 continue;
             };
+            if needs_recall(&metadata) {
+                continue;
+            }
             let mtime = metadata.modified().ok().map(|time| time.into_std());
             let created = metadata.created().ok().map(|time| time.into_std());
             let reused = previous
@@ -646,6 +671,10 @@ impl Catalog {
                 published INTEGER NOT NULL CHECK (published IN (0,1))
             );
             CREATE TABLE IF NOT EXISTS materialized_files (
+                path TEXT PRIMARY KEY,
+                hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS explorer_bases (
                 path TEXT PRIMARY KEY,
                 hash TEXT NOT NULL
             );
@@ -1816,6 +1845,44 @@ impl Catalog {
         Ok(query
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Only edit ancestry, never evidence of an offline or recoverable copy.
+    #[cfg(windows)]
+    pub fn explorer_bases(&self) -> Result<BTreeMap<String, String>> {
+        let mut query = self.0.prepare("SELECT path, hash FROM explorer_bases")?;
+        let entries = query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<String, String>>>()?;
+        for (path, hash) in &entries {
+            validate_path(path)?;
+            validate_hash(hash)?;
+        }
+        Ok(entries)
+    }
+
+    #[cfg(windows)]
+    pub fn update_explorer_bases(&mut self, next: &BTreeMap<String, String>) -> Result<()> {
+        let old = self.explorer_bases()?;
+        if &old == next {
+            return Ok(());
+        }
+        let tx = self.0.transaction()?;
+        for path in old.keys().filter(|p| !next.contains_key(*p)) {
+            tx.execute("DELETE FROM explorer_bases WHERE path=?1", [path])?;
+        }
+        for (path, hash) in next {
+            if old.get(path) != Some(hash) {
+                validate_path(path)?;
+                validate_hash(hash)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO explorer_bases VALUES (?1, ?2)",
+                    params![path, hash],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn materialized_files(&self) -> Result<BTreeMap<String, String>> {

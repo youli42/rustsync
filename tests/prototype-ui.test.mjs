@@ -1390,9 +1390,12 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
       calls.push([command, args]);
       if (command === 'choose_folder') return 'D:\\浏览';
       if (args.action === 'disable') return { path: null };
-      return { path: 'D:\\浏览', connected: args.action !== 'status', count: 7, cache_bytes: args.action === 'clear_cache' ? 0 : 2097152 };
+      return { automatic: false, path: 'D:\\浏览', connected: args.action !== 'status', count: 7, cache_bytes: args.action === 'clear_cache' ? 0 : 2097152 };
     },
   };
+  ctx.layoutKind = o => o.kind || 'files';
+  view.options = {kind: 'legacy'};
+  runInNewContext(appSource.slice(appSource.indexOf('function renderExplorerMode'), appSource.indexOf('function displayLayout')), ctx);
   const start = appSource.indexOf('async function explorerAction');
   const end = appSource.indexOf('function renderRepoSettings()', start);
   const action = runInNewContext(appSource.slice(start, end) + '\nexplorerAction', ctx);
@@ -1417,6 +1420,31 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
   ctx.storageView = { id: 'two' };
   await pending;
   assert.equal(ui.byId('explorerDetails').hidden, true);
+});
+
+test('Windows 普通文件使用工作目录，断线只重连，不要求选择新目录', async () => {
+  const ui = desktop([share('A', [])], 'Win32');
+  const el = ui.byId, invoke = ui.core.invoke, actions = [];
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd === 'choose_folder') assert.fail('不能选择额外目录');
+    if (cmd === 'storage_options') return {kind:'files', supports_blocks:true};
+    if (cmd === 'index_sizes') return [0,0];
+    if (cmd === 'explorer_view') {
+      actions.push(args.action);
+      return {automatic:true, path:'C:/photos', connected:args.action === 'refresh', count:12};
+    }
+    return invoke(cmd,args);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  assert.equal(el('explorerPath').textContent, 'C:/photos');
+  assert.equal(el('explorerEnable').hidden, true);
+  assert.equal(el('explorerDisable').hidden, true);
+  assert.equal(el('explorerRefresh').textContent, '重连');
+  assert.match(el('explorerHint').textContent, /预览/);
+  el('explorerRefresh').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(actions, ['status', 'refresh']);
+  assert.match(el('explorerStatus').textContent, /12 个文件/);
 });
 
 test('Windows 分块创建需要确认和独立挂载路径，取消选择不会提交', async () => {
@@ -1451,7 +1479,7 @@ test('Windows 重建中断后只允许继续同一目标，保留挂载路径', 
   ui.core.invoke = async (cmd,args) => {
     if (cmd === 'choose_folder') { picks++; return 'D:/view'; }
     if (cmd === 'index_sizes') return [0,0];
-    if (cmd === 'explorer_view') return {path: pending || kind === 'blocks' ? 'D:/view' : null};
+    if (cmd === 'explorer_view') return {automatic: !pending && kind === 'files', path: pending || kind === 'blocks' ? 'D:/view' : 'D:/work'};
     if (cmd === 'storage_options') return {kind, rebuilding:pending, supports_blocks:true, block_store:kind==='blocks'};
     if (cmd === 'rebuild_storage') {
       requests.push(args);

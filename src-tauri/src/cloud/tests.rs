@@ -1,6 +1,271 @@
 use super::*;
 use rustsync::{FolderReplica, Receiver};
 #[test]
+fn default_root_follows_storage() {
+    let work = Path::new(r"C:\work");
+    let view = PathBuf::from(r"C:\mount");
+    let files = Some(StorageKind::Files);
+    let blocks = Some(StorageKind::Blocks);
+    assert_eq!(root_for(files, None, work, None).as_deref(), Some(work));
+    assert!(root_for(blocks, None, work, None).is_none());
+    assert!(root_for(files, blocks, work, None).is_none());
+    assert!(root_for(None, None, work, None).is_none());
+    for kind in [files, blocks] {
+        assert_eq!(
+            root_for(kind, None, work, Some(view.clone())).as_ref(),
+            Some(&view)
+        );
+    }
+}
+
+#[test]
+#[ignore = "temporarily registers an isolated working directory with Windows"]
+fn working_tree_roundtrip() {
+    use std::os::windows::process::CommandExt;
+    let temp = tempfile::Builder::new()
+        .prefix("rustsync-files-")
+        .tempdir()
+        .unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("source");
+    let work = root.join("work");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&work).unwrap();
+    let local = work.join("local.txt");
+    fs::write(&local, b"keep").unwrap();
+    fs::create_dir(work.join("docs")).unwrap();
+    fs::write(work.join("docs/note.txt"), b"note").unwrap();
+    let mut data = vec![0u8; 2_100_003];
+    blake3::Hasher::new().finalize_xof().fill(&mut data);
+    fs::write(source.join("remote.bin"), &data).unwrap();
+    fs::write(source.join("download.txt"), b"download").unwrap();
+    fs::write(source.join("replace.txt"), b"old").unwrap();
+    let _apt = Apartment::enter().unwrap();
+    let key = root_id(&work).unwrap();
+    eprintln!("temporary root: {}", work.display());
+    struct Cleanup(HSTRING);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = StorageProviderSyncRootManager::Unregister(&self.0);
+        }
+    }
+    let cleanup = Cleanup(key.clone());
+    tauri::async_runtime::block_on(async {
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let server = Receiver::open_device(&root.join("server")).unwrap();
+        let _node = server.start_peer(addr).await.unwrap();
+        let origin = FolderReplica::open(&server, &source).unwrap();
+        origin.initialize_files().unwrap();
+        origin.create_repository().await.unwrap();
+        let _share = origin.serve();
+        let invite = origin
+            .share_code(rustsync::ShareCodeKind::Temporary)
+            .await
+            .unwrap();
+        let state = root.join("state");
+        let client = Receiver::open_device(&state).unwrap();
+        let _node2 = client.start_peer(addr).await.unwrap();
+        let peer = FolderReplica::open(&client, &work).unwrap();
+        peer.initialize_files().unwrap();
+        peer.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
+        let pairing = peer.join_repository(&invite).await.unwrap();
+        let id = Receiver::repository_id(&pairing).unwrap();
+        let desktop = Desktop {
+            settings_path: state.join("desktop.json"),
+            preferences: Default::default(),
+            listener: Default::default(),
+            repositories: Default::default(),
+            folder_changes: Default::default(),
+            startup: tokio::sync::watch::channel(None).0,
+        };
+        desktop
+            .register_folder(id.clone(), peer, pairing)
+            .await
+            .unwrap();
+        super::super::finish_creation(&desktop, &id, Some(StorageKind::Files), None)
+            .await
+            .unwrap();
+        let repo = desktop.repository(&id).await.unwrap();
+        drop(repo.cloud.gate.lock().await);
+        let status = handle_action(&desktop, id.clone(), "status".into(), None)
+            .await
+            .unwrap();
+        assert!(
+            status.automatic && status.connected && status.error.is_none(),
+            "{:?}",
+            status.error
+        );
+        assert_eq!(fs::read(&local).unwrap(), b"keep");
+        assert_eq!(
+            fs::metadata(&local).unwrap().file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0,
+            0
+        );
+        let remote = work.join("remote.bin");
+        let on_disk = || {
+            Protected::open(&remote, CF_OPEN_FILE_FLAG_NONE)
+                .unwrap()
+                .inspect()
+                .unwrap()
+                .1
+                .OnDiskDataSize
+        };
+        assert_eq!(on_disk(), 0);
+        repo.sync(true).await.unwrap();
+        rustsync::snapshots::create(&work).unwrap();
+        assert_eq!(on_disk(), 0, "scan/snapshot hydrated a placeholder");
+        let refresh = || async {
+            handle_action(&desktop, id.clone(), "refresh".into(), None)
+                .await
+                .unwrap();
+            drop(repo.cloud.gate.lock().await);
+            assert_eq!(repo.cloud.status.lock().unwrap().1, None);
+        };
+        refresh().await;
+        let run = |code: &str| {
+            let result = std::process::Command::new("powershell.exe")
+                .creation_flags(0x08000000)
+                .args(["-NoProfile", "-NonInteractive", "-Command", code])
+                .current_dir(&work)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            result.stdout
+        };
+        let inspect = |path: &Path| {
+            Protected::open(path, CF_OPEN_FILE_FLAG_NONE)
+                .unwrap()
+                .details()
+                .unwrap()
+                .1
+        };
+        assert_eq!(inspect(&local).InSyncState, CF_IN_SYNC_STATE_IN_SYNC);
+        assert!(inspect(&local).OnDiskDataSize > 0);
+        assert_eq!(
+            inspect(&work.join("docs")).InSyncState,
+            CF_IN_SYNC_STATE_IN_SYNC
+        );
+        let internal = work.join(".RustSync");
+        assert_eq!(inspect(&internal).PinState, CF_PIN_STATE_EXCLUDED);
+        assert_ne!(
+            fs::metadata(&internal).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN.0,
+            0
+        );
+        let shell = run(
+            r#"$ErrorActionPreference='Stop'; $f=(New-Object -ComObject Shell.Application).NameSpace($pwd.Path); foreach($n in 'local.txt','docs','.RustSync') { $f.ParseName($n).ExtendedProperty('System.StorageProviderState') }"#,
+        );
+        eprintln!("Shell states {:?}", String::from_utf8_lossy(&shell));
+        assert_eq!(
+            String::from_utf8_lossy(&shell)
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["2", "2", "9"]
+        );
+        let set_pin = |path: &Path, value| {
+            let h = Protected::open(path, CF_OPEN_FILE_FLAG_NONE).unwrap();
+            unsafe { CfSetPinState(h.0, value, CF_SET_PIN_FLAG_NONE, None) }.unwrap();
+        };
+        set_pin(&local, CF_PIN_STATE_PINNED);
+        refresh().await;
+        assert!(
+            repo.folder
+                .cloud_index()
+                .unwrap()
+                .unwrap()
+                .files
+                .iter()
+                .any(|f| f.path == "local.txt" && f.pinned)
+        );
+        repo.folder
+            .set_policy("local.txt", rustsync::Availability::Offline)
+            .unwrap();
+        refresh().await;
+        assert_ne!(inspect(&local).PinState, CF_PIN_STATE_PINNED);
+        repo.folder
+            .set_policy("local.txt", rustsync::Availability::Pinned)
+            .unwrap();
+        refresh().await;
+        assert_eq!(inspect(&local).PinState, CF_PIN_STATE_PINNED);
+        let output = run(
+            "$ErrorActionPreference='Stop'; $s=[IO.File]::OpenRead((Join-Path $pwd 'remote.bin')); $s.Position=1048576; $s.ReadByte(); $s.Dispose()",
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output).trim(),
+            data[1048576].to_string()
+        );
+        assert!(on_disk() > 0 && on_disk() < data.len() as i64);
+        repo.sync(true).await.unwrap();
+        assert!(on_disk() < data.len() as i64);
+        repo.folder.download("download.txt").await.unwrap();
+        assert_eq!(fs::read(work.join("download.txt")).unwrap(), b"download");
+        refresh().await;
+        let downloaded = work.join("download.txt");
+        assert_eq!(inspect(&downloaded).InSyncState, CF_IN_SYNC_STATE_IN_SYNC);
+        set_pin(&downloaded, CF_PIN_STATE_UNPINNED);
+        refresh().await;
+        assert_eq!(inspect(&downloaded).OnDiskDataSize, 0);
+        assert!(
+            !repo
+                .folder
+                .index()
+                .unwrap()
+                .unwrap()
+                .files
+                .iter()
+                .any(|f| f.path == "download.txt" && f.local)
+        );
+        fs::write(work.join("new.tmp"), b"atomic save").unwrap();
+        fs::rename(work.join("new.tmp"), work.join("replace.txt")).unwrap();
+        repo.sync(true).await.unwrap();
+        let index = repo.folder.index().unwrap().unwrap();
+        assert!(index.files.iter().any(|f| f.path == "replace.txt"
+            && f.local
+            && f.content_hash == blake3::hash(b"atomic save").to_string()));
+        run(
+            "$ErrorActionPreference='Stop'; $s=[IO.File]::OpenWrite((Join-Path $pwd 'remote.bin')); $s.WriteByte(42); $s.Dispose()",
+        );
+        refresh().await;
+        repo.sync(true).await.unwrap();
+        refresh().await;
+        assert_eq!(inspect(&remote).InSyncState, CF_IN_SYNC_STATE_IN_SYNC);
+        data[0] = 42;
+        assert_eq!(
+            blake3::hash(&fs::read(&remote).unwrap()),
+            blake3::hash(&data)
+        );
+        assert!(
+            repo.folder
+                .index()
+                .unwrap()
+                .unwrap()
+                .files
+                .iter()
+                .any(|f| f.path == "remote.bin"
+                    && f.local
+                    && f.content_hash == blake3::hash(&data).to_string())
+        );
+        // Without another reachable copy an Explorer release must be rejected.
+        drop(_share);
+        set_pin(&local, CF_PIN_STATE_UNPINNED);
+        handle_action(&desktop, id.clone(), "refresh".into(), None)
+            .await
+            .unwrap();
+        drop(repo.cloud.gate.lock().await);
+        assert!(repo.cloud.status.lock().unwrap().1.is_some());
+        assert_ne!(inspect(&local).PinState, CF_PIN_STATE_UNPINNED);
+        assert_eq!(fs::read(&local).unwrap(), b"keep");
+        stop(&desktop, &id).await.unwrap();
+        assert_eq!(fs::read(&local).unwrap(), b"keep");
+        assert_eq!(fs::read(work.join("replace.txt")).unwrap(), b"atomic save");
+    });
+    drop(cleanup);
+    assert!(StorageProviderSyncRootManager::GetSyncRootInformationForId(&key).is_err());
+}
+
+#[test]
 fn root_boundaries() {
     assert!(overlap(
         Path::new(r"\\?\D:\Sync"),
@@ -82,7 +347,14 @@ fn explorer_roundtrip() {
             },
         ));
         repo.sync(true).await.unwrap();
-        register_policy(&view, "legacy", true, StorageProviderHydrationPolicy::Full).unwrap();
+        register_policy(
+            &view,
+            "legacy",
+            true,
+            StorageProviderHydrationPolicy::Full,
+            false,
+        )
+        .unwrap();
         let connection = Connection::connect(&repo, view.clone(), false).unwrap();
         assert_eq!(connection.refresh(&repo).unwrap(), 1);
         let path = view.join("资料/example.bin");
@@ -260,6 +532,9 @@ fn explorer_settings() {
             .await
             .unwrap();
         assert_eq!(fs::read(work.join("offline.txt")).unwrap(), b"new data");
+        drop(repo.cloud.gate.lock().await);
+        assert!(action("status", None).await.unwrap().automatic);
+        stop(&desktop, &id).await.unwrap();
         assert!(settings().cloud_roots.is_empty());
     });
 }

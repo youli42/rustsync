@@ -172,6 +172,9 @@ fn scan(dir: &Dir, prefix: &str, files: &mut Manifest) -> Result<()> {
         if kind.is_dir() {
             scan(&dir.open_dir(name)?, &format!("{path}/"), files)?;
         } else if kind.is_file() {
+            if catalog::needs_recall(&item.metadata()?) {
+                continue;
+            }
             let hash = folder::hash_file(dir, name)?.context("快照期间文件被移动")?;
             files.insert(path, (hash, i64::try_from(dir.metadata(name)?.len())?));
         } else {

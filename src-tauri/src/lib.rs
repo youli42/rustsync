@@ -114,10 +114,13 @@ impl Repository {
         #[cfg(windows)]
         let _projection = self.cloud.gate.lock().await;
         let backup_deleted = self.folder.backup_deleted().map_err(message)?;
-        self.folder
-            .sync(&self.config.pairing, backup_deleted, force)
-            .await
-            .map_err(message)
+        // Keep the large sync future off the Tauri command and scheduler stacks.
+        Box::pin(
+            self.folder
+                .sync(&self.config.pairing, backup_deleted, force),
+        )
+        .await
+        .map_err(message)
     }
 }
 
@@ -438,7 +441,9 @@ async fn join_share(
     if folder.repository_pairing().map_err(message)?.is_none() {
         folder.initialize_files().map_err(message)?;
     }
-    let pairing = folder.join_repository(&pairing).await.map_err(message)?;
+    let pairing = Box::pin(folder.join_repository(&pairing))
+        .await
+        .map_err(message)?;
     folder.set_sync_mode(mode).map_err(message)?;
     desktop.register_folder(id.clone(), folder, pairing).await?;
     finish_creation(&desktop, &id, storage, mount).await
@@ -582,10 +587,12 @@ async fn download_file(
     inherit: Option<bool>,
 ) -> Result<u64, String> {
     let repo = desktop.repository(&id).await?;
-    repo.folder
-        .download_for_user(&path, !inherit.unwrap_or(false))
-        .await
-        .map_err(message)
+    Box::pin(
+        repo.folder
+            .download_for_user(&path, !inherit.unwrap_or(false)),
+    )
+    .await
+    .map_err(message)
 }
 
 #[tauri::command]
@@ -641,9 +648,11 @@ async fn set_availability(
             repo.folder.defer_download(&file.path);
             continue;
         }
+        // An inline transfer future would enlarge the Tauri command even
+        // when unpinning a local file skips both transfer branches.
         let result = match availability {
-            Availability::Online => repo.folder.release(&file.path).await,
-            _ => repo.folder.download(&file.path).await,
+            Availability::Online => Box::pin(repo.folder.release(&file.path)).await,
+            _ => Box::pin(repo.folder.download(&file.path)).await,
         };
         if let Err(failure) = result {
             error = Some(message(failure));
@@ -1017,6 +1026,10 @@ async fn finish_creation(
         cloud::switch(desktop, id, StorageKind::Blocks, _mount)
             .await
             .map_err(|e| format!("仓库已添加，分块存储尚未就绪。请在仓库设置中重试。{e}"))?;
+    } else {
+        // Registration errors are reported by the Explorer status row.
+        // File sync remains usable on volumes without Cloud Files support.
+        let _ = cloud::restore_root(&repo, None).await;
     }
     Ok(())
 }
@@ -1297,7 +1310,9 @@ async fn start_share(
         }
     }
     folder.set_sync_mode(mode).map_err(message)?;
-    let pairing = folder.create_repository().await.map_err(message)?;
+    let pairing = Box::pin(folder.create_repository())
+        .await
+        .map_err(message)?;
     let id = Receiver::repository_id(&pairing).map_err(message)?;
     desktop.register_folder(id.clone(), folder, pairing).await?;
     finish_creation(&desktop, &id, storage, mount).await?;
@@ -1323,15 +1338,7 @@ async fn get_share_code(
 async fn stop_share(desktop: State<'_, Desktop>, id: String) -> Result<(), String> {
     let _guard = desktop.folder_changes.lock().await;
     #[cfg(windows)]
-    if desktop
-        .preferences
-        .lock()
-        .unwrap()
-        .cloud_roots
-        .contains_key(&id)
-    {
-        return Err("请先在仓库设置中关闭按需浏览。分块仓库需先重建为普通文件。".into());
-    }
+    cloud::stop(&desktop, &id).await?;
     desktop.save(|prefs| {
         prefs.repositories.remove(&id);
     })?;
@@ -1378,10 +1385,13 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
             Ok(folder) => {
                 let repo = Arc::new(Repository::new(folder, config));
                 #[cfg(windows)]
-                if let Some(root) = prefs.cloud_roots.get(&id)
-                    && let Err(error) = cloud::start(repo.clone(), root.clone(), false).await
+                if let Err(error) =
+                    cloud::restore_root(&repo, prefs.cloud_roots.get(&id).cloned()).await
                 {
-                    issues.push(format!("按需浏览「{}」启动失败：{error}", root.display()));
+                    issues.push(format!(
+                        "「{}」云文件连接失败，普通文件同步仍可使用：{error}",
+                        repo.folder.directory.display()
+                    ));
                 }
                 desktop.repositories.lock().await.insert(id, repo);
             }

@@ -438,7 +438,7 @@
                     <label id="repoSyncModeLabel" for="repoSyncMode">同步类型</label>
                     <select id="repoSyncMode" class="field-input" style="width:auto">
                       <option value="full">始终同步全部文件</option>
-                      <option value="selective">选择性同步（手动下载）</option>
+                      <option value="selective">选择性同步（按需下载）</option>
                     </select>
                   </div>
                   <label class="setting-toggle">
@@ -459,12 +459,12 @@
                   <div class="settings-card">
                     <div class="setting-row">
                       <div class="min-w-0">
-                        <strong class="font-medium" id="explorerTitle">按需浏览</strong>
-                        <span class="ml-2 text-xs text-slate-500 dark:text-slate-400" id="explorerAccess">只读</span>
-                        <small>在独立目录显示仓库文件。打开时自动下载，右键可选择“始终保留在此设备上”或“释放空间”。下载时需运行 RustSync。</small>
-                        <small id="explorerHint">需要编辑或上传时，请使用原工作目录。若只想按需下载，请将上方同步类型设为选择性同步。两处的文件占用分别计算。</small>
+                        <strong class="font-medium" id="explorerTitle">云文件</strong>
+                        <span class="ml-2 text-xs text-slate-500 dark:text-slate-400" id="explorerAccess"></span>
+                        <small id="explorerHint"></small>
+                        <small>读取未下载的内容时，请保持 RustSync 运行。</small>
                       </div>
-                      <button class="settings-button shrink-0" type="button" id="explorerEnable">选择空目录</button>
+                      <button class="settings-button shrink-0" type="button" id="explorerEnable" hidden>选择空目录</button>
                     </div>
                     <div class="setting-row" id="explorerDetails" hidden>
                       <div class="min-w-0">
@@ -474,7 +474,7 @@
                       <div class="flex gap-2 shrink-0 flex-wrap">
                         <button type="button" class="settings-button" id="explorerOpen">打开目录</button>
                         <button type="button" class="settings-button" id="explorerRefresh">刷新</button>
-                        <button type="button" class="settings-button" id="explorerDisable">关闭</button>
+                        <button type="button" class="settings-button" id="explorerDisable" hidden>关闭独立目录</button>
                       </div>
                     </div>
                     <div class="setting-row" id="explorerCache" hidden>
@@ -648,7 +648,7 @@
           <option value="files">普通文件 · 时间戳历史副本</option>
           <option value="blocks">分块存储 · 去重与差异历史</option>
         </select>
-        <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">以后切换类型需要重建仓库，可能耗时数小时。</p>
+        <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">普通文件会自动将本机目录注册为 Windows 云文件目录。切换存储类型需要重建仓库，可能耗时数小时。</p>
         <div id="receiveBlockNotice" class="layout-caution" hidden>
           <p>下一步请选择独立的本地空目录作为挂载目录。原目录里的同步文件经校验后会转为分块，只在挂载目录打开和编辑。请先备份，并预留额外空间。</p>
           <label class="flex gap-2 items-center mt-2"><input type="checkbox" id="receiveBlockConsent">我已了解并同意转换原文件</label>
@@ -658,7 +658,7 @@
         <label for="receiveMode" class="block text-xs">同步类型</label>
         <select id="receiveMode" class="field-input">
           <option value="full">始终同步全部文件</option>
-          <option value="selective">选择性同步（手动下载）</option>
+          <option value="selective">选择性同步（按需下载）</option>
         </select>
       </div>
       <div class="flex justify-end gap-2">
@@ -715,7 +715,7 @@
           <option value="files">普通文件 · 时间戳历史副本</option>
           <option value="blocks">分块存储 · 去重与差异历史</option>
         </select>
-        <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">以后切换类型需要重建仓库，可能耗时数小时。</p>
+        <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">普通文件会自动将本机目录注册为 Windows 云文件目录。切换存储类型需要重建仓库，可能耗时数小时。</p>
         <div id="createBlockNotice" class="layout-caution" hidden>
           <p>下一步请选择独立的本地空目录作为挂载目录。原目录里的同步文件经校验后会转为分块，只在挂载目录打开和编辑。请先备份，并预留额外空间。</p>
           <label class="flex gap-2 items-center mt-2"><input type="checkbox" id="createBlockConsent">我已了解并同意转换原文件</label>
@@ -725,7 +725,7 @@
         <label for="createMode" class="block">本机同步类型</label>
         <select id="createMode" class="field-input">
           <option value="full">始终同步全部文件</option>
-          <option value="selective">选择性同步（手动下载）</option>
+          <option value="selective">选择性同步（按需下载）</option>
         </select>
       </div>
       <div class="flex justify-end gap-2">
