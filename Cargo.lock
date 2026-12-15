@@ -4136,6 +4136,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "cap-std",
+ "chrono",
  "clap",
  "fastcdc",
  "image",
@@ -4157,6 +4158,7 @@ dependencies = [
 name = "rustsync-desktop"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "open",
  "rfd",
  "rustsync",
@@ -4166,6 +4168,7 @@ dependencies = [
  "tauri-build",
  "tempfile",
  "tokio",
+ "windows",
 ]
 
 [[package]]

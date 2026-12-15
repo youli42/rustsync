@@ -10,15 +10,39 @@ use std::{collections::BTreeMap, io, path::Path};
 pub(crate) struct Pending {
     pub source: String,
     pub destination: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub projected: bool,
     digest: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    more: Vec<Pending>,
 }
 
 impl Pending {
+    pub fn items(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.more)
+    }
+
     // A merge can reject an individual edit. Never commit a partial rename.
-    pub fn verify_result(&self, entries: &[crate::catalog::FileEntry]) -> Result<()> {
+    pub fn verify_result(
+        &self,
+        entries: &[crate::catalog::FileEntry],
+        trees: &BTreeMap<String, String>,
+    ) -> Result<()> {
         let mut files = BTreeMap::new();
         let old = format!("{}/", self.source);
         let new = format!("{}/", self.destination);
+        for path in trees.keys().map(String::as_str) {
+            ensure!(
+                path != self.source && !path.starts_with(&old),
+                "源目录有并发更改"
+            );
+            if path == self.destination || path.starts_with(&new) {
+                files.insert(
+                    format!("{}/", &path[self.destination.len()..]),
+                    String::new(),
+                );
+            }
+        }
         for entry in entries {
             ensure!(
                 entry.path != self.source && !entry.path.starts_with(&old),
@@ -43,8 +67,10 @@ fn validate(source: &str, destination: &str) -> Result<()> {
     crate::catalog::validate_path(source)?;
     crate::catalog::validate_path(destination)?;
     ensure!(
-        source != destination && Path::new(source).parent() == Path::new(destination).parent(),
-        "请选择同一文件夹中的新名称"
+        source != destination
+            && !destination.starts_with(&format!("{source}/"))
+            && !source.starts_with(&format!("{destination}/")),
+        "移动路径无效"
     );
     Ok(())
 }
@@ -143,6 +169,7 @@ fn tree_digest(root: &Dir, base: &str) -> Result<String> {
         ensure!(root.canonicalize(&path)? == Path::new(&path), "路径已改变");
         let meta = root.symlink_metadata(&path)?;
         if meta.is_dir() {
+            files.insert(format!("{}/", &path[base.len()..]), String::new());
             for entry in root.read_dir(&path)? {
                 let name = entry?
                     .file_name()
@@ -177,8 +204,11 @@ fn recover(catalog: &Catalog, state: &Path, directory: &Path) -> Result<()> {
     };
     validate(&plan.source, &plan.destination)?;
     if published {
-        crate::blocks::rename(state, &plan.source, &plan.destination)?;
-    } else {
+        for item in plan.items() {
+            validate(&item.source, &item.destination)?;
+            crate::blocks::rename(state, &item.source, &item.destination)?;
+        }
+    } else if catalog.load_storage()?.kind != Some(crate::StorageKind::Blocks) {
         let root = Dir::open_ambient_dir(directory, ambient_authority())?;
         // Before publication we can undo only a verified, unchanged move.
         // Never overwrite a newly created source or move a different target.
@@ -201,7 +231,46 @@ pub(crate) fn execute(
     source: &str,
     destination: &str,
 ) -> Result<()> {
-    validate(source, destination)?;
+    ensure!(
+        Path::new(source).parent() == Path::new(destination).parent(),
+        "请选择同一文件夹中的新名称"
+    );
+    execute_checked(receiver, directory, source, destination, None)
+}
+
+pub(crate) fn execute_checked(
+    receiver: &Receiver,
+    directory: &Path,
+    source: &str,
+    destination: &str,
+    expected_hash: Option<&str>,
+) -> Result<()> {
+    execute_batch(receiver, directory, &[(source, destination, expected_hash)])
+}
+
+pub(crate) fn execute_batch(
+    receiver: &Receiver,
+    directory: &Path,
+    moves: &[(&str, &str, Option<&str>)],
+) -> Result<()> {
+    let mut endpoints = std::collections::BTreeSet::new();
+    for &(from, to, _) in moves {
+        validate(from, to)?;
+        let pair = [from.to_lowercase(), to.to_lowercase()];
+        for name in pair.iter().collect::<std::collections::BTreeSet<_>>() {
+            ensure!(endpoints.insert(name.clone()), "批量移动的路径重复");
+        }
+    }
+    for name in &endpoints {
+        let prefix = format!("{name}/");
+        ensure!(
+            !endpoints
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|p| p.starts_with(&prefix)),
+            "批量移动的源目录与目标目录重叠"
+        );
+    }
     let state = &receiver.state;
     let _guard = Catalog::lock_replication(state)?;
     let _sync = Catalog::lock_sync(state)?;
@@ -214,37 +283,129 @@ pub(crate) fn execute(
     );
     let root = Dir::open_ambient_dir(directory, ambient_authority())?;
     let files = catalog.replica_index(replica.ticket.share)?.1;
-    let src = format!("{source}/");
-    let dst = format!("{destination}/");
-    ensure!(
-        absent(&root, destination)?
-            && !files
-                .iter()
-                .any(|f| f.path == destination || f.path.starts_with(&dst)),
-        "目标名称已存在"
-    );
+    let trees = catalog.member_view()?.trees();
     let mut edits = BTreeMap::new();
-    let mut expected = BTreeMap::new();
-    for mut file in files
-        .into_iter()
-        .filter(|f| f.path == source || f.path.starts_with(&src))
-    {
-        ensure!(
-            crate::catalog::local_body(state, &file)?.is_some(),
-            "请先下载需要重命名的文件"
-        );
-        let suffix = &file.path[source.len()..];
-        expected.insert(suffix.to_owned(), file.hash.clone());
-        edits.insert(file.path.clone(), None);
-        file.path = format!("{destination}{suffix}");
-        edits.insert(file.path.clone(), Some(file));
-    }
-    ensure!(!expected.is_empty(), "找不到源文件");
-    let plan = Pending {
-        source: source.to_owned(),
-        destination: destination.to_owned(),
-        digest: digest(&expected)?,
+    let mut dirs = std::collections::BTreeSet::new();
+    let mut plans = Vec::new();
+    let saved = catalog.load_storage()?;
+    let packed = saved.kind == Some(crate::StorageKind::Blocks);
+    ensure!(packed || moves.len() == 1, "普通仓库只支持单次改名");
+    let blocks = if packed && moves.iter().any(|m| m.2.is_some()) {
+        Some(crate::blocks::open(state)?)
+    } else {
+        None
     };
+    for &(source, destination, expected_hash) in moves {
+        let src = format!("{source}/");
+        let dst = format!("{destination}/");
+        let target = destination.to_lowercase();
+        let from = source.to_lowercase();
+        ensure!(
+            !target.starts_with(&format!("{from}/")) && !from.starts_with(&format!("{target}/")),
+            "不能移动到自身或父目录"
+        );
+        let in_source = |p: &str| p == source || p.starts_with(&src);
+        ensure!(
+            !trees.keys().filter(|p| !in_source(p)).any(|p| {
+                let dir = p.to_lowercase();
+                dir == target || dir.starts_with(&format!("{target}/"))
+            }),
+            "目标目录已存在，禁止合并"
+        );
+        if let Some(hash) = expected_hash {
+            ensure!(
+                peer.is_repository()
+                    && saved.kind == Some(crate::StorageKind::Blocks)
+                    && saved.rebuilding.is_none(),
+                "分块仓库尚未就绪"
+            );
+            ensure!(
+                if hash.starts_with("dir:") {
+                    trees.get(source).is_some_and(|v| v == hash)
+                        && !files.iter().any(|f| f.path == source)
+                        && !saved.view_deletes.keys().any(|p| in_source(p))
+                } else {
+                    files.iter().any(|f| f.path == source && f.hash == hash)
+                        && !trees.contains_key(source)
+                },
+                "源文件已变更，保留挂载目录中的文件"
+            );
+            ensure!(
+                !files.iter().filter(|f| !in_source(&f.path)).any(|f| {
+                    let existing = f.path.to_lowercase();
+                    existing == target
+                        || existing.starts_with(&format!("{target}/"))
+                        || target.starts_with(&format!("{existing}/"))
+                }),
+                "目标路径已被占用，已保留双方文件"
+            );
+        }
+        ensure!(
+            absent(&root, destination)?
+                && !files
+                    .iter()
+                    .any(|f| f.path == destination || f.path.starts_with(&dst)),
+            "目标名称已存在"
+        );
+        let mut expected = BTreeMap::new();
+        for path in trees.keys().filter(|p| in_source(p)) {
+            let suffix = &path[source.len()..];
+            expected.insert(format!("{suffix}/"), String::new());
+            edits.insert(path.clone(), None);
+            dirs.insert(format!("{destination}{suffix}"));
+        }
+        for mut file in files
+            .iter()
+            .filter(|f| f.path == source || f.path.starts_with(&src))
+            .cloned()
+        {
+            if let Some(db) = &blocks {
+                // Verify in place; never assemble a second full file for a move.
+                crate::blocks::verify_packed_head(db, &file)?;
+            } else {
+                ensure!(
+                    crate::catalog::local_body(state, &file)?.is_some(),
+                    "请先下载需要重命名的文件"
+                );
+            }
+            let suffix = &file.path[source.len()..];
+            expected.insert(suffix.to_owned(), file.hash.clone());
+            edits.insert(file.path.clone(), None);
+            file.path = format!("{destination}{suffix}");
+            edits.insert(file.path.clone(), Some(file));
+        }
+        ensure!(!expected.is_empty(), "找不到源文件");
+        plans.push(Pending {
+            source: source.to_owned(),
+            destination: destination.to_owned(),
+            projected: expected_hash.is_some(),
+            digest: digest(&expected)?,
+            more: Vec::new(),
+        });
+        if packed && !absent(&root, source)? {
+            // Conversion can leave empty scaffolding behind, but never move
+            // past a regular file or a redirected or untracked directory.
+            let empty = expected
+                .iter()
+                .filter(|(name, _)| name.ends_with('/'))
+                .map(|(p, h)| (p.clone(), h.clone()))
+                .collect();
+            ensure!(
+                trees.contains_key(source) && tree_digest(&root, source)? == digest(&empty)?,
+                "源路径存在尚未同步的内容"
+            );
+        }
+    }
+    let mut plan = plans.pop().context("缺少移动路径")?;
+    plan.more = plans;
+    if packed {
+        catalog.begin_rename(&plan)?;
+        let result = crate::folder::publish_tree_locked(receiver, edits, &dirs, Some(&plan));
+        recover(&catalog, state, directory)?;
+        result?;
+        return Ok(());
+    }
+    let (source, destination, _) = moves[0];
     ensure!(
         tree_digest(&root, source).context("无法核对源文件，请确认文件已下载并完成同步")?
             == plan.digest,
@@ -260,7 +421,7 @@ pub(crate) fn execute(
             absent(&root, source)? && tree_digest(&root, destination)? == plan.digest,
             "移动期间文件已改变，未发布改名"
         );
-        crate::folder::publish_locked(receiver, edits, Some(&plan))?;
+        crate::folder::publish_tree_locked(receiver, edits, &dirs, Some(&plan))?;
         Ok(())
     })();
     recover(&catalog, state, directory).context("改名未完成，已保留恢复记录")?;
@@ -289,6 +450,8 @@ mod tests {
                 source: "old".into(),
                 destination: "new".into(),
                 digest: tree_digest(&root, "old")?,
+                projected: false,
+                more: Vec::new(),
             };
             catalog.begin_rename(&plan)?;
             move_new(&root, &dir, "old", "new")?;
@@ -403,6 +566,8 @@ mod tests {
             source: "old".into(),
             destination: "new".into(),
             digest: tree_digest(&root, "old")?,
+            projected: false,
+            more: Vec::new(),
         };
         catalog.begin_rename(&plan)?;
         move_new(&root, dir, "old", "new")?;

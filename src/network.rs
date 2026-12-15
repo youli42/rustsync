@@ -37,6 +37,7 @@ mod changeset;
 mod image_index;
 pub(crate) mod invite;
 pub(crate) mod parts;
+pub(crate) mod ranges;
 mod transport;
 pub(crate) use transport::follow_presence;
 use transport::{connect, endpoint, routed_dial, serve_presence, start_listener};
@@ -299,6 +300,8 @@ enum Request {
         announcement: Option<Announcement>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         compare_changes: bool,
+        #[serde(default)]
+        directories: bool,
     },
     WatchPresence {
         #[serde(default)]
@@ -318,6 +321,8 @@ enum Request {
         hash: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         blocks: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<ranges::Window>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         delta: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -333,6 +338,7 @@ enum Response {
         grouped: bool,
     },
     BlockPlan,
+    ReadWindow,
     Changes,
     Delegated(Replica),
     Admitted([u8; 32]),
@@ -1302,6 +1308,7 @@ async fn handle_replica(
         ticket,
         announcement,
         compare_changes,
+        directories,
     } = request
     else {
         bail!("expected peer introduction");
@@ -1318,7 +1325,10 @@ async fn handle_replica(
         match read_frame(&mut recv, REQUEST_LIMIT).await? {
             request @ (Request::Changes | Request::RepositoryChanges(_)) => {
                 let mut send = send;
-                let view = Catalog::open(state)?.member_view()?;
+                let mut view = Catalog::open(state)?.member_view()?;
+                if !directories {
+                    view.pending.retain(|_, e| !e.directory);
+                }
                 let changes = match request {
                     Request::RepositoryChanges(digest) if digest == view.digest() => Vec::new(),
                     Request::RepositoryChanges(digest)
@@ -1645,6 +1655,7 @@ async fn handle_content(
             path,
             hash,
             blocks,
+            window,
             delta,
             offset,
         } => {
@@ -1655,11 +1666,25 @@ async fn handle_content(
                 Content::Origin(share, _) => share
                     .entry(&path, &hash)
                     .ok_or_else(|| anyhow::Error::from(StaleFile))
-                    .and_then(|entry| share.open(&entry).map(|file| (entry, file))),
+                    .and_then(|entry| {
+                        share
+                            .open(&entry)
+                            .map(|file| (entry, ranges::Source::File(file)))
+                    }),
                 Content::Replica(state, share) => {
                     let state = state.to_owned();
                     tokio::task::spawn_blocking(move || {
-                        Catalog::open(&state)?.replica_file(share, &path, &hash)
+                        let catalog = Catalog::open(&state)?;
+                        if let Some(w) = window {
+                            let entry = catalog.readable_entry(share, &path, &hash)?;
+                            if let Some(source) = w.load_store(&state, &entry)? {
+                                catalog.readable_entry(share, &path, &hash)?;
+                                return Ok((entry, source));
+                            }
+                        }
+                        catalog
+                            .replica_file(share, &path, &hash)
+                            .map(|(entry, file)| (entry, ranges::Source::File(file)))
                     })
                     .await?
                 }
@@ -1668,6 +1693,19 @@ async fn handle_content(
                 Ok((entry, file)) => {
                     let transfer =
                         transfers.start(&presence::share_label(namespace), device, &entry, true);
+                    if let Some(window) = window {
+                        ensure!(
+                            blocks && !delta && offset.is_none(),
+                            "invalid range request"
+                        );
+                        ranges::serve(file, &entry, window, &mut send, recv, &transfer).await?;
+                        send.finish()?;
+                        transfer.complete_sent_part();
+                        return Ok(());
+                    }
+                    let ranges::Source::File(file) = file else {
+                        bail!("unexpected block source")
+                    };
                     if blocks && parts::supported(&entry) {
                         write_frame(&mut send, &encode(&Response::BlockPlan, RESPONSE_LIMIT)?)
                             .await?;
@@ -2094,6 +2132,7 @@ impl ReplicaClient<'_> {
                 ticket: self.replica.ticket.clone(),
                 announcement,
                 compare_changes: self.origin.is_repository(),
+                directories: self.origin.is_repository(),
             },
         )
         .await?;
@@ -2811,6 +2850,7 @@ async fn transfer_file(
         basis = None;
     }
     let request_file = Request::File {
+        window: None,
         blocks: false,
         offset: (offset > 0).then_some(offset),
         path: entry.path.clone(),
@@ -3215,6 +3255,7 @@ mod tests {
         let (mut recv, response) = request(
             &conn,
             Request::File {
+                window: None,
                 path: entry.path.clone(),
                 hash: entry.hash.clone(),
                 blocks: false,

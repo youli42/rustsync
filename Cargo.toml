@@ -12,6 +12,7 @@ default-members = ["."]
 anyhow = "1"
 base64 = "0.22"
 blake3 = "1"
+chrono = "0.4"
 cap-std = "4"
 clap = { version = "4", features = ["derive"] }
 fastcdc = { version = "5", features = ["tokio"] }
@@ -28,7 +29,7 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi
 tokio-stream = "0.1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Storage_CloudFilters"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }

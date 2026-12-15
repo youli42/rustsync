@@ -313,6 +313,7 @@ impl ReplicaClient<'_> {
         };
         let (mut send, mut recv) = conn.open_bi().await?;
         let req = Request::File {
+            window: None,
             path: entry.path.clone(),
             hash: entry.hash.clone(),
             blocks: true,

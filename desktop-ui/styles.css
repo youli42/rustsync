@@ -36,6 +36,7 @@
   @apply border-b border-slate-100 dark:border-slate-800;
 }
 
+#viewActions[hidden],
 [data-settings-scope][hidden],
 .setting-row[hidden] {
   display: none;
@@ -363,6 +364,10 @@ th[aria-sort]:not([aria-sort="none"]) .sort-heading { @apply text-rust-600 dark:
 }
 .setting-toggle[hidden] { display: none; }
 .setting-toggle:not(:last-child) { @apply border-b border-slate-100 dark:border-slate-800; }
+#layoutConfirm, .layout-caution { @apply bg-amber-50 text-amber-950 dark:bg-amber-950/40 dark:text-amber-100; }
+.layout-caution { @apply rounded-lg p-3 text-xs leading-relaxed; }
+#ipConnectModal > div { max-height: 92vh; overflow-y: auto; }
+#historyMethod, #explorerPanel small,
 .setting-toggle small { @apply mt-1 block text-[11px] font-normal leading-relaxed text-slate-500 dark:text-slate-400; }
 .setting-toggle:has(:disabled) { @apply cursor-wait opacity-60; }
 .switch {

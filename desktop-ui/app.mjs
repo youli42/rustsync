@@ -1,3 +1,4 @@
+import { openReview } from './review.mjs';
 import { createNotices } from './notices.mjs';
 import { createToasts } from './toast.mjs';
 import { indexTree, parseAttribute } from './prototype-bridge.mjs';
@@ -76,7 +77,7 @@ function shareMembers(shareId, known, names = {}) {
   return [...ids].map(peerId => ({ peerId, name: names[peerId] || '成员 ' + peerId.slice(0, 8) }));
 }
 
-function repository(backendId, directory, records, { peers = [], inventoryTimes = {}, shareId, pairing, backupDeleted, syncMode, directories } = {}) {
+function repository(backendId, directory, records, { peers = [], inventoryTimes = {}, shareId, pairing, backupDeleted, syncMode, paused = false, directories } = {}) {
   if (!repoIds.has(backendId)) repoIds.set(backendId, 'repo-' + (repoIds.size + 1));
   const id = repoIds.get(backendId);
   const name = directory.replace(/^\\\\\?\\/, '').split(/[\\/]/).filter(Boolean).at(-1) ?? directory;
@@ -111,7 +112,7 @@ function repository(backendId, directory, records, { peers = [], inventoryTimes 
     devices.push({ id: peerId, peerId, name, reported: inventoryTimes[peerId], ...connectionState(shareId, peerId) });
   }
   return {
-    id, backendId, name, pairing, backupDeleted, syncMode,
+    id, backendId, name, pairing, backupDeleted, syncMode, paused,
     backend: 'local', blockStorage: false, localPath: directory.replace(/^\\\\\?\\/, ''), encrypted: true,
     repoPassword: '', shareId, expandedInSidebar: previous?.expandedInSidebar ?? true,
     devices,
@@ -121,10 +122,29 @@ function repository(backendId, directory, records, { peers = [], inventoryTimes 
   };
 }
 
+function deletionSummary(tickets) {
+  const dirs = tickets.filter(token => token.startsWith('dir:')).length;
+  const files = tickets.length - dirs;
+  return [dirs && dirs + ' 个文件夹', files && files + ' 个文件'].filter(Boolean).join('、');
+}
+
+function showExplorerActions() {
+  const tickets = folders.flatMap(f => Object.values(f.view_deletes ?? {}));
+  const count = tickets.length;
+  const issue = folders.find(f => f.view_error);
+  byId('viewActions').hidden = !count && !issue;
+  byId('viewInspect').hidden = !issue;
+  byId('viewReview').hidden = !count;
+  byId('viewActionsText').textContent = count
+    ? '挂载目录中有 ' + deletionSummary(tickets) + ' 等待确认删除，尚未从其他设备删除。'
+    : issue ? '挂载操作未完成 · ' + issue.view_error : '';
+}
+
 function updateRepositories(preferred) {
-  state.repos = folders.map(({ id, directory, index, backup_deleted, sync_mode }) =>
+  showExplorerActions();
+  state.repos = folders.map(({ id, directory, index, backup_deleted, sync_mode, paused }) =>
     repository(id, directory, index.files, {
-      backupDeleted: backup_deleted, syncMode: sync_mode, directories: index.directories,
+      backupDeleted: backup_deleted, syncMode: sync_mode, paused, directories: index.directories,
       pairing: index.peer, shareId: id, inventoryTimes: index.inventory_times,
       peers: shareMembers(id, index.peers ?? [], index.member_names),
     }));
@@ -647,10 +667,62 @@ function openDelete(id) {
     expected: Object.fromEntries(files.map(file => [file.path, file.contentHash])) };
   byId('deleteTarget').textContent = `${repo.name} / ${item.path}（${files.length} 个文件）`;
   byId('deleteBackup').textContent = repo.backupDeleted
-    ? '本机已开启备份。已下载的文件在启用分块保存时进入本机回收站，否则保留在 .RustSync/backup。' : '本机未开启备份，删除后无法从本机备份恢复。';
+    ? '本机已开启备份。已下载的文件在使用分块存储时进入本机回收站，否则保留在 .RustSync/backup。' : '本机未开启备份，删除后无法从本机备份恢复。';
   deleteDialog.showModal();
   toasts.attachToModal(deleteDialog);
 }
+
+let viewReview;
+const reviewDialog = byId('viewDeleteDialog');
+byId('viewInspect').addEventListener('click', () => {
+  const issue = folders.find(f => f.view_error);
+  if (issue) notices.error('挂载操作未完成', issue.directory + '\n' + issue.view_error +
+    '\n请先保留本机修改，检查名称冲突、文件占用和设备连接，然后在仓库设置中刷新挂载目录。', {blocking:true});
+});
+byId('viewReview').addEventListener('click', () => {
+  const target = folders.find(f => Object.keys(f.view_deletes ?? {}).length);
+  if (!target || viewReview?.busy) return;
+  const paths = Object.keys(target.view_deletes);
+  viewReview = { id: target.id, expected: {...target.view_deletes} };
+  const summary = deletionSummary(Object.values(viewReview.expected));
+  byId('viewDeleteRepo').textContent = target.directory + ' · ' + summary;
+  byId('viewDeleteList').replaceChildren(...paths.map(path => {
+    const li = document.createElement('li');
+    li.textContent = viewReview.expected[path].startsWith('dir:') ? path + '/' : path;
+    return li;
+  }));
+  byId('viewDelete').textContent = '在所有设备中删除 ' + paths.length + ' 项';
+  reviewDialog.showModal();
+  toasts.attachToModal(reviewDialog);
+});
+reviewDialog.addEventListener('cancel', event => { if (viewReview?.busy) event.preventDefault(); });
+byId('viewLater').addEventListener('click', () => {
+  if (!viewReview?.busy) { viewReview = null; reviewDialog.close(); }
+});
+async function decideExplorerDeletes(remove) {
+  const request = viewReview;
+  if (!request || request.busy) return;
+  request.busy = true;
+  const buttons = ['viewLater','viewRestore','viewDelete'].map(byId);
+  buttons.forEach(button => button.disabled = true);
+  byId('viewDeleteStatus').hidden = !remove;
+  let issue;
+  try {
+    await invoke('resolve_explorer_deletes', {id: request.id, expected: request.expected, delete: remove});
+  } catch (error) {
+    issue = error;
+  } finally {
+    viewReview = null;
+    reviewDialog.close();
+    buttons.forEach(button => button.disabled = false);
+    byId('viewDeleteStatus').hidden = true;
+    await loadFolders().catch(console.error);
+  }
+  if (issue) notices.error('操作未完成，请重新核对', issue, {blocking:true});
+  else toasts.success(remove ? '已保存到本机回收站，其他设备将在同步时删除' : '已取消删除，正在恢复显示');
+}
+byId('viewRestore').addEventListener('click', () => decideExplorerDeletes(false));
+byId('viewDelete').addEventListener('click', () => decideExplorerDeletes(true));
 
 byId('deleteCancel').addEventListener('click', () => deleteDialog.close());
 deleteDialog.addEventListener('close', () => { deleting = null; });
@@ -783,6 +855,11 @@ function indexTaskRow(job) {
 
 function renderIndexProgress(tasks = indexTasks()) {
   if (state.settingsScope !== 'repo' || !storageView) return;
+  const rebuild = tasks.find(job => job.id === storageView.id && ['重建仓库存储', '重建版本历史'].includes(job.phase));
+  if (rebuild) {
+    byId('layoutStatus').hidden = false;
+    byId('layoutStatus').textContent = '正在' + rebuild.phase + ' · 已校验 ' + rebuild.done + ' / ' + rebuild.total + ' 项';
+  }
   const rows = tasks.filter(job => job.id === storageView.id).map(indexTaskRow);
   byId('indexProgress').hidden = !rows.length;
   if (rows.length && byId('storageSaveStatus').textContent === '已更新可用索引。') {
@@ -980,24 +1057,49 @@ async function submitIpConnect() {
   try {
     const mode = receiveModeEdited ? byId('receiveMode').value :
       (await invoke('invitation_mode', { pairing })) ?? byId('receiveMode').value;
-    await invoke('join_share', { pairing, directory: target.value.trim(), mode });
+    const choice = await storageChoice('receive');
+    if (!choice) return;
+    if (choice.storage === 'blocks') byId('connectSubmit').textContent = '正在建立分块仓库…';
+    await invoke('join_share', { pairing, directory: target.value.trim(), mode, ...choice });
     closeIpConnectModal();
     await loadFolders();
     toasts.success(mode === 'selective' ? '已同步文件列表' : '已载入文件列表，正在后台同步');
   } catch (error) {
+    if (String(error).includes('仓库已添加')) { closeIpConnectModal(); await loadFolders(); }
     notices.error('建立连接失败', error, { blocking: true });
   } finally {
     connecting = false;
+    byId('connectSubmit').textContent = '建立连接';
     byId('connectSubmit').disabled = false;
     byId('receiveBrowse').disabled = false;
     renderTransferBar();
   }
 }
 
+const pauseRequests = new Set();
+async function toggleSyncPause(id = state.activeRepoId) {
+  closeRepoMenus();
+  const repo = state.repos.find(item => item.id === id);
+  if (!repo || pauseRequests.has(id)) return;
+  const paused = !repo.paused;
+  pauseRequests.add(id);
+  if (getActiveRepo().id === id) byId('pauseSync').disabled = true;
+  try {
+    await invoke('set_sync_paused', { id: repo.backendId, paused });
+    await loadFolders();
+    toasts.success(repo.name + (paused ? ' 已暂停同步' : ' 已恢复同步'));
+  } catch (error) {
+    notices.error(paused ? '暂停同步失败' : '恢复同步失败', error);
+  } finally {
+    pauseRequests.delete(id);
+    if (getActiveRepo().id === id) renderRepoSettings();
+  }
+}
+
 async function forceSync(id = state.activeRepoId) {
   closeRepoMenus();
   const repo = state.repos.find(item => item.id === id);
-  if (!repo || syncing.has(id)) return false;
+  if (!repo || repo.paused || syncing.has(id)) return false;
   syncing.add(id);
   renderTransferBar();
   try {
@@ -1015,10 +1117,34 @@ async function forceSync(id = state.activeRepoId) {
   }
 }
 
+const windowsStorage = /^Win/.test(globalThis.navigator?.platform);
+for (const scope of ['create', 'receive']) {
+  byId(scope + 'Storage').addEventListener('change', () => {
+    byId(scope + 'BlockConsent').checked = false;
+    byId(scope + 'BlockNotice').hidden = byId(scope + 'Storage').value !== 'blocks';
+  });
+}
+
+function resetStorageChoice(scope) {
+  byId(scope + 'StorageRow').hidden = !windowsStorage;
+  byId(scope + 'Storage').value = 'files';
+  byId(scope + 'BlockNotice').hidden = true;
+  byId(scope + 'BlockConsent').checked = false;
+}
+
+async function storageChoice(scope) {
+  if (!windowsStorage) return {};
+  if (byId(scope + 'Storage').value !== 'blocks') return { storage: 'files' };
+  if (!byId(scope + 'BlockConsent').checked) throw new Error('请先阅读并确认原文件转换提示。');
+  const mount = await invoke('choose_folder', { receiving: false, explorer: true });
+  return mount ? { storage: 'blocks', mount } : null;
+}
+
 function openAddRepoModal() {
   closeRepoMenus();
   byId('share-setup-form').reset();
   if (state.android) describeLocation(byId('newRepoPathInput'), false);
+  resetStorageChoice('create');
   setup.showModal();
   toasts.attachToModal(setup);
 }
@@ -1117,16 +1243,104 @@ byId('deviceSettingsForm').addEventListener('submit', async (event) => {
   }
 });
 
-const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers', 'indexQuality', 'blockStore', 'historyLimit', 'historyDays'].map(byId);
+const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers', 'indexQuality', 'historyLimit', 'historyDays'].map(byId);
 let storageView;
 
+const layoutNames = { files: '普通文件', blocks: '分块存储', legacy: '原文件与分块副本（旧版）' };
+const layoutKind = options => options.kind || (options.block_store ? 'legacy' : 'files');
+
+function displayHistoryMethod(options) {
+  byId('historyMethod').textContent = options.history_limit === 0 ? '当前仅保留最新版。增加下方保留数量即可自动记录历史。' : options.block_store
+    ? '自动记录文件版本，仅保存有变化的分块。'
+    : '自动保存完整副本，文件名添加时间戳后缀，例如 报告_20261214_153000.docx。';
+}
+
+function renderExplorerMode(options, explorer) {
+  const kind = layoutKind(options);
+  const packed = kind === 'blocks';
+  const automatic = explorer?.automatic ?? kind === 'files';
+  const legacy = !packed && !automatic;
+  byId('explorerEnable').hidden = !!explorer?.path || automatic || !!options.rebuilding;
+  byId('explorerDisable').hidden = !legacy || !explorer?.path || !!options.rebuilding;
+  byId('explorerAccess').textContent = legacy ? '只读' : automatic ? '自动连接' : '可编辑';
+  byId('explorerTitle').textContent = packed ? '分块仓库挂载目录' : automatic ? '工作目录云文件' : '旧版独立浏览目录';
+  byId('explorerHint').textContent = packed
+    ? '可直接编辑、新建、改名或移动文件和文件夹。删除或移出后，请在 RustSync 核对。释放空间只清理挂载缓存。'
+    : automatic
+      ? '直接在本机目录打开和编辑。选择性同步时，未下载的文件显示为云文件，打开或预览时按需读取。'
+      : kind === 'files'
+        ? '关闭旧版独立目录后，RustSync 会自动在原工作目录启用云文件。'
+        : '请在原工作目录编辑。只读浏览目录中的下载内容会额外占用空间。';
+}
+
+function displayLayout(options) {
+  const kind = layoutKind(options);
+  byId('layoutCurrent').textContent = layoutNames[kind];
+  byId('layoutPanel').hidden = !options.supports_blocks;
+  byId('repoStorageKind').value = options.rebuilding || kind;
+  displayHistoryMethod(options);
+  renderExplorerMode(options, storageView?.explorer);
+  byId('layoutStatus').hidden = true;
+  showLayoutWarning(options);
+}
+
+function showLayoutWarning(options) {
+  const target = byId('repoStorageKind').value;
+  byId('layoutConfirm').hidden = !options.rebuilding && target === layoutKind(options);
+  byId('layoutCancel').hidden = !!options.rebuilding;
+  byId('layoutApply').textContent = options.rebuilding ? '继续重建' : '确认重建';
+  byId('layoutHeading').textContent = (options.rebuilding ? '重建尚未完成，继续转换为' : '将本机存储切换为') + layoutNames[target];
+  byId('layoutWarning').textContent = '大型仓库可能需要数小时。请先备份并完成同步，为文件、版本历史和临时副本预留足够空间，可能需要原数据的数倍。重建期间暂停同步，请勿编辑文件、移动目录或退出应用。已有历史也将转换，版本仍可恢复。' +
+    (target === 'blocks' ? '转换后将移除已验证的工作文件，使用独立的空目录挂载访问。' :
+      '将还原本地文件并断开分块挂载，原挂载目录可能保留下载副本。');
+}
+byId('repoStorageKind').addEventListener('change', () => showLayoutWarning(storageView.options));
+byId('layoutCancel').addEventListener('click', () => displayLayout(storageView.options));
+byId('layoutApply').addEventListener('click', async () => {
+  const view = storageView;
+  if (!view?.options || view.saving) return;
+  const target = byId('repoStorageKind').value;
+  if (!view.options.rebuilding && target === layoutKind(view.options)) return;
+  setStorageBusy(true);
+  const status = byId('layoutStatus');
+  try {
+    let mount;
+    if (target === 'blocks' && !view.options.rebuilding) {
+      if (view.explorer?.path && !view.explorer.automatic) throw new Error('请先关闭现有的只读按需浏览目录，再选择空目录。');
+      mount = await invoke('choose_folder', { receiving: false, explorer: true });
+      if (!mount || storageView !== view || state.settingsScope !== 'repo') return;
+    }
+    status.hidden = false;
+    status.textContent = '正在校验并重建仓库，请勿关闭应用…';
+    await invoke('rebuild_storage', { id: view.id, target, mount, confirmed: true });
+    toasts.success('本机存储已切换为' + layoutNames[target]);
+    await loadFolders();
+  } catch (error) {
+    notices.error('无法完成存储重建', error, { blocking: true });
+  } finally {
+    if (storageView === view) {
+      try {
+        view.options = await invoke('storage_options', { id: view.id });
+        if (storageView === view) {
+          displayStorageOptions(view.options);
+          if (windowsStorage) void explorerAction(view);
+        }
+      } catch (error) {
+        if (storageView === view) notices.error('请重新打开仓库设置检查存储状态', error);
+      } finally {
+        if (storageView === view) setStorageBusy(false);
+      }
+    }
+  }
+});
+
 function displayStorageOptions(options) {
-  byId('blockStore').checked = Boolean(options.block_store);
+  displayLayout(options);
   byId('historyLimit').value = options.history_limit ?? 5;
   byId('historyDays').value = options.history_days ?? 0;
-  byId('historyDaysRow').hidden = !options.block_store || Number(byId('historyLimit').value) === 0;
+  byId('historyDaysRow').hidden = Number(byId('historyLimit').value) === 0;
   byId('retentionConfirm').hidden = true;
-  byId('historyRow').hidden = !options.block_store;
+  byId('historyRow').hidden = false;
   byId('autoRelease').checked = options.idle_days > 0;
   byId('idleDaysRow').hidden = !byId('autoRelease').checked;
   byId('idleDays').value = options.idle_days || 30;
@@ -1137,7 +1351,10 @@ function displayStorageOptions(options) {
 }
 
 function setStorageBusy(busy) {
-  for (const field of storageFields) field.disabled = busy;
+  const pending = Boolean(storageView.options?.rebuilding);
+  for (const field of storageFields) field.disabled = busy || pending;
+  byId('repoStorageKind').disabled = busy || pending;
+  byId('layoutApply').disabled = byId('layoutCancel').disabled = busy;
   storageView.saving = busy;
   renderIndexProgress();
 }
@@ -1155,9 +1372,18 @@ async function readIndexSizes(view) {
   }
 }
 
-function openFileHistory(id) {
+function reviewFile(id, path, anchor, compare) {
+  return openReview({ id, path, anchor, compare, invoke, formatBytes, android: state.android,
+    onChange() {
+      if (storageView?.id === id && !byId('historyPanel').hidden) void showHistory(storageView);
+      void loadFolders().catch(error => notices.error('刷新文件列表失败', error));
+    }
+  });
+}
+
+function openFileHistory(id, compare = false) {
   const found = findItemAcrossRepos(id);
-  if (found?.item.type === 'file') return openRepoSettings(found.repo.id, found.item.path);
+  if (found?.item.type === 'file') return reviewFile(found.repo.backendId, found.item.path, null, compare);
 }
 
 async function openRepoSettings(repoId, historyPath = null) {
@@ -1178,6 +1404,8 @@ async function openRepoSettings(repoId, historyPath = null) {
   byId('historyItems').replaceChildren();
   renderRepoSettings();
   showSettings('repo');
+  byId('explorerPanel').hidden = byId('explorerConfirm').hidden = true;
+  if (/^Win/.test(globalThis.navigator?.platform)) void explorerAction(view);
   for (const id of ['indexTotalSizeLabel', 'indexMetaSizeText', 'indexThumbSizeText']) byId(id).textContent = '—';
   setStorageBusy(true);
   displayStorageOptions({ idle_days: 0, thumbnails: false, metadata: false });
@@ -1186,7 +1414,7 @@ async function openRepoSettings(repoId, historyPath = null) {
   try {
     const [options] = await Promise.all([invoke('storage_options', { id: view.id }), readIndexSizes(view)]);
     if (storageView !== view) return;
-    view.options = options;
+    view.options = { ...view.options, ...options };
     displayStorageOptions(options);
     setStorageBusy(false);
     byId('storageSaveStatus').textContent = '';
@@ -1203,10 +1431,72 @@ async function openRepoSettings(repoId, historyPath = null) {
   }
 }
 
+async function explorerAction(view, action = 'status') {
+  const current = () => storageView === view && state.settingsScope === 'repo';
+  if (!current()) return;
+  if (view.explorerBusy) {
+    if (action === 'status') view.reloadExplorer = true;
+    return;
+  }
+  clearTimeout(view.explorerTimer);
+  view.explorerBusy = true;
+  const panel = byId('explorerPanel');
+  const buttons = panel.querySelectorAll('button');
+  for (const button of buttons) button.disabled = true;
+  try {
+    let directory;
+    if (action === 'enable') {
+      directory = await invoke('choose_folder', { receiving: false, explorer: true });
+      if (!directory || !current()) return;
+    }
+    const result = await invoke('explorer_view', { id: view.id, action, directory });
+    if (!current()) return;
+    view.explorer = result;
+    renderExplorerMode(view.options || {}, result);
+    panel.hidden = false;
+    byId('explorerDetails').hidden = !result.path;
+    const cache = Number(result.cache_bytes || 0);
+    byId('explorerCache').hidden = !result.path && cache < 65536;
+    byId('explorerCacheSize').textContent = cache >= 1048576
+      ? (cache / 1048576).toFixed(1) + ' MiB' : Math.ceil(cache / 1024) + ' KiB';
+    byId('explorerClear').hidden = cache < 65536;
+    if (!result.path || result.automatic) byId('explorerConfirm').hidden = true;
+    byId('explorerPath').textContent = result.path ?? '';
+    byId('explorerRefresh').textContent = result.connected ? '刷新' : '重连';
+    byId('explorerStatus').textContent = result.paused ? '已暂停同步' : result.error ||
+      (!result.connected ? '未连接，请重连' : result.busy ? '正在更新…' : '已连接 · ' + result.count + ' 个文件');
+    if (result.path) {
+      view.explorerTimer = setTimeout(() => void explorerAction(view), result.busy ? 1200 : 6000);
+    }
+  } catch (error) {
+    if (current()) notices.error('资源管理器按需浏览操作失败', error);
+  } finally {
+    view.explorerBusy = false;
+    if (current()) for (const button of buttons) button.disabled = false;
+    if (current() && view.reloadExplorer) {
+      view.reloadExplorer = false;
+      void explorerAction(view);
+    }
+  }
+}
+
+for (const [button, action] of [['Enable', 'enable'], ['Open', 'open'], ['Refresh', 'refresh'], ['Clear', 'clear_cache'], ['Remove', 'disable']]) {
+  byId('explorer' + button).addEventListener('click', () => void explorerAction(storageView, action));
+}
+byId('explorerDisable').addEventListener('click', () => { byId('explorerConfirm').hidden = false; });
+byId('explorerCancel').addEventListener('click', () => { byId('explorerConfirm').hidden = true; });
+
 function renderRepoSettings() {
   const repo = getActiveRepo();
   if (!repo.id) return;
   byId('settingsRepoName').textContent = repo.name;
+  byId('pauseSync').textContent = repo.paused ? '恢复同步' : '暂停同步';
+  byId('pauseSync').disabled = pauseRequests.has(repo.id);
+  byId('pauseHint').textContent = repo.paused
+    ? '已暂停。可继续编辑本机文件，恢复后再同步。未下载的云文件暂时无法读取。'
+    : '暂停后保留仓库和本机文件。已开始的传输可能会先完成。';
+  byId('forceSyncNow').disabled = repo.paused;
+  byId('explorerRefresh').hidden = repo.paused;
   const images = collectAllFiles(repo.files).filter(item => ['jpg', 'jpeg', 'png'].includes(item.ext));
   const previews = images.filter(item => item.hasPreview).length;
   const sizes = images.filter(item => item.meta['图片分辨率']).length;
@@ -1256,6 +1546,7 @@ byId('repoSyncMode').addEventListener('change', async event => {
 });
 
 function openReceiveDialog() {
+  resetStorageChoice('receive');
   if (state.android) {
     byId('receivePath').value = '';
     describeLocation(byId('receivePath'), true);
@@ -1329,13 +1620,13 @@ byId('verifyBlocks').addEventListener('click', async () => {
   button.disabled = true;
   byId('verifyPanel').hidden = false;
   byId('verifyIssues').replaceChildren();
-  status.textContent = '正在校验本机数据块和版本清单…';
+  status.textContent = '正在校验本机副本、数据块和版本清单…';
   try {
     const report = await invoke('verify_local_blocks', { id: view.id });
     if (storageView !== view) return;
     const summary = report.versions + ' 个版本，' + (report.objects ? report.objects + ' 个快照或回收站对象，' : '') + report.blocks + ' 个数据块';
     status.textContent = report.damaged ? summary + '，发现 ' + report.damaged + ' 个异常版本'
-      : report.versions || report.objects ? '校验通过，' + summary : '尚无本机分块版本。';
+      : report.versions || report.objects ? '校验通过，' + summary : '尚无本机版本。';
     if (report.orphan_blocks) status.textContent += ' · ' + report.orphan_blocks + ' 个无引用块';
     if (report.damaged > report.issues.length) status.textContent += ' · 仅列出前 ' + report.issues.length + ' 项';
     byId('verifyIssues').replaceChildren(...report.issues.map(message => {
@@ -1580,7 +1871,7 @@ async function showHistory(view, action = 'list', version = null, cursors = [], 
     byId('historyNext').hidden = !data.next_before;
     byId('historyItems').scrollTop = 0;
     stats.textContent = (action === 'restore' ? '已恢复，下一轮同步将提交变更。' : '') +
-      (path ? '本机文件 ' + path : '块数据 ' + formatBytes(data.stored_bytes) + ' / 原始内容 ' + formatBytes(data.logical_bytes)) +
+      (path ? '本机文件 ' + path : '本机版本数据 ' + formatBytes(data.stored_bytes) + ' / 原始内容 ' + formatBytes(data.logical_bytes)) +
       (data.history_count || rows.length ? ' · 共 ' + (data.history_count ?? rows.length) + ' 个历史版本 · 第 ' + (cursors.length + 1) + ' 页' : ' · 暂无历史版本');
     if (path && !data.history_count && !rows.length) stats.textContent += '。更早或已删除的记录可在全部版本中查找。';
     byId('historyItems').replaceChildren(...rows.map(v => {
@@ -1606,6 +1897,12 @@ async function showHistory(view, action = 'list', version = null, cursors = [], 
         });
         row.append(button);
       }
+      const preview = document.createElement('button');
+      preview.type = 'button';
+      preview.className = 'settings-button';
+      preview.textContent = '预览与比较';
+      preview.addEventListener('click', () => reviewFile(view.id, v.path, v.id, false));
+      row.append(preview);
       return row;
     }));
   } catch (error) {
@@ -1654,10 +1951,9 @@ for (const field of storageFields) {
       displayStorageOptions(view.options);
       return;
     }
-    const blocks = byId('blockStore').checked;
-    byId('historyRow').hidden = !blocks;
-    byId('historyDaysRow').hidden = !blocks || Number(byId('historyLimit').value) === 0;
-    if (blocks && (!byId('historyLimit').reportValidity() || !byId('historyDays').reportValidity())) {
+    const blocks = Boolean(view.options.block_store);
+    byId('historyDaysRow').hidden = Number(byId('historyLimit').value) === 0;
+    if ((!byId('historyLimit').reportValidity() || !byId('historyDays').reportValidity())) {
       displayStorageOptions(view.options);
       return;
     }
@@ -1672,7 +1968,7 @@ for (const field of storageFields) {
       generate_for_peers: byId('generateForPeers').checked,
     };
     const oldDays = view.options.history_days || Infinity;
-    if (blocks && (options.history_limit < view.options.history_limit ||
+    if ((options.history_limit < view.options.history_limit ||
         (options.history_limit > 0 && (options.history_days || Infinity) < oldDays))) {
       view.pendingOptions = options;
       setStorageBusy(true);
@@ -1699,7 +1995,8 @@ async function saveStorage(view, options) {
     if (storageView === view) setStorageBusy(false);
   }
   if (storageView !== view) return;
-  view.options = options;
+  view.options = { ...view.options, ...options };
+  displayHistoryMethod(view.options);
   byId('storageSaveStatus').textContent = '已保存设置。';
   if (!byId('historyPanel').hidden) await showHistory(view);
   if (enabledIndex) return refreshIndex(view);
@@ -1767,15 +2064,20 @@ byId('share-setup-form').addEventListener('submit', async (event) => {
   shareStart.disabled = true;
   byId('share-back').disabled = true;
   try {
-    const id = await invoke('start_share', { directory, mode: byId('createMode').value });
+    const choice = await storageChoice('create');
+    if (!choice) return;
+    if (choice.storage === 'blocks') shareStart.textContent = '正在建立分块仓库…';
+    const id = await invoke('start_share', { directory, mode: byId('createMode').value, ...choice });
     setup.close();
     if (state.settingsScope) closeSettings();
     await loadFolders(id);
     toasts.success('已创建同步文件夹');
   } catch (error) {
+    if (String(error).includes('仓库已添加')) { setup.close(); await loadFolders(); }
     notices.error('创建同步文件夹失败', error, { blocking: true });
   } finally {
     starting = false;
+    shareStart.textContent = '创建文件夹';
     shareBrowse.disabled = false;
     shareStart.disabled = false;
     byId('share-back').disabled = false;
@@ -1800,7 +2102,7 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 
 const actions = {
   startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, openFileHistory, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
-  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync,
+  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, toggleSyncPause,
   cancelDownload, stopFolderDownloads,
   batchPinSelected,
 };

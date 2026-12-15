@@ -1,5 +1,7 @@
-//! Optional, device-local block store. An ordered manifest and its chunks are
+//! Device-local version store. An ordered manifest and its chunks are
 //! committed together. Version IDs never get reused after retention cleanup.
+mod plain;
+mod review;
 use crate::{
     StorageOptions,
     catalog::{self, FileEntry},
@@ -8,6 +10,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
 use fastcdc::v2020::StreamCDC;
+pub(crate) use plain::{convert_history, copy_checked};
+pub use review::{Document, document, export_version, timeline};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
@@ -68,6 +72,16 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS parts(
             version INTEGER REFERENCES versions ON DELETE CASCADE, seq INTEGER,
             hash TEXT REFERENCES blocks, PRIMARY KEY(version,seq));
+        CREATE TABLE IF NOT EXISTS plain_versions(
+            version INTEGER PRIMARY KEY REFERENCES versions ON DELETE CASCADE, name TEXT UNIQUE);
+        CREATE TABLE IF NOT EXISTS expired_plain(name TEXT PRIMARY KEY, hash TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS queue_plain BEFORE DELETE ON versions BEGIN
+            INSERT OR IGNORE INTO expired_plain SELECT name,OLD.hash FROM plain_versions
+                WHERE version=OLD.id AND name IS NOT NULL;
+        END;
+        CREATE TABLE IF NOT EXISTS range_index(
+            version INTEGER PRIMARY KEY REFERENCES versions ON DELETE CASCADE,
+            starts BLOB NOT NULL, plan BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS by_hash ON parts(hash);")?;
     db.execute_batch(include_str!("snapshots.sql"))?;
     Ok(db)
@@ -114,10 +128,24 @@ pub(crate) fn apply_retention(state: &Path, options: StorageOptions) -> Result<(
         gc(&tx)?;
     }
     tx.commit()?;
-    Ok(())
+    plain::cleanup(&db)
 }
 
-fn record(db: &mut Connection, entry: &FileEntry, source: File, limit: u32) -> Result<()> {
+pub(crate) fn record(
+    db: &mut Connection,
+    entry: &FileEntry,
+    source: File,
+    limit: u32,
+) -> Result<()> {
+    save_head(db, entry, Some(source), limit)
+}
+
+pub(crate) fn save_head(
+    db: &mut Connection,
+    entry: &FileEntry,
+    source: Option<File>,
+    limit: u32,
+) -> Result<()> {
     entry.validate()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let previous = tx
@@ -134,12 +162,38 @@ fn record(db: &mut Connection, entry: &FileEntry, source: File, limit: u32) -> R
             },
         )
         .optional()?;
-    if previous
-        .as_ref()
-        .is_some_and(|(_, hash, _)| hash == &entry.hash)
+    if let Some((id, hash, _)) = &previous
+        && hash == &entry.hash
     {
+        let plain = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM plain_versions WHERE version=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if plain == source.is_none() {
+            if !plain && read_version(&tx, *id, std::io::sink()).is_err() {
+                // An intact source can repair a failed verification on retry.
+                tx.execute("DELETE FROM parts WHERE version=?1", [id])?;
+                tx.execute("DELETE FROM range_index WHERE version=?1", [id])?;
+                store_parts(&tx, *id, source.context("缺少修复来源")?, entry)?;
+                read_version(&tx, *id, std::io::sink())?;
+                tx.commit()?;
+            }
+            return Ok(());
+        }
+        if let Some(file) = source {
+            store_parts(&tx, *id, file, entry)?;
+            tx.execute("DELETE FROM plain_versions WHERE version=?1", [id])?;
+        } else {
+            tx.execute("INSERT INTO plain_versions(version) VALUES(?1)", [id])?;
+            read_version(&tx, *id, std::io::sink())?;
+            tx.execute("DELETE FROM range_index WHERE version=?1", [id])?;
+            tx.execute("DELETE FROM parts WHERE version=?1", [id])?;
+        }
+        tx.commit()?;
         return Ok(());
     }
+    plain::archive(&tx, &entry.path)?;
     // An observed replacement inherits the current file's identity. Old databases
     // lack deletion boundaries, so only adopt the last live version, never infer
     // ancestry from matching names or matching content.
@@ -170,14 +224,32 @@ fn record(db: &mut Connection, entry: &FileEntry, source: File, limit: u32) -> R
         "INSERT INTO version_family VALUES(?1,?2)",
         [id, family.unwrap_or(id)],
     )?;
-    import(&tx, source, entry.size, &entry.hash, |seq, hash| {
-        tx.execute("INSERT INTO parts VALUES(?1,?2,?3)", params![id, seq, hash])?;
-        Ok(())
-    })?;
+    if let Some(source) = source {
+        store_parts(&tx, id, source, entry)?;
+    } else {
+        tx.execute("INSERT INTO plain_versions(version) VALUES(?1)", [id])?;
+        read_version(&tx, id, std::io::sink())?;
+    }
     if prune(&tx, &entry.path, limit)? {
         gc(&tx)?;
     }
     tx.commit()?;
+    plain::cleanup(db)
+}
+
+fn store_parts(tx: &Connection, id: i64, source: File, entry: &FileEntry) -> Result<()> {
+    let mut index =
+        crate::network::parts::supported(entry).then(crate::network::ranges::BlockIndex::default);
+    import(tx, source, entry.size, &entry.hash, |seq, hash, data| {
+        if let Some(index) = index.as_mut() {
+            index.push(data)
+        }
+        tx.execute("INSERT INTO parts VALUES(?1,?2,?3)", params![id, seq, hash])?;
+        Ok(())
+    })?;
+    if let Some(index) = index {
+        index.store(tx, id, entry)?;
+    }
     Ok(())
 }
 
@@ -186,7 +258,7 @@ pub(crate) fn import(
     source: File,
     expected_size: u64,
     expected_hash: &str,
-    mut link: impl FnMut(i64, &str) -> Result<()>,
+    mut link: impl FnMut(i64, &str, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let mut hasher = blake3::Hasher::new();
     let mut size = 0u64;
@@ -206,7 +278,7 @@ pub(crate) fn import(
             "INSERT INTO blocks VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET data=excluded.data WHERE blocks.data<>excluded.data",
             params![hash, part.data],
         )?;
-        link(i64::try_from(seq)?, &hash)?;
+        link(i64::try_from(seq)?, &hash, &part.data)?;
     }
     ensure!(
         size == expected_size && hasher.finalize().to_hex().as_str() == expected_hash,
@@ -249,7 +321,7 @@ pub(crate) fn capture_tree(
         gc(&tx)?;
     }
     tx.commit()?;
-    Ok(())
+    plain::cleanup(&db)
 }
 
 fn prune(db: &Connection, path: &str, limit: u32) -> Result<bool> {
@@ -321,6 +393,7 @@ pub(crate) fn rename(state: &Path, source: &str, destination: &str) -> Result<()
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (path, head, family) in heads {
         let next = format!("{destination}{}", &path[source.len()..]);
+        plain::archive(&tx, &next)?;
         // The destination was vacant on disk. Retire any stale cached head,
         // so it can never be mistaken for an ancestor of the incoming file.
         tx.execute(
@@ -334,7 +407,7 @@ pub(crate) fn rename(state: &Path, source: &str, destination: &str) -> Result<()
         )?;
     }
     tx.commit()?;
-    Ok(())
+    plain::cleanup(&db)
 }
 
 pub(crate) fn forget(state: &Path, path: &str, retain: Option<u32>) -> Result<()> {
@@ -344,6 +417,7 @@ pub(crate) fn forget(state: &Path, path: &str, retain: Option<u32>) -> Result<()
     let mut db = open(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(limit) = retain {
+        plain::archive(&tx, path)?;
         tx.execute(
             "UPDATE versions SET current=0 WHERE path=?1 AND current=1",
             [path],
@@ -355,7 +429,7 @@ pub(crate) fn forget(state: &Path, path: &str, retain: Option<u32>) -> Result<()
         gc(&tx)?;
     }
     tx.commit()?;
-    Ok(())
+    plain::cleanup(&db)
 }
 
 pub(crate) fn cached_hashes(state: &Path) -> Result<std::collections::BTreeSet<String>> {
@@ -364,7 +438,7 @@ pub(crate) fn cached_hashes(state: &Path) -> Result<std::collections::BTreeSet<S
     }
     let db = open(state)?;
     let hashes = db
-        .prepare("SELECT DISTINCT hash FROM versions WHERE current=1")?
+        .prepare("SELECT DISTINCT hash FROM versions WHERE current=1 AND id NOT IN (SELECT version FROM plain_versions)")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(hashes)
@@ -378,7 +452,7 @@ pub(crate) fn cached(state: &Path, entry: &FileEntry) -> Result<Option<tempfile:
     let tx = db.transaction()?;
     let id: Option<i64> = tx
         .query_row(
-            "SELECT id FROM versions WHERE current=1 AND hash=?1 AND size=?2 LIMIT 1",
+            "SELECT id FROM versions WHERE current=1 AND hash=?1 AND size=?2 AND id NOT IN (SELECT version FROM plain_versions) LIMIT 1",
             params![entry.hash, i64::try_from(entry.size)?],
             |r| r.get(0),
         )
@@ -392,11 +466,28 @@ pub(crate) fn cached(state: &Path, entry: &FileEntry) -> Result<Option<tempfile:
     Ok(Some(temp))
 }
 
-fn read_version(db: &Connection, id: i64, out: impl Write) -> Result<()> {
+pub(crate) fn verify_packed_head(db: &Connection, entry: &FileEntry) -> Result<()> {
+    let head = db
+        .query_row(
+            "SELECT id FROM versions WHERE path=?1 AND hash=?2 AND current=1
+         AND id NOT IN(SELECT version FROM plain_versions)",
+            rusqlite::params![entry.path, entry.hash],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .context("缺少分块版本")?;
+    read_version(db, head, std::io::sink())
+}
+
+pub(crate) fn read_version(db: &Connection, id: i64, out: impl Write) -> Result<()> {
     let (hash, size): (String, i64) =
         db.query_row("SELECT hash,size FROM versions WHERE id=?1", [id], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
+    let mut out = out;
+    if plain::read(db, id, &hash, size as u64, &mut out)? {
+        return Ok(());
+    }
     let mut stmt = db.prepare(
         "SELECT hash,data,seq FROM parts LEFT JOIN blocks USING(hash) WHERE version=?1 ORDER BY seq",
     )?;
@@ -530,7 +621,8 @@ fn stats(directory: &Path, history_only: bool, before: Option<i64>) -> Result<Bl
     let mut db = open(&state)?;
     let tx = db.transaction()?;
     let (blocks, stored_bytes) = tx.query_row(
-        "SELECT count(*),coalesce(sum(length(data)),0) FROM blocks",
+        "SELECT count(*),coalesce(sum(length(data)),0) +
+         (SELECT coalesce(sum(size),0) FROM versions JOIN plain_versions ON version=id) FROM blocks",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -662,7 +754,7 @@ pub fn remove_history(directory: &Path, id: i64) -> Result<()> {
     );
     gc(&tx)?;
     tx.commit()?;
-    Ok(())
+    plain::cleanup(&db)
 }
 
 pub fn restore(directory: &Path, id: i64) -> Result<()> {
@@ -670,31 +762,21 @@ pub fn restore(directory: &Path, id: i64) -> Result<()> {
 }
 
 pub fn restore_checked(directory: &Path, id: i64, expected: Option<&str>) -> Result<()> {
+    restore_file(directory, id, expected, None)
+}
+
+fn restore_file(
+    directory: &Path,
+    id: i64,
+    expected: Option<&str>,
+    head: Option<i64>,
+) -> Result<()> {
     let state = folder::metadata_directory(directory)?;
     let _guard = catalog::Catalog::lock_replication(&state)?;
     let root = Dir::open_ambient_dir(directory, ambient_authority())?;
     let mut db = open(&state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (path, family) = tx.query_row(
-        "SELECT path,family FROM versions LEFT JOIN version_family ON version=id WHERE id=?1 AND current=0",
-        [id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?)),
-    ).context("找不到此历史版本")?;
-    catalog::validate_path(&path)?;
-    ensure!(
-        expected.is_none_or(|p| p == path),
-        "文件已改名，请重新查看版本"
-    );
-    let current = tx.query_row(
-        "SELECT hash,family FROM versions LEFT JOIN version_family ON version=id WHERE path=?1 AND current=1",
-        [&path], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?)),
-    ).optional()?;
-    if let Some((_, live)) = &current {
-        ensure!(
-            family.is_some() && family == *live,
-            "无法确认此版本属于当前文件，请使用恢复副本"
-        );
-    }
-    let current = current.map(|(hash, _)| hash);
+    let (path, current) = restore_target(&tx, id, expected, head)?;
     let (mut temp, slot) = folder::temporary_slot(&root, directory, "staging")?;
     read_version(&tx, id, temp.as_file_mut())?;
     temp.as_file().sync_all()?;
@@ -709,4 +791,68 @@ pub fn restore_checked(directory: &Path, id: i64, expected: Option<&str>) -> Res
     }
     root.rename(slot, &root, &path)?;
     Ok(())
+}
+
+fn restore_target(
+    tx: &Connection,
+    id: i64,
+    expected: Option<&str>,
+    head: Option<i64>,
+) -> Result<(String, Option<String>)> {
+    let (path, family) = tx.query_row(
+        "SELECT path,family FROM versions LEFT JOIN version_family ON version=id WHERE id=?1 AND current=0",
+        [id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?)),
+    ).context("找不到此历史版本")?;
+    catalog::validate_path(&path)?;
+    ensure!(
+        expected.is_none_or(|p| p == path),
+        "文件已改名，请重新查看版本"
+    );
+    let current = tx.query_row(
+        "SELECT hash,family FROM versions LEFT JOIN version_family ON version=id WHERE path=?1 AND current=1",
+        [&path], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?)),
+    ).optional()?;
+    if let Some(head) = head {
+        let latest = tx
+            .query_row(
+                "SELECT id FROM versions WHERE path=?1 AND current=1",
+                [&path],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        ensure!(latest == Some(head), "当前版本已更新，请刷新后重新比较");
+    }
+    if let Some((_, live)) = &current {
+        ensure!(
+            family.is_some() && family == *live,
+            "无法确认此版本属于当前文件，请使用恢复副本"
+        );
+    }
+    let current = current.map(|(hash, _)| hash);
+    Ok((path, current))
+}
+
+impl crate::FolderReplica {
+    pub fn restore_version(&self, id: i64, expected: &str) -> Result<()> {
+        self.restore_version_at(id, expected, None)
+    }
+
+    pub fn restore_version_at(&self, id: i64, expected: &str, head: Option<i64>) -> Result<()> {
+        ensure!(self.pending_storage()?.is_none(), "请先完成重建");
+        if self.storage_kind()? != Some(crate::StorageKind::Blocks) {
+            return restore_file(&self.directory, id, Some(expected), head);
+        }
+        let state = folder::metadata_directory(&self.directory)?;
+        let mut file = tempfile::tempfile_in(&state)?;
+        let (path, current) = {
+            let mut db = open(&state)?;
+            let tx = db.transaction()?;
+            let target = restore_target(&tx, id, Some(expected), head)?;
+            read_version(&tx, id, &mut file)?;
+            target
+        };
+        // Recheck the catalog revision after dropping the read transaction.
+        self.commit_view_file(&path, current.as_deref(), file)?;
+        Ok(())
+    }
 }

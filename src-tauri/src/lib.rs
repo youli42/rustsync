@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use rustsync::StorageKind;
 use rustsync::{
     Availability, FolderReplica, FolderSyncReport, IndexSnapshot, PeerNode, Receiver,
     ReplicaRegistration, ShareCodeKind, SharedConnection, StorageOptions, SyncMode,
@@ -20,6 +21,8 @@ use tauri::{
 
 #[cfg(any(target_os = "android", test))]
 mod android;
+#[cfg(windows)]
+mod cloud;
 mod preview;
 
 #[derive(Default)]
@@ -30,6 +33,9 @@ struct SharedFeed(Mutex<Option<async_runtime::JoinHandle<()>>>);
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
+    #[cfg(windows)]
+    cloud_roots: BTreeMap<String, PathBuf>,
+    paused: std::collections::BTreeSet<String>,
     bind: SocketAddr,
     hosts: Vec<SocketAddr>,
     relay: bool,
@@ -42,6 +48,9 @@ struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            #[cfg(windows)]
+            cloud_roots: Default::default(),
+            paused: Default::default(),
             bind: SocketAddr::from(([0, 0, 0, 0], 48222)),
             hosts: Vec::new(),
             name: std::env::var("COMPUTERNAME")
@@ -61,6 +70,7 @@ impl Preferences {
         self.repositories.retain(|id, config| {
             Receiver::repository_id(&config.pairing).is_ok_and(|actual| actual == *id)
         });
+        self.paused.retain(|id| self.repositories.contains_key(id));
     }
 }
 
@@ -71,32 +81,66 @@ struct RepositoryConfig {
 }
 
 struct Repository {
+    #[cfg(windows)]
+    cloud: cloud::Service,
     config: RepositoryConfig,
     folder: FolderReplica,
     sync: async_runtime::Mutex<()>,
     policy_changes: async_runtime::Mutex<()>,
-    _registration: ReplicaRegistration,
+    registration: Mutex<Option<ReplicaRegistration>>,
 }
 
 impl Repository {
     fn new(folder: FolderReplica, config: RepositoryConfig) -> Self {
-        let registration = folder.serve();
+        Self::with_pause(folder, config, false)
+    }
+
+    fn with_pause(folder: FolderReplica, config: RepositoryConfig, paused: bool) -> Self {
+        let registration = Mutex::new((!paused).then(|| folder.serve()));
         Self {
+            #[cfg(windows)]
+            cloud: Default::default(),
             config,
             folder,
             sync: async_runtime::Mutex::new(()),
             policy_changes: async_runtime::Mutex::new(()),
-            _registration: registration,
+            registration,
         }
+    }
+
+    fn paused(&self) -> bool {
+        self.registration.lock().unwrap().is_none()
+    }
+
+    fn require_running(&self) -> Result<(), String> {
+        if self.paused() {
+            return Err("此仓库已暂停，请先恢复同步".into());
+        }
+        Ok(())
+    }
+
+    async fn mutation_guard(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        let guard = self.sync.lock().await;
+        self.require_running()?;
+        if self.folder.pending_storage().map_err(message)?.is_some() {
+            return Err("请在设置中继续上一次存储重建".into());
+        }
+        Ok(guard)
     }
 
     async fn sync(&self, force: bool) -> Result<FolderSyncReport, String> {
         let _guard = self.sync.lock().await;
+        #[cfg(windows)]
+        let _projection = self.cloud.gate.lock().await;
+        self.require_running()?;
         let backup_deleted = self.folder.backup_deleted().map_err(message)?;
-        self.folder
-            .sync(&self.config.pairing, backup_deleted, force)
-            .await
-            .map_err(message)
+        // Keep the large sync future off the Tauri command and scheduler stacks.
+        Box::pin(
+            self.folder
+                .sync(&self.config.pairing, backup_deleted, force),
+        )
+        .await
+        .map_err(message)
     }
 }
 
@@ -139,6 +183,14 @@ impl Desktop {
 
     fn check_overlap(&self, directory: &Path) -> Result<(), String> {
         let config = self.preferences.lock().unwrap();
+        #[cfg(windows)]
+        if config
+            .cloud_roots
+            .values()
+            .any(|root| cloud::overlap(root, directory))
+        {
+            return Err("目录不能与资源管理器按需浏览目录重叠。".into());
+        }
         if config
             .repositories
             .values()
@@ -344,10 +396,15 @@ fn invitation_mode(pairing: String) -> Result<Option<SyncMode>, String> {
 
 #[derive(Serialize)]
 struct RepositoryInfo {
+    #[cfg(windows)]
+    view_deletes: BTreeMap<String, String>,
+    #[cfg(windows)]
+    view_error: Option<String>,
     id: String,
     directory: PathBuf,
     backup_deleted: bool,
     sync_mode: SyncMode,
+    paused: bool,
     index: IndexSnapshot,
 }
 
@@ -359,10 +416,15 @@ async fn list_folders(desktop: State<'_, Desktop>) -> Result<Vec<RepositoryInfo>
         for (id, repo) in repositories {
             if let Some(index) = repo.folder.index().map_err(message)? {
                 result.push(RepositoryInfo {
+                    #[cfg(windows)]
+                    view_deletes: repo.folder.view_deletes().map_err(message)?,
+                    #[cfg(windows)]
+                    view_error: repo.cloud.status.lock().unwrap().1.clone(),
                     id,
                     directory: repo.config.directory.clone(),
                     backup_deleted: repo.folder.backup_deleted().map_err(message)?,
                     sync_mode: repo.folder.sync_mode().map_err(message)?,
+                    paused: repo.paused(),
                     index,
                 });
             }
@@ -372,6 +434,46 @@ async fn list_folders(desktop: State<'_, Desktop>) -> Result<Vec<RepositoryInfo>
     .await
     .map_err(message)??;
     Ok(result)
+}
+
+#[tauri::command]
+async fn set_sync_paused(
+    desktop: State<'_, Desktop>,
+    id: String,
+    paused: bool,
+) -> Result<(), String> {
+    change_pause(&desktop, &id, paused).await
+}
+
+async fn change_pause(desktop: &Desktop, id: &str, paused: bool) -> Result<(), String> {
+    let _change = desktop.folder_changes.lock().await;
+    let repo = desktop.repository(id).await?;
+    let _sync = repo.sync.lock().await;
+    let _policy = repo.policy_changes.lock().await;
+    #[cfg(windows)]
+    let gate = repo.cloud.gate.lock().await;
+    if repo.paused() == paused {
+        return Ok(());
+    }
+    desktop.save(|prefs| {
+        if paused {
+            prefs.paused.insert(id.to_owned());
+        } else {
+            prefs.paused.remove(id);
+        }
+    })?;
+    // Dropping the registration also removes inbound service and presence
+    // for this repository. Keep the Explorer registration and all local data.
+    *repo.registration.lock().unwrap() = (!paused).then(|| repo.folder.serve());
+    #[cfg(windows)]
+    {
+        drop(gate);
+        drop(_policy);
+        if !paused {
+            cloud::resume(&repo);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -386,6 +488,8 @@ async fn join_share(
     pairing: String,
     directory: PathBuf,
     mode: SyncMode,
+    storage: Option<StorageKind>,
+    mount: Option<PathBuf>,
 ) -> Result<(), String> {
     let _guard = desktop.folder_changes.lock().await;
     let id = Receiver::repository_invitation_id(&pairing).map_err(message)?;
@@ -394,10 +498,17 @@ async fn join_share(
         return Err("此共享文件夹已添加。".into());
     }
     desktop.check_overlap(&directory)?;
+    validate_mount(&desktop, &directory, storage, mount.as_deref())?;
     let folder = FolderReplica::open(&receiver, &directory).map_err(message)?;
-    let pairing = folder.join_repository(&pairing).await.map_err(message)?;
+    if folder.repository_pairing().map_err(message)?.is_none() {
+        folder.initialize_files().map_err(message)?;
+    }
+    let pairing = Box::pin(folder.join_repository(&pairing))
+        .await
+        .map_err(message)?;
     folder.set_sync_mode(mode).map_err(message)?;
-    desktop.register_folder(id, folder, pairing).await
+    desktop.register_folder(id.clone(), folder, pairing).await?;
+    finish_creation(&desktop, &id, storage, mount).await
 }
 
 #[tauri::command]
@@ -538,10 +649,13 @@ async fn download_file(
     inherit: Option<bool>,
 ) -> Result<u64, String> {
     let repo = desktop.repository(&id).await?;
-    repo.folder
-        .download_for_user(&path, !inherit.unwrap_or(false))
-        .await
-        .map_err(message)
+    repo.require_running()?;
+    Box::pin(
+        repo.folder
+            .download_for_user(&path, !inherit.unwrap_or(false)),
+    )
+    .await
+    .map_err(message)
 }
 
 #[tauri::command]
@@ -552,6 +666,7 @@ async fn pin_paths(
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
     let _policy = repo.policy_changes.lock().await;
+    repo.require_running()?;
     let repository = repo.clone();
     async_runtime::spawn_blocking(move || repository.folder.pin_paths(paths).map_err(message))
         .await
@@ -568,6 +683,7 @@ async fn set_availability(
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
     let _policy = repo.policy_changes.lock().await;
+    repo.require_running()?;
     let prefix = format!("{path}/");
     if availability != Availability::Online {
         repo.folder
@@ -597,9 +713,11 @@ async fn set_availability(
             repo.folder.defer_download(&file.path);
             continue;
         }
+        // An inline transfer future would enlarge the Tauri command even
+        // when unpinning a local file skips both transfer branches.
         let result = match availability {
-            Availability::Online => repo.folder.release(&file.path).await,
-            _ => repo.folder.download(&file.path).await,
+            Availability::Online => Box::pin(repo.folder.release(&file.path)).await,
+            _ => Box::pin(repo.folder.download(&file.path)).await,
         };
         if let Err(failure) = result {
             error = Some(message(failure));
@@ -624,6 +742,10 @@ async fn refresh_index_only(
     let repo = desktop.repository(&id).await?;
     async_runtime::spawn(async move {
         let _guard = repo.sync.lock().await;
+        if let Err(e) = repo.require_running() {
+            let _ = finished.send(Some(e));
+            return;
+        }
         let result = repo.folder.sync_index_only(&repo.config.pairing).await;
         let _ = finished.send(result.err().map(message));
     });
@@ -781,7 +903,11 @@ async fn change_snapshot(
     snapshot: Option<i64>,
     selection: Option<String>,
 ) -> Result<String, String> {
-    let directory = repository_directory(&desktop, &id).await?;
+    let repo = desktop.repository(&id).await?;
+    let _sync = repo.mutation_guard().await?;
+    #[cfg(windows)]
+    let _projection = repo.cloud.gate.lock().await;
+    let directory = repo.config.directory.clone();
     async_runtime::spawn_blocking(move || {
         use rustsync::snapshots;
         match action.as_str() {
@@ -808,6 +934,69 @@ async fn change_snapshot(
     .map_err(message)?
 }
 
+#[tauri::command]
+async fn version_timeline(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    anchor: Option<i64>,
+) -> Result<Vec<rustsync::blocks::Version>, String> {
+    let dir = repository_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || {
+        rustsync::blocks::timeline(&dir, &path, anchor).map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn version_document(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    version: i64,
+    working: bool,
+) -> Result<rustsync::blocks::Document, String> {
+    let dir = repository_directory(&desktop, &id).await?;
+    async_runtime::spawn_blocking(move || {
+        rustsync::blocks::document(&dir, &path, version, working).map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn export_version(
+    window: tauri::WebviewWindow,
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    version: i64,
+) -> Result<Option<String>, String> {
+    let dir = repository_directory(&desktop, &id).await?;
+    let Some(parent) = async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_parent(&window)
+            .set_title("选择仓库外的导出目录")
+            .pick_folder()
+    })
+    .await
+    .map_err(message)?
+    else {
+        return Ok(None);
+    };
+    let parent = parent.canonicalize().map_err(message)?;
+    desktop.check_overlap(&parent)?;
+    async_runtime::spawn_blocking(move || {
+        rustsync::blocks::export_version(&dir, &path, version, &parent)
+            .map(|p| Some(format!("已导出到 {}", p.display())))
+            .map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 enum LocalVersions {
@@ -817,6 +1006,7 @@ enum LocalVersions {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn local_versions(
     desktop: State<'_, Desktop>,
     id: String,
@@ -825,17 +1015,25 @@ async fn local_versions(
     before: Option<i64>,
     path: Option<String>,
     expected: Option<String>,
+    head: Option<i64>,
 ) -> Result<LocalVersions, String> {
-    let directory = repository_directory(&desktop, &id).await?;
+    let repo = desktop.repository(&id).await?;
+    let _sync = repo.mutation_guard().await?;
+    #[cfg(windows)]
+    let _projection = repo.cloud.gate.lock().await;
+    let directory = repo.config.directory.clone();
+    let repository = repo.clone();
     async_runtime::spawn_blocking(move || {
         match action.as_str() {
             "list" => {}
-            "restore" => rustsync::blocks::restore_checked(
-                &directory,
-                version.ok_or("缺少版本")?,
-                Some(expected.as_deref().ok_or("缺少目标文件")?),
-            )
-            .map_err(message)?,
+            "restore" => repository
+                .folder
+                .restore_version_at(
+                    version.ok_or("缺少版本")?,
+                    expected.as_deref().ok_or("缺少目标文件")?,
+                    head,
+                )
+                .map_err(message)?,
             "copy" => {
                 return rustsync::blocks::recover_copy(&directory, version.ok_or("缺少版本")?)
                     .map(LocalVersions::Copy)
@@ -858,17 +1056,96 @@ async fn local_versions(
     .map_err(message)?
 }
 
+fn validate_mount(
+    _desktop: &Desktop,
+    _directory: &Path,
+    storage: Option<StorageKind>,
+    _mount: Option<&Path>,
+) -> Result<(), String> {
+    if storage == Some(StorageKind::Blocks) {
+        #[cfg(windows)]
+        cloud::validate_root(
+            _desktop,
+            &_mount
+                .ok_or("请选择独立空目录用于挂载")?
+                .canonicalize()
+                .map_err(message)?,
+            _directory,
+        )?;
+        #[cfg(not(windows))]
+        return Err("此设备不支持 Windows 挂载目录".into());
+    }
+    Ok(())
+}
+
+async fn finish_creation(
+    desktop: &Desktop,
+    id: &str,
+    storage: Option<StorageKind>,
+    _mount: Option<PathBuf>,
+) -> Result<(), String> {
+    let repo = desktop.repository(id).await?;
+    repo.folder.enable_file_history().map_err(message)?;
+    let current = repo.folder.storage_kind().map_err(message)?;
+    if current == Some(StorageKind::Blocks) && storage != current {
+        return Err("该目录已有分块仓库，请到仓库设置中重新挂载".into());
+    }
+    #[cfg(windows)]
+    if storage == Some(StorageKind::Blocks) {
+        cloud::switch(desktop, id, StorageKind::Blocks, _mount)
+            .await
+            .map_err(|e| format!("仓库已添加，分块存储尚未就绪。请在仓库设置中重试。{e}"))?;
+    } else {
+        // Registration errors are reported by the Explorer status row.
+        // File sync remains usable on volumes without Cloud Files support.
+        let _ = cloud::restore_root(&repo, None).await;
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct StorageSettings {
+    #[serde(flatten)]
+    options: StorageOptions,
+    kind: Option<StorageKind>,
+    rebuilding: Option<StorageKind>,
+    supports_blocks: bool,
+}
 #[tauri::command]
 async fn storage_options(
     desktop: State<'_, Desktop>,
     id: String,
-) -> Result<StorageOptions, String> {
-    desktop
-        .repository(&id)
-        .await?
-        .folder
-        .storage_options()
-        .map_err(message)
+) -> Result<StorageSettings, String> {
+    let repo = desktop.repository(&id).await?;
+    Ok(StorageSettings {
+        options: repo.folder.storage_options().map_err(message)?,
+        kind: repo.folder.storage_kind().map_err(message)?,
+        rebuilding: repo.folder.pending_storage().map_err(message)?,
+        supports_blocks: cfg!(windows),
+    })
+}
+
+#[tauri::command]
+async fn rebuild_storage(
+    desktop: State<'_, Desktop>,
+    id: String,
+    target: StorageKind,
+    mount: Option<PathBuf>,
+    confirmed: bool,
+) -> Result<(), String> {
+    if !confirmed {
+        return Err("需要确认耗时的存储重建操作".into());
+    }
+    let _guard = desktop.folder_changes.lock().await;
+    #[cfg(windows)]
+    {
+        cloud::switch(&desktop, &id, target, mount).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, target, mount);
+        Err("此设备不支持更改挂载类型".into())
+    }
 }
 
 #[tauri::command]
@@ -878,7 +1155,18 @@ async fn save_storage_options(
     options: StorageOptions,
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
-    async_runtime::spawn_blocking(move || repo.folder.set_storage_options(options))
+    let _guard = repo.policy_changes.lock().await;
+    let repository = repo.clone();
+    if repository
+        .folder
+        .storage_options()
+        .map_err(message)?
+        .block_store
+        != options.block_store
+    {
+        return Err("请通过存储类型切换并确认重建".into());
+    }
+    async_runtime::spawn_blocking(move || repository.folder.set_storage_options(options))
         .await
         .map_err(message)?
         .map_err(message)
@@ -892,7 +1180,9 @@ async fn delete_everywhere(
     expected: BTreeMap<String, String>,
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
-    let _guard = repo.sync.lock().await;
+    let _sync = repo.mutation_guard().await?;
+    #[cfg(windows)]
+    let _projection = repo.cloud.gate.lock().await;
     repo.folder
         .delete_everywhere(&path, &expected)
         .await
@@ -916,7 +1206,9 @@ async fn rename_entry(
         return Ok(());
     }
     let repository = desktop.repository(&id).await?;
-    let _sync = repository.sync.lock().await;
+    let _sync = repository.mutation_guard().await?;
+    #[cfg(windows)]
+    let _projection = repository.cloud.gate.lock().await;
     repository
         .folder
         .rename(&path, &destination)
@@ -963,6 +1255,8 @@ async fn reveal_entry(
     folder: bool,
 ) -> Result<(), String> {
     let root = repository_directory(&desktop, &id).await?;
+    #[cfg(windows)]
+    let root = cloud::mounted(desktop.repository(&id).await?.as_ref())?.unwrap_or(root);
     async_runtime::spawn_blocking(move || {
         let directory = reveal_directory(&root, &path, folder)?;
         open::that_detached(directory).map_err(message)
@@ -972,6 +1266,21 @@ async fn reveal_entry(
 }
 
 async fn local_file(desktop: &Desktop, id: &str, path: &str) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    if let Some(root) = cloud::mounted(desktop.repository(id).await?.as_ref())? {
+        if path.split('/').any(|p| {
+            matches!(p, "" | "." | "..")
+                || p.contains([':', '\\'])
+                || p.eq_ignore_ascii_case(".RustSync")
+        }) {
+            return Err("文件路径无效".into());
+        }
+        let local = root.join(path);
+        if local.canonicalize().map_err(message)? != local || !local.is_file() {
+            return Err("文件尚未挂载，请刷新后重试".into());
+        }
+        return Ok(local);
+    }
     desktop
         .repository(id)
         .await?
@@ -1028,11 +1337,14 @@ async fn choose_folder(
 async fn choose_folder(
     window: tauri::WebviewWindow,
     receiving: bool,
+    explorer: Option<bool>,
 ) -> Result<Option<PathBuf>, String> {
     async_runtime::spawn_blocking(move || {
         rfd::FileDialog::new()
             .set_parent(&window)
-            .set_title(if receiving {
+            .set_title(if explorer.unwrap_or(false) {
+                "选择独立的本地空目录用于按需浏览"
+            } else if receiving {
                 "选择接收文件的存放位置"
             } else {
                 "选择同步文件夹"
@@ -1049,11 +1361,17 @@ async fn start_share(
     receiver: State<'_, Receiver>,
     directory: PathBuf,
     mode: SyncMode,
+    storage: Option<StorageKind>,
+    mount: Option<PathBuf>,
 ) -> Result<String, String> {
     let _guard = desktop.folder_changes.lock().await;
     let directory = desktop.sync_directory(&directory, false).await?;
     desktop.check_overlap(&directory)?;
+    validate_mount(&desktop, &directory, storage, mount.as_deref())?;
     let folder = FolderReplica::open(&receiver, &directory).map_err(message)?;
+    if folder.repository_pairing().map_err(message)?.is_none() {
+        folder.initialize_files().map_err(message)?;
+    }
     if let Some(pairing) = folder.repository_pairing().map_err(message)? {
         let existing = Receiver::repository_id(&pairing).map_err(message)?;
         if desktop.repositories.lock().await.contains_key(&existing) {
@@ -1061,9 +1379,12 @@ async fn start_share(
         }
     }
     folder.set_sync_mode(mode).map_err(message)?;
-    let pairing = folder.create_repository().await.map_err(message)?;
+    let pairing = Box::pin(folder.create_repository())
+        .await
+        .map_err(message)?;
     let id = Receiver::repository_id(&pairing).map_err(message)?;
     desktop.register_folder(id.clone(), folder, pairing).await?;
+    finish_creation(&desktop, &id, storage, mount).await?;
     Ok(id)
 }
 
@@ -1085,8 +1406,11 @@ async fn get_share_code(
 #[tauri::command]
 async fn stop_share(desktop: State<'_, Desktop>, id: String) -> Result<(), String> {
     let _guard = desktop.folder_changes.lock().await;
+    #[cfg(windows)]
+    cloud::stop(&desktop, &id).await?;
     desktop.save(|prefs| {
         prefs.repositories.remove(&id);
+        prefs.paused.remove(&id);
     })?;
     desktop.repositories.lock().await.remove(&id);
     Ok(())
@@ -1125,14 +1449,25 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
             if folder.repository_pairing()?.as_deref() != Some(&config.pairing) {
                 return Err(std::io::Error::other("本机仓库与设置不匹配").into());
             }
+            folder.enable_file_history()?;
             Ok(folder)
         }) {
             Ok(folder) => {
-                desktop
-                    .repositories
-                    .lock()
-                    .await
-                    .insert(id, Arc::new(Repository::new(folder, config)));
+                let repo = Arc::new(Repository::with_pause(
+                    folder,
+                    config,
+                    prefs.paused.contains(&id),
+                ));
+                #[cfg(windows)]
+                if let Err(error) =
+                    cloud::restore_root(&repo, prefs.cloud_roots.get(&id).cloned()).await
+                {
+                    issues.push(format!(
+                        "「{}」云文件连接失败，普通文件同步仍可使用：{error}",
+                        repo.folder.directory.display()
+                    ));
+                }
+                desktop.repositories.lock().await.insert(id, repo);
             }
             Err(error) => issues.push(format!("「{}」\n{error:#}", config.directory.display())),
         }
@@ -1149,6 +1484,11 @@ async fn run_scheduler(handle: tauri::AppHandle) {
         interval.tick().await;
         while tasks.try_join_next().is_some() {}
         for repository in desktop.repositories.lock().await.values().cloned() {
+            if repository.paused() {
+                continue;
+            }
+            #[cfg(windows)]
+            cloud::schedule(&repository);
             if repository.sync.try_lock().is_ok() {
                 tasks.spawn(async move {
                     if let Err(error) = repository.sync(false).await {
@@ -1221,6 +1561,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             is_android,
+            #[cfg(windows)]
+            cloud::explorer_view,
+            #[cfg(windows)]
+            cloud::resolve_explorer_deletes,
             device_id,
             watch_direct_peers,
             watch_shared_connections,
@@ -1232,6 +1576,7 @@ pub fn run() {
             transfer_status,
             invitation_mode,
             set_sync_mode,
+            set_sync_paused,
             sync_folder,
             join_share,
             set_backup_deleted,
@@ -1245,6 +1590,10 @@ pub fn run() {
             pin_paths,
             refresh_index_only,
             storage_options,
+            version_timeline,
+            version_document,
+            #[cfg(desktop)]
+            export_version,
             local_versions,
             local_snapshots,
             change_snapshot,
@@ -1255,6 +1604,7 @@ pub fn run() {
             export_snapshot,
             verify_local_blocks,
             save_storage_options,
+            rebuild_storage,
             delete_everywhere,
             rename_entry,
             #[cfg(desktop)]

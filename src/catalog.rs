@@ -56,7 +56,7 @@ pub(crate) struct FileTimestamp {
 }
 
 impl FileTimestamp {
-    fn from_system(time: SystemTime) -> Option<Self> {
+    pub(crate) fn from_system(time: SystemTime) -> Option<Self> {
         let duration = time.duration_since(UNIX_EPOCH).ok()?;
         Some(Self {
             seconds: duration.as_secs(),
@@ -343,6 +343,28 @@ impl Share {
     }
 }
 
+/// A partial Cloud Files placeholder has a logical length but is not a
+/// local file body. Opening it for hashing would call back into our provider.
+pub(crate) fn needs_recall(meta: &cap_std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let bits = meta.file_attributes();
+        bits & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && bits
+                & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                    | FILE_ATTRIBUTE_OFFLINE)
+                != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 pub(crate) fn scan_tree(
     root: &Dir,
     previous: Option<&BTreeMap<String, FileEntry>>,
@@ -391,6 +413,9 @@ fn scan_dir(
                 keep_previous(entries, previous, &path, false);
                 continue;
             };
+            if needs_recall(&metadata) {
+                continue;
+            }
             let mtime = metadata.modified().ok().map(|time| time.into_std());
             let created = metadata.created().ok().map(|time| time.into_std());
             let reused = previous
@@ -646,6 +671,10 @@ impl Catalog {
                 published INTEGER NOT NULL CHECK (published IN (0,1))
             );
             CREATE TABLE IF NOT EXISTS materialized_files (
+                path TEXT PRIMARY KEY,
+                hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS explorer_bases (
                 path TEXT PRIMARY KEY,
                 hash TEXT NOT NULL
             );
@@ -939,10 +968,20 @@ impl Catalog {
             }
             IndexWrite::Update(None) => {}
             IndexWrite::Rename(plan) => {
-                plan.verify_result(entries)?;
+                let trees = view.trees();
+                for item in plan.items() {
+                    item.verify_result(entries, &trees)?;
+                }
                 ensure!(tx.execute("UPDATE pending_rename SET published=1 WHERE id=1 AND published=0 AND payload=?1",
                     [serde_json::to_string(plan)?])? == 1, "改名记录已改变");
-                Self::move_materialized(&tx, &plan.source, &plan.destination)?;
+                for item in plan.items() {
+                    Self::move_materialized(
+                        &tx,
+                        &item.source,
+                        &item.destination,
+                        item.projected.then_some(&trees),
+                    )?;
+                }
             }
         }
         tx.execute("DELETE FROM files", [])?;
@@ -1044,11 +1083,13 @@ impl Catalog {
                 }
             }
         }
+        let directory_versions = Self::read_view(&tx)?.trees();
         tx.commit()?;
         Ok(Some(IndexSnapshot {
             peer: peer.clone(),
             files,
-            directories: Vec::new(),
+            directories: directory_versions.keys().cloned().collect(),
+            directory_versions,
             predefined_hosts,
             peers,
             member_names: names,
@@ -1222,12 +1263,7 @@ impl Catalog {
         ))
     }
 
-    pub fn replica_file(
-        &self,
-        share: ShareId,
-        path: &str,
-        hash: &str,
-    ) -> Result<(FileEntry, File)> {
+    pub fn readable_entry(&self, share: ShareId, path: &str, hash: &str) -> Result<FileEntry> {
         let tx = self.0.unchecked_transaction()?;
         require_replica(&tx, share)?;
         let (_, entry) = lookup(&tx, path).map_err(|error| {
@@ -1245,6 +1281,16 @@ impl Catalog {
         if released || entry.hash != hash {
             return Err(StaleFile.into());
         }
+        Ok(entry)
+    }
+
+    pub fn replica_file(
+        &self,
+        share: ShareId,
+        path: &str,
+        hash: &str,
+    ) -> Result<(FileEntry, File)> {
+        let entry = self.readable_entry(share, path, hash)?;
         let Some(file) = local_body(&self.1, &entry)? else {
             return Err(StaleFile.into());
         };
@@ -1522,15 +1568,42 @@ impl Catalog {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::move_materialized(&tx, source, destination)?;
+        Self::move_materialized(&tx, source, destination, None)?;
         tx.commit()?;
         Ok(())
     }
 
-    fn move_materialized(tx: &Connection, source: &str, destination: &str) -> Result<()> {
+    fn move_materialized(
+        tx: &Connection,
+        source: &str,
+        destination: &str,
+        trees: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
+        let mut storage = read_storage(tx)?;
+        if let Some(trees) = trees
+            && !storage.view_dirs.is_empty()
+        {
+            for (path, (id, version)) in std::mem::take(&mut storage.view_dirs) {
+                if path == source || path.starts_with(&format!("{source}/")) {
+                    let new = format!("{destination}{}", &path[source.len()..]);
+                    if let Some(version) = trees.get(&new) {
+                        storage.view_dirs.insert(new, (id, version.clone()));
+                    }
+                } else {
+                    storage.view_dirs.insert(path, (id, version));
+                }
+            }
+        }
         for (path, hash) in read_materialized(tx)? {
             if path == source || path.starts_with(&format!("{source}/")) {
                 let new_path = format!("{destination}{}", &path[source.len()..]);
+                if storage.kind == Some(crate::StorageKind::Blocks) {
+                    storage.view_moves.remove(&path);
+                    storage
+                        .view_moves
+                        .insert(new_path.clone(), (path.clone(), hash.clone()));
+                    storage.view_deletes.remove(&path);
+                }
                 tx.execute("DELETE FROM materialized_files WHERE path = ?1", [&path])?;
                 tx.execute(
                     "INSERT OR REPLACE INTO materialized_files VALUES (?1, ?2)",
@@ -1538,7 +1611,6 @@ impl Catalog {
                 )?;
             }
         }
-        let mut storage = read_storage(tx)?;
         storage.rename(source, destination);
         tx.execute(
             "INSERT OR REPLACE INTO storage_settings VALUES (1, ?1)",
@@ -1754,6 +1826,65 @@ impl Catalog {
         Ok(())
     }
 
+    // The sync baseline also includes files deliberately released by the user.
+    // Only resident revisions may be re-encoded or included in local snapshots.
+    pub fn is_resident(&self, entry: &FileEntry) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM materialized_files WHERE path=?1 AND hash=?2)
+        AND NOT EXISTS(SELECT 1 FROM released_files WHERE path=?1 AND hash=?2)",
+            params![entry.path, entry.hash],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn resident_files(&self) -> Result<BTreeMap<String, String>> {
+        let mut query = self.0.prepare(
+            "SELECT path, hash FROM materialized_files AS m WHERE NOT EXISTS
+             (SELECT 1 FROM released_files WHERE path=m.path AND hash=m.hash)",
+        )?;
+        Ok(query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Only edit ancestry, never evidence of an offline or recoverable copy.
+    #[cfg(windows)]
+    pub fn explorer_bases(&self) -> Result<BTreeMap<String, String>> {
+        let mut query = self.0.prepare("SELECT path, hash FROM explorer_bases")?;
+        let entries = query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<String, String>>>()?;
+        for (path, hash) in &entries {
+            validate_path(path)?;
+            validate_hash(hash)?;
+        }
+        Ok(entries)
+    }
+
+    #[cfg(windows)]
+    pub fn update_explorer_bases(&mut self, next: &BTreeMap<String, String>) -> Result<()> {
+        let old = self.explorer_bases()?;
+        if &old == next {
+            return Ok(());
+        }
+        let tx = self.0.transaction()?;
+        for path in old.keys().filter(|p| !next.contains_key(*p)) {
+            tx.execute("DELETE FROM explorer_bases WHERE path=?1", [path])?;
+        }
+        for (path, hash) in next {
+            if old.get(path) != Some(hash) {
+                validate_path(path)?;
+                validate_hash(hash)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO explorer_bases VALUES (?1, ?2)",
+                    params![path, hash],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn materialized_files(&self) -> Result<BTreeMap<String, String>> {
         read_materialized(&self.0)
     }
@@ -1886,7 +2017,16 @@ impl Catalog {
                 WHERE released_files.path = files.path AND released_files.hash = files.hash
             ) UNION SELECT hash FROM delta_bases UNION SELECT hash FROM replica_holds",
         )?;
-        if read_storage(&tx)?.options.block_store {
+        let storage = read_storage(&tx)?;
+        if storage.kind == Some(crate::StorageKind::Files) && state.join("blocks.sqlite3").is_file()
+        {
+            let versions = crate::blocks::open(state)?;
+            bodies.extend(query_hashes(
+                &versions,
+                "SELECT hash FROM versions JOIN plain_versions ON version=id WHERE current=1",
+            )?);
+        }
+        if storage.options.block_store {
             let stored = crate::blocks::cached_hashes(state)?;
             let protected = query_hashes(
                 &tx,

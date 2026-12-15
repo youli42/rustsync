@@ -7,6 +7,8 @@
 
   <link rel="stylesheet" href="prototype.css">
   <link rel="stylesheet" href="notifications.css">
+  <link rel="stylesheet" href="review.css">
+  <script defer src="assets/diff.min.js"></script>
   <script defer src="assets/lucide.min.js"></script>
   <script defer src="coverage.js"></script>
   <script defer src="prototype.js"></script>
@@ -81,6 +83,12 @@
       </button>
     </div>
   </header>
+
+  <div id="viewActions" class="shrink-0 px-4 py-2 flex items-center gap-3 text-xs bg-amber-50 text-amber-950 dark:bg-amber-950/40 dark:text-amber-100" hidden>
+    <span id="viewActionsText" class="min-w-0 flex-1 truncate" role="status"></span>
+    <button id="viewInspect" class="settings-button shrink-0" type="button" hidden>查看挂载问题</button>
+    <button id="viewReview" class="settings-button shrink-0" type="button" hidden>核对删除</button>
+  </div>
 
   <!-- 主工作区 -->
   <div id="workspace" class="flex-1 flex min-h-0 overflow-hidden">
@@ -397,20 +405,48 @@
                 <div class="settings-card settings-info">
                   <dl>
                     <div class="setting-row"><dt>保存路径</dt><dd id="settingsRepoPath" class="font-mono break-all text-right select-all"></dd></div>
-                    <div class="setting-row"><dt>工作目录</dt><dd>按原始文件存储</dd></div>
+                    <div class="setting-row"><dt>本机存储</dt><dd id="layoutCurrent"></dd></div>
                   </dl>
+                </div>
+                <div id="layoutPanel" hidden>
+                  <h3 class="settings-caption mt-4">存储类型</h3>
+                  <div class="settings-card">
+                    <div class="setting-row">
+                      <label for="repoStorageKind">本机存储方式<small>只影响此设备。切换类型会重建仓库，大型仓库可能需要数小时。</small></label>
+                      <select id="repoStorageKind" class="field-input" style="width:auto">
+                        <option value="files">普通文件</option>
+                        <option value="blocks">分块存储</option>
+                        <option value="legacy" disabled hidden>原文件与分块副本（旧版）</option>
+                      </select>
+                    </div>
+                    <div id="layoutConfirm" class="setting-row" hidden>
+                      <div class="min-w-0">
+                        <strong id="layoutHeading" class="font-medium"></strong>
+                        <p class="mt-1 leading-relaxed" id="layoutWarning"></p>
+                        <div class="flex flex-wrap gap-2 mt-3">
+                          <button type="button" id="layoutCancel" class="settings-button">取消</button>
+                          <button type="button" id="layoutApply" class="rounded-lg px-3 py-1.5 text-xs text-white bg-rust-500 hover:bg-rust-600 disabled:opacity-50">确认重建</button>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="setting-row" id="layoutStatus" role="status" hidden></div>
+                  </div>
                 </div>
                 <h3 class="settings-caption mt-4">同步与空间管理</h3>
                 <div class="settings-card">
                   <div class="setting-row">
+                    <span>仓库同步<small id="pauseHint"></small></span>
+                    <button id="pauseSync" type="button" class="settings-button shrink-0" data-on-click="toggleSyncPause()">暂停同步</button>
+                  </div>
+                  <div class="setting-row">
                     <label id="repoSyncModeLabel" for="repoSyncMode">同步类型</label>
                     <select id="repoSyncMode" class="field-input" style="width:auto">
                       <option value="full">始终同步全部文件</option>
-                      <option value="selective">选择性同步（手动下载）</option>
+                      <option value="selective">选择性同步（按需下载）</option>
                     </select>
                   </div>
                   <label class="setting-toggle">
-                    <span>保留被远端删除的文件<small>全设备删除时也保留本机副本。开启分块保存时进入本机回收站，否则归档到 .RustSync/backup。关闭后不再生成新备份。</small></span>
+                    <span>保留被远端删除的文件<small>全设备删除时也保留本机副本。使用分块存储时进入本机回收站，否则归档到 .RustSync/backup。关闭后不再生成新备份。</small></span>
                     <input id="backupDeleted" class="switch" type="checkbox" role="switch" />
                   </label>
                   <label class="setting-toggle">
@@ -422,17 +458,54 @@
                     <div class="flex items-center gap-2"><input id="idleDays" type="number" min="1" max="3650" required class="field-input" style="width:6rem" /> 天</div>
                   </div>
                 </div>
+                <div id="explorerPanel" hidden>
+                  <h3 class="settings-caption mt-4">Windows 资源管理器</h3>
+                  <div class="settings-card">
+                    <div class="setting-row">
+                      <div class="min-w-0">
+                        <strong class="font-medium" id="explorerTitle">云文件</strong>
+                        <span class="ml-2 text-xs text-slate-500 dark:text-slate-400" id="explorerAccess"></span>
+                        <small id="explorerHint"></small>
+                        <small>读取未下载的内容时，请保持 RustSync 运行。</small>
+                      </div>
+                      <button class="settings-button shrink-0" type="button" id="explorerEnable" hidden>选择空目录</button>
+                    </div>
+                    <div class="setting-row" id="explorerDetails" hidden>
+                      <div class="min-w-0">
+                        <div id="explorerPath" class="font-mono break-all select-all text-xs"></div>
+                        <small id="explorerStatus" role="status"></small>
+                      </div>
+                      <div class="flex gap-2 shrink-0 flex-wrap">
+                        <button type="button" class="settings-button" id="explorerOpen">打开目录</button>
+                        <button type="button" class="settings-button" id="explorerRefresh">刷新</button>
+                        <button type="button" class="settings-button" id="explorerDisable" hidden>关闭独立目录</button>
+                      </div>
+                    </div>
+                    <div class="setting-row" id="explorerCache" hidden>
+                      <div class="min-w-0">
+                        <span>按需读取缓存 · <span id="explorerCacheSize"></span></span>
+                        <small>新版对端支持分段读取，断线后只补缺块。每个仓库最多保留 64 MiB 文件数据和 16 MiB 校验清单，旧版对端按整文件下载。</small>
+                        <small>清理会移除续传数据，保留资源管理器中已经下载或固定的文件。</small>
+                      </div>
+                      <button type="button" class="settings-button shrink-0" id="explorerClear">清理缓存</button>
+                    </div>
+                    <div class="setting-row" id="explorerConfirm" hidden>
+                      <span>关闭后将移除仅在线占位文件，保留已完整下载的文件。原工作目录和其他设备不受影响。</span>
+                      <div class="flex gap-2 shrink-0">
+                        <button type="button" class="settings-button" id="explorerCancel">取消</button>
+                        <button type="button" class="settings-button" id="explorerRemove">确认关闭</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </section>
 
               <section aria-labelledby="blockHeading">
-                <div class="settings-heading"><h2 id="blockHeading">本机分块与历史</h2>
+                <div class="settings-heading"><h2 id="blockHeading">本机版本历史</h2>
                   <button class="settings-button ml-auto" type="button" id="showHistory">查看版本</button>
                 </div>
                 <div class="settings-card">
-                  <label class="setting-toggle">
-                    <span>分块保存本机副本<small>按内容去重，保留工作目录中的原文件。首次扫描会占用额外空间。关闭后停止记录，已有版本保留。</small></span>
-                    <input id="blockStore" class="switch" type="checkbox" role="switch" />
-                  </label>
+                  <div class="setting-row"><span>版本保存方式<small id="historyMethod"></small></span></div>
                   <div class="setting-row" id="historyRow" hidden>
                     <label for="historyLimit">每个文件保留的旧版本数（0 为仅当前版）</label>
                     <input id="historyLimit" type="number" required min="0" max="1000" step="1" class="field-input" style="width:6rem" />
@@ -447,7 +520,7 @@
                     <button type="button" class="settings-button" id="retentionApply">确认保存并清理</button>
                   </div>
                   <div class="setting-row">
-                    <label for="verifyBlocks">本机分块库完整性<small>校验当前版、历史版、快照和回收站，不修改文件。大型仓库可能需要较长时间。</small></label>
+                    <label for="verifyBlocks">本机版本完整性<small>校验当前版、历史版、快照和回收站，不修改文件。大型仓库可能需要较长时间。</small></label>
                     <button type="button" class="settings-button" id="verifyBlocks">检查完整性</button>
                   </div>
                   <div id="verifyPanel" hidden>
@@ -532,7 +605,7 @@
                   </dl>
                 </div>
                 <div class="mt-3 flex flex-wrap justify-end gap-2">
-                  <button type="button" data-on-click="forceSync()" class="settings-button">强制同步</button>
+                  <button id="forceSyncNow" type="button" data-on-click="forceSync()" class="settings-button">强制同步</button>
                   <button type="button" data-on-click="openShareDialog()" class="settings-button">分享</button>
                   <button id="stopActivePeer" type="button" class="settings-button text-rose-700 dark:text-rose-300">停止同步</button>
                 </div>
@@ -560,7 +633,7 @@
 
   <!-- 打开共享弹窗 -->
   <div id="ipConnectModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-    <div class="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
+    <div class="w-full max-w-sm max-h-full overflow-y-auto bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
       <div class="flex items-center justify-between">
         <span class="text-sm font-semibold">打开其他人的共享</span>
         <button data-on-click="closeIpConnectModal()" class="text-slate-400 hover:text-slate-600"><i data-lucide="x" class="w-4 h-4"></i></button>
@@ -573,11 +646,23 @@
         <button id="receiveBrowse" type="button" class="settings-button shrink-0">浏览…</button>
       </div>
       <p id="receiveLocation" hidden class="text-xs text-slate-500 dark:text-slate-400 break-all"></p>
+      <div class="space-y-1" id="receiveStorageRow" hidden>
+        <label for="receiveStorage" class="block text-xs">本机存储类型</label>
+        <select class="field-input" id="receiveStorage">
+          <option value="files">普通文件 · 时间戳历史副本</option>
+          <option value="blocks">分块存储 · 去重与差异历史</option>
+        </select>
+        <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">普通文件会自动将本机目录注册为 Windows 云文件目录。切换存储类型需要重建仓库，可能耗时数小时。</p>
+        <div id="receiveBlockNotice" class="layout-caution" hidden>
+          <p>下一步请选择独立的本地空目录作为挂载目录。原目录里的同步文件经校验后会转为分块，只在挂载目录打开和编辑。请先备份，并预留额外空间。</p>
+          <label class="flex gap-2 items-center mt-2"><input type="checkbox" id="receiveBlockConsent">我已了解并同意转换原文件</label>
+        </div>
+      </div>
       <div class="space-y-1">
         <label for="receiveMode" class="block text-xs">同步类型</label>
         <select id="receiveMode" class="field-input">
           <option value="full">始终同步全部文件</option>
-          <option value="selective">选择性同步（手动下载）</option>
+          <option value="selective">选择性同步（按需下载）</option>
         </select>
       </div>
       <div class="flex justify-end gap-2">
@@ -628,11 +713,23 @@
         </div>
         <p id="shareLocation" hidden class="text-xs text-slate-500 dark:text-slate-400 break-all"></p>
       </div>
+      <div class="space-y-1" id="createStorageRow" hidden>
+        <label for="createStorage" class="block text-xs">本机存储类型</label>
+        <select class="field-input" id="createStorage">
+          <option value="files">普通文件 · 时间戳历史副本</option>
+          <option value="blocks">分块存储 · 去重与差异历史</option>
+        </select>
+        <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">普通文件会自动将本机目录注册为 Windows 云文件目录。切换存储类型需要重建仓库，可能耗时数小时。</p>
+        <div id="createBlockNotice" class="layout-caution" hidden>
+          <p>下一步请选择独立的本地空目录作为挂载目录。原目录里的同步文件经校验后会转为分块，只在挂载目录打开和编辑。请先备份，并预留额外空间。</p>
+          <label class="flex gap-2 items-center mt-2"><input type="checkbox" id="createBlockConsent">我已了解并同意转换原文件</label>
+        </div>
+      </div>
       <div class="space-y-1">
         <label for="createMode" class="block">本机同步类型</label>
         <select id="createMode" class="field-input">
           <option value="full">始终同步全部文件</option>
-          <option value="selective">选择性同步（手动下载）</option>
+          <option value="selective">选择性同步（按需下载）</option>
         </select>
       </div>
       <div class="flex justify-end gap-2">
@@ -652,6 +749,22 @@
       <div class="text-right"><button class="settings-button">取消</button></div>
     </form>
   </dialog>
+  <dialog id="viewDeleteDialog" aria-labelledby="viewDeleteHeading" class="w-full max-w-md rounded-xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 p-5 shadow-xl backdrop:bg-slate-950/60">
+    <div class="space-y-4 text-xs">
+      <h2 id="viewDeleteHeading" class="text-sm font-semibold">核对挂载目录中的删除</h2>
+      <p id="viewDeleteRepo" class="break-all"></p>
+      <ul id="viewDeleteList" class="max-h-48 overflow-auto space-y-1 font-mono break-all p-3 rounded-lg bg-slate-100 dark:bg-slate-800"></ul>
+      <p class="leading-relaxed">文件夹名称以 / 结尾，清单包含所有子项。其他设备仍保留这些内容。即使关闭了常规删除备份，确认全局删除时也会先保存到本机回收站，可能需要下载文件。无法备份或发现冲突时将停止删除。</p>
+      <p class="text-amber-700 dark:text-amber-400">如果只想清空本机缓存，请先恢复显示，再在资源管理器右键选择“释放空间”。</p>
+      <p id="viewDeleteStatus" role="status" hidden>正在核对文件并备份，请勿编辑这些路径…</p>
+      <div class="flex gap-2 justify-end flex-wrap">
+        <button id="viewLater" type="button" class="settings-button" autofocus>稍后处理</button>
+        <button id="viewRestore" type="button" class="settings-button">恢复显示</button>
+        <button id="viewDelete" type="button" class="rounded-lg px-3 py-1.5 text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50">在所有设备中删除</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="deleteEverywhere" aria-labelledby="deleteTitle" class="w-full max-w-md rounded-xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 p-5 shadow-xl backdrop:bg-slate-950/60">
     <form id="deleteForm" class="space-y-4">
       <h2 id="deleteTitle" class="text-sm font-semibold">在所有设备中删除？</h2>
@@ -673,6 +786,47 @@
         <button type="submit" class="settings-button">保存</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="review" aria-labelledby="reviewPath">
+    <div class="bar">
+      <button id="reviewClose" autofocus>← 返回</button>
+      <strong>版本历史</strong>
+      <div class="path grow" id="reviewPath"></div>
+      <button id="reviewRefresh">刷新</button>
+    </div>
+    <div class="main">
+      <div class="rail" id="reviewRail" aria-label="本机版本时间线"></div>
+      <div class="work">
+        <div class="bar" id="reviewTools">
+          <button id="reviewPreview">预览</button>
+          <button id="reviewCompare">比较</button>
+          <span class="grow"></span>
+          <button id="reviewSplit">并排</button>
+          <button id="reviewUnified">统一</button>
+          <label id="reviewIgnoreLabel"><input type="checkbox" id="reviewIgnore"> 忽略空白</label>
+        </div>
+        <div class="bar controls" id="reviewChoices">
+          <label for="reviewA">A</label><select id="reviewA"></select>
+          <button id="reviewSwap" title="交换比较方向" aria-label="交换比较方向">⇄</button>
+          <label for="reviewB">B</label><select id="reviewB"></select>
+        </div>
+        <div class="bar meta" id="reviewInfo" role="status"></div>
+        <div class="body" id="reviewBody" tabindex="0" aria-label="版本内容"></div>
+        <div class="bar" id="reviewPages"></div>
+      </div>
+    </div>
+    <footer class="bar" id="reviewFooter">
+      <span class="grow meta" id="reviewStatus" role="status"></span>
+      <button id="reviewExport">导出到仓库外</button>
+      <button id="reviewExportB">导出 B</button>
+      <button id="reviewCopy">恢复副本</button>
+      <button id="reviewRestore" class="primary">恢复此版本</button>
+    </footer>
+    <div hidden class="confirm" id="reviewConfirm">
+      <p id="reviewQuestion"></p>
+      <button id="reviewCancel">取消</button>
+      <button id="reviewApply" class="primary">确认恢复</button>
+    </div>
   </dialog>
 </body>
 </html>

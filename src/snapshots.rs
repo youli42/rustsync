@@ -6,9 +6,9 @@ use cap_std::{ambient_authority, fs::Dir};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Serialize, Debug)]
@@ -65,6 +65,29 @@ fn manifest_owner(db: &Connection, id: i64) -> Result<i64> {
     }
 }
 
+fn directory_manifest(db: &Connection, id: i64) -> Result<BTreeSet<String>> {
+    if !db.table_exists(None, "snapshot_directories")? {
+        return Ok(BTreeSet::new());
+    }
+    let paths = db
+        .prepare("SELECT path FROM snapshot_directories WHERE snapshot=?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    for path in &paths {
+        catalog::validate_path(path)?;
+    }
+    Ok(paths)
+}
+
+fn tree_digest(files: &Manifest, dirs: &BTreeSet<String>) -> Result<String> {
+    if dirs.is_empty() {
+        return digest(files);
+    }
+    let mut hash = blake3::Hasher::new_derive_key("RustSync local directory manifest v1");
+    serde_json::to_writer(&mut hash, &(files, dirs))?;
+    Ok(hash.finalize().to_string())
+}
+
 fn manifest(db: &Connection, id: i64) -> Result<Manifest> {
     let expected: String = db
         .query_row("SELECT digest FROM snapshots WHERE id=?1", [id], |r| {
@@ -79,8 +102,9 @@ fn manifest(db: &Connection, id: i64) -> Result<Manifest> {
             Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let dirs = directory_manifest(db, id)?;
     ensure!(
-        !files.is_empty() && digest(&files)? == expected,
+        (!files.is_empty() || !dirs.is_empty()) && tree_digest(&files, &dirs)? == expected,
         "快照清单校验失败"
     );
     for (path, (hash, size)) in &files {
@@ -148,6 +172,9 @@ fn scan(dir: &Dir, prefix: &str, files: &mut Manifest) -> Result<()> {
         if kind.is_dir() {
             scan(&dir.open_dir(name)?, &format!("{path}/"), files)?;
         } else if kind.is_file() {
+            if catalog::needs_recall(&item.metadata()?) {
+                continue;
+            }
             let hash = folder::hash_file(dir, name)?.context("快照期间文件被移动")?;
             files.insert(path, (hash, i64::try_from(dir.metadata(name)?.len())?));
         } else {
@@ -158,7 +185,7 @@ fn scan(dir: &Dir, prefix: &str, files: &mut Manifest) -> Result<()> {
 }
 
 fn import_object(db: &Connection, source: std::fs::File, hash: &str, size: i64) -> Result<()> {
-    blocks::import(db, source, u64::try_from(size)?, hash, |seq, chunk| {
+    blocks::import(db, source, u64::try_from(size)?, hash, |seq, chunk, _| {
         db.execute(
             "INSERT INTO object_parts VALUES(?1,?2,?3)",
             params![hash, seq, chunk],
@@ -298,9 +325,127 @@ fn commit_manifest(
     Ok(id)
 }
 
+// A packed working tree is a set of immutable manifests. Pin their
+// existing chunks directly, with the same independent lifetime as a snapshot.
+pub(crate) fn packed_snapshot(state: &Path, deleted: Option<(&str, &str)>) -> Result<i64> {
+    let local = catalog::Catalog::open(state)?.resident_files()?;
+    let mut db = blocks::open(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = insert_packed(&tx, local, deleted, &BTreeSet::new())?;
+    tx.commit()?;
+    Ok(id)
+}
+
+// One transaction for the entire reviewed set. A corrupt last file must not
+// leave an incomplete set of trash entries or a partially published batch.
+pub(crate) fn backup_view_deletes(
+    state: &Path,
+    files: &BTreeMap<String, String>,
+    dirs: &BTreeSet<String>,
+) -> Result<()> {
+    let mut db = blocks::open(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Keep each reviewed top-level folder recoverable as one complete tree.
+    for path in dirs {
+        if path
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| dirs.contains(parent))
+        {
+            continue;
+        }
+        let prefix = format!("{path}/");
+        let mut subtree = BTreeSet::from([path.clone()]);
+        subtree.extend(
+            dirs.range(prefix.clone()..)
+                .take_while(|p| p.starts_with(&prefix))
+                .cloned(),
+        );
+        let children = files
+            .range(prefix.clone()..)
+            .take_while(|(p, _)| p.starts_with(&prefix))
+            .map(|(p, h)| (p.clone(), h.clone()));
+        insert_packed(&tx, children, None, &subtree)?;
+    }
+    for (path, hash) in files {
+        if path
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| dirs.contains(parent))
+        {
+            continue;
+        }
+        insert_packed(
+            &tx,
+            std::iter::once((path.clone(), hash.clone())),
+            Some((path, hash)),
+            &BTreeSet::new(),
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn insert_packed(
+    tx: &Connection,
+    local: impl IntoIterator<Item = (String, String)>,
+    deleted: Option<(&str, &str)>,
+    dirs: &BTreeSet<String>,
+) -> Result<i64> {
+    let mut files = Manifest::new();
+    let mut ids = BTreeMap::new();
+    for (path, hash) in local {
+        if deleted.is_some_and(|(p, h)| p != path || h != hash) {
+            continue;
+        }
+        catalog::validate_path(&path)?;
+        let (version,size)=tx.query_row("SELECT id,size FROM versions WHERE current=1 AND path=?1 AND hash=?2 AND id NOT IN (SELECT version FROM plain_versions)",params![path,hash],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?))).with_context(||format!("缺少本机分块版本：{path}"))?;
+        ids.insert(hash.clone(), version);
+        files.insert(path, (hash, size));
+    }
+    ensure!(
+        !files.is_empty() || !dirs.is_empty(),
+        "本机没有可保存的分块文件"
+    );
+    tx.execute(
+        "INSERT INTO snapshots(created,trash,digest) VALUES(?1,?2,?3)",
+        params![
+            storage::now() as i64,
+            deleted.is_some() || !dirs.is_empty(),
+            tree_digest(&files, dirs)?
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    for path in dirs {
+        tx.execute(
+            "INSERT INTO snapshot_directories VALUES(?1,?2)",
+            params![id, path],
+        )?;
+    }
+    for (path, (hash, size)) in &files {
+        if tx.execute(
+            "INSERT OR IGNORE INTO objects(hash,size) VALUES(?1,?2)",
+            params![hash, size],
+        )? == 1
+        {
+            tx.execute("INSERT INTO object_parts(object,seq,chunk) SELECT ?1,seq,hash FROM parts WHERE version=?2",params![hash,ids[hash]])?;
+        }
+        read_object(tx, hash, *size, io::sink())?;
+        tx.execute(
+            "INSERT INTO snapshot_entries VALUES(?1,?2,?3)",
+            params![id, path, hash],
+        )?;
+    }
+    ensure!(manifest(tx, id)? == files, "快照清单不完整");
+    Ok(id)
+}
+
 /// Captures only regular files present on this device. No network reads.
 pub fn create(directory: &Path) -> Result<i64> {
     let state = folder::metadata_directory(directory)?;
+    if state.join("index.sqlite3").is_file()
+        && storage::Storage::load(&state)?.kind == Some(crate::StorageKind::Blocks)
+    {
+        return packed_snapshot(&state, None);
+    }
     let root = Dir::open_ambient_dir(directory, ambient_authority())?;
     let mut files = Manifest::new();
     scan(&root, "", &mut files)?;
@@ -455,7 +600,7 @@ pub fn list(directory: &Path, trash: bool, before: Option<i64>) -> Result<Page> 
          FROM snapshot_entries e JOIN objects o ON o.hash=e.object
          WHERE e.snapshot IN (SELECT root FROM page) GROUP BY e.snapshot
     )
-    SELECT p.id,p.created,p.trash,p.digest,coalesce(t.files,0),coalesce(t.bytes,0),coalesce(t.first_path,'')
+    SELECT p.id,p.created,p.trash,p.digest,coalesce(t.files,0),coalesce(t.bytes,0),coalesce((SELECT min(d.path)||'/' FROM snapshot_directories d WHERE d.snapshot=p.root),t.first_path,'')
     FROM page p LEFT JOIN totals t ON t.snapshot=p.root ORDER BY p.id DESC";
     let mut items = db
         .prepare(sql)?
@@ -549,6 +694,11 @@ pub fn export(
     destination: &Path,
 ) -> Result<String> {
     let state = folder::metadata_directory(directory)?;
+    let destination = export_directory(destination)?;
+    materialize(&state, id, selection, &destination, &destination)
+}
+
+pub(crate) fn export_directory(destination: &Path) -> Result<PathBuf> {
     let destination = destination.canonicalize()?;
     ensure!(destination.is_dir(), "请选择现有文件夹");
     for ancestor in destination.ancestors() {
@@ -558,7 +708,7 @@ pub fn export(
             Err(e) => return Err(e.into()),
         }
     }
-    materialize(&state, id, selection, &destination, &destination)
+    Ok(destination)
 }
 
 #[derive(Serialize, Debug)]
@@ -614,6 +764,11 @@ fn materialize(
         files = Manifest::from([(path.to_string(), object)]);
     }
     publish_tree(id, staging, destination, |out| {
+        if selection.is_none() {
+            for path in directory_manifest(&tx, id)? {
+                out.create_dir_all(path)?;
+            }
+        }
         for (path, (hash, size)) in files {
             let path = Path::new(&path);
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
