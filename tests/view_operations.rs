@@ -104,6 +104,16 @@ async fn projection_events_require_exact_sources_and_independent_confirmation() 
     Ok(())
 }
 
+// 在单独的函数中构造并装箱同步 Future，避免多次 await 的大型临时值占满测试线程栈。
+fn sync(
+    replica: &FolderReplica,
+    key: &str,
+    backup_deleted: bool,
+    force: bool,
+) -> impl Future<Output = Result<rustsync::FolderSyncReport>> {
+    Box::pin(replica.sync(key, backup_deleted, force))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn move_online_only_then_confirm_deletion_and_recover_across_devices() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -131,25 +141,25 @@ async fn move_online_only_then_confirm_deletion_and_recover_across_devices() -> 
         .await?;
     let _sb = fb.serve();
     fb.rebuild_storage(StorageKind::Blocks)?;
-    fb.sync(&key, true, false).await?;
+    sync(&fb, &key, true, false).await?;
     assert!(!fb.index()?.unwrap().files[0].local);
     let hash = hash("remote");
     let target = "docs/renamed.txt";
     fb.move_view_file("shared.txt", target, &hash).await?;
-    fb.sync(&key, true, false).await?;
-    fa.sync(&key, true, true).await?;
+    sync(&fb, &key, true, false).await?;
+    sync(&fa, &key, true, true).await?;
     assert!(!src.join("shared.txt").exists());
     assert_eq!(fs::read(src.join(target))?, b"remote");
     let events = BTreeMap::from([(target.to_owned(), hash)]);
     let ticket = fb.observe_view_deletes(&view, &events)?;
     assert_eq!(ticket.len(), 1);
-    fb.sync(&key, true, false).await?;
-    fa.sync(&key, true, true).await?;
+    sync(&fb, &key, true, false).await?;
+    sync(&fa, &key, true, true).await?;
     assert!(src.join(target).exists());
     fb.set_backup_deleted(false)?;
     fb.resolve_view_deletes(&view, &ticket, true).await?;
-    fb.sync(&key, false, false).await?;
-    fa.sync(&key, true, true).await?;
+    sync(&fb, &key, false, false).await?;
+    sync(&fa, &key, true, true).await?;
     assert!(!src.join(target).exists());
     assert!(fb.view_deletes()?.is_empty());
     assert!(fb.index()?.unwrap().files.is_empty());
@@ -232,7 +242,7 @@ async fn signed_subtrees_conflicts_and_recovery_on_two_devices() -> Result<()> {
         .await?;
     let _sb = fb.serve();
     fb.rebuild_storage(StorageKind::Blocks)?;
-    fb.sync(&key, true, false).await?;
+    sync(&fb, &key, true, false).await?;
     let versions = || Ok::<_, anyhow::Error>(fb.cloud_index()?.unwrap().directory_versions);
     let first = versions()?["资料"].clone();
     fb.create_view_directories(&["目标/保留".to_owned(), "批量/空".into()].into())?;
@@ -244,8 +254,8 @@ async fn signed_subtrees_conflicts_and_recovery_on_two_devices() -> Result<()> {
         );
     }
     fb.move_view_directory("资料", "目标/新名", &first).await?;
-    fb.sync(&key, true, false).await?;
-    fa.sync(&key, true, true).await?;
+    sync(&fb, &key, true, false).await?;
+    sync(&fa, &key, true, true).await?;
     assert!(src.join("目标/新名/空/二级").is_dir());
     assert!(!src.join("资料").exists());
     assert_eq!(fs::read(src.join("目标/新名/file"))?, b"remote");
@@ -257,8 +267,8 @@ async fn signed_subtrees_conflicts_and_recovery_on_two_devices() -> Result<()> {
     let pending = fb.observe_view_deletes(&view, &events)?;
     assert_eq!(pending.len(), 6);
     fs::write(src.join("目标/新名/新增"), "late")?;
-    fa.sync(&key, true, true).await?;
-    fb.sync(&key, true, false).await?;
+    sync(&fa, &key, true, true).await?;
+    sync(&fb, &key, true, false).await?;
     assert!(
         fb.resolve_view_deletes(&view, &pending, true)
             .await
@@ -282,8 +292,8 @@ async fn signed_subtrees_conflicts_and_recovery_on_two_devices() -> Result<()> {
     assert_eq!(pending.len(), 7);
     fb.set_backup_deleted(false)?;
     fb.resolve_view_deletes(&view, &pending, true).await?;
-    fb.sync(&key, false, false).await?;
-    fa.sync(&key, true, true).await?;
+    sync(&fb, &key, false, false).await?;
+    sync(&fa, &key, true, true).await?;
     assert!(!src.join("目标/新名").exists());
     assert!(!src.join("批量").exists());
     assert!(src.join("目标/保留").is_dir());
@@ -299,8 +309,8 @@ async fn signed_subtrees_conflicts_and_recovery_on_two_devices() -> Result<()> {
             assert_eq!(fs::read(restored.join("目标/新名/file"))?, b"remote");
             assert!(restored.join("目标/新名/空/二级").is_dir());
         }
-        fb.sync(&key, true, false).await?;
-        fa.sync(&key, true, true).await?;
+        sync(&fb, &key, true, false).await?;
+        sync(&fa, &key, true, true).await?;
         assert!(src.join(name).join(item.first_path).is_dir());
     }
     assert_eq!(blocks::verify(&dst)?.damaged, 0);
