@@ -4,7 +4,7 @@
   "scripts": {
     "android:build": "npm run build:ui && tauri android build --apk --target aarch64",
     "build:ui": "tailwindcss -c tailwind.config.cjs -i desktop-ui/styles.css -o desktop-ui/prototype.css --minify && node scripts/copy-ui-assets.mjs",
-    "test:ui": "node --test tests/prototype-ui.test.mjs tests/notifications.test.mjs tests/review.test.mjs"
+    "test:ui": "node --test tests/prototype-ui.test.mjs tests/notifications.test.mjs tests/review.test.mjs tests/web.test.mjs"
   },
   "devDependencies": {
     "@fontsource/inter": "5.3.1",

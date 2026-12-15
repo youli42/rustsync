@@ -119,7 +119,10 @@ async fn case_conflicts_keep_two_distinct_readable_files_on_both_peers() -> Resu
     fs::write(fb.directory.join("doc.txt"), "B")?;
     for force in [false, false, false, true] {
         for f in [&fa, &fb] {
-            sync(f, &key, force).await?;
+            let report = Box::pin(f.sync(&key, true, force)).await?;
+            // The case-conflict retry must report the successful peer query.
+            assert_eq!(report.peers.attempted, 1);
+            assert_eq!(report.peers.succeeded, 1);
         }
         if fa.index()?.unwrap().files.len() == 2 {
             let mut previous = None;

@@ -16,6 +16,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets
+      - run: TMPDIR="$PWD/target" sh scripts/debian/smoke.sh target/debug/rustsync
 
   msrv:
     runs-on: ubuntu-latest

@@ -37,6 +37,8 @@ mod changeset;
 mod image_index;
 pub(crate) mod invite;
 pub(crate) mod parts;
+mod polling;
+pub(crate) use polling::reconnect_delay;
 pub(crate) mod ranges;
 mod transport;
 pub(crate) use transport::{bind_endpoint, follow_presence};
@@ -69,6 +71,7 @@ pub(crate) struct DirectPeers {
     pub device_name: Arc<RwLock<Option<String>>>,
     pub persistent_tracking: Arc<std::sync::atomic::AtomicBool>,
     reverse: Arc<ReverseLinks>,
+    pub(crate) polls: polling::Pool,
     listener: Arc<RwLock<Option<Endpoint>>>,
     #[cfg(test)]
     allowed: Arc<RwLock<Option<BTreeSet<EndpointId>>>>,
@@ -400,14 +403,27 @@ async fn read_payload_within(
     limit: usize,
     wait: Duration,
 ) -> Result<Vec<u8>> {
-    timeout(wait, async {
-        let len = recv.read_u32().await? as usize;
+    // Large index frames may advance slowly. Bound both idle time and total
+    // frame time, retaining the original deadline for small control messages.
+    let total = if limit >= RESPONSE_LIMIT {
+        wait.max(INDEX_TIMEOUT)
+    } else {
+        wait
+    };
+    timeout(total, async {
+        let len = timeout(wait, recv.read_u32())
+            .await
+            .context("message header timed out")?? as usize;
         ensure!(
             len <= limit,
             "message exceeds the {limit}-byte protocol limit"
         );
         let mut data = vec![0; len];
-        recv.read_exact(&mut data).await?;
+        for chunk in data.chunks_mut(64 * 1024) {
+            timeout(wait, recv.read_exact(chunk))
+                .await
+                .context("message payload stalled")??;
+        }
         Ok(data)
     })
     .await
@@ -2107,7 +2123,9 @@ impl ReplicaClient<'_> {
             self.alternatives(peer)?
         };
         let conn = timeout(
-            Duration::from_secs(2),
+            self.direct_peers
+                .polls
+                .timeout(self.replica.ticket.share, peer.id),
             routed_dial(
                 endpoint,
                 peer,
@@ -2507,7 +2525,12 @@ impl ReplicaClient<'_> {
     }
 
     pub async fn announce(&self, hosts: &[String], offset: usize) -> Result<()> {
-        let endpoint = endpoint(self.identity.clone(), None).await?;
+        let listener = self.direct_peers.listener.read().unwrap().clone();
+        let persistent = listener.is_some();
+        let endpoint = match listener {
+            Some(ep) => ep,
+            None => endpoint(self.identity.clone(), None).await?,
+        };
         let result = async {
             if !self.origin.is_repository() {
                 let _ = self.connect(&endpoint, self.origin, hosts).await;
@@ -2523,64 +2546,10 @@ impl ReplicaClient<'_> {
             Ok(())
         }
         .await;
-        endpoint.close().await;
+        if !persistent {
+            endpoint.close().await;
+        }
         result
-    }
-
-    // Poll a rotating set of neighbors. Prefer connected devices so a retired
-    // member cannot delay each scan. On restart try the persisted routes.
-    pub async fn repository_changes(
-        &self,
-        hosts: &[String],
-        directory_only: bool,
-    ) -> Result<Vec<crate::changes::Change>> {
-        let active = self.group()?.connected();
-        let mut targets = self.presence_targets(hosts.to_vec())?;
-        if targets.iter().any(|(peer, _)| active.contains(&peer.id)) {
-            targets.retain(|(peer, _)| active.contains(&peer.id));
-        }
-        if targets.is_empty() {
-            return Ok(Vec::new());
-        }
-        let offset = (crate::storage::now() / 3000) as usize % targets.len();
-        targets.rotate_left(offset);
-        let catalog = Catalog::open(self.state)?;
-        let view = catalog.member_view()?;
-        let ep = endpoint(self.identity.clone(), None).await?;
-        let poll = |target: Option<(Peer, Vec<String>)>, images: bool| {
-            let ep = &ep;
-            let view = &view;
-
-            async move {
-                let Some((peer, hosts)) = target else {
-                    return Ok(Vec::new());
-                };
-                let conn = self.connect(ep, peer, &hosts).await?;
-                let edits = self.read_changes(&conn, Some(view)).await?;
-                if images && !directory_only {
-                    let entries = Catalog::open(self.state)?
-                        .replica_index(self.replica.ticket.share)?
-                        .1;
-                    image_index::sync(&conn, self.state, &entries).await;
-                }
-                anyhow::Ok(edits)
-            }
-        };
-        let mut targets = targets.into_iter();
-        let (a, b, c) = tokio::join!(
-            poll(targets.next(), true),
-            poll(targets.next(), false),
-            poll(targets.next(), false)
-        );
-        ep.close().await;
-        let mut changes = Vec::new();
-        for result in [a, b, c] {
-            match result {
-                Ok(batch) => changes.extend(batch),
-                Err(error) => eprintln!("Peer index unavailable: {error:#}"),
-            }
-        }
-        Ok(changes)
     }
 
     async fn read_changes(

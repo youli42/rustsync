@@ -1,0 +1,31 @@
+[Unit]
+Description=RustSync peer and management API
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=rustsync
+Group=rustsync
+EnvironmentFile=/etc/rustsync/listen
+ExecStart=/usr/local/bin/rustsync daemon --bind ${PEER} --web ${WEB}
+Restart=on-failure
+RestartSec=8
+TimeoutStopSec=40
+UMask=0077
+StateDirectory=rustsync
+StateDirectoryMode=0700
+RuntimeDirectory=rustsync
+RuntimeDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ReadWritePaths=/srv/rustsync
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

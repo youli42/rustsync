@@ -128,8 +128,51 @@ pub struct Preview {
     pub jpeg: Vec<u8>,
 }
 
+/// Automatic jobs back off after consecutive failed polls. Manual runs never wait.
+#[derive(Default)]
+pub struct SyncBackoff {
+    failures: u32,
+    until: Option<std::time::Instant>,
+}
+
+impl SyncBackoff {
+    pub fn due(&self) -> bool {
+        self.until
+            .is_none_or(|deadline| std::time::Instant::now() >= deadline)
+    }
+
+    pub fn record(&mut self, report: Option<&FolderSyncReport>) {
+        if report.is_some_and(|r| r.peers.attempted == 0 || r.peers.succeeded > 0) {
+            *self = Self::default();
+            return;
+        }
+        self.failures = (self.failures + 1).min(4);
+        self.until = Some(std::time::Instant::now() + network::reconnect_delay(self.failures));
+    }
+}
+
+/// Results of this index poll only. Offline edits remain valid without a reply.
+#[derive(Clone, Copy, Default, Serialize, Debug, PartialEq, Eq)]
+pub struct PeerSync {
+    pub attempted: usize,
+    pub succeeded: usize,
+    pub reused: usize,
+}
+
+impl PeerSync {
+    pub fn warning(self) -> Option<&'static str> {
+        match (self.attempted, self.succeeded) {
+            (0, _) => Some("暂无可查询的对端，仅使用本地索引"),
+            (_, 0) => Some("对端均未响应，仅使用本地索引"),
+            (a, b) if b < a => Some("部分对端未响应"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct FolderSyncReport {
+    pub peers: PeerSync,
     pub files: usize,
     /// Bytes received as file data, excluding protocol framing and thumbnails.
     pub downloaded_bytes: u64,
@@ -213,6 +256,7 @@ impl PublishedShare {
 }
 
 pub struct ReplicaRegistration {
+    peers: network::DirectPeers,
     router: network::Router,
     state: PathBuf,
     subscriptions: tokio::task::JoinHandle<()>,
@@ -224,6 +268,7 @@ impl Drop for ReplicaRegistration {
         self.router.replicas.write().unwrap().remove(&self.state);
         self.subscriptions.abort();
         self.announcements.abort();
+        self.peers.polls.clear();
     }
 }
 
@@ -824,6 +869,7 @@ impl Receiver {
         let state = folder::metadata_directory(directory)?;
         let mut receiver = self.clone();
         receiver.state = state;
+        receiver.direct_peers.polls = Default::default();
         Ok(receiver)
     }
 
@@ -846,6 +892,7 @@ impl Receiver {
             }
         });
         ReplicaRegistration {
+            peers: self.direct_peers.clone(),
             router: self.router.clone(),
             state: self.state.clone(),
             subscriptions,
@@ -1030,8 +1077,19 @@ impl Receiver {
             self.direct_peers.presence.maintain();
             while let Some(result) = links.try_join_next() {
                 if let Ok(id) = result {
+                    let (id, elapsed) = id;
                     active.remove(&id);
-                    retry_at.insert(id, tokio::time::Instant::now() + Duration::from_secs(5));
+                    let failures = if elapsed >= Duration::from_secs(30) {
+                        0
+                    } else {
+                        retry_at
+                            .get(&id)
+                            .map_or(0u32, |&(_, n)| n)
+                            .saturating_add(1)
+                            .min(5)
+                    };
+                    let delay = network::reconnect_delay(failures);
+                    retry_at.insert(id, (tokio::time::Instant::now() + delay, failures));
                 }
             }
             let Ok(catalog) = Catalog::open(&self.state) else {
@@ -1075,7 +1133,7 @@ impl Receiver {
                 }
                 if retry_at
                     .get(&peer.id)
-                    .is_none_or(|retry| *retry <= tokio::time::Instant::now())
+                    .is_none_or(|(retry, _)| *retry <= tokio::time::Instant::now())
                     && active.insert(peer.id)
                 {
                     member_links += usize::from(member);
@@ -1088,6 +1146,7 @@ impl Receiver {
                     let reverse_state =
                         (!member && self.state != self.identity_state).then(|| self.state.clone());
                     links.spawn(async move {
+                        let started = tokio::time::Instant::now();
                         let _ = network::follow_presence(
                             identity,
                             peer,
@@ -1098,7 +1157,7 @@ impl Receiver {
                             reverse_state,
                         )
                         .await;
-                        peer.id
+                        (peer.id, started.elapsed())
                     });
                 }
             }
@@ -1169,7 +1228,7 @@ impl Receiver {
         connection: &str,
         hosts: Option<&[String]>,
     ) -> Result<FolderSyncReport> {
-        let (peer, mut entries) = self.sync_connection(connection, hosts, false).await?;
+        let (peer, mut entries, peers) = self.sync_connection(connection, hosts, false).await?;
         entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         let mut catalog = Catalog::open(&self.state)?;
         let mut downloaded_bytes = 0_u64;
@@ -1182,6 +1241,7 @@ impl Receiver {
         }
         catalog.check_index(peer, &entries)?;
         Ok(FolderSyncReport {
+            peers,
             files: entries.len(),
             downloaded_bytes,
         })
@@ -1192,7 +1252,7 @@ impl Receiver {
         connection: &str,
         host_override: Option<&[String]>,
         force: bool,
-    ) -> Result<(network::Peer, Vec<catalog::FileEntry>)> {
+    ) -> Result<(network::Peer, Vec<catalog::FileEntry>, PeerSync)> {
         self.read_directory(connection, host_override, force, false)
             .await
     }
@@ -1203,7 +1263,7 @@ impl Receiver {
         host_override: Option<&[String]>,
         force: bool,
         directory_only: bool,
-    ) -> Result<(network::Peer, Vec<catalog::FileEntry>)> {
+    ) -> Result<(network::Peer, Vec<catalog::FileEntry>, PeerSync)> {
         let connection = connection.trim();
         let (peer, mut hosts, token) = if let Some(code) = share_code::decode(connection)? {
             if let Some(route) = code.inviter {
@@ -1222,7 +1282,7 @@ impl Receiver {
         }
         let hosts = hosts::normalize(&hosts)?;
         let save_hosts = host_override.is_some() || !hosts.is_empty();
-        let entries = self
+        let (entries, peers) = self
             .refresh_index(
                 peer,
                 false,
@@ -1232,7 +1292,7 @@ impl Receiver {
                 directory_only,
             )
             .await?;
-        Ok((peer, entries))
+        Ok((peer, entries, peers))
     }
 
     pub fn set_predefined_hosts(&self, pairing: &str, hosts: &[String]) -> Result<Vec<String>> {
@@ -1255,7 +1315,7 @@ impl Receiver {
         token: Option<[u8; 32]>,
         force: bool,
         directory_only: bool,
-    ) -> Result<Vec<catalog::FileEntry>> {
+    ) -> Result<(Vec<catalog::FileEntry>, PeerSync)> {
         // 串行化同一状态目录的索引同步，包括其他进程。缩略图从检查缓存到
         // 提交索引之间，不能被另一轮同步的垃圾回收删除。
         let state = self.state.clone();
@@ -1280,9 +1340,8 @@ impl Receiver {
                 peer.share.context("missing repository ID")?,
                 client.identity.public(),
             )?;
-            let changes = client
-                .repository_changes(&predefined_hosts, directory_only)
-                .await?;
+            let (changes, peers) =
+                Box::pin(client.repository_changes(&predefined_hosts, directory_only)).await?;
             let entries = if changes.is_empty() && host_override.is_none() {
                 catalog.replica_index(replica.ticket.share)?.1
             } else {
@@ -1291,7 +1350,7 @@ impl Receiver {
             if let Err(error) = catalog.collect_garbage(&self.state) {
                 eprintln!("Cache cleanup skipped: {error:#}");
             }
-            return Ok(entries);
+            return Ok((entries, peers));
         }
         let origin = network::fetch_index(
             Catalog::open(&self.identity_state)?.identity()?,
@@ -1309,6 +1368,11 @@ impl Receiver {
         )
         .await;
         let offline = origin.is_err();
+        let mut peers = PeerSync {
+            attempted: 1,
+            succeeded: usize::from(!offline),
+            reused: 0,
+        };
         let mut fetched = match (origin, previous.clone()) {
             (Ok(fetched), _) => fetched,
             (Err(error), None) => return Err(error),
@@ -1325,7 +1389,9 @@ impl Receiver {
                         .find(|candidate| !explored.contains(&candidate.id))
                 {
                     explored.insert(candidate.id);
+                    peers.attempted += 1;
                     if let Ok(mut index) = client.index(candidate).await {
+                        peers.succeeded += 1;
                         changes.append(&mut index.changes);
                         if best
                             .as_ref()
@@ -1402,7 +1468,7 @@ impl Receiver {
         if let Err(error) = catalog.collect_garbage(&self.state) {
             eprintln!("Cache cleanup skipped: {error:#}");
         }
-        Ok(fetched.entries)
+        Ok((fetched.entries, peers))
     }
 
     /// 下载时发现发布端内容和索引不一致，就刷新索引再试一次。

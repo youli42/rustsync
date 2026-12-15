@@ -34,9 +34,46 @@ fn header_size(hops: usize) -> usize {
 fn addr(id: &Id) -> CustomAddr {
     CustomAddr::from_parts(KIND, id)
 }
+#[derive(Debug)]
+struct Channel {
+    tx: Tx,
+    conn: Connection,
+    since: std::time::Instant,
+    loss: Loss,
+    rtt: u16,
+}
+
+// Sample deltas instead of lifetime ratios so a recovered link can win again.
+// Keep this local: changing the signed report format would partition old peers.
+#[derive(Debug, Default)]
+struct Loss {
+    sent: u64,
+    lost: u64,
+    penalty: u32,
+}
+
+impl Loss {
+    fn sample(&mut self, sent: u64, lost: u64) {
+        let packets = sent.saturating_sub(self.sent);
+        if packets >= 8 {
+            let missing = lost.saturating_sub(self.lost).min(packets);
+            let sample = missing.saturating_mul(1200) / packets;
+            self.penalty = (self.penalty + sample as u32) / 2;
+            self.sent = sent;
+            self.lost = lost;
+        }
+    }
+}
+
+impl Channel {
+    fn cost(&self) -> u32 {
+        self.rtt as u32 + self.loss.penalty
+    }
+}
+
 #[derive(Debug, Default)]
 struct Plane {
-    links: BTreeMap<EndpointId, BTreeMap<usize, (Tx, Connection, std::time::Instant)>>,
+    links: BTreeMap<EndpointId, BTreeMap<usize, Channel>>,
     routes: BTreeMap<Id, Vec<EndpointId>>,
     inbound: Option<Tx>,
     seen: std::collections::HashSet<blake3::Hash>,
@@ -46,7 +83,11 @@ struct Plane {
 
 impl Plane {
     fn direct(&self, next: &EndpointId) -> Option<Tx> {
-        self.links.get(next)?.values().next().map(|v| v.0.clone())
+        self.links
+            .get(next)?
+            .values()
+            .min_by_key(|c| c.cost())
+            .map(|c| c.tx.clone())
     }
     // A frame contains the hop count, source, ordered next hops and one
     // opaque QUIC datagram. Pin the path for one packet only: a retransmit
@@ -78,10 +119,9 @@ impl Plane {
             return None;
         }
         let sender = if let Some(next) = path.get(at + 1) {
-            let [neighbor] = self.routes.get(next)?.as_slice() else {
-                return None;
-            };
-            (self.direct(neighbor)?, true)
+            // A source route specifies a physical edge. Our own preferred
+            // route to the same neighbor may use a different relay.
+            (self.direct(&EndpointId::from_bytes(next).ok()?)?, true)
         } else {
             (self.inbound.clone()?, false)
         };
@@ -261,17 +301,26 @@ impl Shared {
             .collect()
     }
     pub(super) fn stats(&self) -> Stats {
-        let data = self.mesh.data.lock().unwrap();
+        let mut data = self.mesh.data.lock().unwrap();
         let links = data
             .links
-            .iter()
+            .iter_mut()
             .filter_map(|(id, channels)| {
-                let (_, conn, since) = channels.values().next()?;
-                let paths = conn.paths();
+                for channel in channels.values_mut() {
+                    let stats = channel.conn.stats();
+                    channel.loss.sample(stats.sent_packets, stats.lost_packets);
+                    channel.rtt = channel
+                        .conn
+                        .paths()
+                        .iter()
+                        .find(|p| p.is_selected())
+                        .map_or(100, |p| p.rtt().as_millis().clamp(1, 65535) as u16);
+                }
+                let channel = channels.values().min_by_key(|c| c.cost())?;
+                let since = channel.since;
+                let paths = channel.conn.paths();
                 let selected = paths.iter().find(|p| p.is_selected());
-                let ms = selected
-                    .as_ref()
-                    .map_or(100, |p| p.rtt().as_millis().clamp(1, 65535) as u16);
+                let ms = channel.rtt;
                 let observed = selected.and_then(|p| match p.remote_addr() {
                     TransportAddr::Ip(a) => Some(*a),
                     _ => None,
@@ -296,18 +345,23 @@ impl Shared {
     fn metric(&self, from: EndpointId, to: EndpointId) -> Option<&Metric> {
         self.reports.get(&from)?.mesh.as_ref()?.stats.links.get(&to)
     }
-    // Positive edge weights, reciprocal signed adjacency, pinned one-hop links.
+    // Positive edge weights, reciprocal signed adjacency, measured first hop.
     // Charge a small switching cost to keep near-equal paths stable.
     pub(super) fn rebuild(&self) {
         use std::cmp::Reverse;
         let mut plane = self.mesh.data.lock().unwrap();
         let mut queue = std::collections::BinaryHeap::new();
         let mut routes = BTreeMap::new();
-        for &v in plane.links.keys() {
-            let ms = self
-                .metric(self.ticket.member, v)
-                .map_or(100, |m| m.ms as u32);
-            queue.push(Reverse((ms, v, vec![v])));
+        for (&v, channels) in &plane.links {
+            let Some(cost) = channels.values().map(Channel::cost).min() else {
+                continue;
+            };
+            let switch = if plane.routes.get(v.as_bytes()).is_some_and(|p| p.len() > 1) {
+                12
+            } else {
+                0
+            };
+            queue.push(Reverse((cost + switch, v, vec![v])));
         }
         while let Some(Reverse((cost, v, path))) = queue.pop() {
             if routes.contains_key(v.as_bytes()) {
@@ -323,7 +377,6 @@ impl Shared {
             let bandwidth = 16384u32.checked_div(ad.stats.kib).unwrap_or_default();
             for (&next, link) in &ad.stats.links {
                 if next == self.ticket.member
-                    || plane.links.contains_key(&next)
                     || routes.contains_key(next.as_bytes())
                     || self.metric(next, v).is_none()
                 {
@@ -541,7 +594,13 @@ impl Group {
                 ensure!(channels.len() < 4, "too many parallel neighbor connections");
                 channels.insert(
                     conn.stable_id(),
-                    (tx, conn.clone(), std::time::Instant::now()),
+                    Channel {
+                        tx,
+                        conn: conn.clone(),
+                        since: std::time::Instant::now(),
+                        loss: Loss::default(),
+                        rtt: 100,
+                    },
                 );
             }
             s.publish(now());
@@ -602,6 +661,19 @@ mod tests {
     use super::*;
     use tokio::task::JoinSet;
     #[test]
+    fn loss_penalty_recovers_and_ignores_small_samples() {
+        let mut loss = Loss::default();
+        loss.sample(5, 3);
+        assert_eq!(loss.penalty, 0);
+        loss.sample(100, 60);
+        assert!(loss.penalty > 200);
+        for i in 2..=7 {
+            loss.sample(i * 100, 60);
+        }
+        assert!(loss.penalty < 12);
+    }
+
+    #[test]
     fn reject_loops_replayed_frames_and_wrong_ingress() {
         let [src, via, dst] = [[1; 32], [2; 32], [3; 32]];
         let mut plane = Plane {
@@ -659,6 +731,59 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn high_loss_neighbor_can_use_relay_then_recover() {
+        let root = SecretKey::generate();
+        let share = [2; 32];
+        let (a, b, c) = tokio::join!(
+            Node::new(&root, share),
+            Node::new(&root, share),
+            Node::new(&root, share)
+        );
+        let mut tasks = JoinSet::new();
+        a.link(&b, &mut tasks).await;
+        b.link(&c, &mut tasks).await;
+        a.link(&c, &mut tasks).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for node in [&a, &b, &c] {
+                while node
+                    .group
+                    .subscribe()
+                    .0
+                    .first()
+                    .is_none_or(|r| r.links().len() != 2)
+                {
+                    tokio::task::yield_now().await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        for peer in [&b, &c] {
+            for report in peer.group.subscribe().0 {
+                a.group.receive(report).unwrap();
+            }
+        }
+        let groups = a.group.hub.groups.lock().unwrap();
+        let local = &groups[&share];
+        let set_loss = |penalty| {
+            {
+                let mut plane = local.mesh.data.lock().unwrap();
+                for (id, channels) in &mut plane.links {
+                    for channel in channels.values_mut() {
+                        channel.rtt = 10;
+                        channel.loss.penalty = if *id == c.id() { penalty } else { 0 };
+                    }
+                }
+            }
+            local.rebuild();
+            local.mesh.data.lock().unwrap().routes[c.id().as_bytes()].clone()
+        };
+        assert_eq!(set_loss(0), vec![c.id()]);
+        assert_eq!(set_loss(700), vec![b.id(), c.id()]);
+        assert_eq!(set_loss(0), vec![c.id()]);
+    }
+
     #[tokio::test]
     async fn encrypted_three_node_stream() {
         let root = SecretKey::generate();

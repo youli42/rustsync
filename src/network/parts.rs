@@ -369,35 +369,40 @@ impl ReplicaClient<'_> {
         // Each retry uses fewer sources and requests only still missing chunks.
         loop {
             let masks = masks(self.state, &entry.hash, &plan, sources.len(), false)?;
-            let mut jobs = JoinSet::new();
-            for ((peer, mut source), mask) in sources.drain(..).zip(masks) {
-                let state = self.state.to_owned();
+            // Keep the three lanes in the parent future. Aborting a JoinSet only
+            // requests cancellation: a worker can still commit another SQLite
+            // batch after a restarted receiver has already sampled the cache.
+            let mut lanes = std::mem::take(&mut sources).into_iter().zip(masks);
+            let receive_lane = |lane: Option<((Peer, Source), Vec<u8>)>| async move {
+                let ((peer, mut source), mask) = lane?;
                 let transfer = self.direct_peers.transfers.start(
                     &self.origin.folder_id(),
                     source.conn.remote_id(),
                     entry,
                     false,
                 );
-                let target = entry.hash.clone();
-                jobs.spawn(async move {
-                    let result = receive(
-                        &state,
-                        &target,
-                        &source.plan,
-                        &mask,
-                        &mut source.send,
-                        &mut source.recv,
-                        &transfer,
-                    )
-                    .await;
-                    let _ = source.send.finish();
-                    (peer, result, transfer)
-                });
-            }
+                let result = receive(
+                    self.state,
+                    &entry.hash,
+                    &source.plan,
+                    &mask,
+                    &mut source.send,
+                    &mut source.recv,
+                    &transfer,
+                )
+                .await;
+                let _ = source.send.finish();
+                Some((peer, result, transfer))
+            };
+            let (a, b, c) = tokio::join!(
+                Box::pin(receive_lane(lanes.next())),
+                Box::pin(receive_lane(lanes.next())),
+                Box::pin(receive_lane(lanes.next())),
+            );
+            debug_assert!(lanes.next().is_none());
             let mut survivors = Vec::new();
             let mut failed = false;
-            while let Some(result) = jobs.join_next().await {
-                let (peer, outcome, transfer) = result?;
+            for (peer, outcome, transfer) in [a, b, c].into_iter().flatten() {
                 bytes += transfer.bytes();
                 if outcome.is_ok() {
                     survivors.push(peer);

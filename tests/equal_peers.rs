@@ -395,3 +395,43 @@ async fn queued_policy_changes_survive_cancellation_and_member_restart() -> anyh
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn index_session_reuse_pause_and_offline_reporting() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let addr = "127.0.0.1:0".parse()?;
+    let (a, fa) = device(temp.path(), "a");
+    let (b, fb) = device(temp.path(), "b");
+    let _an = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    let key = fa.create_repository().await?;
+    let sa = fa.serve();
+    fb.join_repository(&fa.share_code(ShareCodeKind::Temporary).await?)
+        .await?;
+    let sb = fb.serve();
+    let first = Box::pin(fb.sync(&key, true, false)).await?;
+    assert_eq!(first.peers.succeeded, 1);
+    let second = Box::pin(fb.sync(&key, true, false)).await?;
+    assert_eq!(second.peers.reused, 1);
+    assert!(second.peers.warning().is_none());
+    drop(sb);
+    let _registered = fb.serve();
+    assert_eq!(Box::pin(fb.sync(&key, true, false)).await?.peers.reused, 0);
+    drop(sa);
+    fs::write(fb.directory.join("offline.txt"), b"pending")?;
+    let cached = Box::pin(fb.sync(&key, true, false)).await?;
+    assert_eq!(cached.peers.attempted, 1);
+    assert_eq!(cached.peers.succeeded, 0);
+    assert!(cached.peers.warning().is_some());
+    assert_eq!(cached.files, 1);
+    let mut backoff = rustsync::SyncBackoff::default();
+    backoff.record(Some(&cached));
+    assert!(!backoff.due());
+    let _online = fa.serve();
+    let recovered = Box::pin(fb.sync(&key, true, true)).await?;
+    backoff.record(Some(&recovered));
+    assert!(backoff.due());
+    Box::pin(fa.sync(&key, true, true)).await?;
+    assert_eq!(fs::read(fa.directory.join("offline.txt"))?, b"pending");
+    Ok(())
+}
