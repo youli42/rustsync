@@ -380,6 +380,19 @@ pub(super) async fn dial(
         "blocked physical edge"
     );
     let mut addr = EndpointAddr::new(peer.id).with_ip_addr(peer.addr);
+    // With no established path iroh sends the same QUIC Initial over every
+    // candidate. A multi-homed peer can receive it over both the LAN and a
+    // tunnel. Give the advertised address a head start, but keep fallbacks
+    // for stale addresses. Only the authenticated winner receives an RPC.
+    if !predefined_hosts.is_empty()
+        && let Ok(Ok(conn)) = timeout(
+            Duration::from_millis(350),
+            endpoint.connect(addr.clone(), PROTOCOL),
+        )
+        .await
+    {
+        return select_share(conn, peer).await;
+    }
     for resolved in hosts::resolve(predefined_hosts, peer.addr.port()).await {
         addr = addr.with_ip_addr(resolved);
     }
