@@ -282,6 +282,7 @@ impl Request {
         unsafe { CfExecute(&info, &mut params) }.map_err(message)
     }
     fn fetch(&mut self, ctx: &Context, id: Identity) -> Result<()> {
+        ctx.repo.upgrade().ok_or("仓库已关闭")?.require_running()?;
         let file = ctx
             .files
             .lock()
@@ -1225,6 +1226,9 @@ pub fn schedule(repo: &Arc<Repository>) {
     let Ok(guard) = repo.cloud.gate.clone().try_lock_owned() else {
         return;
     };
+    if repo.paused() {
+        return;
+    }
     let Some(conn) = repo.cloud.connection.lock().unwrap().clone() else {
         return;
     };
@@ -1386,6 +1390,7 @@ pub(super) async fn switch(
     let _sync = repo.sync.lock().await;
     let _policy = repo.policy_changes.lock().await;
     let gate = repo.cloud.gate.lock().await;
+    repo.require_running()?;
     let current = repo.folder.storage_kind().map_err(message)?;
     let pending = repo.folder.pending_storage().map_err(message)?;
     if pending.is_some_and(|p| p != target) {
@@ -1489,6 +1494,7 @@ pub(super) fn mounted(repo: &Repository) -> Result<Option<PathBuf>> {
 
 #[derive(serde::Serialize)]
 pub struct View {
+    paused: bool,
     automatic: bool,
     cache_bytes: u64,
     path: Option<String>,
@@ -1583,6 +1589,7 @@ async fn handle_action(
             restore_root(&repo, None).await?;
         }
         "refresh" => {
+            repo.require_running()?;
             let gate = repo.cloud.gate.lock().await;
             if repo.cloud.connection.lock().unwrap().is_none() {
                 start(repo.clone(), root.clone().ok_or("未启用按需浏览")?, false).await?;
@@ -1606,6 +1613,7 @@ async fn handle_action(
     let connection = repo.cloud.connection.lock().unwrap();
     let (count, error) = repo.cloud.status.lock().unwrap().clone();
     Ok(View {
+        paused: repo.paused(),
         automatic: root.as_ref() == Some(&repo.folder.directory),
         cache_bytes: repo.folder.range_cache_size(),
         path: root.map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string()),

@@ -1422,6 +1422,36 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
   assert.equal(ui.byId('explorerDetails').hidden, true);
 });
 
+test('只暂停指定仓库，暂停期间不允许强制同步，恢复后重新启用', async () => {
+  const a = share('A', []), b = share('B', []);
+  const ui = desktop([a,b], 'Win32');
+  const calls = [];
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd,args) => {
+    if (cmd === 'storage_options') return {kind:'files', supports_blocks:true};
+    if (cmd === 'index_sizes') return [0,0];
+    if (cmd === 'explorer_view') return {automatic:true, path:'C:/a', connected:true, paused:a.paused};
+    if (cmd === 'set_sync_paused') {
+      calls.push([args.id,args.paused]);
+      a.paused=args.paused;
+      return;
+    }
+    return invoke(cmd,args);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  assert.equal(ui.byId('pauseSync').textContent,'暂停同步');
+  await ui.toggleSyncPause();
+  assert.equal(ui.byId('pauseSync').textContent,'恢复同步');
+  assert.equal(ui.byId('forceSyncNow').disabled,true);
+  assert.equal(ui.state.repos[1].paused,false);
+  assert.equal(await ui.forceSync(),false);
+  await ui.toggleSyncPause();
+  assert.equal(ui.byId('pauseSync').textContent,'暂停同步');
+  assert.equal(ui.byId('forceSyncNow').disabled,false);
+  assert.deepEqual(calls,[['A',true],['A',false]]);
+  assert.ok(!ui.calls.some(c => ['sync_folder','stop_share'].includes(c.command)));
+});
+
 test('Windows 普通文件使用工作目录，断线只重连，不要求选择新目录', async () => {
   const ui = desktop([share('A', [])], 'Win32');
   const el = ui.byId, invoke = ui.core.invoke, actions = [];

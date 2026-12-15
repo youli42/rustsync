@@ -77,7 +77,7 @@ function shareMembers(shareId, known, names = {}) {
   return [...ids].map(peerId => ({ peerId, name: names[peerId] || '成员 ' + peerId.slice(0, 8) }));
 }
 
-function repository(backendId, directory, records, { peers = [], inventoryTimes = {}, shareId, pairing, backupDeleted, syncMode, directories } = {}) {
+function repository(backendId, directory, records, { peers = [], inventoryTimes = {}, shareId, pairing, backupDeleted, syncMode, paused = false, directories } = {}) {
   if (!repoIds.has(backendId)) repoIds.set(backendId, 'repo-' + (repoIds.size + 1));
   const id = repoIds.get(backendId);
   const name = directory.replace(/^\\\\\?\\/, '').split(/[\\/]/).filter(Boolean).at(-1) ?? directory;
@@ -112,7 +112,7 @@ function repository(backendId, directory, records, { peers = [], inventoryTimes 
     devices.push({ id: peerId, peerId, name, reported: inventoryTimes[peerId], ...connectionState(shareId, peerId) });
   }
   return {
-    id, backendId, name, pairing, backupDeleted, syncMode,
+    id, backendId, name, pairing, backupDeleted, syncMode, paused,
     backend: 'local', blockStorage: false, localPath: directory.replace(/^\\\\\?\\/, ''), encrypted: true,
     repoPassword: '', shareId, expandedInSidebar: previous?.expandedInSidebar ?? true,
     devices,
@@ -142,9 +142,9 @@ function showExplorerActions() {
 
 function updateRepositories(preferred) {
   showExplorerActions();
-  state.repos = folders.map(({ id, directory, index, backup_deleted, sync_mode }) =>
+  state.repos = folders.map(({ id, directory, index, backup_deleted, sync_mode, paused }) =>
     repository(id, directory, index.files, {
-      backupDeleted: backup_deleted, syncMode: sync_mode, directories: index.directories,
+      backupDeleted: backup_deleted, syncMode: sync_mode, paused, directories: index.directories,
       pairing: index.peer, shareId: id, inventoryTimes: index.inventory_times,
       peers: shareMembers(id, index.peers ?? [], index.member_names),
     }));
@@ -1076,10 +1076,30 @@ async function submitIpConnect() {
   }
 }
 
+const pauseRequests = new Set();
+async function toggleSyncPause(id = state.activeRepoId) {
+  closeRepoMenus();
+  const repo = state.repos.find(item => item.id === id);
+  if (!repo || pauseRequests.has(id)) return;
+  const paused = !repo.paused;
+  pauseRequests.add(id);
+  if (getActiveRepo().id === id) byId('pauseSync').disabled = true;
+  try {
+    await invoke('set_sync_paused', { id: repo.backendId, paused });
+    await loadFolders();
+    toasts.success(repo.name + (paused ? ' 已暂停同步' : ' 已恢复同步'));
+  } catch (error) {
+    notices.error(paused ? '暂停同步失败' : '恢复同步失败', error);
+  } finally {
+    pauseRequests.delete(id);
+    if (getActiveRepo().id === id) renderRepoSettings();
+  }
+}
+
 async function forceSync(id = state.activeRepoId) {
   closeRepoMenus();
   const repo = state.repos.find(item => item.id === id);
-  if (!repo || syncing.has(id)) return false;
+  if (!repo || repo.paused || syncing.has(id)) return false;
   syncing.add(id);
   renderTransferBar();
   try {
@@ -1443,7 +1463,7 @@ async function explorerAction(view, action = 'status') {
     if (!result.path || result.automatic) byId('explorerConfirm').hidden = true;
     byId('explorerPath').textContent = result.path ?? '';
     byId('explorerRefresh').textContent = result.connected ? '刷新' : '重连';
-    byId('explorerStatus').textContent = result.error ||
+    byId('explorerStatus').textContent = result.paused ? '已暂停同步' : result.error ||
       (!result.connected ? '未连接，请重连' : result.busy ? '正在更新…' : '已连接 · ' + result.count + ' 个文件');
     if (result.path) {
       view.explorerTimer = setTimeout(() => void explorerAction(view), result.busy ? 1200 : 6000);
@@ -1470,6 +1490,13 @@ function renderRepoSettings() {
   const repo = getActiveRepo();
   if (!repo.id) return;
   byId('settingsRepoName').textContent = repo.name;
+  byId('pauseSync').textContent = repo.paused ? '恢复同步' : '暂停同步';
+  byId('pauseSync').disabled = pauseRequests.has(repo.id);
+  byId('pauseHint').textContent = repo.paused
+    ? '已暂停。可继续编辑本机文件，恢复后再同步。未下载的云文件暂时无法读取。'
+    : '暂停后保留仓库和本机文件。已开始的传输可能会先完成。';
+  byId('forceSyncNow').disabled = repo.paused;
+  byId('explorerRefresh').hidden = repo.paused;
   const images = collectAllFiles(repo.files).filter(item => ['jpg', 'jpeg', 'png'].includes(item.ext));
   const previews = images.filter(item => item.hasPreview).length;
   const sizes = images.filter(item => item.meta['图片分辨率']).length;
@@ -2075,7 +2102,7 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 
 const actions = {
   startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, openFileHistory, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
-  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync,
+  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, toggleSyncPause,
   cancelDownload, stopFolderDownloads,
   batchPinSelected,
 };

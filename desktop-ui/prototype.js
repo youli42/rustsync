@@ -328,7 +328,7 @@
               </button>
               <div class="flex items-center gap-1.5 shrink-0">
                 ${repo.blockStorage && repo.repoPassword ? '<i data-lucide="key-round" class="w-3 h-3 text-amber-500/80" title="已设仓库密码"></i>' : ''}
-                <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="在线设备 / 全部设备（含本机）">在线 ${onlineCount}/${repo.devices.length}</span>
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="在线设备 / 全部设备（含本机）">${repo.paused ? '已暂停' : '在线 ' + onlineCount + '/' + repo.devices.length}</span>
               </div>
               <details class="repo-menu relative shrink-0" data-repo-id="${repo.id}" ${openMenu === repo.id ? 'open' : ''}>
                 <summary class="list-none cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-700" aria-label="${escapeText(repo.name)}的仓库菜单" title="仓库菜单">
@@ -344,7 +344,10 @@
                   <button type="button" data-on-click="setRepoAvailability('${repo.id}', 'online')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>释放本地空间
                   </button>
-                  <button type="button" data-on-click="forceSync('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <button type="button" data-on-click="toggleSyncPause('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                    <i data-lucide="${repo.paused ? 'play' : 'pause'}" class="w-3.5 h-3.5"></i>${repo.paused ? '恢复同步' : '暂停同步'}
+                  </button>
+                  <button type="button" ${repo.paused ? 'disabled' : ''} data-on-click="forceSync('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>强制同步
                   </button>
                   <button type="button" data-on-click="openRepoSettings('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">

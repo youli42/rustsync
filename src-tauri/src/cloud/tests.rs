@@ -247,6 +247,42 @@ fn working_tree_roundtrip() {
                     && f.local
                     && f.content_hash == blake3::hash(&data).to_string())
         );
+        super::super::change_pause(&desktop, &id, true)
+            .await
+            .unwrap();
+        assert!(repo.paused());
+        assert!(repo.sync(true).await.is_err());
+        let prefs: super::super::Preferences =
+            serde_json::from_slice(&fs::read(&desktop.settings_path).unwrap()).unwrap();
+        assert!(prefs.paused.contains(&id));
+        assert!(
+            handle_action(&desktop, id.clone(), "status".into(), None)
+                .await
+                .unwrap()
+                .paused
+        );
+        assert!(
+            handle_action(&desktop, id.clone(), "refresh".into(), None)
+                .await
+                .is_err()
+        );
+        fs::write(&local, b"paused edit").unwrap();
+        assert_ne!(inspect(&local).InSyncState, CF_IN_SYNC_STATE_IN_SYNC);
+        // Normal process exit disconnects but keeps the Windows registration.
+        // Reopening while paused must preserve the local edit and exclusion.
+        drop(repo.cloud.connection.lock().unwrap().take());
+        restore_root(&repo, None).await.unwrap();
+        assert!(repo.paused());
+        assert_eq!(fs::read(&local).unwrap(), b"paused edit");
+        assert_ne!(inspect(&local).InSyncState, CF_IN_SYNC_STATE_IN_SYNC);
+        assert_eq!(inspect(&internal).PinState, CF_PIN_STATE_EXCLUDED);
+        super::super::change_pause(&desktop, &id, false)
+            .await
+            .unwrap();
+        assert!(!repo.paused());
+        repo.sync(true).await.unwrap();
+        refresh().await;
+        assert_eq!(inspect(&local).InSyncState, CF_IN_SYNC_STATE_IN_SYNC);
         // Without another reachable copy an Explorer release must be rejected.
         drop(_share);
         set_pin(&local, CF_PIN_STATE_UNPINNED);
@@ -256,9 +292,9 @@ fn working_tree_roundtrip() {
         drop(repo.cloud.gate.lock().await);
         assert!(repo.cloud.status.lock().unwrap().1.is_some());
         assert_ne!(inspect(&local).PinState, CF_PIN_STATE_UNPINNED);
-        assert_eq!(fs::read(&local).unwrap(), b"keep");
+        assert_eq!(fs::read(&local).unwrap(), b"paused edit");
         stop(&desktop, &id).await.unwrap();
-        assert_eq!(fs::read(&local).unwrap(), b"keep");
+        assert_eq!(fs::read(&local).unwrap(), b"paused edit");
         assert_eq!(fs::read(work.join("replace.txt")).unwrap(), b"atomic save");
     });
     drop(cleanup);

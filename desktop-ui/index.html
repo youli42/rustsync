@@ -435,6 +435,10 @@
                 <h3 class="settings-caption mt-4">同步与空间管理</h3>
                 <div class="settings-card">
                   <div class="setting-row">
+                    <span>仓库同步<small id="pauseHint"></small></span>
+                    <button id="pauseSync" type="button" class="settings-button shrink-0" data-on-click="toggleSyncPause()">暂停同步</button>
+                  </div>
+                  <div class="setting-row">
                     <label id="repoSyncModeLabel" for="repoSyncMode">同步类型</label>
                     <select id="repoSyncMode" class="field-input" style="width:auto">
                       <option value="full">始终同步全部文件</option>
@@ -601,7 +605,7 @@
                   </dl>
                 </div>
                 <div class="mt-3 flex flex-wrap justify-end gap-2">
-                  <button type="button" data-on-click="forceSync()" class="settings-button">强制同步</button>
+                  <button id="forceSyncNow" type="button" data-on-click="forceSync()" class="settings-button">强制同步</button>
                   <button type="button" data-on-click="openShareDialog()" class="settings-button">分享</button>
                   <button id="stopActivePeer" type="button" class="settings-button text-rose-700 dark:text-rose-300">停止同步</button>
                 </div>

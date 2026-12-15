@@ -35,6 +35,7 @@ struct SharedFeed(Mutex<Option<async_runtime::JoinHandle<()>>>);
 struct Preferences {
     #[cfg(windows)]
     cloud_roots: BTreeMap<String, PathBuf>,
+    paused: std::collections::BTreeSet<String>,
     bind: SocketAddr,
     hosts: Vec<SocketAddr>,
     relay: bool,
@@ -49,6 +50,7 @@ impl Default for Preferences {
         Self {
             #[cfg(windows)]
             cloud_roots: Default::default(),
+            paused: Default::default(),
             bind: SocketAddr::from(([0, 0, 0, 0], 48222)),
             hosts: Vec::new(),
             name: std::env::var("COMPUTERNAME")
@@ -68,6 +70,7 @@ impl Preferences {
         self.repositories.retain(|id, config| {
             Receiver::repository_id(&config.pairing).is_ok_and(|actual| actual == *id)
         });
+        self.paused.retain(|id| self.repositories.contains_key(id));
     }
 }
 
@@ -84,12 +87,16 @@ struct Repository {
     folder: FolderReplica,
     sync: async_runtime::Mutex<()>,
     policy_changes: async_runtime::Mutex<()>,
-    _registration: ReplicaRegistration,
+    registration: Mutex<Option<ReplicaRegistration>>,
 }
 
 impl Repository {
     fn new(folder: FolderReplica, config: RepositoryConfig) -> Self {
-        let registration = folder.serve();
+        Self::with_pause(folder, config, false)
+    }
+
+    fn with_pause(folder: FolderReplica, config: RepositoryConfig, paused: bool) -> Self {
+        let registration = Mutex::new((!paused).then(|| folder.serve()));
         Self {
             #[cfg(windows)]
             cloud: Default::default(),
@@ -97,12 +104,24 @@ impl Repository {
             folder,
             sync: async_runtime::Mutex::new(()),
             policy_changes: async_runtime::Mutex::new(()),
-            _registration: registration,
+            registration,
         }
+    }
+
+    fn paused(&self) -> bool {
+        self.registration.lock().unwrap().is_none()
+    }
+
+    fn require_running(&self) -> Result<(), String> {
+        if self.paused() {
+            return Err("此仓库已暂停，请先恢复同步".into());
+        }
+        Ok(())
     }
 
     async fn mutation_guard(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
         let guard = self.sync.lock().await;
+        self.require_running()?;
         if self.folder.pending_storage().map_err(message)?.is_some() {
             return Err("请在设置中继续上一次存储重建".into());
         }
@@ -113,6 +132,7 @@ impl Repository {
         let _guard = self.sync.lock().await;
         #[cfg(windows)]
         let _projection = self.cloud.gate.lock().await;
+        self.require_running()?;
         let backup_deleted = self.folder.backup_deleted().map_err(message)?;
         // Keep the large sync future off the Tauri command and scheduler stacks.
         Box::pin(
@@ -384,6 +404,7 @@ struct RepositoryInfo {
     directory: PathBuf,
     backup_deleted: bool,
     sync_mode: SyncMode,
+    paused: bool,
     index: IndexSnapshot,
 }
 
@@ -403,6 +424,7 @@ async fn list_folders(desktop: State<'_, Desktop>) -> Result<Vec<RepositoryInfo>
                     directory: repo.config.directory.clone(),
                     backup_deleted: repo.folder.backup_deleted().map_err(message)?,
                     sync_mode: repo.folder.sync_mode().map_err(message)?,
+                    paused: repo.paused(),
                     index,
                 });
             }
@@ -412,6 +434,46 @@ async fn list_folders(desktop: State<'_, Desktop>) -> Result<Vec<RepositoryInfo>
     .await
     .map_err(message)??;
     Ok(result)
+}
+
+#[tauri::command]
+async fn set_sync_paused(
+    desktop: State<'_, Desktop>,
+    id: String,
+    paused: bool,
+) -> Result<(), String> {
+    change_pause(&desktop, &id, paused).await
+}
+
+async fn change_pause(desktop: &Desktop, id: &str, paused: bool) -> Result<(), String> {
+    let _change = desktop.folder_changes.lock().await;
+    let repo = desktop.repository(id).await?;
+    let _sync = repo.sync.lock().await;
+    let _policy = repo.policy_changes.lock().await;
+    #[cfg(windows)]
+    let gate = repo.cloud.gate.lock().await;
+    if repo.paused() == paused {
+        return Ok(());
+    }
+    desktop.save(|prefs| {
+        if paused {
+            prefs.paused.insert(id.to_owned());
+        } else {
+            prefs.paused.remove(id);
+        }
+    })?;
+    // Dropping the registration also removes inbound service and presence
+    // for this repository. Keep the Explorer registration and all local data.
+    *repo.registration.lock().unwrap() = (!paused).then(|| repo.folder.serve());
+    #[cfg(windows)]
+    {
+        drop(gate);
+        drop(_policy);
+        if !paused {
+            cloud::resume(&repo);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -587,6 +649,7 @@ async fn download_file(
     inherit: Option<bool>,
 ) -> Result<u64, String> {
     let repo = desktop.repository(&id).await?;
+    repo.require_running()?;
     Box::pin(
         repo.folder
             .download_for_user(&path, !inherit.unwrap_or(false)),
@@ -603,6 +666,7 @@ async fn pin_paths(
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
     let _policy = repo.policy_changes.lock().await;
+    repo.require_running()?;
     let repository = repo.clone();
     async_runtime::spawn_blocking(move || repository.folder.pin_paths(paths).map_err(message))
         .await
@@ -619,6 +683,7 @@ async fn set_availability(
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
     let _policy = repo.policy_changes.lock().await;
+    repo.require_running()?;
     let prefix = format!("{path}/");
     if availability != Availability::Online {
         repo.folder
@@ -677,6 +742,10 @@ async fn refresh_index_only(
     let repo = desktop.repository(&id).await?;
     async_runtime::spawn(async move {
         let _guard = repo.sync.lock().await;
+        if let Err(e) = repo.require_running() {
+            let _ = finished.send(Some(e));
+            return;
+        }
         let result = repo.folder.sync_index_only(&repo.config.pairing).await;
         let _ = finished.send(result.err().map(message));
     });
@@ -1341,6 +1410,7 @@ async fn stop_share(desktop: State<'_, Desktop>, id: String) -> Result<(), Strin
     cloud::stop(&desktop, &id).await?;
     desktop.save(|prefs| {
         prefs.repositories.remove(&id);
+        prefs.paused.remove(&id);
     })?;
     desktop.repositories.lock().await.remove(&id);
     Ok(())
@@ -1383,7 +1453,11 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
             Ok(folder)
         }) {
             Ok(folder) => {
-                let repo = Arc::new(Repository::new(folder, config));
+                let repo = Arc::new(Repository::with_pause(
+                    folder,
+                    config,
+                    prefs.paused.contains(&id),
+                ));
                 #[cfg(windows)]
                 if let Err(error) =
                     cloud::restore_root(&repo, prefs.cloud_roots.get(&id).cloned()).await
@@ -1410,6 +1484,9 @@ async fn run_scheduler(handle: tauri::AppHandle) {
         interval.tick().await;
         while tasks.try_join_next().is_some() {}
         for repository in desktop.repositories.lock().await.values().cloned() {
+            if repository.paused() {
+                continue;
+            }
             #[cfg(windows)]
             cloud::schedule(&repository);
             if repository.sync.try_lock().is_ok() {
@@ -1499,6 +1576,7 @@ pub fn run() {
             transfer_status,
             invitation_mode,
             set_sync_mode,
+            set_sync_paused,
             sync_folder,
             join_share,
             set_backup_deleted,
