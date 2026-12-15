@@ -5,6 +5,26 @@ use super::*;
 
 const REPORT_LIMIT: usize = 64 * 1024;
 
+// On Windows iroh's bind future enumerates network interfaces synchronously.
+// Running that poll on the IO driver can starve unrelated heartbeats and RPCs.
+#[cfg(windows)]
+async fn run_binding<T: Send + 'static>(
+    bind: impl Future<Output = T> + Send + 'static,
+) -> Result<T> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(bind))
+        .await
+        .context("endpoint binding task failed")
+}
+
+pub(crate) async fn bind_endpoint(builder: iroh::endpoint::Builder) -> Result<Endpoint> {
+    #[cfg(windows)]
+    let result = run_binding(builder.bind()).await?;
+    #[cfg(not(windows))]
+    let result = builder.bind().await;
+    result.context("bind RustSync endpoint")
+}
+
 pub(super) async fn endpoint(identity: SecretKey, bind: Option<SocketAddr>) -> Result<Endpoint> {
     let mut builder = Endpoint::builder(presets::Minimal)
         .relay_mode(RelayMode::Disabled)
@@ -21,7 +41,7 @@ pub(super) async fn endpoint(identity: SecretKey, bind: Option<SocketAddr>) -> R
             )?;
         }
     }
-    builder.bind().await.context("bind RustSync endpoint")
+    bind_endpoint(builder).await
 }
 
 pub(super) async fn start_listener(
@@ -433,4 +453,28 @@ pub(crate) async fn follow_presence(
         endpoint.close().await;
     }
     result
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_binding_allows_other_network_tasks_to_make_progress() -> Result<()> {
+        // Model a synchronous Windows adapter query. Only the runtime thread
+        // can send the reply, and only after the query has started.
+        let (started, ready) = oneshot::channel();
+        let (reply, received) = std::sync::mpsc::channel();
+        let responder = tokio::spawn(async move {
+            ready.await.unwrap();
+            reply.send(()).unwrap();
+        });
+        run_binding(async move {
+            started.send(()).unwrap();
+            received.recv_timeout(Duration::from_secs(3))
+        })
+        .await??;
+        responder.await?;
+        Ok(())
+    }
 }

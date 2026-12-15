@@ -408,14 +408,13 @@ impl Hub {
                 local: *key.public().as_bytes(),
                 data,
             };
-            let ep = Endpoint::builder(presets::Minimal)
+            let builder = Endpoint::builder(presets::Minimal)
                 .clear_ip_transports()
                 .clear_relay_transports()
                 .secret_key(key)
                 .alpns(vec![ALPN.to_vec()])
-                .add_custom_transport(Arc::new(port))
-                .bind()
-                .await?;
+                .add_custom_transport(Arc::new(port));
+            let ep = crate::network::bind_endpoint(builder).await?;
             self.groups
                 .lock()
                 .unwrap()

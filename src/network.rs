@@ -39,7 +39,7 @@ pub(crate) mod invite;
 pub(crate) mod parts;
 pub(crate) mod ranges;
 mod transport;
-pub(crate) use transport::follow_presence;
+pub(crate) use transport::{bind_endpoint, follow_presence};
 use transport::{connect, endpoint, routed_dial, serve_presence, start_listener};
 #[cfg(test)]
 mod mesh_tests;
