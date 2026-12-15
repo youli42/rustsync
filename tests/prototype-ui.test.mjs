@@ -185,6 +185,13 @@ function share(id, entries, names = {}) {
     files: entries, inventory_times, peers: Object.keys(names), member_names: names } };
 }
 
+test('仅安卓显示后台运行和重新打开后续传的提示', () => {
+  const ui = desktop([]);
+  assert.match(html, /id="androidSyncHint" hidden[^>]*>[^<]*允许 RustSync 后台运行[^<]*重新打开/);
+  ui.configureAndroid();
+  assert.equal(ui.byId('androidSyncHint').hidden, false);
+});
+
 test('安卓使用应用内文件夹，窄屏侧栏互斥，点击本地文件进入预览', () => {
   const ui = desktop([share('A', [{ path: 'hello.txt', size: 8, local: true, holders: ['local'] }])]);
   ui.configureAndroid();

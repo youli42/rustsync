@@ -2215,6 +2215,7 @@ function describeLocation(input, receiving) {
 function configureAndroid() {
   state.android = true;
   document.body.classList.add('android');
+  byId('androidSyncHint').hidden = false;
   if (!state.leftCollapsed) toggleLeftSidebar();
   if (!state.rightCollapsed) toggleRightSidebar();
   state.fileView = 'tiles';
