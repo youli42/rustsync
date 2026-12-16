@@ -1,5 +1,6 @@
 use super::*;
 use crate::Receiver;
+use crate::share_code::{Credential, temporary_root};
 
 pub(super) fn redeem(
     state: &Path,
@@ -7,22 +8,31 @@ pub(super) fn redeem(
     identity: &SecretKey,
     device: EndpointId,
     share: ShareId,
-    token: [u8; 32],
+    credential: Credential,
 ) -> Result<Response> {
+    let Credential { token, temporary } = credential;
     let mut catalog = Catalog::open(state)?;
     let (origin, mut replica) = catalog.replica_owner()?.context("no membership")?;
     ensure!(origin.share == Some(share), "not a folder share");
     replica.ticket.verify(origin.id, share, identity.public())?;
     let admission = if origin.is_repository() {
         let key = Catalog::open(identity_state)?.repository_key(origin, None)?;
-        // Legacy and temporary tokens are still checked in the issuing
-        // member's database. Only the repository credential works elsewhere.
+        if let Some(window) = temporary {
+            if window.token(&temporary_root(&key)) != blake3::Hash::from_bytes(token) {
+                return Err(crate::InvitationRejected.into());
+            }
+            window.check()?;
+            catalog.admit_member(&share, &device.to_string())?;
+            return Ok(Response::Admitted(key.to_bytes()));
+        }
+        // Old issuer-local credentials continue to use the database below.
         if crate::share_code::permanent_token(&key) == blake3::Hash::from_bytes(token) {
             catalog.admit_member(&share, &device.to_string())?;
             return Ok(Response::Admitted(key.to_bytes()));
         }
         Response::Admitted(key.to_bytes())
     } else {
+        ensure!(temporary.is_none(), "临时仓库凭证不能用于旧版共享");
         replica.ticket = replica.ticket.delegate(identity, device)?;
         Response::Delegated(replica)
     };
@@ -37,7 +47,7 @@ impl Receiver {
         &self,
         ep: &Endpoint,
         route: &Route,
-        token: [u8; 32],
+        credential: Credential,
     ) -> Result<(Peer, Response)> {
         let addresses = &route.announcement.addresses;
         let inviter = Peer {
@@ -47,11 +57,12 @@ impl Receiver {
         };
         let hosts = self.with_direct_hosts(addresses.alternatives.clone());
         let conn = transport::dial(ep, inviter, &hosts, &self.direct_peers).await?;
+        credential.check()?;
         let response = request(
             &conn,
             Request::Redeem {
                 share: route.ticket.share,
-                token,
+                credential,
             },
         )
         .await
@@ -63,16 +74,17 @@ impl Receiver {
     // Race authenticated connections, but install only one verified initial
     // index. A stale address or a member running an older version cannot veto
     // another member's admission.
-    async fn enroll_permanent(
+    async fn enroll_repository(
         &self,
         origin: Peer,
         inviter: Route,
         members: Vec<Route>,
-        token: [u8; 32],
+        credential: Credential,
         ep: &Endpoint,
     ) -> Result<()> {
         let share = origin.share.context("missing repository ID")?;
-        let discovered = self.discover_members(origin, token).await;
+        let discovered = self.discover_members(origin, credential).await;
+        credential.check()?;
         let mut seen = BTreeSet::from([ep.id()]);
         let routes: Vec<_> = discovered
             .into_iter()
@@ -93,13 +105,19 @@ impl Receiver {
                 let receiver = self.clone();
                 let route = route.clone();
                 let ep = ep.clone();
-                attempts.spawn(async move { receiver.redeem_at(&ep, &route, token).await });
+                attempts.spawn(async move { receiver.redeem_at(&ep, &route, credential).await });
             }
             let Some(attempt) = attempts.join_next().await else {
                 break;
             };
             let (member, bytes) = match attempt? {
                 Ok((member, Response::Admitted(bytes))) => (member, bytes),
+                Ok((_, Response::Error(message)))
+                    if message == crate::InvitationExpired.to_string() =>
+                {
+                    failure = Some(crate::InvitationExpired.into());
+                    continue;
+                }
                 Ok(_) => continue,
                 Err(error) => {
                     failure.get_or_insert(error);
@@ -119,7 +137,8 @@ impl Receiver {
                 Err(error) => failure = Some(error),
             }
         }
-        Err(failure.unwrap_or_else(|| anyhow::anyhow!("请等待支持永久共享码的仓库成员上线")))
+        credential.check()?;
+        Err(failure.unwrap_or_else(|| anyhow::anyhow!("请等待支持此共享码的仓库成员上线")))
     }
 
     pub(crate) async fn install_repository(
@@ -163,7 +182,7 @@ impl Receiver {
         &self,
         origin: Peer,
         route: Route,
-        token: [u8; 32],
+        credential: Credential,
         members: Option<Vec<Route>>,
     ) -> Result<()> {
         let share = origin.share.context("missing share id")?;
@@ -172,17 +191,18 @@ impl Receiver {
         if Catalog::open(&self.state)?.replica(origin)?.is_some() {
             return Ok(());
         }
+        credential.check()?;
         let identity = Catalog::open(&self.identity_state)?.identity()?;
         if let Some(members) = members {
             let ep = endpoint(identity, None).await?;
             let result = self
-                .enroll_permanent(origin, route, members, token, &ep)
+                .enroll_repository(origin, route, members, credential, &ep)
                 .await;
             ep.close().await;
             return result;
         }
         let ep = endpoint(identity.clone(), None).await?;
-        let (inviter, response) = self.redeem_at(&ep, &route, token).await?;
+        let (inviter, response) = self.redeem_at(&ep, &route, credential).await?;
         let replica = match response {
             Response::Admitted(bytes) if origin.is_repository() => {
                 let key = SecretKey::from_bytes(&bytes);
@@ -243,7 +263,12 @@ async fn issuer_tokens_stay_local_and_old_permanent_codes_still_work() -> Result
     let _b = b.start_peer(addr).await?;
     let pairing = source.create_repository().await?;
     let _shared = source.serve();
-    let temporary = source.share_code(ShareCodeKind::Temporary).await?;
+    let signed = source.share_code(ShareCodeKind::Temporary).await?;
+    let parsed = share_code::repository(&signed)?;
+    let legacy = Catalog::open(&source.directory.join(".RustSync"))?
+        .share_code(&parsed.peer.share.unwrap(), ShareCodeKind::Temporary)?;
+    let temporary =
+        share_code::encode_invitation(parsed.peer, vec![], legacy, parsed.mode, parsed.inviter)?;
     let code = share_code::repository(&temporary)?;
     let share = code.peer.share.unwrap();
     let old_token = Catalog::open(&source.directory.join(".RustSync"))?
@@ -253,7 +278,7 @@ async fn issuer_tokens_stay_local_and_old_permanent_codes_still_work() -> Result
     let _served = second.serve();
     let alternate = share_code::repository(&second.share_code(ShareCodeKind::Permanent).await?)?;
     let other = alternate.inviter.unwrap();
-    for token in [old_token, code.token] {
+    for token in [old_token, code.credential.token] {
         let redirected = share_code::encode_invitation(
             code.peer,
             vec![],
@@ -266,6 +291,64 @@ async fn issuer_tokens_stay_local_and_old_permanent_codes_still_work() -> Result
         assert!(third.repository_pairing()?.is_none());
     }
     assert_eq!(third.join_repository(&temporary).await?, pairing);
+    let (_d, fourth) = open("d")?;
+    assert!(
+        fourth
+            .join_repository(&temporary)
+            .await
+            .unwrap_err()
+            .is::<crate::InvitationRejected>()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn member_checks_temporary_mac_and_time_independently() -> Result<()> {
+    use crate::share_code::{Temporary, repository};
+    let tmp = tempfile::tempdir()?;
+    let device = Receiver::open_device(&tmp.path().join("device"))?;
+    let _node = device.start_peer("127.0.0.1:0".parse()?).await?;
+    let dir = tmp.path().join("folder");
+    fs::create_dir(&dir)?;
+    let folder = crate::FolderReplica::open(&device, &dir)?;
+    folder.create_repository().await?;
+    let _active = folder.serve();
+    let code = repository(&folder.share_code(ShareCodeKind::Temporary).await?)?;
+    let catalog = Catalog::open(&device.identity_state)?;
+    let identity = catalog.identity()?;
+    let key = catalog.repository_key(code.peer, None)?;
+    let joiner = SecretKey::generate().public();
+    let admit = |credential| {
+        redeem(
+            &dir.join(".RustSync"),
+            &device.identity_state,
+            &identity,
+            joiner,
+            code.peer.share.unwrap(),
+            credential,
+        )
+    };
+    let mut altered = code.credential;
+    altered.temporary = None;
+    assert!(admit(altered).is_err());
+    let mut data = code.credential.temporary.unwrap().bytes();
+    data[15] ^= 1;
+    altered.temporary = Some(Temporary::from_bytes(data));
+    assert!(matches!(admit(altered), Err(e) if e.is::<crate::InvitationRejected>()));
+    for timestamp in [0, u64::MAX] {
+        data[..8].copy_from_slice(&timestamp.to_be_bytes());
+        let window = Temporary::from_bytes(data);
+        let token = *window.token(&temporary_root(&key)).as_bytes();
+        let error = admit(Credential {
+            token,
+            temporary: Some(window),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error.is::<crate::InvitationExpired>(), timestamp == 0);
+    }
+    assert!(matches!(admit(code.credential)?, Response::Admitted(_)));
     Ok(())
 }
 
@@ -329,7 +412,15 @@ async fn joining_reuses_the_redeeming_socket_and_requires_the_initial_index() ->
         }
         anyhow::Ok(())
     };
-    let join = receiver.enroll_via_member(origin, route, [1; 32], None);
+    let join = receiver.enroll_via_member(
+        origin,
+        route,
+        Credential {
+            token: [1; 32],
+            temporary: None,
+        },
+        None,
+    );
     let (served, joined) = timeout(IO_TIMEOUT, async { tokio::join!(serve, join) }).await?;
     served?;
     assert!(joined.is_err());

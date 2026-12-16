@@ -63,7 +63,7 @@ impl Preferences {
         });
         self.pending.retain(|id, join| {
             !self.repositories.contains_key(id)
-                && Receiver::repository_invitation_id(&join.invitation)
+                && Receiver::saved_invitation_id(&join.invitation)
                     .is_ok_and(|actual| actual == *id)
         });
         self.paused
@@ -106,6 +106,7 @@ type JoinResult = Result<(FolderReplica, String), JoinFailure>;
 enum JoinFailure {
     Offline,
     Rejected,
+    Expired,
     Local(String),
 }
 
@@ -144,7 +145,7 @@ async fn attempt_join(
         // Recover a crash between installation and committing the preferences.
         Some(current) => {
             if Receiver::repository_id(&current).map_err(local)?
-                != Receiver::repository_invitation_id(&invitation).map_err(local)?
+                != Receiver::saved_invitation_id(&invitation).map_err(local)?
             {
                 return Err(JoinFailure::Local("此目录已加入其他仓库".into()));
             }
@@ -153,7 +154,9 @@ async fn attempt_join(
         None => Box::pin(folder.join_repository(&invitation))
             .await
             .map_err(|error| {
-                if error.is::<rustsync::InvitationRejected>() {
+                if error.is::<rustsync::InvitationExpired>() {
+                    JoinFailure::Expired
+                } else if error.is::<rustsync::InvitationRejected>() {
                     JoinFailure::Rejected
                 } else {
                     JoinFailure::Offline
@@ -1662,6 +1665,10 @@ async fn poll_joins(desktop: &Desktop, receiver: &Receiver) {
         progress.error = match failure {
             JoinFailure::Offline => None,
             JoinFailure::Local(error) => Some(error),
+            JoinFailure::Expired => {
+                progress.rejected = true;
+                Some("临时共享码已过期。请移除此项后使用新共享码添加。".into())
+            }
             JoinFailure::Rejected => {
                 progress.rejected = true;
                 Some("共享码无效、已过期或已使用。请移除此项后使用新共享码添加。".into())

@@ -14,6 +14,102 @@ const REPOSITORY_PREFIX: &str = "RS3-";
 const MAX_CODE_LEN: usize = 16 * 1024;
 // A repository code can carry the bounded directory of signed member routes.
 const MAX_REPOSITORY_CODE_LEN: usize = 512 * 1024;
+const TEMPORARY_SECONDS: u64 = 900;
+
+#[derive(Debug)]
+pub struct InvitationExpired;
+
+impl std::fmt::Display for InvitationExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("临时共享码已过期，请使用新共享码")
+    }
+}
+
+impl std::error::Error for InvitationExpired {}
+
+fn now() -> Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
+}
+
+// Only public parameters travel in discovery queries. The token is a keyed
+// MAC over these parameters and is only presented over authenticated QUIC.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Temporary {
+    issued_at: u64,
+    nonce: [u8; 8],
+}
+
+impl Temporary {
+    fn new() -> Result<Self> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut nonce = [0; 8];
+        SystemRandom::new().fill(&mut nonce)?;
+        Ok(Self {
+            issued_at: now()?,
+            nonce,
+        })
+    }
+
+    pub fn bytes(self) -> [u8; 16] {
+        let mut data = [0; 16];
+        data[..8].copy_from_slice(&self.issued_at.to_be_bytes());
+        data[8..].copy_from_slice(&self.nonce);
+        data
+    }
+
+    pub fn from_bytes(data: [u8; 16]) -> Self {
+        Self {
+            issued_at: u64::from_be_bytes(data[..8].try_into().unwrap()),
+            nonce: data[8..].try_into().unwrap(),
+        }
+    }
+
+    fn check_at(self, time: u64) -> Result<()> {
+        ensure!(time >= self.issued_at, "临时共享码尚未生效，请检查设备时间");
+        if time - self.issued_at >= TEMPORARY_SECONDS {
+            return Err(InvitationExpired.into());
+        }
+        Ok(())
+    }
+
+    pub fn check(self) -> Result<()> {
+        self.check_at(now()?)
+    }
+
+    pub fn token(self, root: &[u8; 32]) -> blake3::Hash {
+        blake3::keyed_hash(root, &self.bytes())
+    }
+}
+
+pub(crate) fn temporary_root(key: &SecretKey) -> [u8; 32] {
+    *blake3::keyed_hash(&key.to_bytes(), b"rustsync/temporary-invitation/1").as_bytes()
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct Credential {
+    pub token: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary: Option<Temporary>,
+}
+
+impl Credential {
+    pub fn check(self) -> Result<()> {
+        if let Some(window) = self.temporary {
+            window.check()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedTemporary {
+    window: Temporary,
+    signature: Signature,
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,6 +126,8 @@ struct Payload {
     members: Vec<Route>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     permanent: Option<Signature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temporary: Option<SignedTemporary>,
     pairing: String,
     hosts: Vec<String>,
     token: String,
@@ -40,11 +138,11 @@ struct Payload {
 pub(crate) struct DecodedCode {
     pub inviter: Option<Route>,
     // Some(empty) is a repository-wide invitation from the first member.
-    // None preserves the issuer-only semantics of temporary and legacy codes.
+    // None preserves the issuer-only semantics of legacy codes.
     pub members: Option<Vec<Route>>,
     pub peer: Peer,
     pub hosts: Vec<String>,
-    pub token: [u8; 32],
+    pub credential: Credential,
     pub mode: Option<SyncMode>,
 }
 
@@ -55,6 +153,19 @@ pub(crate) fn permanent_token(key: &SecretKey) -> blake3::Hash {
 }
 
 impl Payload {
+    fn temporary_fields(&self, window: Temporary) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            "rustsync/temporary-code/1",
+            window,
+            &self.pairing,
+            &self.token,
+            &self.inviter,
+            &self.members,
+            &self.hosts,
+            self.mode,
+        ))?)
+    }
+
     fn signed_fields(&self) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&(
             "rustsync/permanent-code/1",
@@ -68,8 +179,9 @@ impl Payload {
     }
 }
 
-pub(crate) fn encode_permanent(
+pub(crate) fn encode_repository(
     key: &SecretKey,
+    kind: ShareCodeKind,
     mode: SyncMode,
     inviter: Route,
     mut members: Vec<Route>,
@@ -80,16 +192,32 @@ pub(crate) fn encode_permanent(
         route.ticket.member != inviter.ticket.member && route.verify(peer.id, share).is_ok()
     });
     members.truncate(MAX_ROUTES - 1);
+    let window = match kind {
+        ShareCodeKind::Temporary => Some(Temporary::new()?),
+        ShareCodeKind::Permanent => None,
+    };
+    let token = match window {
+        Some(window) => window.token(&temporary_root(key)),
+        None => permanent_token(key),
+    };
     let mut payload = Payload {
         inviter: Some(inviter),
         members,
         permanent: None,
+        temporary: None,
         pairing: peer.to_string(),
         hosts: Vec::new(),
-        token: URL_SAFE_NO_PAD.encode(permanent_token(key).as_bytes()),
+        token: URL_SAFE_NO_PAD.encode(token.as_bytes()),
         mode: Some(mode),
     };
-    payload.permanent = Some(key.sign(&payload.signed_fields()?));
+    if let Some(window) = window {
+        payload.temporary = Some(SignedTemporary {
+            window,
+            signature: key.sign(&payload.temporary_fields(window)?),
+        });
+    } else {
+        payload.permanent = Some(key.sign(&payload.signed_fields()?));
+    }
     encode_payload(&payload, REPOSITORY_PREFIX, MAX_REPOSITORY_CODE_LEN)
 }
 
@@ -117,6 +245,7 @@ pub(crate) fn encode_invitation(
         inviter,
         members: Vec::new(),
         permanent: None,
+        temporary: None,
         mode,
         pairing: peer.to_string(),
         hosts,
@@ -183,14 +312,22 @@ pub(crate) fn decode(code: &str) -> Result<Option<DecodedCode>> {
     token.copy_from_slice(&decoded);
     let peer: Peer = payload.pairing.parse()?;
     ensure!(peer.is_repository() == repo, "共享码版本与仓库类型不匹配");
-    let members = if let Some(signature) = &payload.permanent {
+    let temporary = payload.temporary.as_ref().map(|t| t.window);
+    let members = if payload.permanent.is_some() || temporary.is_some() {
         ensure!(
             repo && payload.inviter.is_some() && payload.members.len() < MAX_ROUTES,
             "无效的仓库成员列表"
         );
-        peer.id
-            .verify(&payload.signed_fields()?, signature)
-            .context("永久共享码签名无效")?;
+        if let Some(t) = &payload.temporary {
+            ensure!(payload.permanent.is_none(), "共享码类型冲突");
+            peer.id
+                .verify(&payload.temporary_fields(t.window)?, &t.signature)
+                .context("临时共享码签名无效")?;
+        } else if let Some(signature) = &payload.permanent {
+            peer.id
+                .verify(&payload.signed_fields()?, signature)
+                .context("永久共享码签名无效")?;
+        }
         let share = peer.share.context("缺少仓库 ID")?;
         for route in &payload.members {
             route.verify(peer.id, share)?;
@@ -208,7 +345,72 @@ pub(crate) fn decode(code: &str) -> Result<Option<DecodedCode>> {
         members,
         peer,
         hosts: payload.hosts,
-        token,
+        credential: Credential { token, temporary },
         mode: payload.mode,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FolderReplica, Receiver};
+
+    #[test]
+    fn temporary_window_is_exactly_fifteen_minutes() {
+        let window = Temporary {
+            issued_at: 1000,
+            nonce: [7; 8],
+        };
+        assert!(window.check_at(999).is_err());
+        assert!(window.check_at(1000).is_ok());
+        assert!(window.check_at(1899).is_ok());
+        assert!(window.check_at(1900).unwrap_err().is::<InvitationExpired>());
+    }
+
+    #[tokio::test]
+    async fn expired_signed_code_only_identifies_a_saved_join() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let device = Receiver::open_device(&tmp.path().join("device"))?;
+        let _node = device.start_peer("127.0.0.1:0".parse()?).await?;
+        let dir = tmp.path().join("folder");
+        std::fs::create_dir(&dir)?;
+        let folder = FolderReplica::open(&device, &dir)?;
+        let pairing = folder.create_repository().await?;
+        let _active = folder.serve();
+        let key =
+            crate::Catalog::open(&device.identity_state)?.repository_key(pairing.parse()?, None)?;
+        let original = folder.share_code(ShareCodeKind::Temporary).await?;
+        let mut payload: Payload =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&original[4..])?)?;
+        let mut window = payload.temporary.take().unwrap().window;
+        window.issued_at -= TEMPORARY_SECONDS;
+        payload.token = URL_SAFE_NO_PAD.encode(window.token(&temporary_root(&key)).as_bytes());
+        payload.temporary = Some(SignedTemporary {
+            window,
+            signature: key.sign(&payload.temporary_fields(window)?),
+        });
+        let expired = encode_payload(&payload, REPOSITORY_PREFIX, MAX_REPOSITORY_CODE_LEN)?;
+        assert_eq!(
+            Receiver::saved_invitation_id(&expired)?,
+            Receiver::repository_id(&pairing)?
+        );
+        assert!(
+            Receiver::repository_invitation_id(&expired)
+                .unwrap_err()
+                .is::<InvitationExpired>()
+        );
+        let other = Receiver::open_device(&tmp.path().join("other"))?;
+        let next = tmp.path().join("next");
+        std::fs::create_dir(&next)?;
+        let target = FolderReplica::open(&other, &next)?;
+        assert!(
+            target
+                .join_repository(&expired)
+                .await
+                .unwrap_err()
+                .is::<InvitationExpired>()
+        );
+        assert!(target.repository_pairing()?.is_none());
+        Ok(())
+    }
 }

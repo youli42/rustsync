@@ -264,7 +264,8 @@ enum Request {
     },
     Redeem {
         share: ShareId,
-        token: [u8; 32],
+        #[serde(flatten)]
+        credential: crate::share_code::Credential,
     },
     Present(Ticket),
     Select {
@@ -1265,9 +1266,13 @@ async fn handle_replica(
     (mut send, recv, request): (SendStream, RecvStream, Request),
 ) -> Result<()> {
     let device = conn.remote_id();
-    if let Request::Redeem { share, token } = request {
-        let reply = match invite::redeem(state, identity_state, identity, device, share, token) {
+    if let Request::Redeem { share, credential } = request {
+        let reply = match invite::redeem(state, identity_state, identity, device, share, credential)
+        {
             Ok(reply) => reply,
+            Err(error) if error.is::<crate::InvitationExpired>() => {
+                Response::Error(crate::InvitationExpired.to_string())
+            }
             Err(error) if error.is::<crate::InvitationRejected>() => {
                 Response::Error(crate::InvitationRejected.to_string())
             }

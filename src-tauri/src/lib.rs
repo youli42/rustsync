@@ -454,16 +454,20 @@ mod tests {
                     .is_none()
             );
 
-            // A structurally valid one-use code may have been consumed while offline.
-            let _node = server.start_peer(addr).await.unwrap();
+            // A later member can authorize the queued join after the issuer goes offline.
+            let node = server.start_peer(addr).await.unwrap();
             let other = Receiver::open_device(&root.join("other")).unwrap();
-            let other_dir = root.join("other-files");
-            fs::create_dir(&other_dir).unwrap();
-            FolderReplica::open(&other, &other_dir)
-                .unwrap()
-                .join_repository(&code)
+            let online = other
+                .start_peer("127.0.0.1:0".parse().unwrap())
                 .await
                 .unwrap();
+            let other_dir = root.join("other-files");
+            fs::create_dir(&other_dir).unwrap();
+            let member = FolderReplica::open(&other, &other_dir).unwrap();
+            member.join_repository(&code).await.unwrap();
+            let _active = member.serve();
+            node.stop().await.unwrap();
+            device.set_direct_hosts(&[online.bound()]).unwrap();
             let id = queue_join(
                 &desktop,
                 &device,
@@ -479,9 +483,9 @@ mod tests {
                 loop {
                     poll_joins(&desktop, &device).await;
                     let list = folder_list(&desktop).await.unwrap();
-                    if let Some(error) = &list[0].join_error {
-                        assert!(error.contains("已使用"));
-                        assert!(list[0].pending && list[0].index.is_none());
+                    assert!(list[0].join_error.is_none());
+                    if !list[0].pending {
+                        assert!(list[0].index.is_some());
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -489,7 +493,7 @@ mod tests {
             })
             .await
             .unwrap();
-            remove_share(&desktop, id, true).await.unwrap();
+            remove_share(&desktop, id, false).await.unwrap();
         });
     }
 

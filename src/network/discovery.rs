@@ -1,6 +1,7 @@
 //! Discovery is only a source of signed routes. A joining client must still
 //! authenticate the QUIC peer, redeem its code and verify the first index.
 use super::*;
+use crate::share_code::{Credential, Temporary, temporary_root};
 use ring::{
     aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
@@ -12,6 +13,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 82, 83);
 const PORT: u16 = 48224;
 const MAGIC: &[u8; 8] = b"RS3-LAN1";
+const TEMP_MAGIC: &[u8; 8] = b"RS3-TMP1";
 const SIZE: usize = 1200;
 const WINDOW: Duration = Duration::from_millis(650);
 type Query = [u8; 64];
@@ -21,7 +23,13 @@ type Query = [u8; 64];
 #[derive(Default)]
 pub(crate) struct Registration {
     pub(super) active: watch::Sender<()>,
-    discovery: Option<(Ticket, [u8; 32])>,
+    discovery: Option<DiscoveryKeys>,
+}
+
+struct DiscoveryKeys {
+    ticket: Ticket,
+    permanent: [u8; 32],
+    temporary_root: [u8; 32],
 }
 
 impl Registration {
@@ -32,10 +40,11 @@ impl Registration {
                 .context("no membership")?;
             ensure!(peer.is_repository(), "not a repository");
             let key = Catalog::open(device)?.repository_key(peer, None)?;
-            Ok((
-                replica.ticket,
-                *crate::share_code::permanent_token(&key).as_bytes(),
-            ))
+            Ok(DiscoveryKeys {
+                ticket: replica.ticket,
+                permanent: *crate::share_code::permanent_token(&key).as_bytes(),
+                temporary_root: temporary_root(&key),
+            })
         };
         Self {
             discovery: credentials().ok(),
@@ -44,11 +53,17 @@ impl Registration {
     }
 }
 
-fn query(token: &[u8; 32]) -> Result<Query> {
+fn query(credential: &Credential) -> Result<Query> {
     let mut data = [0; 64];
-    data[..8].copy_from_slice(MAGIC);
-    SystemRandom::new().fill(&mut data[8..32])?;
-    let tag = blake3::keyed_hash(token, &data[..32]);
+    if let Some(window) = credential.temporary {
+        data[..8].copy_from_slice(TEMP_MAGIC);
+        data[8..24].copy_from_slice(&window.bytes());
+        SystemRandom::new().fill(&mut data[24..32])?;
+    } else {
+        data[..8].copy_from_slice(MAGIC);
+        SystemRandom::new().fill(&mut data[8..32])?;
+    }
+    let tag = blake3::keyed_hash(&credential.token, &data[..32]);
     data[32..].copy_from_slice(tag.as_bytes());
     Ok(data)
 }
@@ -64,18 +79,29 @@ fn answer(
     query: &Query,
     local_addr: impl FnOnce() -> io::Result<SocketAddr>,
 ) -> Result<Vec<u8>> {
-    ensure!(query.starts_with(MAGIC), "unknown query");
+    let temporary = if query.starts_with(TEMP_MAGIC) {
+        let window = Temporary::from_bytes(query[8..24].try_into().unwrap());
+        window.check()?;
+        Some(window)
+    } else {
+        ensure!(query.starts_with(MAGIC), "unknown query");
+        None
+    };
     let (ticket, token) = router
         .replicas
         .read()
         .unwrap()
         .values()
         .filter_map(|r| r.discovery.as_ref())
-        .find(|(ticket, token)| {
-            ticket.member == identity.public()
-                && blake3::keyed_hash(token, &query[..32]) == query[32..]
+        .find_map(|keys| {
+            let token = match temporary {
+                Some(window) => *window.token(&keys.temporary_root).as_bytes(),
+                None => keys.permanent,
+            };
+            (keys.ticket.member == identity.public()
+                && blake3::keyed_hash(&token, &query[..32]) == query[32..])
+                .then(|| (keys.ticket.clone(), token))
         })
-        .cloned()
         .context("no matching repository")?;
     let origin = EndpointId::from_bytes(&ticket.share)?;
     let announcement = Announcement::new(
@@ -168,7 +194,7 @@ async fn serve_lan(
                     continue;
                 };
                 // The padded request bounds the reply size even on replay.
-                if len != SIZE || !buf.starts_with(MAGIC) || bind.is_loopback() != from.ip().is_loopback() && !bind.is_unspecified() {
+                if len != SIZE || !(buf.starts_with(MAGIC) || buf.starts_with(TEMP_MAGIC)) || bind.is_loopback() != from.ip().is_loopback() && !bind.is_unspecified() {
                     continue;
                 }
                 let query = buf[..64].try_into().unwrap();
@@ -282,14 +308,22 @@ async fn direct(host: SocketAddr, query: Query, origin: Peer, token: [u8; 32]) -
     verify(origin, &token, &query, &mut bytes)
 }
 
-async fn find(origin: Peer, token: [u8; 32], bind: IpAddr, hosts: Vec<String>) -> Vec<Route> {
+async fn find(
+    origin: Peer,
+    credential: Credential,
+    bind: IpAddr,
+    hosts: Vec<String>,
+) -> Vec<Route> {
+    let token = credential.token;
     let mut searches = JoinSet::new();
     for host in hosts
         .iter()
         .filter_map(|h| h.parse().ok())
         .take(peer::MAX_ROUTES)
     {
-        let Ok(query) = query(&token) else { continue };
+        let Ok(query) = query(&credential) else {
+            continue;
+        };
         searches.spawn(async move {
             match timeout(WINDOW, direct(host, query, origin, token)).await {
                 Ok(Ok(route)) => vec![route],
@@ -301,7 +335,9 @@ async fn find(origin: Peer, token: [u8; 32], bind: IpAddr, hosts: Vec<String>) -
         && let Ok(interfaces) = tokio::task::spawn_blocking(move || interfaces(ip)).await
     {
         for ip in interfaces {
-            let Ok(query) = query(&token) else { continue };
+            let Ok(query) = query(&credential) else {
+                continue;
+            };
             searches.spawn(async move {
                 multicast(ip, query, origin, token)
                     .await
@@ -319,7 +355,11 @@ async fn find(origin: Peer, token: [u8; 32], bind: IpAddr, hosts: Vec<String>) -
 }
 
 impl crate::Receiver {
-    pub(super) async fn discover_members(&self, origin: Peer, token: [u8; 32]) -> Vec<Route> {
+    pub(super) async fn discover_members(
+        &self,
+        origin: Peer,
+        credential: Credential,
+    ) -> Vec<Route> {
         let bind = self
             .direct_peers
             .listener
@@ -328,7 +368,7 @@ impl crate::Receiver {
             .as_ref()
             .and_then(|ep| ep.bound_sockets().into_iter().next())
             .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |addr| addr.ip());
-        find(origin, token, bind, self.with_direct_hosts(vec![])).await
+        find(origin, credential, bind, self.with_direct_hosts(vec![])).await
     }
 
     // A returning member can have missed every announcement from newer
@@ -341,11 +381,19 @@ impl crate::Receiver {
             .unwrap()
             .get(&self.state)
             .and_then(|r| r.discovery.as_ref())
-            .map(|(ticket, token)| (ticket.member, ticket.share, *token));
+            .map(|keys| (keys.ticket.member, keys.ticket.share, keys.permanent));
         let Some((local, share, token)) = credentials else {
             return Ok(());
         };
-        let mut routes = self.discover_members(origin, token).await;
+        let mut routes = self
+            .discover_members(
+                origin,
+                Credential {
+                    token,
+                    temporary: None,
+                },
+            )
+            .await;
         routes.retain(|r| r.ticket.member != local);
         if !routes.is_empty() {
             Catalog::open(&self.state)?.remember_routes(origin.id, share, &routes)?;
@@ -381,19 +429,39 @@ mod tests {
                 vec![node.bound().to_string()],
             )
         };
-        let routes = lookup(code.token).await;
+        let routes = lookup(code.credential).await;
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].announcement.addresses.address, node.bound());
         assert_eq!(routes[0].ticket.member.to_string(), device.device_id()?);
-        assert!(lookup(temporary.token).await.is_empty());
+        assert_eq!(lookup(temporary.credential).await.len(), 1);
+        let mut forged = temporary.credential;
+        forged.token[0] ^= 1;
+        assert!(lookup(forged).await.is_empty());
+        assert!(
+            lookup(Credential {
+                token: temporary.credential.token,
+                temporary: None
+            })
+            .await
+            .is_empty()
+        );
         let identity = Catalog::open(&device.identity_state)?.identity()?;
-        let challenge = query(&code.token)?;
+        let challenge = query(&code.credential)?;
         let mut packet = answer(&device.router, &identity, &challenge, || Ok(node.bound()))?;
-        assert!(verify(peer, &code.token, &query(&code.token)?, &mut packet.clone()).is_err());
+        assert!(
+            verify(
+                peer,
+                &code.credential.token,
+                &query(&code.credential)?,
+                &mut packet.clone()
+            )
+            .is_err()
+        );
         packet[15] ^= 1;
-        assert!(verify(peer, &code.token, &challenge, &mut packet).is_err());
+        assert!(verify(peer, &code.credential.token, &challenge, &mut packet).is_err());
         drop(active);
-        assert!(lookup(code.token).await.is_empty());
+        assert!(lookup(code.credential).await.is_empty());
+        assert!(lookup(temporary.credential).await.is_empty());
         Ok(())
     }
 }

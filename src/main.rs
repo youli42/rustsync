@@ -36,7 +36,7 @@ enum Command {
         /// Listen on this address. Use a LAN address to share across devices.
         #[arg(long, default_value = "0.0.0.0:48223")]
         bind: SocketAddr,
-        /// Print a reusable invitation instead of a single-use code.
+        /// Print a permanent invitation instead of a reusable 15-minute code.
         #[arg(long)]
         permanent: bool,
     },

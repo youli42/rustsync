@@ -4573,7 +4573,7 @@ dependencies = [
 
 [[package]]
 name = "rustsync"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -4611,7 +4611,7 @@ dependencies = [
 
 [[package]]
 name = "rustsync-desktop"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "blake3",

@@ -37,7 +37,7 @@ use iroh::EndpointId;
 pub use presence::mesh::{NetworkRoute, NetworkStatus};
 pub use presence::{SharedConnection, SharedConnectionEvent};
 use serde::Serialize;
-pub use share_code::ShareCodeKind;
+pub use share_code::{InvitationExpired, ShareCodeKind};
 
 #[derive(Debug)]
 pub struct InvitationRejected;
@@ -799,11 +799,23 @@ impl Receiver {
     }
 
     pub fn repository_invitation_id(invitation: &str) -> Result<String> {
+        let code = share_code::repository(invitation)?;
+        code.credential.check()?;
+        Ok(code.peer.folder_id())
+    }
+
+    /// Recover pending joins (including an already installed index) after a
+    /// restart. Expiry gates admission, not the identity of a saved repository.
+    pub fn saved_invitation_id(invitation: &str) -> Result<String> {
         Ok(share_code::repository(invitation)?.peer.folder_id())
     }
 
     pub fn invitation_mode(connection: &str) -> Result<Option<SyncMode>> {
-        Ok(share_code::decode(connection.trim())?.and_then(|code| code.mode))
+        let Some(code) = share_code::decode(connection.trim())? else {
+            return Ok(None);
+        };
+        code.credential.check()?;
+        Ok(code.mode)
     }
 
     async fn member_share_code(&self, kind: ShareCodeKind) -> Result<String> {
@@ -831,12 +843,13 @@ impl Receiver {
                     self.direct_peers.device_name.read().unwrap().as_deref(),
                 )?,
             };
-            if origin.is_repository() && matches!(kind, ShareCodeKind::Permanent) {
+            if origin.is_repository() {
                 let repository =
                     Catalog::open(&self.identity_state)?.repository_key(origin, None)?;
                 let members = catalog.routes(route.ticket.share)?;
-                return share_code::encode_permanent(
+                return share_code::encode_repository(
                     &repository,
+                    kind,
                     catalog.sync_mode()?,
                     route,
                     members,
@@ -1303,11 +1316,11 @@ impl Receiver {
         let connection = connection.trim();
         let (peer, mut hosts, token) = if let Some(code) = share_code::decode(connection)? {
             if let Some(route) = code.inviter {
-                self.enroll_via_member(code.peer, route, code.token, code.members)
+                self.enroll_via_member(code.peer, route, code.credential, code.members)
                     .await?;
                 (code.peer, code.hosts, None)
             } else {
-                (code.peer, code.hosts, Some(code.token))
+                (code.peer, code.hosts, Some(code.credential.token))
             }
         } else {
             let mut lines = connection.lines();

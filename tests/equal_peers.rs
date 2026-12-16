@@ -7,6 +7,15 @@ const JOIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(14);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn original_permanent_code_discovers_a_later_member_on_lan() -> anyhow::Result<()> {
+    discover_later_member(ShareCodeKind::Permanent).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn temporary_code_is_reusable_after_the_issuer_disconnects() -> anyhow::Result<()> {
+    discover_later_member(ShareCodeKind::Temporary).await
+}
+
+async fn discover_later_member(kind: ShareCodeKind) -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let addr = "127.0.0.1:0".parse()?;
     let (a, fa) = device(tmp.path(), "a");
@@ -18,7 +27,7 @@ async fn original_permanent_code_discovers_a_later_member_on_lan() -> anyhow::Re
     let pairing = fa.create_repository().await?;
     let sa = fa.serve();
     // The invitation predates B. C has neither B's address nor its identity.
-    let original = fa.share_code(ShareCodeKind::Permanent).await?;
+    let original = fa.share_code(kind).await?;
     fb.join_repository(&original).await?;
     let sb = fb.serve();
     fs::write(fb.directory.join("from-b.txt"), b"from a later member")?;
@@ -27,7 +36,13 @@ async fn original_permanent_code_discovers_a_later_member_on_lan() -> anyhow::Re
     an.stop().await?;
     bn.stop().await?;
     let _new_port = b.start_peer(addr).await?;
-    let joined = tokio::time::timeout(JOIN_DEADLINE, fc.join_repository(&original)).await??;
+    let (d, fd) = device(tmp.path(), "d");
+    let _dn = d.start_peer(addr).await?;
+    let (joined, other) = tokio::time::timeout(JOIN_DEADLINE, async {
+        tokio::try_join!(fc.join_repository(&original), fd.join_repository(&original))
+    })
+    .await??;
+    assert_eq!(other, pairing);
     assert_eq!(joined, pairing);
     assert_eq!(fc.index()?.unwrap().files[0].path, "from-b.txt");
     let _sc = fc.serve();
@@ -117,7 +132,40 @@ async fn permanent_code_joins_through_either_surviving_member() -> anyhow::Resul
     let from_b = decode(&fb.share_code(ShareCodeKind::Permanent).await?)?;
     assert_eq!(payload["token"], from_b["token"]);
     let temporary = decode(&fa.share_code(ShareCodeKind::Temporary).await?)?;
-    assert!(temporary.get("members").is_none() && temporary.get("permanent").is_none());
+    assert_eq!(temporary["members"].as_array().unwrap().len(), 2);
+    assert!(temporary.get("temporary").is_some() && temporary.get("permanent").is_none());
+    assert_ne!(
+        temporary["token"],
+        decode(&fa.share_code(ShareCodeKind::Temporary).await?)?["token"]
+    );
+    for field in [
+        "issued_at",
+        "nonce",
+        "token",
+        "members",
+        "mode",
+        "permanent",
+    ] {
+        let mut forged = temporary.clone();
+        match field {
+            "issued_at" => forged["temporary"]["window"][field] = serde_json::json!(1),
+            "nonce" => {
+                forged["temporary"]["window"][field][0] = serde_json::json!(
+                    temporary["temporary"]["window"][field][0].as_u64().unwrap() ^ 1
+                )
+            }
+            "members" => forged[field] = serde_json::json!([]),
+            "mode" => forged[field] = serde_json::json!("selective"),
+            _ => forged[field] = payload[field].clone(),
+        }
+        let code = format!(
+            "RS3-{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged)?)
+        );
+        assert!(Receiver::repository_invitation_id(&code).is_err());
+        assert!(fd.join_repository(&code).await.is_err());
+        assert!(fd.repository_pairing()?.is_none());
+    }
     assert_ne!(temporary["token"], payload["token"]);
     for field in ["token", "members", "mode"] {
         let mut forged = payload.clone();
@@ -473,7 +521,7 @@ async fn independent_members_survive_loss_of_first_device() -> anyhow::Result<()
     assert_eq!(fd.index()?.unwrap().peer, pairing);
     assert_eq!(fs::read(fd.directory.join("renamed"))?, b"second");
     let (_e, fe) = device(root, "e");
-    assert!(fe.join_directory(&invite).await.is_err());
+    assert_eq!(fe.join_repository(&invite).await?, pairing);
     fs::write(fd.directory.join("new"), "via D")?;
     fd.sync(&pairing, true, true).await?;
     fb.sync(&pairing, true, true).await?;

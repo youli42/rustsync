@@ -130,7 +130,7 @@ impl FolderReplica {
                 .enroll_via_member(
                     code.peer,
                     code.inviter.context("缺少邀请设备")?,
-                    code.token,
+                    code.credential,
                     Some(members),
                 )
                 .await?;
