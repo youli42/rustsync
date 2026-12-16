@@ -797,6 +797,11 @@ impl Catalog {
                 digest BLOB NOT NULL,
                 revision INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS forgotten_peers (
+                share TEXT NOT NULL,
+                device TEXT NOT NULL,
+                PRIMARY KEY (share, device)
+            );
             CREATE TABLE IF NOT EXISTS peer_routes (
                 share BLOB NOT NULL,
                 member TEXT NOT NULL,
@@ -1179,6 +1184,11 @@ impl Catalog {
                 }
             }
         }
+        let forgotten = if let Some(label) = &share_id {
+            forgotten_peers(&tx, label)?
+        } else {
+            BTreeSet::new()
+        };
         let directory_versions = Self::read_view(&tx)?.trees();
         check_namespace(
             files.iter().map(|file| file.path.as_str()),
@@ -1192,6 +1202,7 @@ impl Catalog {
             directory_versions,
             predefined_hosts,
             peers,
+            forgotten,
             member_names: names,
             inventory_times: BTreeMap::new(),
             share_id,
@@ -1463,6 +1474,50 @@ impl Catalog {
         )?)
     }
 
+    pub fn forget_peer(&mut self, share: ShareId, device: &str) -> Result<()> {
+        let label = crate::presence::share_label(share);
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let routes = tx.execute(
+            "DELETE FROM peer_routes WHERE share=?1 AND member=?2",
+            params![share, device],
+        )?;
+        let reports = tx.execute(
+            "DELETE FROM inventory_times WHERE share=?1 AND device=?2",
+            params![label, device],
+        )?;
+        let copies = tx.execute(
+            "DELETE FROM device_inventory WHERE share=?1 AND device=?2",
+            params![label, device],
+        )?;
+        ensure!(routes + reports + copies > 0, "此设备已移除或不属于该共享");
+        tx.execute(
+            "INSERT OR IGNORE INTO forgotten_peers VALUES (?1, ?2)",
+            params![label, device],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Only an authenticated session with the member can undo a local removal.
+    // Routes and inventories relayed by other devices are not proof of life.
+    pub fn peer_connected(&self, share: ShareId, device: EndpointId) -> Result<()> {
+        let label = crate::presence::share_label(share);
+        let id = device.to_string();
+        if self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM forgotten_peers WHERE share=?1 AND device=?2)",
+            params![label, id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            self.0.execute(
+                "DELETE FROM forgotten_peers WHERE share=?1 AND device=?2",
+                params![label, id],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn remember_routes(
         &mut self,
         origin: EndpointId,
@@ -1479,8 +1534,11 @@ impl Catalog {
                  DO UPDATE SET issued = excluded.issued, payload = excluded.payload
                  WHERE excluded.issued > peer_routes.issued",
             )?;
+            let forgotten = forgotten_peers(&tx, &crate::presence::share_label(share))?;
             for route in routes {
-                if route.verify(origin, share).is_ok() {
+                if !forgotten.contains(&route.ticket.member.to_string())
+                    && route.verify(origin, share).is_ok()
+                {
                     save.execute(params![
                         share,
                         route.ticket.member.to_string(),
@@ -1748,7 +1806,11 @@ impl Catalog {
     // A missed poll must never erase another member's last known inventory.
     pub fn save_reports(&self, share: &str, reports: &Reports) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
+        let forgotten = forgotten_peers(&tx, share)?;
         for (device, files) in &reports.copies {
+            if forgotten.contains(device) {
+                continue;
+            }
             let time = reports.times.get(device).copied().unwrap_or_default();
             let payload = serde_json::to_string(files)?;
             tx.execute(
@@ -2326,6 +2388,62 @@ fn read_replica(db: &Connection) -> Result<Option<Replica>> {
         .optional()?;
     data.map(|data| Ok(serde_json::from_str(&data)?))
         .transpose()
+}
+
+#[test]
+fn forgotten_peer_resists_gossip_after_restart_and_is_scoped() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let key = SecretKey::generate();
+    let member = SecretKey::generate();
+    let device = member.public().to_string();
+    let share = [3; 32];
+    let label = crate::presence::share_label(share);
+    let other = crate::presence::share_label([4; 32]);
+    let route = Route {
+        ticket: peer::Ticket::issue(&key, share, member.public())?,
+        announcement: peer::Announcement::new(
+            &member,
+            key.public(),
+            peer::Addresses {
+                address: "127.0.0.1:1234".parse()?,
+                alternatives: vec![],
+            },
+            Some("phone"),
+        )?,
+    };
+    let routes = [route];
+    let mut reports = Reports::default();
+    reports.copies.insert(
+        device.clone(),
+        BTreeMap::from([("file".into(), "hash".into())]),
+    );
+    reports.times.insert(device.clone(), 42);
+    let mut catalog = Catalog::open(tmp.path())?;
+    catalog.remember_routes(key.public(), share, &routes)?;
+    catalog.save_reports(&label, &reports)?;
+    catalog.save_reports(&other, &reports)?;
+    assert_eq!(catalog.routes(share)?.len(), 1);
+    catalog.forget_peer(share, &device)?;
+    drop(catalog);
+    let mut catalog = Catalog::open(tmp.path())?;
+    catalog.remember_routes(key.public(), share, &routes)?;
+    catalog.save_reports(&label, &reports)?;
+    assert!(catalog.routes(share)?.is_empty());
+    assert!(catalog.reports(&label)?.copies.is_empty());
+    assert_eq!(catalog.reports(&other)?.times[&device], 42);
+    catalog.peer_connected(share, member.public())?;
+    catalog.remember_routes(key.public(), share, &routes)?;
+    catalog.save_reports(&label, &reports)?;
+    assert_eq!(catalog.routes(share)?.len(), 1);
+    assert_eq!(catalog.reports(&label)?.times[&device], 42);
+    Ok(())
+}
+
+fn forgotten_peers(db: &Connection, label: &str) -> Result<BTreeSet<String>> {
+    let mut query = db.prepare("SELECT device FROM forgotten_peers WHERE share=?1")?;
+    Ok(query
+        .query_map([label], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn member_names(

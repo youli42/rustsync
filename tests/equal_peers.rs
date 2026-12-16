@@ -245,6 +245,64 @@ async fn repository_entry_points_reject_old_codes_and_unrelated_device_keys() ->
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forget_offline_peer_until_authenticated_return() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let addr = "127.0.0.1:0".parse()?;
+    let (a, fa) = device(tmp.path(), "a");
+    let (b, fb) = device(tmp.path(), "b");
+    let _an = a.start_peer(addr).await?;
+    let bn = b.start_peer(addr).await?;
+    let pairing = fa.create_repository().await?;
+    let _sa = fa.serve();
+    fb.join_repository(&fa.share_code(ShareCodeKind::Permanent).await?)
+        .await?;
+    let sb = fb.serve();
+    let id = b.device_id()?;
+    fs::write(fb.directory.join("keep.txt"), b"data")?;
+    fb.sync(&pairing, true, false).await?;
+    fa.sync(&pairing, true, false).await?;
+    assert!(fa.index()?.unwrap().peers.contains(&id));
+    assert!(fa.forget_peer(&a.device_id()?).is_err());
+    assert!(fa.forget_peer("unknown").is_err());
+    let connected = || a.network_status().routes.iter().any(|r| r.peer == id);
+    tokio::time::timeout(JOIN_DEADLINE, async {
+        while !connected() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    assert!(fa.forget_peer(&id).is_err());
+    drop(sb);
+    bn.stop().await?;
+    drop((fb, b));
+    tokio::time::timeout(JOIN_DEADLINE, async {
+        while connected()
+            || a.shared_connections()
+                .borrow()
+                .iter()
+                .any(|e| e.first == id || e.second == id)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    fa.forget_peer(&id)?;
+    let index = fa.index()?.unwrap();
+    assert!(index.forgotten.contains(&id));
+    assert!(!index.peers.contains(&id) && !index.inventory_times.contains_key(&id));
+    assert!(index.files.iter().all(|f| !f.holders.contains(&id)));
+    assert_eq!(fs::read(fa.directory.join("keep.txt"))?, b"data");
+    let (b, fb) = device(tmp.path(), "b");
+    let _bn = b.start_peer(addr).await?;
+    let _sb = fb.serve();
+    fb.sync(&pairing, true, false).await?;
+    let index = fa.index()?.unwrap();
+    assert!(!index.forgotten.contains(&id));
+    assert!(index.peers.contains(&id));
+    Ok(())
+}
+
 fn device(root: &Path, name: &str) -> (Receiver, FolderReplica) {
     let device = Receiver::open(&root.join(name)).unwrap();
     let path = root.join(format!("{name}-files"));

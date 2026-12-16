@@ -646,3 +646,14 @@ body.android {
 .disk-dialog form button { @apply bg-rust-600 py-2 text-white hover:bg-orange-700; }
 .disk-dialog progress { @apply h-1.5 w-full accent-rust-500; }
 .disk-dialog label { @apply grid gap-1 text-xs; }
+.directory-picker[open] { @apply grid gap-3; grid-template-columns: minmax(0, 1fr); }
+.directory-picker nav { @apply flex flex-wrap gap-2 text-xs text-rust-600 dark:text-orange-300; }
+.directory-picker .directory-list {
+  @apply flex flex-col overflow-y-auto rounded-xl border border-slate-200 p-2 text-xs dark:border-slate-700;
+  height: min(34dvh, 300px);
+}
+.directory-list button { @apply shrink-0 rounded-lg px-2 py-3 text-left hover:bg-slate-100 disabled:opacity-50 dark:hover:bg-slate-800; }
+.directory-picker [role=status] { @apply m-0 text-xs text-amber-700 dark:text-amber-300; }
+.directory-picker [role=status]:empty { display: none; }
+.directory-picker button:disabled { @apply cursor-not-allowed opacity-50; }
+#forgetPeerDialog form button[autofocus] { @apply bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200; }

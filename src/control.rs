@@ -501,6 +501,21 @@ struct RepositoryInfo {
 }
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
+async fn forget_peer(
+    desktop: State<'_, Desktop>,
+    id: String,
+    device: String,
+) -> Result<(), String> {
+    let _guard = desktop.folder_changes.lock().await;
+    let repo = desktop.repository(&id).await?;
+    #[cfg(not(any(desktop, mobile)))]
+    repo.config.volume.verify(&repo.folder.directory, true)?;
+    async_runtime::spawn_blocking(move || repo.folder.forget_peer(&device).map_err(message))
+        .await
+        .map_err(message)?
+}
+
+#[cfg_attr(any(desktop, mobile), tauri::command)]
 async fn list_folders(desktop: State<'_, Desktop>) -> Result<Vec<RepositoryInfo>, String> {
     folder_list(&desktop).await
 }

@@ -2,3 +2,4 @@
 /.rustsync/
 /src-tauri/gen/schemas/
 /node_modules/
+/portable/

@@ -20,7 +20,8 @@ pub(super) fn routers(server: Arc<Server>) -> (Router, Router) {
         .with_state(server.clone());
     let web = api
         .clone()
-        .route_layer(middleware::from_fn_with_state(server, authorize))
+        .route_layer(middleware::from_fn_with_state(server.clone(), authorize))
+        .route("/session", post(portable::session).with_state(server))
         .fallback(get(asset))
         .layer(middleware::from_fn(headers));
     (api, web)
@@ -217,6 +218,10 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
         }
     }
     let value = match cmd {
+        "list_directories" | "create_directory" => {
+            let request = serde_json::from_value(args).map_err(message)?;
+            storage::picker::browse(d, request, cmd == "create_directory").await?
+        }
         "set_location" => {
             d.set_location(arg!("disk"), arg!("directory"), arg!("reserve"))
                 .await?;
@@ -277,6 +282,7 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
         "transfer_status" => json!(transfer_status(State(r))),
         "invitation_mode" => json!(invitation_mode(arg!("pairing"))?),
         "list_folders" => json!(Box::pin(list_folders(State(d))).await?),
+        "forget_peer" => json!(forget_peer(State(d), arg!("id"), arg!("device")).await?),
         "set_sync_paused" => {
             json!(Box::pin(set_sync_paused(State(d), arg!("id"), arg!("paused"))).await?)
         }

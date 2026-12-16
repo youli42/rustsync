@@ -131,7 +131,7 @@ test('网格和平铺只为可预览的图片生成缩略图', () => {
 
 // Run the classic script and module in separate scopes, with the same global window.
 // Only the DOM, notification delivery, and Tauri boundary are simulated.
-function desktop(folders, platform = '') {
+function desktop(folders, platform = '', server = false) {
   const calls = [], messages = [], nodes = new Map();
   function element() {
     return {
@@ -150,6 +150,7 @@ function desktop(folders, platform = '') {
   const document = { ...element(), body: element(), getElementById: byId, createElement: element };
   const notify = message => messages.push(message);
   const core = {
+    server,
     Channel: class {},
     async invoke(command, args) {
       calls.push({ command, ...args });
@@ -159,7 +160,7 @@ function desktop(folders, platform = '') {
   };
   const window = {
     navigator: { platform }, clearTimeout() {}, setTimeout() {}, document, performance: { now: () => performance.now() }, localStorage: { setItem() {} },
-    openReview: ({id,path,anchor,compare}) => calls.push({command:'openReview',id,path,anchor,compare}),
+    openReview: ({id,path,anchor,compare,canExport}) => calls.push({command:'openReview',id,path,anchor,compare,canExport}),
     indexTree, parseAttribute, __TAURI__: { core, folders: folders },
     lucide: { createIcons() {} }, IntersectionObserver: class { disconnect() {} },
     createToasts: () => ({ attachToModal() {}, info: notify, success: notify, warn: notify }),
@@ -184,6 +185,42 @@ function share(id, entries, names = {}) {
   return { id, directory: id, index: { peer: 'rs3-' + id, share_id: id,
     files: entries, inventory_times, peers: Object.keys(names), member_names: names } };
 }
+
+test('移除离线设备需要确认，按共享隔离，过期拓扑不能恢复设备', async () => {
+  const folders = [share('A', [], { old: '旧电脑' }), share('B', [], { old: '旧电脑' })];
+  const ui = desktop(folders, 'Win32', true);
+  const [a,b] = ui.state.repos;
+  const dialog = ui.byId('forgetPeerDialog');
+  ui.askForgetPeer(a.id, 'local');
+  assert.ok(!dialog.open);
+  ui.updateSharedConnections([{share:'A',first:'local',second:'old'}]);
+  ui.askForgetPeer(a.id, 'old');
+  assert.ok(!dialog.open);
+  ui.updateSharedConnections([]);
+  ui.askForgetPeer(a.id, 'old');
+  assert.equal(dialog.open,true);
+  assert.equal(ui.byId('forgetPeerId').textContent,'old');
+  assert.equal(ui.calls.length,0);
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd,args) => {
+    if (cmd === 'forget_peer') {
+      folders[0].index.peers = [];
+      folders[0].index.forgotten = ['old'];
+    }
+    return invoke(cmd,args);
+  };
+  await ui.byId('forgetPeerConfirm').onclick();
+  assert.deepEqual(ui.calls[0],{command:'forget_peer',id:'A',device:'old'});
+  assert.equal(dialog.open,false);
+  ui.updateSharedConnections([{share:'A',first:'neighbor',second:'old'}]);
+  const has = id => ui.state.repos.find(r => r.id === id).devices.some(d => d.id === 'old');
+  assert.equal(has(a.id),false);
+  assert.equal(has(b.id),true);
+  folders[0].index.forgotten = [];
+  folders[0].index.peers = ['old'];
+  await ui.loadFolders();
+  assert.equal(has(a.id),true);
+});
 
 test('离线添加立即选中等待项，设备上线后原位显示文件列表', async () => {
   const folders = [share('A', [])];
@@ -1366,6 +1403,37 @@ test('试听波形来自真实采样，左右声道都计入峰值', () => {
   URL.revokeObjectURL(clip.url);
 });
 
+test('Windows 浏览器管理共享时不调用资源管理器，保留快照恢复和历史比较', async () => {
+  const repo = share('A', [{ path: 'a.txt', local: true }]);
+  repo.view_deletes = { 'a.txt': 'file:1' };
+  const ui = desktop([repo], 'Win32', true);
+  assert.equal(ui.byId('viewReview').hidden, true);
+  const commands = [];
+  ui.core.invoke = async command => {
+    commands.push(command);
+    if (command === 'storage_options') return { kind: 'files', supports_blocks: true };
+    if (command === 'index_sizes') return [0, 0];
+    if (command === 'local_snapshots') return {items:[{id:8, trash:false, files:1, created_ms:100, bytes:2048}]};
+    throw Error(command);
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  assert.ok(!commands.includes('explorer_view'));
+  assert.equal(ui.byId('explorerPanel').hidden, true);
+  assert.equal(ui.byId('layoutPanel').hidden, true);
+  assert.equal(ui.byId('repoPathAction').textContent, '复制路径');
+  await ui.byId('snapshotList').listeners.click();
+  const labels = ui.byId('snapshotItems').children[0].children.map(el => el.textContent);
+  assert.ok(labels.includes('恢复副本'));
+  assert.ok(!labels.includes('导出到仓库外'));
+  const file = ui.state.repos[0].files[0];
+  ui.openContextMenu(file.id, ui.state.activeRepoId, {preventDefault(){},stopPropagation(){}});
+  assert.match(ui.byId('contextMenu').innerHTML, /查看服务器路径/);
+  await ui.openFileHistory(file.id, true);
+  assert.equal(ui.calls.at(-1).compare, true);
+  assert.equal(ui.calls.at(-1).canExport, false);
+  assert.deepEqual(ui.messages, []);
+});
+
 test('从快照浏览单个文件，导出只传文件相对路径，不触发同步恢复', async () => {
   const ui = desktop([share('A', [])]);
   const calls = [];
@@ -1568,9 +1636,9 @@ test('文件菜单按仓库和文件浏览历史，翻页保持筛选，副本�
     assert.equal(el('contextMenu').innerHTML.includes('本机历史版本'), item === file);
   }
   await ui.openFileHistory(file.id);
-  assert.deepEqual(ui.calls.at(-1), {command:'openReview',id:'B',path,anchor:null,compare:false});
+  assert.deepEqual(ui.calls.at(-1), {command:'openReview',id:'B',path,anchor:null,compare:false,canExport:true});
   await ui.openFileHistory(file.id, true);
-  assert.deepEqual(ui.calls.at(-1), {command:'openReview',id:'B',path,anchor:null,compare:true});
+  assert.deepEqual(ui.calls.at(-1), {command:'openReview',id:'B',path,anchor:null,compare:true,canExport:true});
   await ui.openRepoSettings(ui.state.repos[1].id, path);
   assert.deepEqual(actions[0], {id:'B',action:'list',version:null,path});
   assert.match(el('historyStats').textContent,/记录.txt/);
@@ -1587,7 +1655,7 @@ test('文件菜单按仓库和文件浏览历史，翻页保持筛选，副本�
   assert.deepEqual(actions[3], {id:'B',action:'list',version:null});
   assert.match(el('historyStats').textContent,/本机版本数据/);
   await el('historyItems').children[0].children.at(-1).listeners.click();
-  assert.deepEqual(ui.calls.at(-1), {command:'openReview',id:'B',path,anchor:9,compare:false});
+  assert.deepEqual(ui.calls.at(-1), {command:'openReview',id:'B',path,anchor:9,compare:false,canExport:true});
 });
 
 test('启动时仅提示未能打开的仓库，其他仓库仍可浏览', async () => {

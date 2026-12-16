@@ -2,6 +2,7 @@
 //! same router after bearer authentication. Only the daemon owns the peer.
 mod api;
 mod cli;
+mod portable;
 mod storage;
 pub(super) use cli::{Service, run};
 
@@ -41,6 +42,7 @@ struct Server {
     device: Receiver,
     cache: async_runtime::Mutex<ComparisonCache>,
     token: String,
+    portable: Option<portable::Login>,
     bind_ip: std::net::IpAddr,
 }
 
@@ -48,14 +50,18 @@ fn free_bytes(root: &Path) -> Result<u64, String> {
     let v = rustix::fs::statvfs(root).map_err(message)?;
     Ok(v.f_bavail.saturating_mul(v.f_frsize))
 }
-async fn serve(args: cli::Options) -> anyhow::Result<()> {
+async fn serve(args: cli::Options, portable: Option<portable::Login>) -> anyhow::Result<()> {
     use axum_server::tls_rustls::RustlsConfig;
     let tls =
         RustlsConfig::from_pem_file(args.config.join("cert.pem"), args.config.join("key.pem"))
             .await?;
-    let token = fs::read_to_string(args.config.join("token"))?
-        .trim()
-        .to_owned();
+    let token = if portable.is_some() {
+        portable::secret()?
+    } else {
+        fs::read_to_string(args.config.join("token"))?
+            .trim()
+            .to_owned()
+    };
     ensure!(
         token.len() >= 32 && token.is_ascii(),
         "invalid management token"
@@ -105,6 +111,7 @@ async fn serve(args: cli::Options) -> anyhow::Result<()> {
         device,
         cache: Default::default(),
         token,
+        portable,
         bind_ip: args.bind.ip(),
     });
     if let Ok(meta) = args.socket.symlink_metadata() {
@@ -122,7 +129,7 @@ async fn serve(args: cli::Options) -> anyhow::Result<()> {
     let shutdown = axum_server::Handle::new();
     let web = axum_server::bind_rustls(args.web, tls)
         .handle(shutdown.clone())
-        .serve(web.into_make_service());
+        .serve(web.into_make_service_with_connect_info::<std::net::SocketAddr>());
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let local = axum::serve(socket, private).with_graceful_shutdown(async {
         let _ = stopped.await;

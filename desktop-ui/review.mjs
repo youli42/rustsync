@@ -79,7 +79,7 @@ function showLines(ui, model, split, preview) {
   paint(0);
 }
 
-export async function openReview({ id, path, anchor, compare, invoke, formatBytes, android, onChange }) {
+export async function openReview({ id, path, anchor, compare, invoke, formatBytes, canExport, onChange }) {
   const dialog = document.getElementById('review');
   if (dialog.open) return;
   const ui = {};
@@ -159,9 +159,9 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
     ui.restore.hidden = a.current || !head;
     ui.restore.textContent = compare ? '恢复 A 版本' : '恢复此版本';
     ui.copy.textContent = compare ? '恢复 A 副本' : '恢复副本';
-    ui.export.hidden = android || a.current;
+    ui.export.hidden = !canExport || a.current;
     ui.export.textContent = compare ? '导出 A' : '导出到仓库外';
-    ui.exportB.hidden = android || !compare || b?.current;
+    ui.exportB.hidden = !canExport || !compare || b?.current;
     ui.status.textContent = !head ? '该记录没有关联的当前版本，可恢复副本。' :
       !b ? '暂无旧版本，可在仓库设置中查看保留策略。' : '仅查看本机内容，不会自动下载。';
   }
@@ -196,7 +196,7 @@ export async function openReview({ id, path, anchor, compare, invoke, formatByte
         if (!left.text) return message('空文件');
         const lines = left.text.split('\n', 100002);
         if (lines.at(-1) === '') lines.pop();
-        if (lines.length > 100000) return message('超过 10 万行，请导出后查看。');
+        if (lines.length > 100000) return message(canExport ? '超过 10 万行，请导出后查看。' : '超过 10 万行，无法预览。');
         showLines(ui, { a:lines, b:[], groups:[{ i:0,j:0,old:lines.length,next:0,edit:false }] }, false, true);
         return;
       }

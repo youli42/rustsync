@@ -362,6 +362,7 @@
                   <span class="truncate ${dev.online ? 'text-slate-700 dark:text-slate-300' : 'opacity-60'}" title="${escapeText(dev.id)}">${escapeText(deviceLabel(dev, repo.devices))}</span>
                 </div>
                 ${dev.peerId ? `<span class="shrink-0 text-[10px] ${dev.online ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}">${connectionLabel(dev)}</span>` : ''}
+                ${dev.peerId && !dev.online ? `<button type="button" class="shrink-0 px-1 py-1 text-xs hover:text-red-500" aria-label="移除离线设备 ${escapeText(dev.name)}" data-on-click="askForgetPeer('${repo.id}', '${escapeText(dev.peerId)}')">移除</button>` : ''}
               </div>
             `).join('')}
           </div>
@@ -1228,7 +1229,7 @@
         state.android && !folderBusy && !state.activeDownloads[fileId] && !fullyLocal(item) &&
           (item.type === 'file' || item.filesCount) && (!item.receiving || repo.received)
           ? action('下载到本地', 'download', `startDownload('${fileId}', event)`) : '',
-        state.android ? '' : action('在资源管理器中显示', 'folder-open', `revealEntry('${item.id}')`),
+        state.android ? '' : action(state.server ? '查看服务器路径' : '在资源管理器中显示', 'folder-open', `revealEntry('${item.id}')`),
         state.activeDownloads[item.id] ? action('停止下载', 'square', `cancelDownload('${item.id}', event)`) : '',
         item.type === 'file' ? action('本机历史版本', 'history', `openFileHistory('${item.id}')`) : '',
         action('重命名', 'pencil', `openRename('${item.id}')`),

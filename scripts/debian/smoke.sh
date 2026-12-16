@@ -54,6 +54,16 @@ wait "$reader"
 test "$(request -o /dev/null -w '%{http_code}' --data '{}' "https://$web/api/status")" = 401
 request -f "https://$web/web.mjs" | grep -q webBridge
 ln -s "$dir/data" "$dir/root/link"
+request -f "https://$web/server-directory-picker.mjs" | grep -q directoryPicker
+api list_directories '{"directory":"","purpose":"start"}' | grep -q '"entries"'
+if api list_directories '{"directory":"missing","purpose":"start"}' >/dev/null; then exit 1; fi
+test ! -e "$dir/root/missing"
+if api create_directory '{"directory":"link","name":"inside","purpose":"join"}' >/dev/null; then exit 1; fi
+if api create_directory '{"directory":"","name":"../outside","purpose":"join"}' >/dev/null; then exit 1; fi
+test ! -e "$dir/outside"
+api create_directory '{"directory":"","name":"photos","purpose":"start"}'
+api list_directories '{"directory":"","purpose":"default"}' | grep -q '"name":"photos"'
+if api create_directory '{"directory":"","name":"photos","purpose":"start"}' >/dev/null; then exit 1; fi
 if ctl create link || ctl create ../outside || ctl create link/inside || ctl create .disks/hidden || ctl create /etc; then exit 1; fi
 test ! -e "$dir/data/inside"
 location() {
@@ -61,7 +71,10 @@ location() {
 }
 if location ../outside 3 || location link/sub 3; then exit 1; fi
 location nested/default 3
+api create_directory '{"directory":"","name":"inbox","purpose":"join"}'
+test -d "$dir/root/nested/default/inbox"
 ctl create albums/2026
+if api list_directories '{"directory":"albums/2026","purpose":"migrate"}' >/dev/null; then exit 1; fi
 test -d "$dir/root/nested/default/albums/2026/.RustSync"
 if ctl create albums/2026/child; then exit 1; fi
 test ! -e "$dir/root/nested/default/albums/2026/child"
@@ -99,3 +112,37 @@ api list_folders '{}' | grep -q '"path":"file"'
 ctl stop sample
 test "$(cat "$dir/root/sample/file")" = example
 echo "HTTPS, CLI, root confinement and restart passed"
+
+stop
+cp "$bin" "$dir/rustsync"
+base="$dir/portable"
+run_web() {
+    "$dir/rustsync" web --port "${web##*:}" "$@" &
+    pid=$!
+    for i in $(seq 1 100); do
+        kill -0 "$pid"
+        if [ -S "$base/control.sock" ] && "$bin" ctl --socket "$base/control.sock" list >/dev/null; then return; fi
+        sleep .1
+    done
+    exit 1
+}
+session() {
+    curl --noproxy '*' --max-time 10 --cacert "$base/config/cert.pem" -sS \
+        -H 'Content-Type: application/json' "$@" "https://$web/session"
+}
+run_web
+test -d "$base/data" && test -d "$base/files"
+test ! -e "$base/config/password"
+session -H "Origin: https://$web" -d '{}' --fail | grep -Eq '^"[0-9a-f]{64}"$'
+test "$(session -H 'Origin: https://other.invalid' -d '{}' -o /dev/null -w '%{http_code}')" = 403
+stop
+# Seed the verifier so CI needs no interactive terminal.
+python3 - "$base/config/password" <<'PY'
+import hashlib, os, pathlib, sys
+salt = os.urandom(16)
+pathlib.Path(sys.argv[1]).write_bytes(salt + hashlib.pbkdf2_hmac('sha256', b'test-only-password', salt, 600000))
+PY
+run_web --lan
+test "$(session -d '{"password":"wrong"}' -o /dev/null -w '%{http_code}')" = 401
+session -d '{"password":"test-only-password"}' --fail | grep -Eq '^"[0-9a-f]{64}"$'
+echo "Portable HTTPS and password login passed"

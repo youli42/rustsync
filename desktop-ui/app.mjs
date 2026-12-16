@@ -6,6 +6,8 @@ import { indexTree, parseAttribute } from './prototype-bridge.mjs';
 
 const byId = (id) => document.getElementById(id);
 const bridge = window.__TAURI__?.core ?? webBridge(() => loadFolders());
+state.server = !!bridge.server;
+const canExport = () => !state.server && !state.android;
 const invoke = (command, args) => bridge.invoke(command, args);
 const toasts = createToasts(byId('toastContainer'));
 const notices = createNotices(byId('notice'), toasts);
@@ -62,14 +64,15 @@ let localDeviceId;
 let sharedConnections = new Map();
 
 function connectionState(shareId, peerId) {
+  const transferring = transfers.active.some(t => t.folder_id === shareId && t.peer === peerId);
   if (shareId && transfers.network) {
     const route = transfers.network.routes.find(r => r.share === shareId && r.peer === peerId);
     const direct = route?.path.length === 1 || sharedConnections.get(shareId)?.get(peerId)?.has(localDeviceId) === true;
-    return { direct, online: direct || Boolean(route) };
+    return { direct, online: direct || Boolean(route) || transferring };
   }
   const neighbors = sharedConnections.get(shareId)?.get(peerId);
   const direct = shareId ? neighbors?.has(localDeviceId) === true : directPeers.has(peerId);
-  return { direct, online: direct || Boolean(neighbors?.size) };
+  return { direct, online: direct || Boolean(neighbors?.size) || transferring };
 }
 
 function shareMembers(shareId, known, names = {}) {
@@ -131,7 +134,7 @@ function deletionSummary(tickets) {
 }
 
 function showExplorerActions() {
-  const tickets = folders.flatMap(f => Object.values(f.view_deletes ?? {}));
+  const tickets = state.server ? [] : folders.flatMap(f => Object.values(f.view_deletes ?? {}));
   const count = tickets.length;
   const issue = folders.find(f => f.view_error);
   byId('viewActions').hidden = !count && !issue;
@@ -148,7 +151,8 @@ function updateRepositories(preferred) {
     const repo = repository(id, directory, index?.files ?? [], {
       backupDeleted: backup_deleted, syncMode: sync_mode, paused, directories: index?.directories,
       pairing: index?.peer, shareId: id, inventoryTimes: index?.inventory_times,
-      peers: pending ? [] : shareMembers(id, index.peers ?? [], index.member_names),
+      peers: pending ? [] : shareMembers(id, index.peers ?? [], index.member_names)
+        .filter(peer => !index.forgotten?.includes(peer.peerId)),
     });
     return { ...repo, pending, joinError: join_error };
   });
@@ -730,7 +734,7 @@ function showEntryProperties(id) {
 function revealEntry(id) {
   const found = findItemAcrossRepos(id);
   if (found) void invoke('reveal_entry', { id: found.repo.backendId, path: found.item.path, folder: found.item.type === 'folder' })
-    .catch(error => notices.error('打开资源管理器失败', error));
+    .catch(error => notices.error(state.server ? '读取服务器路径失败' : '打开资源管理器失败', error));
 }
 
 let deleting;
@@ -1156,6 +1160,39 @@ async function submitIpConnect() {
   }
 }
 
+function askForgetPeer(id, device) {
+  const repo = state.repos.find(item => item.id === id);
+  const peer = repo?.devices.find(item => item.peerId === device);
+  if (!peer || peer.local || peer.online) return;
+  const dialog = byId('forgetPeerDialog');
+  const confirm = byId('forgetPeerConfirm');
+  byId('forgetPeerName').textContent = repo.name + ' · ' + peer.name;
+  byId('forgetPeerId').textContent = device;
+  byId('forgetPeerTime').textContent = peer.reported ? '上次清单更新：' + new Date(peer.reported).toLocaleString() : '';
+  confirm.onclick = async () => {
+    if (confirm.disabled) return;
+    const current = state.repos.find(item => item.id === id)?.devices.find(item => item.peerId === device);
+    if (!current || current.online) {
+      dialog.close();
+      notices.error('无法移除设备', current ? '设备已重新上线。' : '设备列表已更新。');
+      return;
+    }
+    confirm.disabled = true;
+    try {
+      await invoke('forget_peer', { id: repo.backendId, device });
+      dialog.close();
+      await loadFolders().catch(error => notices.error('刷新设备列表失败', error));
+      toasts.success('已从本机的此共享中移除离线设备');
+    } catch (error) {
+      dialog.close();
+      notices.error('移除设备失败', error);
+    } finally {
+      confirm.disabled = false;
+    }
+  };
+  dialog.showModal();
+}
+
 async function removePending(id) {
   closeRepoMenus();
   const repo = state.repos.find(item => item.id === id);
@@ -1404,7 +1441,7 @@ async function copySetting(id, label) {
 byId('copyNodeId').addEventListener('click', () => copySetting('localNodeId', '本机节点 ID'));
 byId('copyRepoId').addEventListener('click', () => copySetting('settingsPeerAddress', '仓库 ID'));
 byId('repoPathAction').addEventListener('click', async () => {
-  if (state.android || storageView?.options?.kind === 'blocks') return copySetting('settingsRepoPath', '保存路径');
+  if (state.server || state.android || storageView?.options?.kind === 'blocks') return copySetting('settingsRepoPath', '保存路径');
   try {
     await invoke('reveal_entry', { id: getActiveRepo().backendId, path: '', folder: true });
   } catch (error) {
@@ -1445,8 +1482,8 @@ function renderExplorerMode(options, explorer) {
 function displayLayout(options) {
   const kind = layoutKind(options);
   const packed = kind === 'blocks';
-  byId('repoPathAction').textContent = state.android || packed ? '复制路径' : '打开目录';
-  byId('layoutPanel').hidden = !options.supports_blocks;
+  byId('repoPathAction').textContent = state.server || state.android || packed ? '复制路径' : '打开目录';
+  byId('layoutPanel').hidden = state.server || !options.supports_blocks;
   byId('repoStorageKind').value = options.rebuilding || kind;
   displayHistoryMethod(options);
   renderExplorerMode(options, storageView?.explorer);
@@ -1543,7 +1580,7 @@ async function readIndexSizes(view) {
 }
 
 function reviewFile(id, path, anchor, compare) {
-  return openReview({ id, path, anchor, compare, invoke, formatBytes, android: state.android,
+  return openReview({ id, path, anchor, compare, invoke, formatBytes, canExport: canExport(),
     onChange() {
       if (storageView?.id === id && !byId('historyPanel').hidden) void showHistory(storageView);
       void loadFolders().catch(error => notices.error('刷新文件列表失败', error));
@@ -1575,7 +1612,7 @@ async function openRepoSettings(repoId, historyPath = null) {
   renderRepoSettings();
   showSettings('repo');
   byId('explorerPanel').hidden = byId('explorerConfirm').hidden = true;
-  if (/^Win/.test(globalThis.navigator?.platform)) void explorerAction(view);
+  if (windowsStorage) void explorerAction(view);
   for (const id of ['indexTotalSizeLabel', 'indexMetaSizeText', 'indexThumbSizeText']) byId(id).textContent = '—';
   setStorageBusy(true);
   displayStorageOptions({ idle_days: 0, thumbnails: false, metadata: false });
@@ -1956,7 +1993,7 @@ function snapshotRow(view, item, entry = null) {
     });
     row.append(button);
   }
-  if (!state.android) row.append(snapshotButton('导出到仓库外', () =>
+  if (canExport()) row.append(snapshotButton('导出到仓库外', () =>
     showSnapshots(view, item.trash, view.snapshotPage.cursors, { action: 'export', snapshot: item.id, selection: entry?.path })));
   if (!entry && !item.trash) {
     row.append(snapshotButton('比较', () => showSnapshots(view, false, view.snapshotPage.cursors, { base: item.id })));
@@ -2277,7 +2314,7 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 
 const actions = {
   startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, openFileHistory, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
-  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, toggleSyncPause, removePending,
+  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, toggleSyncPause, removePending, askForgetPeer,
   cancelDownload, stopFolderDownloads,
   batchPinSelected,
 };

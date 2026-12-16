@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod picker;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};

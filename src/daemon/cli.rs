@@ -25,6 +25,17 @@ pub(crate) struct Options {
 pub(crate) enum Service {
     /// Run the shared HTTPS and local control service.
     Daemon(Options),
+    /// Run portable HTTPS management beside the executable.
+    Web {
+        /// Listen on all IPv4 interfaces. Set a password at the first launch.
+        #[arg(long)]
+        lan: bool,
+        #[arg(long, default_value_t = 8484, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+        /// Override the portable directory (config, data and files).
+        #[arg(long)]
+        data: Option<PathBuf>,
+    },
     /// Inspect the running daemon.
     Status,
     /// Show live transfers.
@@ -89,7 +100,8 @@ pub(crate) async fn run(action: Service) -> anyhow::Result<()> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (socket, op) = match action {
-        Service::Daemon(args) => return serve(args).await,
+        Service::Daemon(args) => return serve(args, None).await,
+        Service::Web { lan, port, data } => return portable::run(lan, port, data).await,
         Service::Logs => {
             let status = std::process::Command::new("journalctl")
                 .args(["-u", "rustsync.service", "-n", "100", "--no-pager"])

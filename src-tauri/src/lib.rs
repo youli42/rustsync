@@ -312,6 +312,7 @@ pub fn run() {
             configure_listener,
             save_device,
             list_folders,
+            forget_peer,
             startup_issues,
             transfer_status,
             invitation_mode,

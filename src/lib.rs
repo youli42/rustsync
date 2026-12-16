@@ -115,6 +115,8 @@ pub struct IndexSnapshot {
     pub directory_versions: BTreeMap<String, String>,
     pub predefined_hosts: Vec<String>,
     pub peers: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub forgotten: BTreeSet<String>,
     pub member_names: BTreeMap<String, String>,
     pub inventory_times: BTreeMap<String, u64>,
     pub share_id: Option<String>,

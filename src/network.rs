@@ -1289,6 +1289,7 @@ async fn handle_replica(
             .context("no active shared replica")?;
         let share = replica.ticket.share;
         ticket.verify(origin.id, share, device)?;
+        catalog.peer_connected(share, device)?;
         let group = direct_peers
             .presence
             .group(origin.id, identity.clone(), replica.ticket)?;
@@ -2163,11 +2164,9 @@ impl ReplicaClient<'_> {
         let Response::Members(routes) = response else {
             bail!("peer rejected share membership")
         };
-        Catalog::open(self.state)?.remember_routes(
-            self.origin.id,
-            self.replica.ticket.share,
-            &routes,
-        )?;
+        let mut catalog = Catalog::open(self.state)?;
+        catalog.peer_connected(self.replica.ticket.share, peer.id)?;
+        catalog.remember_routes(self.origin.id, self.replica.ticket.share, &routes)?;
         Ok(conn)
     }
 

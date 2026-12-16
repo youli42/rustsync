@@ -6,6 +6,12 @@ export function webBridge(reload) {
   const byId = id => document.getElementById(id);
   const channels = new Map();
   let token = '';
+  let passwordMode = false;
+  let local = false;
+  const session = password => fetch('/session', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password })
+  });
   const headers = () => ({ Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' });
   // Native modal dialogs make extension overlays outside the dialog inert.
   // Only hide application elements, leaving password-manager UI interactive.
@@ -36,6 +42,7 @@ export function webBridge(reload) {
       </section><div role="status" style="padding:16px 0;line-height:1.8;font-size:13px;overflow-wrap:anywhere">正在读取…</div>
       <button type="button" style="color:#c2410c;font-size:13px">退出登录</button>`;
     panel.querySelector('button').onclick = () => panel.close();
+    panel.lastElementChild.hidden = local;
     panel.lastElementChild.onclick = () => { token = ''; location.reload(); };
     document.body.append(panel);
     panel.showModal();
@@ -80,13 +87,16 @@ export function webBridge(reload) {
   document.querySelector('header > div').append(badge);
   byId('configuredListenAddress').readOnly = true;
   const ready = new Promise(resolve => {
-    login.querySelector('form').onsubmit = async event => {
-      event.preventDefault();
+    async function connect(automatic) {
       const input = byId('server-token');
       const submit = login.querySelector('button');
       submit.disabled = true;
-      token = input.value.trim();
       try {
+        if (!automatic && passwordMode) {
+          const response = await session(input.value);
+          if (!response.ok) throw Error(response.status === 429 ? '登录繁忙，请稍后重试。' : '管理密码错误，请重新输入。');
+          token = await response.json();
+        } else if (!automatic) token = input.value.trim();
         const res = await fetch('/api/status', { method: 'POST', headers: headers(), body: '{}' });
         if (!res.ok) throw Error(res.status === 401 ? '令牌无效，请重新输入。' : '无法读取服务器状态。');
         const status = await res.json();
@@ -94,14 +104,39 @@ export function webBridge(reload) {
         login.remove();
         shell.forEach((element, i) => { element.style.display = previous[i]; });
         if (status.storage) selectedDisk = serverStorage(status.storage, invoke, reload);
-        for (const id of ['share-browse','receiveBrowse']) byId(id).hidden = true;
+        for (const id of ['share-browse','receiveBrowse']) byId(id).hidden = !status.storage;
         badge.textContent = '服务已连接';
         resolve(status);
       } catch (error) {
         token = '';
         login.querySelector('small').textContent = error.message;
       } finally { submit.disabled = false; }
+    }
+    login.querySelector('form').onsubmit = event => {
+      event.preventDefault();
+      return connect(false);
     };
+    if (globalThis.location?.protocol === 'https:') {
+      login.style.visibility = 'hidden';
+      login.querySelector('button').disabled = true;
+      session().then(async response => {
+        if (response.ok) {
+          token = await response.json();
+          local = true;
+          await connect(true);
+        } else if (response.status === 401) {
+          passwordMode = true;
+          login.querySelector('label').firstChild.textContent = '管理密码';
+          byId('server-token').placeholder = '输入首次启动时设置的密码';
+          login.querySelector('small').textContent = '使用服务器首次启用外部访问时设置的管理密码。';
+        } else if (response.status !== 404) throw Error();
+      }).catch(() => {
+        login.querySelector('small').textContent = '无法识别登录方式，请检查访问地址并刷新页面。';
+      }).finally(() => {
+        login.style.visibility = '';
+        login.querySelector('button').disabled = false;
+      });
+    }
   });
 
   async function stream() {
@@ -137,7 +172,10 @@ export function webBridge(reload) {
       if (channels.size === 2) void stream();
       return;
     }
-    if (command === 'choose_folder') return prompt('请输入 ' + status.root + ' 下的文件夹名');
+    if (command === 'choose_folder') {
+      if (selectedDisk) return selectedDisk.browse(args.receiving);
+      return prompt('请输入 ' + status.root + ' 下的文件夹名');
+    }
     if (command === 'reveal_entry') {
       const folders = await invoke('list_folders');
       const root = folders.find(repo => repo.id === args.id)?.directory;

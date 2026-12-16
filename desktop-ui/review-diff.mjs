@@ -4,7 +4,7 @@ function lines(text) {
   if (!text) return [];
   const values = text.split('\n', 100002);
   if (values.at(-1) === '') values.pop();
-  if (values.length > 100000) throw new Error('超过 10 万行，无法完整比较，请导出后查看。');
+  if (values.length > 100000) throw new Error('超过 10 万行，无法完整比较。');
   return values;
 }
 
@@ -15,7 +15,7 @@ export function compareText(diffArrays, left, right, ignoreSpace = false) {
     return i === values.length - 1 && !text.endsWith('\n') ? key : key + '\n';
   });
   const changes = diffArrays(keys(a,left), keys(b,right), { timeout: 350, maxEditLength: 4000 });
-  if (!changes) throw new Error('变化过多，无法在限定时间内完成比较。可导出版本后比较。');
+  if (!changes) throw new Error('变化过多，无法在限定时间内完成比较。');
   const groups = [];
   let i = 0, j = 0, plus = 0, minus = 0;
   for (const change of changes) {

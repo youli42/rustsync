@@ -294,6 +294,37 @@ impl FolderReplica {
         Ok(temp.into_file())
     }
 
+    pub fn forget_peer(&self, device: &str) -> Result<()> {
+        let mut catalog = Catalog::open(&self.receiver.state)?;
+        let (_, replica) = catalog.replica_owner()?.context("此目录未加入共享")?;
+        let share = replica.ticket.share;
+        let label = crate::presence::share_label(share);
+        let local = self.receiver.device_id()?;
+        ensure!(device != local, "不能移除本机");
+        let transfers = self.receiver.transfer_status();
+        let online = transfers
+            .network
+            .routes
+            .iter()
+            .any(|r| r.share == label && r.peer == device)
+            || transfers
+                .active
+                .iter()
+                .any(|t| t.folder_id == label && t.peer == device)
+            || self
+                .receiver
+                .shared_connections()
+                .borrow()
+                .iter()
+                .any(|edge| {
+                    edge.share == label
+                        && ((edge.first == local && edge.second == device)
+                            || (edge.second == local && edge.first == device))
+                });
+        ensure!(!online, "设备仍在线，请在离线后移除");
+        catalog.forget_peer(share, device)
+    }
+
     pub fn index(&self) -> Result<Option<IndexSnapshot>> {
         self.index_with_local_directories(true)
     }

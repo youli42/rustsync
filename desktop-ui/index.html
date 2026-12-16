@@ -752,6 +752,19 @@
       <div class="text-right"><button class="settings-button">取消</button></div>
     </form>
   </dialog>
+  <dialog id="forgetPeerDialog" aria-labelledby="forgetPeerHeading" class="disk-dialog">
+    <form method="dialog">
+      <h2 id="forgetPeerHeading" class="text-base font-semibold">移除离线设备？</h2>
+      <strong id="forgetPeerName"></strong>
+      <small id="forgetPeerId" class="font-mono"></small>
+      <small id="forgetPeerTime"></small>
+      <p>只清理本机在此共享中保存的连接地址和文件清单。文件、历史版本和其他共享不受影响。设备重新连接后会再次显示。</p>
+      <div class="flex justify-end gap-2">
+        <button autofocus class="settings-button">取消</button>
+        <button type="button" class="settings-button" id="forgetPeerConfirm">确认移除</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="viewDeleteDialog" aria-labelledby="viewDeleteHeading" class="w-full max-w-md rounded-xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 p-5 shadow-xl backdrop:bg-slate-950/60">
     <div class="space-y-4 text-xs">
       <h2 id="viewDeleteHeading" class="text-sm font-semibold">核对挂载目录中的删除</h2>

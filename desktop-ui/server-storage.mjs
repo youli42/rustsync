@@ -1,3 +1,5 @@
+import { directoryPicker } from './server-directory-picker.mjs';
+
 const gib = n => (n / 2 ** 30).toFixed(1) + ' GiB';
 const join = (...parts) => parts.filter(Boolean).join('/');
 const diskName = disk => disk.source + ' · ' + disk.root + ' · 剩余 ' + gib(disk.free);
@@ -17,6 +19,17 @@ function populate(select, storage, useDefault) {
 
 export function serverStorage(initial, invoke, reload) {
   const pickers = new Map();
+  const last = new Map();
+  async function browse(select, input, purpose) {
+    const previous = last.get(purpose);
+    const value = input.value.trim();
+    const path = purpose === 'migrate' ? value.split('/').slice(0, -1).join('/') : value;
+    const result = await directoryPicker(invoke, select, input, purpose,
+      path || (previous?.disk === select.value ? previous.path : ''));
+    if (result !== null) last.set(purpose, {disk: select.value,
+      path: purpose === 'migrate' ? result.split('/').slice(0, -1).join('/') : result});
+    return result;
+  }
   for (const [command, field] of [['start_share', 'newRepoPathInput'], ['join_share', 'receivePath']]) {
     const input = document.getElementById(field);
     const select = document.createElement('select');
@@ -27,6 +40,7 @@ export function serverStorage(initial, invoke, reload) {
     input.parentElement.before(select);
     input.parentElement.after(preview);
     input.placeholder = '相对目录，例如 photos/2026';
+    if (input.labels?.length) input.labels[0].textContent = '服务器存放位置';
     let storage;
     const update = () => {
       const base = select.value || join(storage.disk, storage.directory);
@@ -37,6 +51,7 @@ export function serverStorage(initial, invoke, reload) {
     input.form?.addEventListener('reset', () => queueMicrotask(update));
     pickers.set(command, {
       select,
+      browse: () => browse(select, input, command === 'join_share' ? 'join' : 'start'),
       reset(value) {
         storage = value;
         populate(select, value, true);
@@ -66,6 +81,7 @@ export function serverStorage(initial, invoke, reload) {
         <label>盘内目录<input class="field-input" placeholder="留空使用存储根目录"></label>
         <label>每盘预留空间（GiB）<input class="field-input" type="number" min="0" required></label>
         <small>仅影响新共享的位置。低于预留空间的盘会暂停同步，其他盘继续运行。</small>
+        <button type="button" class="settings-button" data-browse>浏览目录…</button>
         <button class="settings-button">保存设置</button>
       </form>
       <div class="disk-shares"></div>
@@ -112,6 +128,7 @@ export function serverStorage(initial, invoke, reload) {
       populate(select, storage, false);
       path.value = storage.directory;
       reserve.value = storage.reserve;
+      form.querySelector('[data-browse]').onclick = () => browse(select, path, 'default');
       form.onsubmit = event => {
         event.preventDefault();
         void submit('set_location', { disk: select.value, directory: path.value.trim(), reserve: reserve.valueAsNumber });
@@ -130,10 +147,12 @@ export function serverStorage(initial, invoke, reload) {
         move.innerHTML = `<select class="field-input" required aria-label="目标盘"></select>
           <input class="field-input" required aria-label="目标目录" placeholder="新的盘内相对目录">
           <small>迁移时请停止写入。校验后切换目录，保留原文件，需手动恢复同步。</small>
+          <button type="button" class="settings-button" data-browse>选择迁移位置…</button>
           <button class="settings-button">迁移共享</button>`;
         row.append(move);
         const [target, dir] = move.elements;
         populate(target, storage, false);
+        move.querySelector('[data-browse]').onclick = () => browse(target, dir, 'migrate');
         move.onsubmit = event => {
           event.preventDefault();
           void submit('migrate_share', { id: repo.id, disk: target.value, directory: dir.value.trim() });
@@ -158,5 +177,7 @@ export function serverStorage(initial, invoke, reload) {
     }
     try { await render(); report(''); } catch (error) { report(error.message, true); }
   };
-  return command => pickers.get(command)?.select.value || undefined;
+  const selectedDisk = command => pickers.get(command)?.select.value || undefined;
+  selectedDisk.browse = receiving => pickers.get(receiving ? 'join_share' : 'start_share').browse();
+  return selectedDisk;
 }
