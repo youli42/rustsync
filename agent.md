@@ -35,7 +35,7 @@ APK 在 `src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-univers
 - 先在可用空间大于 3 GiB 的分区上执行 `TMPDIR=$PWD/target sh scripts/debian/smoke.sh target/release/rustsync`。脚本需 openssl 和 curl，默认使用本机 38484 端口。
 - 首次安装由管理员执行 `sh scripts/debian/install.sh ./rustsync <内网IPv4>`，创建专用用户以及自签名证书，启用 systemd。升级时先校验二进制文件，再原子替换 /usr/local/bin/rustsync 并重启 rustsync.service，保留 /etc/rustsync、/var/lib/rustsync 与 /srv/rustsync。
 - Web 通过 HTTPS 8484 管理，校验证书后用 /etc/rustsync/token 登录。设备同步默认使用 UDP 48223。管理令牌不进入 URL、命令行参数、日志或浏览器存储。
-- 管理员在服务器上用 `rustsync status`、`rustsync devices`、`rustsync transfers`、`rustsync logs` 检查服务。用 `rustsync ctl --help` 查看仓库操作。例 `rustsync ctl create photos --selective` 与 `rustsync ctl pause photos`。加入仓库用 `rustsync ctl join photos` 并从标准输入读取邀请码。路径仅允许 /srv/rustsync 直属子目录。不要对服务托管目录另起独立 repo 或 sync 进程。
+- 管理员在服务器上用 `rustsync status`、`rustsync devices`、`rustsync transfers`、`rustsync logs` 检查服务。用 `rustsync ctl --help` 查看仓库操作。例 `rustsync ctl create photos --selective` 与 `rustsync ctl pause photos`。加入仓库用 `rustsync ctl join photos` 并从标准输入读取邀请码。服务存储限于 /srv/rustsync 和其 .disks 下各挂载盘的 rustsync 目录，支持多级相对路径。不要对服务托管目录另起独立 repo 或 sync 进程。
 - src/control.rs 由 Tauri 和 Linux 服务共用。src/daemon/ 提供本机 Unix 套接字与 HTTPS，desktop-ui/web.mjs 适配浏览器。固定监听 IP 必须在对应网卡可用后方能启动，systemd 会在失败后重试。
 
 ## 测试与交付

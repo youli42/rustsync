@@ -2,6 +2,7 @@
 //! same router after bearer authentication. Only the daemon owns the peer.
 mod api;
 mod cli;
+mod storage;
 pub(super) use cli::{Service, run};
 
 mod async_runtime {
@@ -47,42 +48,6 @@ fn free_bytes(root: &Path) -> Result<u64, String> {
     let v = rustix::fs::statvfs(root).map_err(message)?;
     Ok(v.f_bavail.saturating_mul(v.f_frsize))
 }
-fn check_space(root: &Path) -> Result<(), String> {
-    if free_bytes(root)? < 3 * 1024 * 1024 * 1024 {
-        return Err("可用空间不足 3 GiB，暂停本轮同步".into());
-    }
-    Ok(())
-}
-
-// Only direct children of the administrator's data root can be shared.
-// Never follow a symlink or silently recreate a missing repository on boot.
-fn server_directory(root: &Path, path: &Path, create: bool) -> Result<PathBuf, String> {
-    let relative = path.strip_prefix(root).unwrap_or(path);
-    let name = relative.to_str().ok_or("目录名必须为 UTF-8")?;
-    if name.trim().is_empty()
-        || name.starts_with('.')
-        || name.contains(['/', '\\', ':'])
-        || name.chars().any(char::is_control)
-    {
-        return Err(format!("请输入 {} 下的单个文件夹名", root.display()));
-    }
-    let dir = root.join(relative);
-    if create {
-        check_space(root)?;
-        if let Err(e) = fs::create_dir(&dir)
-            && e.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(message(e));
-        }
-    }
-    if !dir.symlink_metadata().map_err(message)?.is_dir()
-        || dir.canonicalize().map_err(message)? != dir
-    {
-        return Err("不允许符号链接或非目录路径".into());
-    }
-    Ok(dir)
-}
-
 async fn serve(args: cli::Options) -> anyhow::Result<()> {
     use axum_server::tls_rustls::RustlsConfig;
     let tls =
@@ -115,6 +80,7 @@ async fn serve(args: cli::Options) -> anyhow::Result<()> {
         Err(e) => return Err(e.into()),
     };
     prefs.retain_repositories();
+    storage::init(&prefs);
     ensure!(
         prefs.bind.ip() == args.bind.ip(),
         "invalid configured bind address"
@@ -179,32 +145,4 @@ async fn serve(args: cli::Options) -> anyhow::Result<()> {
     }
     fs::remove_file(args.socket)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn confines_repository_roots() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path();
-        fs::create_dir(root.join("资料")).unwrap();
-        std::os::unix::fs::symlink("/", root.join("link")).unwrap();
-        assert_eq!(
-            server_directory(root, Path::new("资料"), false).unwrap(),
-            root.join("资料")
-        );
-        for name in [
-            "",
-            "..",
-            "../etc",
-            "a/b",
-            "/etc",
-            ".RustSync",
-            "link",
-            "missing",
-        ] {
-            assert!(server_directory(root, Path::new(name), false).is_err());
-        }
-    }
 }

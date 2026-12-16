@@ -628,3 +628,21 @@ body.android {
   #coverageBody #coverageFiles td:nth-child(n+3) { grid-column: 1 / -1; padding-top: .375rem; }
   #coverageBody #coverageFiles td:nth-child(3) { text-align: right; }
 }
+
+.disk-dialog {
+  @apply m-auto rounded-2xl bg-white p-5 text-sm text-slate-700 shadow-xl dark:bg-slate-900 dark:text-slate-200;
+  width: min(540px, 94vw);
+  max-height: 90dvh;
+  overflow-wrap: anywhere;
+}
+.disk-dialog::backdrop { background: rgb(15 23 42 / .45); }
+.disk-dialog :is(section, form:not([hidden]), .disk-list, .disk-shares) {
+  @apply grid gap-2;
+  grid-template-columns: minmax(0, 1fr);
+}
+.disk-dialog section { @apply rounded-xl bg-slate-50 p-3 text-xs dark:bg-slate-800; }
+.disk-dialog :is(h3, .disk-list, [role=status]) { @apply mt-4 font-semibold; }
+.disk-dialog small { @apply text-xs font-normal text-slate-500 dark:text-slate-400; }
+.disk-dialog form button { @apply bg-rust-600 py-2 text-white hover:bg-orange-700; }
+.disk-dialog progress { @apply h-1.5 w-full accent-rust-500; }
+.disk-dialog label { @apply grid gap-1 text-xs; }

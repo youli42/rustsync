@@ -1,6 +1,8 @@
+import { serverStorage } from './server-storage.mjs';
 // Browser adapter for the same commands as the native app. Keep the token
 // entirely in memory, including for authenticated event streams.
-export function webBridge() {
+export function webBridge(reload) {
+  let selectedDisk;
   const byId = id => document.getElementById(id);
   const channels = new Map();
   let token = '';
@@ -49,16 +51,15 @@ export function webBridge() {
     let timer;
     async function refresh() {
       try {
-        const { host, network, repositories, free_bytes, root, issues } = await invoke('status');
+        const { host, network, repositories, storage, issues } = await invoke('status');
         body.replaceChildren();
         line(network.name + ' · ' + network.actual, '#c2410c');
         line('CPU ' + (host.cpus ?? '—') + ' 核　最近一分钟负载 ' + (host.load_1m ?? '—'));
         line('可用内存 ' + gib(host.memory_available) + ' / ' + gib(host.memory_total));
-        line(root + '　可用空间 ' + gib(free_bytes));
-        if (free_bytes < 3 * 2 ** 30) line('可用空间不足 3 GiB，已暂停自动同步。', '#b91c1c');
+        line('默认存储 · ' + storage.disk + (storage.online ? '' : '（离线）'));
         line('同步文件夹 · ' + repositories.length).style.cssText = 'margin-top:16px;font-weight:600';
         for (const repo of repositories) {
-          const state = repo.paused ? '已暂停' : repo.pending ? repo.join_error || '等待仓库设备上线' : repo.busy ? '正在同步' : '等待下次同步';
+          const state = repo.offline ? "存储不可用" : repo.storage_error || (repo.paused ? '已暂停' : repo.pending ? repo.join_error || '等待仓库设备上线' : repo.busy ? '正在同步' : '等待下次同步');
           const time = repo.last_run ? ' · ' + new Date(repo.last_run.finished_at).toLocaleTimeString() : '';
           line(repo.directory.split('/').pop() + '　' + state + time);
           const peers = repo.last_run?.peers;
@@ -92,9 +93,7 @@ export function webBridge() {
         input.value = '';
         login.remove();
         shell.forEach((element, i) => { element.style.display = previous[i]; });
-        for (const id of ['newRepoPathInput', 'receivePath']) {
-          byId(id).placeholder = status.root + ' 下的文件夹名';
-        }
+        if (status.storage) selectedDisk = serverStorage(status.storage, invoke, reload);
         for (const id of ['share-browse','receiveBrowse']) byId(id).hidden = true;
         badge.textContent = '服务已连接';
         resolve(status);
@@ -147,6 +146,9 @@ export function webBridge() {
     }
     if (['export_snapshot','export_version','explorer_view'].includes(command)) {
       throw Error('此操作需要在桌面客户端完成。');
+    }
+    if (command === 'start_share' || command === 'join_share') {
+      args = { ...args, disk: selectedDisk?.(command) };
     }
     const res = await fetch('/api/' + command, { method: 'POST', headers: headers(), body: JSON.stringify(args) });
     if (res.status === 401) return location.reload();

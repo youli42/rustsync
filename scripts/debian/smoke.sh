@@ -54,7 +54,34 @@ wait "$reader"
 test "$(request -o /dev/null -w '%{http_code}' --data '{}' "https://$web/api/status")" = 401
 request -f "https://$web/web.mjs" | grep -q webBridge
 ln -s "$dir/data" "$dir/root/link"
-if ctl create link || ctl create ../outside; then exit 1; fi
+if ctl create link || ctl create ../outside || ctl create link/inside || ctl create .disks/hidden || ctl create /etc; then exit 1; fi
+test ! -e "$dir/data/inside"
+location() {
+    printf '{"disk":"%s","directory":"%s","reserve":%s}' "$dir/root" "$1" "$2" | ctl call set_location > /dev/null
+}
+if location ../outside 3 || location link/sub 3; then exit 1; fi
+location nested/default 3
+ctl create albums/2026
+test -d "$dir/root/nested/default/albums/2026/.RustSync"
+if ctl create albums/2026/child; then exit 1; fi
+test ! -e "$dir/root/nested/default/albums/2026/child"
+echo preserved > "$dir/root/nested/default/albums/2026/test"
+ctl pause 2026
+ctl call migrate_share <<EOF
+{"id":"2026","disk":"$dir/root","directory":"archive/photos"}
+EOF
+test "$(cat "$dir/root/archive/photos/test")" = preserved
+test "$(cat "$dir/root/nested/default/albums/2026/test")" = preserved
+stop
+start
+ctl list | grep -q archive/photos
+ctl create check
+test -d "$dir/root/nested/default/check/.RustSync"
+ctl stop check
+ctl stop photos
+location "" 1000000000
+if ctl create too-full; then exit 1; fi
+location "" 3
 id=$(ctl create sample)
 api status '{}' | grep -Fq "$id"
 api set_sync_paused '{"id":"sample","paused":true}'

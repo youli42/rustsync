@@ -95,7 +95,24 @@ sudo rustsync ctl sync photos
 sudo rustsync devices
 ```
 
-上面的 `create` 命令会创建独立仓库 `/srv/rustsync/photos`。要让服务器加入已有共享，改用 `sudo rustsync ctl join photos` 并从标准输入提供共享码，跳过创建和发码步骤。
+在初始设置下，上面的 `create` 命令会创建独立仓库 `/srv/rustsync/photos`。要让服务器加入已有共享，改用 `sudo rustsync ctl join photos` 并从标准输入提供共享码，跳过创建和发码步骤。
+
+#### Web 后台管理多盘
+
+登录后打开顶栏的「存储管理」。初始存储根目录为 `/srv/rustsync`。后台读取服务所在挂载命名空间的 `/proc/self/mountinfo`，只列出存储根目录和 `.disks` 下直接挂载的数据盘。服务不会分区、格式化或挂载裸设备。
+
+例如，要接入一块名为 `archive` 的数据盘，先创建挂载点 `/srv/rustsync/.disks/archive`，由管理员将已有文件系统挂载到这里并配置开机挂载。确认挂载成功后，在盘内为服务准备独立目录。
+
+```sh
+disk=/srv/rustsync/.disks/archive
+sudo mountpoint -q "$disk" && sudo install -d -o rustsync -g rustsync -m 0700 "$disk/rustsync"
+```
+
+- 重新打开「存储管理」查看容量和剩余空间。选择默认盘和盘内目录，留空使用盘内存储根目录。CLI 的 `ctl create`、`ctl join` 同样使用默认位置。
+- 创建或加入共享时，可单独选盘并输入相对目录，如 `images/2026`。手动选盘时从该盘的存储根目录算起。禁止路径穿越、符号链接、隐藏目录、嵌套共享和跨挂载点。遇到同名共享时 CLI 请用完整仓库 ID。
+- 每盘默认预留 3 GiB。服务在同步前检查空间，阈值统一设置，按盘判断。请保留每盘的 `.rustsync-volume` 身份文件。卸载前先暂停共享，重新挂载后重启服务。默认盘离线时不会自动换盘。
+- 迁移前暂停共享并停止其他写入。在「存储管理」选择目标盘，输入尚不存在的目录。复制校验通过后切换位置，保留原始目录。检查内容后手动恢复同步，确认无误后再处理原副本。
+- 当前开发版更新了服务配置格式。已有旧版仓库或待加入记录的服务器，升级前请备份服务状态及文件，并在旧版中先停止这些共享。
 
 管理页面位于 `https://<服务器内网IP>:8484/`。先核验自签名证书，再用服务器上 `/etc/rustsync/token` 中的管理令牌登录。仅向受信任的网络开放管理端口。
 

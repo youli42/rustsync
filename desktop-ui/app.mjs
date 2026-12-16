@@ -5,7 +5,7 @@ import { createToasts } from './toast.mjs';
 import { indexTree, parseAttribute } from './prototype-bridge.mjs';
 
 const byId = (id) => document.getElementById(id);
-const bridge = window.__TAURI__?.core ?? webBridge();
+const bridge = window.__TAURI__?.core ?? webBridge(() => loadFolders());
 const invoke = (command, args) => bridge.invoke(command, args);
 const toasts = createToasts(byId('toastContainer'));
 const notices = createNotices(byId('notice'), toasts);
@@ -1716,6 +1716,12 @@ byId('repoSyncMode').addEventListener('change', async event => {
 
 function openReceiveDialog() {
   resetStorageChoice('receive');
+  if (bridge.server) {
+    const path = byId('receivePath');
+    path.value = '';
+    path.parentElement.previousElementSibling.selectedIndex = 0;
+    path.dispatchEvent(new Event('input'));
+  }
   if (state.android) {
     byId('receivePath').value = '';
     describeLocation(byId('receivePath'), true);

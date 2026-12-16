@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
+    #[cfg(not(any(desktop, mobile)))]
+    location: Option<storage::Settings>,
     #[cfg(windows)]
     cloud_roots: BTreeMap<String, PathBuf>,
     paused: std::collections::BTreeSet<String>,
@@ -36,6 +38,8 @@ impl Default for Preferences {
         Self {
             #[cfg(windows)]
             cloud_roots: Default::default(),
+            #[cfg(not(any(desktop, mobile)))]
+            location: None,
             paused: Default::default(),
             bind: SocketAddr::from(([0, 0, 0, 0], 48222)),
             hosts: Vec::new(),
@@ -69,6 +73,8 @@ impl Preferences {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct RepositoryConfig {
+    #[cfg(not(any(desktop, mobile)))]
+    volume: storage::Volume,
     directory: PathBuf,
     pairing: String,
 }
@@ -77,6 +83,8 @@ struct RepositoryConfig {
 // Only promote it to "received" after redemption and the first verified index.
 #[derive(Clone, Serialize, Deserialize)]
 struct PendingJoin {
+    #[cfg(not(any(desktop, mobile)))]
+    volume: storage::Volume,
     directory: PathBuf,
     invitation: String,
     mode: SyncMode,
@@ -234,7 +242,7 @@ impl Repository {
 
     async fn run_sync(&self, force: bool) -> Result<FolderSyncReport, String> {
         #[cfg(not(any(desktop, mobile)))]
-        check_space(&self.folder.directory)?;
+        self.config.volume.verify(&self.folder.directory, true)?;
         let backup_deleted = self.folder.backup_deleted().map_err(message)?;
         #[cfg(windows)]
         let scan = self.changes.lock().unwrap().begin(&self.folder.directory, force);
@@ -296,7 +304,7 @@ impl Desktop {
             directory.canonicalize().map_err(message)
         }
         #[cfg(not(any(desktop, mobile)))]
-        server_directory(&self.root, directory, true)
+        self.destination(directory, false, false)
     }
 
     fn check_overlap(&self, directory: &Path) -> Result<(), String> {
@@ -327,12 +335,16 @@ impl Desktop {
     }
 
     async fn repository(&self, id: &str) -> Result<Arc<Repository>, String> {
-        self.repositories
+        let repo = self
+            .repositories
             .lock()
             .await
             .get(id)
             .cloned()
-            .ok_or_else(|| "同步文件夹已停止。".into())
+            .ok_or_else(|| "同步文件夹已停止。".to_string())?;
+        #[cfg(not(any(desktop, mobile)))]
+        repo.config.volume.verify(&repo.folder.directory, false)?;
+        Ok(repo)
     }
 
     async fn register_folder(
@@ -342,6 +354,8 @@ impl Desktop {
         pairing: String,
     ) -> Result<(), String> {
         let config = RepositoryConfig {
+            #[cfg(not(any(desktop, mobile)))]
+            volume: self.volume(&folder.directory)?,
             directory: folder.directory.clone(),
             pairing,
         };
@@ -517,6 +531,15 @@ async fn folder_list(desktop: &Desktop) -> Result<Vec<RepositoryInfo>, String> {
     };
     let result = async_runtime::spawn_blocking(move || -> Result<_, String> {
         for (id, repo) in repositories {
+            #[cfg(not(any(desktop, mobile)))]
+            if repo
+                .config
+                .volume
+                .verify(&repo.folder.directory, false)
+                .is_err()
+            {
+                continue;
+            }
             let index = repo
                 .folder
                 .index_with_local_directories(!cfg!(windows))
@@ -663,6 +686,8 @@ async fn queue_join(
     } else {
         folder.initialize_files().map_err(message)?;
         let join = PendingJoin {
+            #[cfg(not(any(desktop, mobile)))]
+            volume: desktop.volume(&directory)?,
             directory,
             invitation: pairing.trim().to_owned(),
             mode,
@@ -1514,9 +1539,7 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
             continue;
         }
         #[cfg(not(any(desktop, mobile)))]
-        if server_directory(&desktop.root, &config.directory, false).as_ref()
-            != Ok(&config.directory)
-        {
+        if config.volume.verify(&config.directory, false).is_err() {
             issues.push(format!("仓库路径不可用 {}", config.directory.display()));
             continue;
         }
@@ -1575,9 +1598,7 @@ async fn poll_joins(desktop: &Desktop, receiver: &Receiver) {
             continue;
         }
         #[cfg(not(any(desktop, mobile)))]
-        if let Err(error) = server_directory(&desktop.root, &join.directory, false)
-            .and_then(|_| check_space(&desktop.root))
-        {
+        if let Err(error) = join.volume.verify(&join.directory, true) {
             join.progress.lock().unwrap().error = Some(error);
             continue;
         }
@@ -1661,6 +1682,16 @@ async fn schedule_sync(desktop: &Desktop) {
         interval.tick().await;
         while tasks.try_join_next().is_some() {}
         for repository in desktop.repositories.lock().await.values().cloned() {
+            #[cfg(not(any(desktop, mobile)))]
+            if repository
+                .config
+                .volume
+                .verify(&repository.folder.directory, false)
+                .is_err()
+            {
+                repository.registration.lock().unwrap().take();
+                continue;
+            }
             if repository.paused() {
                 continue;
             }

@@ -138,10 +138,22 @@ async fn status(s: &Server) -> Result<Value, String> {
                 "pending": true, "join_error": progress.error,
             }));
         }
+        for (id, c) in &prefs.repositories {
+            if !repos.contains_key(id) {
+                folders.push(json!({"id":id,"directory":c.directory,"offline":true}));
+            }
+        }
         repos.clone()
     };
     for (id, repo) in repos {
+        if let Err(error) = repo.config.volume.verify(&repo.folder.directory, false) {
+            folders.push(
+                json!({"id":id,"directory":repo.folder.directory,"offline":true,"error":error}),
+            );
+            continue;
+        }
         folders.push(json!({
+            "storage_error":repo.config.volume.verify(&repo.folder.directory,true).err(),
             "id": id, "directory": repo.folder.directory,
             "paused": repo.paused(), "busy": repo.sync.try_lock().is_err(),
             "mode": repo.folder.sync_mode().map_err(message)?,
@@ -151,6 +163,7 @@ async fn status(s: &Server) -> Result<Value, String> {
     Ok(json!({
         "device": s.device.device_id().map_err(message)?,
         "root": s.desktop.root,
+        "storage":s.desktop.storage_status()?,
         "host": host_status(),
         "free_bytes": free_bytes(&s.desktop.root)?,
         "repositories": folders,
@@ -164,16 +177,19 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
     let r = &s.device;
     if let Some(name) = args["id"].as_str() {
         let prefs = d.preferences.lock().unwrap();
-        if !prefs.repositories.contains_key(name)
-            && !prefs.pending.contains_key(name)
-            && let Some((id, _)) = prefs
+        if !prefs.repositories.contains_key(name) && !prefs.pending.contains_key(name) {
+            let mut matches = prefs
                 .repositories
                 .iter()
                 .map(|(id, repo)| (id, &repo.directory))
                 .chain(prefs.pending.iter().map(|(id, join)| (id, &join.directory)))
-                .find(|(_, dir)| dir.file_name().is_some_and(|n| n == name))
-        {
-            args["id"] = json!(id);
+                .filter(|(_, dir)| dir.file_name().is_some_and(|n| n == name));
+            if let Some((id, _)) = matches.next() {
+                if matches.next().is_some() {
+                    return Err("存在同名共享，请使用完整仓库 ID".into());
+                }
+                args["id"] = json!(id);
+            }
         }
     }
     macro_rules! arg {
@@ -181,13 +197,35 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
             serde_json::from_value(args[$key].take()).map_err(|e| format!("{}: {e}", $key))?
         };
     }
-    if matches!(
-        cmd,
-        "download_file" | "start_share" | "join_share" | "pin_paths"
-    ) {
-        check_space(&d.root)?;
+    if matches!(cmd, "download_file" | "pin_paths" | "refresh_index_only") {
+        let repo = d
+            .repository(args["id"].as_str().ok_or("缺少共享 ID")?)
+            .await?;
+        repo.config.volume.verify(&repo.folder.directory, true)?;
+    }
+    if matches!(cmd, "start_share" | "join_share" | "migrate_share") {
+        let path: PathBuf = arg!("directory");
+        storage::relative(&path)?;
+        if args["disk"].is_null() {
+            args["directory"] = json!(path);
+        } else {
+            let disk: PathBuf = arg!("disk");
+            if !storage::available(d, &disk)? {
+                return Err("所选存储盘不可用".into());
+            }
+            args["directory"] = json!(disk.join(path));
+        }
     }
     let value = match cmd {
+        "set_location" => {
+            d.set_location(arg!("disk"), arg!("directory"), arg!("reserve"))
+                .await?;
+            d.storage_status()?
+        }
+        "migrate_share" => {
+            storage::migrate(d, r, arg!("id"), arg!("directory")).await?;
+            Value::Null
+        }
         "status" => status(s).await?,
         "devices" => {
             json!({"direct":r.direct_peers().borrow().keys().collect::<Vec<_>>(),"connections":*r.shared_connections().borrow()})
