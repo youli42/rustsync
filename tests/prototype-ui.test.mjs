@@ -233,7 +233,7 @@ test('仅安卓显示后台运行和重新打开后续传的提示', () => {
   assert.equal(ui.byId('androidSyncHint').hidden, false);
 });
 
-test('安卓使用应用内文件夹，窄屏侧栏互斥，点击本地文件进入预览', () => {
+test('安卓窄屏侧栏互斥，卡片和列表单击本地文件均调用打开方式', async () => {
   const ui = desktop([share('A', [{ path: 'hello.txt', size: 8, local: true, holders: ['local'] }])]);
   ui.configureAndroid();
   assert.equal(ui.byId('share-browse').textContent, '手机文件夹');
@@ -249,9 +249,32 @@ test('安卓使用应用内文件夹，窄屏侧栏互斥，点击本地文件�
   const repo = ui.state.repos[0];
   ui.browseRepo(repo.id);
   assert.ok(ui.state.leftCollapsed);
-  ui.handleRowClick(repo.files[0].id, repo.id, {});
-  assert.equal(ui.state.rightCollapsed, false);
-  assert.ok(!ui.calls.some(({ command }) => command === 'open_file' || command === 'choose_folder'));
+  for (const mode of ['tiles', 'list']) {
+    ui.state.fileView = mode;
+    await ui.handleRowClick(repo.files[0].id, repo.id, {});
+    ui.handleRowDblClick(repo.files[0].id, repo.id, { stopPropagation() {} });
+    const actions = ui.calls.splice(0).filter(c => !c.command.startsWith('preview_'));
+    assert.deepEqual(actions, [{ command: 'open_file', id: 'A', path: 'hello.txt' }]);
+  }
+});
+
+test('安卓单击远端文件，下载后仅在本地可用时打开', async () => {
+  for (const available of [true, false]) {
+    const entry = { path: '照片 1.JPG', size: 8, holders: ['nas'] };
+    const ui = desktop([share('A', [entry], { nas: 'NAS' })]);
+    ui.configureAndroid();
+    ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
+    const invoke = ui.core.invoke;
+    ui.core.invoke = async (cmd, args) => {
+      if (cmd === 'download_file') entry.local = available;
+      return invoke(cmd, args);
+    };
+    const repo = ui.state.repos[0];
+    await ui.handleRowClick(repo.files[0].id, repo.id, {});
+    const commands = ui.calls.filter(c => c.path === entry.path && !c.command.startsWith('preview_'))
+      .map(c => c.command);
+    assert.deepEqual(commands, available ? ['download_file', 'open_file'] : ['download_file']);
+  }
 });
 
 test('安卓发送和接收均通过原生选择目录，取消时保留输入', async () => {

@@ -186,7 +186,7 @@ async fn reveal_entry(
     .map_err(message)?
 }
 
-#[cfg(desktop)]
+#[cfg(any(desktop, target_os = "android"))]
 #[tauri::command]
 async fn open_file(desktop: State<'_, Desktop>, id: String, path: String) -> Result<(), String> {
     let local = local_file(&desktop, &id, &path).await?;
@@ -196,6 +196,9 @@ async fn open_file(desktop: State<'_, Desktop>, id: String, path: String) -> Res
         .folder
         .touch(&path)
         .map_err(message)?;
+    #[cfg(target_os = "android")]
+    return desktop.storage.open_file(&local).await;
+    #[cfg(desktop)]
     open::that_detached(local).map_err(message)
 }
 
@@ -344,7 +347,7 @@ pub fn run() {
             rename_entry,
             #[cfg(desktop)]
             reveal_entry,
-            #[cfg(desktop)]
+            #[cfg(any(desktop, target_os = "android"))]
             open_file,
             index_sizes,
             #[cfg(any(desktop, target_os = "android"))]

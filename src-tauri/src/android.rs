@@ -91,6 +91,13 @@ pub(super) mod storage {
     }
 
     impl Storage {
+        pub async fn open_file(&self, path: &Path) -> Result<(), String> {
+            self.plugin
+                .run_mobile_plugin_async::<()>("openFile", serde_json::json!({ "path": path }))
+                .await
+                .map_err(message)
+        }
+
         async fn root(&self) -> Result<PathBuf, String> {
             self.plugin
                 .run_mobile_plugin_async::<Access>("access", ())

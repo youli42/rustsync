@@ -9,20 +9,55 @@ import android.os.Build
 import android.os.Environment
 import android.provider.Settings
 import android.provider.DocumentsContract
+import android.webkit.MimeTypeMap
 import androidx.activity.result.ActivityResult
+import androidx.core.content.FileProvider
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
+import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
+
+@InvokeArg
+internal class OpenFileArgs {
+    lateinit var path: String
+}
+
 @TauriPlugin
 class StoragePlugin(private val host: Activity) : Plugin(host) {
     private fun allowed() =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
 
     private fun root() = Environment.getExternalStorageDirectory()
+
+    @Command
+    fun openFile(invoke: Invoke) {
+        val file = File(invoke.parseArgs(OpenFileArgs::class.java).path)
+        if (!file.isFile || !file.canRead()) {
+            invoke.reject("文件不存在或无法读取，请重新同步或检查存储权限。")
+            return
+        }
+        host.runOnUiThread {
+            try {
+                val uri = FileProvider.getUriForFile(host, "${host.packageName}.fileprovider", file)
+                val type = MimeTypeMap.getSingleton()
+                    .getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+                val view = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, type)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                host.startActivity(Intent.createChooser(view, "打开方式"))
+                invoke.resolve()
+            } catch (_: ActivityNotFoundException) {
+                invoke.reject("没有可打开此文件的应用。")
+            } catch (_: RuntimeException) {
+                invoke.reject("无法将文件交给其他应用，请检查存储权限。")
+            }
+        }
+    }
 
     @Command
     fun access(invoke: Invoke) {

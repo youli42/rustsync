@@ -786,7 +786,6 @@ async function openLocalFile(id) {
     if (findItemAcrossRepos(id)?.item.availability !== 'local') return;
   }
   try {
-    if (state.android) return showEntryProperties(id);
     await invoke('open_file', { id: found.repo.backendId, path: found.item.path });
   } catch (error) {
     notices.error('打开文件失败', error, { blocking: true });

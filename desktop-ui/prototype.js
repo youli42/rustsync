@@ -740,11 +740,10 @@
     // ==========================================
     function handleRowClick(id, repoId, event) {
       closeContextMenu();
-      if (state.android && state.fileView !== 'list') {
+      if (state.android && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
         const item = findItemAcrossRepos(id)?.item;
-        if (item?.type === 'folder') return openCardDirectory(id, event);
-        if (item?.availability === 'cloud') return startDownload(id, event);
-        return showEntryProperties(id);
+        if (item?.type === 'file') return openLocalFile(id);
+        if (item?.type === 'folder' && state.fileView !== 'list') return openCardDirectory(id, event);
       }
       const rows = getVisibleFiles();
 
@@ -783,6 +782,7 @@
       if (!found) return;
       const { item } = found;
 
+      if (state.android && item.type === 'file') return;
       if (item.type === 'folder') {
         if (state.fileView === 'list') toggleFolderExpand(id, repoId, event);
         else openCardDirectory(id, event);
