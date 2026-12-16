@@ -434,30 +434,123 @@ th[aria-sort]:not([aria-sort="none"]) .sort-heading { @apply text-rust-600 dark:
   #settingsScrollContainer #historyItems .setting-row > span { flex-basis: 100%; }
 }
 
-/* Keep the file browser at full width when a phone drawer opens. */
-.android #workspace { position: relative; }
-.android :is(#leftSidebar, #rightSidebar) {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  z-index: 35;
-  max-width: 90vw;
+/* Android keeps touch controls even when both sidebars fit. */
+body.android {
+  height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.android :is(button, summary, [data-entry-id]) { touch-action: manipulation; }
+.android header { height: 3.5rem; padding-inline: .5rem; gap: .5rem; }
+.android header > div:nth-child(2) { min-width: 0; }
+.android header :is(button, summary), .android .entry-more {
+  min-width: 2.75rem; min-height: 2.75rem;
+}
+.android header .repo-menu button { font-size: .875rem; }
+.android header > div:last-child { gap: .125rem; }
+.android #globalSearchInput { height: 2.5rem; font-size: .875rem; }
+.android #clearSearchBtn { right: 0; }
+.android #clearSearchBtn svg { margin: auto; }
+.android :is(#filterTriggerBtn, .file-view-controls button, #directoryTrail button, #settingsNavBtn) {
+  min-height: 2.5rem; min-width: 2.5rem;
+}
+.android #filterPopover { top: calc(100% + .5rem); max-height: min(60dvh, 26rem); overscroll-behavior: contain; }
+.android #filterPopover button { min-height: 2.25rem; }
+.android .file-view-controls button { justify-content: center; font-size: .8125rem; }
+.android .file-view-controls svg { width: 1rem; height: 1rem; }
+.android #repoHealthPill { font-size: .75rem; }
+.android #ipConnectModal :is(button, input, select) { min-height: 2.75rem; font-size: .875rem; }
+.android #ipConnectModal textarea { font-size: .875rem; }
+.android #ipConnectModal > div { max-height: 100%; overflow-y: auto; }
+.android dialog:not(#review) { max-width: calc(100vw - 1.5rem); max-height: calc(100dvh - 2rem); overflow-y: auto; }
+.android dialog:not(#review) :is(button, input:not([type=checkbox]), select) { min-height: 2.75rem; font-size: .875rem; }
+.android #fileScrollArea { scrollbar-gutter: auto; overscroll-behavior: contain; }
+.android #fileListView td { height: 3rem; }
+.android #fileListView .actions-column { width: 3rem; }
+.android #fileListView td:last-child { padding: 0; }
+.android .entry-actions, .android .file-card-toggle { display: none; }
+.android .entry-more { @apply grid place-items-center rounded-full text-slate-500 dark:text-slate-400 active:bg-slate-200 dark:active:bg-slate-700; }
+.android .entry-more svg { width: 1.25rem; }
+.android .entry-selected { box-shadow: inset 0 0 0 2px #f97316; }
+.android .entry-selected .entry-more { @apply text-rust-600 dark:text-orange-400; }
+.android .file-card-text { flex: 1; }
+.android .file-card { position: relative; }
+.android :is(.file-card-name, .entry-name) { font-size: .875rem; }
+.android :is(.file-card-details, .file-card-path) { font-size: .75rem; }
+.android [data-layout="grid"] .entry-more {
+  @apply absolute top-1 right-1 bg-white/90 dark:bg-slate-900/90;
+}
+.android #fileCardView[data-layout="grid"] { grid-template-columns: repeat(auto-fill, minmax(min(100%, 8.25rem), 1fr)); }
+.android :is(#drawerShade, #menuShade) { @apply absolute inset-0 bg-slate-950/40; }
+.android #menuShade { position: fixed; z-index: 45; }
+.android #contextMenu {
+  inset: auto 0 env(safe-area-inset-bottom) !important;
+  width: min(100%, 28rem); max-height: 80dvh; margin-inline: auto;
+  overflow-y: auto; overscroll-behavior: contain; font-size: .9375rem;
+  border-radius: 1.25rem 1.25rem 0 0; padding: .5rem .75rem;
+}
+.android .menu-filename { @apply truncate border-b border-slate-200 px-3 py-3 text-sm font-semibold dark:border-slate-700; }
+.android #contextMenu button { min-height: 3rem; gap: .875rem; border-radius: .75rem; }
+.android #contextMenu button svg { width: 1.125rem; height: 1.125rem; }
+.android #contextMenu button[data-on-click^="openDelete"] { @apply text-red-600 dark:text-red-400; }
+
+/* The compact class follows the same media query as the sidebar state. */
+.android.compact #workspace { position: relative; }
+.android.compact #drawerShade { z-index: 34; }
+.android.compact :is(#leftSidebar, #rightSidebar) {
+  position: absolute; inset-block: 0; z-index: 35;
+  max-width: calc(100% - 3rem); overscroll-behavior: contain;
   @apply bg-slate-50 dark:bg-slate-900 shadow-xl;
 }
-.android #leftSidebar { left: 0; }
-.android #rightSidebar { right: 0; }
-.android #ipConnectModal > div { max-height: 100%; overflow-y: auto; }
-.android #fileScrollArea { touch-action: manipulation; }
+.android.compact #leftSidebar { left: 0; }
+.android.compact #rightSidebar { right: 0; }
+.android.compact #leftSidebar.w-60 { width: 19rem; }
+.android.compact #rightSidebar.w-72 { width: 22rem; padding: 1rem; }
+.android.compact #leftSidebar :is(button, summary) { min-height: 2.5rem; }
+.android.compact #leftSidebar summary { display: grid; place-items: center; min-width: 2.5rem; }
+.android.compact #leftSidebar button[aria-label="设备列表"] { min-width: 2rem; }
+.android.compact #leftSidebar button[data-on-click^="browseRepo"] span { font-size: .875rem; }
+.android.compact:has(#settingsView:not(.hidden)) header button[data-on-click="toggleRightSidebar()"] { display: none; }
+.android.compact #fileCardView { padding: .75rem; gap: .625rem; }
+.android.compact #transferDrawerBody { max-height: min(40dvh, 18rem); }
+.android.compact #transferBottomBar > div:first-child { min-height: 3rem; padding-inline: .5rem; }
+.android.compact #transferBottomBar button { min-height: 2.25rem; font-size: .75rem; }
 @media (max-width: 700px) {
   .android header > div:first-child > div,
-  .android #currentRepoBackendPill,
-  .android #currentRepoLockIcon,
+  .android header button[data-on-click="toggleTheme()"],
+  .android #currentRepoBackendPill, .android #currentRepoLockIcon,
   .android #transferBottomBar > div:first-child > div:first-child > span:not(:first-child) { display: none; }
-  .android header > div:nth-child(2) { min-width: 0; }
-  .android #browserView > div:first-child { padding: .625rem .75rem; gap: .5rem; }
-  .android #browserView > div:first-child > div:first-child { width: 100%; }
-  .android #fileCardView { padding: .75rem; }
-  .android #floatingActionBar { max-width: 96vw; overflow-x: auto; white-space: nowrap; }
-  .android #filterPopover { max-height: 55dvh; overflow-y: auto; }
-  .android #transferBottomBar > div:first-child { height: 2.75rem; padding-inline: .5rem; }
+  .android #browserView > div:first-child { padding: .375rem .75rem; gap: .375rem; }
+  .android #fileCardView[data-layout="tiles"] { grid-template-columns: minmax(0, 1fr); }
+  .android #floatingActionBar:not(.hidden) {
+    width: calc(100% - 1.5rem); bottom: calc(3.5rem + env(safe-area-inset-bottom));
+    border-radius: 1rem; padding: .5rem .75rem; gap: .25rem;
+    display: grid; grid-template-columns: repeat(3, 1fr); justify-items: center;
+  }
+  .android #floatingActionBar > div { display: none; }
+  .android #selectedStatsText { grid-column: 1 / -1; line-height: 2rem; }
+  .android #floatingActionBar button { min-height: 2.5rem; }
+  .android #floatingActionBar button:last-child { position: absolute; top: .25rem; right: .25rem; width: 2.5rem; }
+  .android #floatingActionBar button:last-child svg { margin: auto; }
+  .android #fileScrollArea:has(#floatingActionBar:not(.hidden)) { padding-bottom: 7rem; }
+}
+@media (max-width: 540px) {
+  .android #browserView > div:first-child { flex-wrap: wrap; }
+  .android #browserView > div:first-child > div:first-child { flex: 0 0 100%; justify-content: space-between; }
+  .android #currentRepoTitle { font-size: 1rem; }
+  .android #repoHealthPill { max-width: 50vw; }
+  .android #filterDropdownWrapper { margin-left: auto; }
+  .android #browserView .file-view-controls button span { @apply not-sr-only; }
+  .android #fileListView { min-width: 0; --tree-limit: max(0px, 100% - 9rem); }
+  .android #fileListView :is(.replicas-column, th:nth-child(3), td:nth-child(3)) { display: none; }
+  .android .entry-phase:has(svg) > span { @apply sr-only; }
+  .android .entry-line > button { min-height: 2.5rem; }
+  .android #directoryTrail { padding: .125rem .75rem; }
+}
+@media (max-width: 359px) {
+  .android #browserView .file-view-controls button span { @apply sr-only; }
+  .android #filterPopover { padding: .625rem; }
+}
+@media (max-height: 460px) {
+  .android header { height: 2.875rem; }
+  .android #filterPopover { max-height: calc(100dvh - 8rem); }
 }

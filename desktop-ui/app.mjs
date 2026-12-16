@@ -2200,12 +2200,12 @@ const actions = {
 Object.assign(window, actions);
 
 const layoutActions = new Set(`batchFreeSelected browseRepo clearSearch clearSelection
-  closeContextMenu closeFilterPopover closeIpConnectModal closeSettings handleRowClick handleRowDblClick
+  closeContextMenu closeDrawers closeFilterPopover closeIpConnectModal closeSettings handleRowClick handleRowDblClick
   handleSearchInput openCardDirectory openContextMenu openIpConnectModal resetAllFilters
   sortColumn setDeviceFilter setReplicaOp setReplicaValue setSortBy setSortOrder setStatusFilter setTransferTab
   toggleAlwaysOffline toggleFilterPopover toggleFolderExpand toggleLeftSidebar toggleRepoDevices toggleRightSidebar
   openCoverage refreshCoverage inspectCoverage changeCopyGoal coveragePage locateCopy
-  toggleTheme toggleTransferDrawer toggleUnavailableFilter setFileView`.split(/\s+/));
+  toggleTheme toggleTransferDrawer toggleUnavailableFilter setFileView toggleSelection`.split(/\s+/));
 
 function dispatch(event) {
   const attribute = `data-on-${event.type}`;
@@ -2237,9 +2237,23 @@ function configureAndroid() {
   state.android = true;
   document.body.classList.add('android');
   byId('androidSyncHint').hidden = false;
-  if (!state.leftCollapsed) toggleLeftSidebar();
-  if (!state.rightCollapsed) toggleRightSidebar();
-  state.fileView = 'tiles';
+  byId('globalSearchInput').placeholder = '搜索所有文件';
+  const wide = window.matchMedia?.('(min-width: 1024px)');
+  let desktopPanels = [true, true];
+  function adaptLayout() {
+    if (state.compact === false) desktopPanels = [!state.leftCollapsed, !state.rightCollapsed];
+    state.compact = !wide?.matches;
+    document.body.classList.toggle('compact', state.compact);
+    closeContextMenu();
+    closeFilterPopover();
+    const [left, right] = state.compact ? [false, false] : desktopPanels;
+    if (left === state.leftCollapsed) toggleLeftSidebar();
+    if (right === state.rightCollapsed) toggleRightSidebar();
+    updateDrawerShade();
+  }
+  adaptLayout();
+  wide?.addEventListener('change', adaptLayout);
+  if (state.compact) state.fileView = 'tiles';
   for (const [input, browse] of [['receivePath', 'receiveBrowse'], ['newRepoPathInput', 'share-browse']]) {
     byId(browse).textContent = '手机文件夹';
     byId(input).placeholder = '应用内文件夹名称';

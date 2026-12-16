@@ -270,17 +270,30 @@
       }
     }
 
+    function closeDrawers() {
+      if (!state.compact) return;
+      if (!state.leftCollapsed) toggleLeftSidebar();
+      if (!state.rightCollapsed) toggleRightSidebar();
+    }
+
+    function updateDrawerShade() {
+      document.getElementById('drawerShade').hidden = !state.compact || (state.leftCollapsed && state.rightCollapsed);
+    }
+
     function toggleLeftSidebar() {
-      if (state.android && state.leftCollapsed && !state.rightCollapsed) toggleRightSidebar();
+      if (state.compact && state.leftCollapsed && !state.rightCollapsed) toggleRightSidebar();
       state.leftCollapsed = !state.leftCollapsed;
       const el = document.getElementById('leftSidebar');
       el.classList.toggle('w-60', !state.leftCollapsed);
       el.classList.toggle('w-0', state.leftCollapsed);
       el.classList.toggle('border-r', !state.leftCollapsed);
+      el.inert = state.leftCollapsed;
+      updateDrawerShade();
     }
 
     function toggleRightSidebar() {
-      if (state.android && !state.leftCollapsed && state.rightCollapsed) toggleLeftSidebar();
+      if (state.compact && state.settingsScope && state.rightCollapsed) return;
+      if (state.compact && !state.leftCollapsed && state.rightCollapsed) toggleLeftSidebar();
       state.rightCollapsed = !state.rightCollapsed;
       const el = document.getElementById('rightSidebar');
       el.classList.toggle('w-72', !state.rightCollapsed);
@@ -288,6 +301,8 @@
       el.classList.toggle('p-4', !state.rightCollapsed);
       el.classList.toggle('p-0', state.rightCollapsed);
       el.classList.toggle('border-l', !state.rightCollapsed);
+      el.inert = state.rightCollapsed;
+      updateDrawerShade();
     }
 
     // ==========================================
@@ -372,7 +387,7 @@
 
     function browseRepo(repoId) {
       if (state.settingsScope) closeSettings();
-      if (state.android && !state.leftCollapsed) toggleLeftSidebar();
+      closeDrawers();
       selectRepo(repoId);
     }
 
@@ -437,7 +452,7 @@
     }
 
     const rowColors = {
-      selected: 'bg-rust-500/8 dark:bg-rust-500/15',
+      selected: 'entry-selected bg-rust-500/10 dark:bg-rust-500/15',
       inspected: 'bg-slate-100/80 dark:bg-slate-800/60',
       idle: 'hover:bg-slate-50 dark:hover:bg-slate-900/50',
     };
@@ -516,6 +531,13 @@
       return item.type === 'folder' ? item.filesCount > 0 && item.localCount === item.filesCount : item.availability === 'local';
     }
 
+    function touchMenu(item, repo) {
+      if (!state.android) return '';
+      return `<button type="button" class="entry-more" aria-label="更多操作 · ${escapeText(item.name)}"
+        data-on-click="openContextMenu('${item.id}', '${repo.id}', event)">
+        <i data-lucide="ellipsis" aria-hidden="true"></i></button>`;
+    }
+
     function renderFileCards(container, rows, repo) {
       const tiles = state.fileView === 'tiles';
       container.dataset.layout = state.fileView;
@@ -549,6 +571,7 @@
             <div class="file-card-details">${escapeText(cardStatus)}</div>${details}
             ${location ? `<div class="file-card-path" title="${escapeText(location)}">${escapeText(location)}</div>` : ''}
           </div>
+          ${touchMenu(item, home)}
         </article>`;
       }).join('');
     }
@@ -680,7 +703,7 @@
 
         const replicaCount = (item.devices || []).length;
 
-        const quickBtns = rowActions(item, targetRepo, dl || busyFolders.has(item.id));
+        const quickBtns = state.android ? '' : rowActions(item, targetRepo, dl || busyFolders.has(item.id));
 
         const rowBg = rowColor(item.id);
 
@@ -727,6 +750,7 @@
               <div class="entry-actions">
                 ${quickBtns}
               </div>
+              ${touchMenu(item, targetRepo)}
             </td>
           </tr>
         `;
@@ -741,9 +765,11 @@
     function handleRowClick(id, repoId, event) {
       closeContextMenu();
       if (state.android && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        if (state.selectedIds.size) return toggleSelection(id);
         const item = findItemAcrossRepos(id)?.item;
         if (item?.type === 'file') return openLocalFile(id);
-        if (item?.type === 'folder' && state.fileView !== 'list') return openCardDirectory(id, event);
+        if (item?.type === 'folder') return state.fileView === 'list'
+          ? toggleFolderExpand(id, repoId, event) : openCardDirectory(id, event);
       }
       const rows = getVisibleFiles();
 
@@ -776,13 +802,12 @@
     }
 
     function handleRowDblClick(id, repoId, event) {
-      if (state.android && state.fileView !== 'list') return;
+      if (state.android) return;
       event.stopPropagation();
       const found = findItemAcrossRepos(id);
       if (!found) return;
       const { item } = found;
 
-      if (state.android && item.type === 'file') return;
       if (item.type === 'folder') {
         if (state.fileView === 'list') toggleFolderExpand(id, repoId, event);
         else openCardDirectory(id, event);
@@ -836,6 +861,13 @@
       label.textContent = `已选 ${state.selectedIds.size} 项 · ${formatBytes(totalSize)}`;
       bar.classList.remove('hidden');
       lucide.createIcons();
+    }
+
+    function toggleSelection(id) {
+      if (!state.selectedIds.delete(id)) state.selectedIds.add(id);
+      state.lastClickedId = id;
+      updateFloatingBar();
+      updateRowColors();
     }
 
     function clearSelection() {
@@ -1118,10 +1150,18 @@
 
       const { item, repo } = found;
       const menu = document.getElementById('contextMenu');
+      const folderBusy = state.android && item.children &&
+        collectAllFiles(item.children).some(child => state.activeDownloads[child.id]);
       const action = (label, icon, expression) => `<button type="button" data-on-click="${expression}; closeContextMenu()"
         class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2">
         <i data-lucide="${icon}" class="w-3.5 h-3.5"></i>${label}</button>`;
       menu.innerHTML = [
+        state.android ? `<div class="menu-filename">${escapeText(item.name)}</div>` : '',
+        state.android ? action(state.selectedIds.has(fileId) ? '取消选中' : '多选', 'list-checks', `toggleSelection('${fileId}')`) : '',
+        folderBusy ? action('停止文件夹下载', 'square', `stopFolderDownloads('${fileId}', event)`) : '',
+        state.android && !folderBusy && !state.activeDownloads[fileId] && !fullyLocal(item) &&
+          (item.type === 'file' || item.filesCount) && (!item.receiving || repo.received)
+          ? action('下载到本地', 'download', `startDownload('${fileId}', event)`) : '',
         state.android ? '' : action('在资源管理器中显示', 'folder-open', `revealEntry('${item.id}')`),
         state.activeDownloads[item.id] ? action('停止下载', 'square', `cancelDownload('${item.id}', event)`) : '',
         item.type === 'file' ? action('本机历史版本', 'history', `openFileHistory('${item.id}')`) : '',
@@ -1134,12 +1174,15 @@
           action('在所有设备中删除', 'trash-2', `openDelete('${item.id}')`) : '',
       ].join('');
       menu.classList.remove('hidden');
+      document.getElementById('menuShade').hidden = !state.android;
+      menu.scrollTop = 0;
       menu.style.left = `${Math.min(event.clientX, window.innerWidth - 220)}px`;
       menu.style.top = `${Math.min(event.clientY, window.innerHeight - menu.offsetHeight - 8)}px`;
       lucide.createIcons();
     }
 
     function closeContextMenu() {
+      document.getElementById('menuShade').hidden = true;
       document.getElementById('contextMenu')?.classList.add('hidden');
     }
 
@@ -1320,7 +1363,7 @@
     // 独立设置视图控制
     // ==========================================
     function showSettings(scope) {
-      if (state.android && !state.leftCollapsed) toggleLeftSidebar();
+      closeDrawers();
       state.settingsScope = scope;
       document.getElementById('browserView').classList.add('hidden');
       document.getElementById('rightSidebar').classList.add('hidden');
@@ -1366,6 +1409,7 @@
     });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
+        closeDrawers();
         const menu = document.querySelector('.repo-menu[open]');
         menu?.querySelector('summary').focus();
         closeRepoMenus();

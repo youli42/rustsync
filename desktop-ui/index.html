@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
   <title>RustSync · 分布式文件同步</title>
 
   <link rel="stylesheet" href="prototype.css">
@@ -92,6 +92,7 @@
 
   <!-- 主工作区 -->
   <div id="workspace" class="flex-1 flex min-h-0 overflow-hidden">
+    <button id="drawerShade" hidden aria-label="收起侧栏" data-on-click="closeDrawers()"></button>
 
     <!-- 左侧边栏：同步仓库与设备节点 -->
     <aside id="leftSidebar" class="w-60 bg-slate-100/60 dark:bg-slate-900/70 border-r border-slate-200/80 dark:border-slate-800 flex flex-col shrink-0 transition-all duration-200 overflow-hidden">
@@ -149,6 +150,7 @@
           <div class="relative" id="filterDropdownWrapper" data-on-click="event.stopPropagation()">
             <button
               id="filterTriggerBtn"
+              aria-label="筛选与排序"
               data-on-click="toggleFilterPopover()"
               class="h-7 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-medium bg-slate-100/90 dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-rust-500/50 transition-colors"
             >
@@ -276,7 +278,7 @@
             <button data-on-click="batchFreeSelected()" class="hover:text-amber-400 flex items-center gap-1 transition-colors">
               <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>释放空间
             </button>
-            <button data-on-click="clearSelection()" class="ml-1 text-slate-400 hover:text-white">
+            <button aria-label="取消多选" data-on-click="clearSelection()" class="ml-1 text-slate-400 hover:text-white">
               <i data-lucide="x" class="w-3.5 h-3.5"></i>
             </button>
           </div>
@@ -612,6 +614,7 @@
   </div>
 
   <!-- 右键上下文菜单 -->
+  <button id="menuShade" hidden aria-label="关闭操作菜单" data-on-click="closeContextMenu()"></button>
   <div id="contextMenu" class="hidden fixed z-50 w-52 bg-white dark:bg-slate-900 rounded-xl shadow-xl border border-slate-200 dark:border-slate-800 py-1.5 text-xs"></div>
 
   <!-- 打开共享弹窗 -->

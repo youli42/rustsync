@@ -258,6 +258,57 @@ test('安卓窄屏侧栏互斥，卡片和列表单击本地文件均调用打�
   }
 });
 
+test('安卓跨越宽屏断点恢复并排侧栏和折叠偏好，保留文件视图', () => {
+  const ui = desktop([]);
+  let resize;
+  const media = { matches: true, addEventListener(type, handler) {
+    assert.equal(type, 'change');
+    resize = handler;
+  } };
+  ui.window.matchMedia = query => {
+    assert.equal(query, '(min-width: 1024px)');
+    return media;
+  };
+  ui.configureAndroid();
+  assert.ok(!ui.state.leftCollapsed && !ui.state.rightCollapsed);
+  ui.toggleRightSidebar();
+  ui.setFileView('grid');
+  media.matches = false;
+  resize();
+  assert.ok(ui.state.leftCollapsed && ui.state.rightCollapsed);
+  ui.toggleLeftSidebar();
+  assert.equal(ui.byId('drawerShade').hidden, false);
+  ui.closeDrawers();
+  assert.equal(ui.byId('drawerShade').hidden, true);
+  ui.toggleLeftSidebar();
+  media.matches = true;
+  resize();
+  assert.equal(ui.byId('drawerShade').hidden, true);
+  assert.ok(!ui.state.leftCollapsed && ui.state.rightCollapsed);
+  assert.equal(ui.state.fileView, 'grid');
+});
+
+test('安卓多选时点击文件切换选中状态，退出后恢复单击打开', async () => {
+  const ui = desktop([share('A', ['a', 'b'].map(path => ({ path, size: 1, local: true })))]);
+  ui.configureAndroid();
+  const repo = ui.state.repos[0];
+  const [a,b] = repo.files;
+  ui.openContextMenu(a.id, repo.id, { preventDefault() {}, stopPropagation() {} });
+  assert.match(ui.byId('contextMenu').innerHTML, /多选/);
+  assert.equal(ui.byId('menuShade').hidden, false);
+  ui.toggleSelection(a.id);
+  ui.closeContextMenu();
+  assert.equal(ui.byId('menuShade').hidden, true);
+  ui.handleRowClick(b.id, repo.id, {});
+  assert.equal(ui.state.selectedIds.size, 2);
+  ui.handleRowClick(a.id, repo.id, {});
+  assert.ok(!ui.state.selectedIds.has(a.id));
+  assert.ok(!ui.calls.some(c => c.command === 'open_file'));
+  ui.clearSelection();
+  await ui.handleRowClick(b.id, repo.id, {});
+  assert.equal(ui.calls.at(-1).command, 'open_file');
+});
+
 test('安卓单击远端文件，下载后仅在本地可用时打开', async () => {
   for (const available of [true, false]) {
     const entry = { path: '照片 1.JPG', size: 8, holders: ['nas'] };
