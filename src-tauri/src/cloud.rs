@@ -86,6 +86,41 @@ fn shell_path(path: &Path) -> Result<HSTRING> {
     Ok(text.into())
 }
 
+pub(super) fn video_cover(path: &Path) -> Result<Vec<u8>> {
+    use windows::Storage::{
+        FileProperties::{ThumbnailMode, ThumbnailType},
+        StorageFile,
+        Streams::DataReader,
+    };
+    let _apartment = Apartment::enter()?;
+    let file = StorageFile::GetFileFromPathAsync(&shell_path(path)?)
+        .and_then(|op| op.join())
+        .map_err(message)?;
+    let thumbnail = file
+        .GetThumbnailAsyncOverloadDefaultOptions(ThumbnailMode::VideosView, 512)
+        .and_then(|op| op.join())
+        .map_err(message)?;
+    let size = thumbnail.Size().map_err(message)?;
+    if thumbnail.Type().map_err(message)? != ThumbnailType::Image
+        || !(1..=2_097_152).contains(&size)
+    {
+        return Err("系统未提供视频封面".into());
+    }
+    let reader = DataReader::CreateDataReader(&thumbnail.GetInputStreamAt(0).map_err(message)?)
+        .map_err(message)?;
+    let loaded = reader
+        .LoadAsync(size as u32)
+        .and_then(|op| op.join())
+        .map_err(message)?;
+    if u64::from(loaded) != size {
+        return Err("视频封面读取不完整".into());
+    }
+    let mut bytes = vec![0; loaded as usize];
+    reader.ReadBytes(&mut bytes).map_err(message)?;
+    rustsync::normalize_cover(&bytes)
+        .ok_or_else(|| format!("无法解码视频封面 ({:02x?})", &bytes[..bytes.len().min(8)]))
+}
+
 fn register_policy(
     root: &Path,
     name: &str,

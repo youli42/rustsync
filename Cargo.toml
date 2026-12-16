@@ -16,7 +16,8 @@ chrono = "0.4"
 cap-std = "4"
 clap = { version = "4", features = ["derive"] }
 fastcdc = { version = "5", features = ["tokio"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "ico", "tiff", "qoi", "pnm"] }
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "ogg", "vorbis"] }
 iroh = { version = "1.6", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
 iroh-base = "1.6"
 n0-watcher = "1"

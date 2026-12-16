@@ -1319,6 +1319,30 @@ test('文本预览安全显示代码，切换文件忽略迟到结果，云端�
   assert.deepEqual(fetched,[['preview_text','first.md'],['preview_text','next.html']]);
 });
 
+test('音视频和扩展图片格式按本机可用性选择卡片和属性预览', async () => {
+  const entries = ['片段.MP4','录音.flac','底片.tiff','云端.webm','远端.mp3','缓存.qoi']
+    .map((path, i) => ({path, local: i < 3, size: 2000, has_preview: i === 5}));
+  const ui = desktop([share('A', entries)]);
+  const files = ui.state.repos[0].files;
+  ui.setFileView('grid');
+  const cards = ui.byId('fileCardView').innerHTML;
+  assert.equal(cards.match(/data-card-thumbnail/g).length, 4);
+  assert.match(cards, /data-lucide="film"/);
+  assert.deepEqual(Array.from(files.slice(0,3), item => item.contentPreview), ['video','audio','thumbnail']);
+  assert.equal(files[5].previewType, 'image/jpeg');
+  ui.state.inspectedId = null;
+  ui.renderInspector();
+  const fetched = [];
+  ui.core.invoke = async cmd => { fetched.push(cmd); throw new Error('unavailable'); };
+  for (const item of files) {
+    ui.state.inspectedId = item.id;
+    ui.renderInspector();
+    await new Promise(resolve => setImmediate(resolve));
+    if (item.path === '片段.MP4') assert.match(ui.byId('inspectorContent').innerHTML, /无法提取视频封面/);
+  }
+  assert.deepEqual(fetched, ['preview_video','preview_wav','card_thumbnail','preview_file']);
+});
+
 test('试听波形来自真实采样，左右声道都计入峰值', () => {
   const wav = runInNewContext(appSource.slice(appSource.indexOf('function wavPreview'), appSource.indexOf('const drawInspector')) + '\nwavPreview',
     { Blob, URL });

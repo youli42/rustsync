@@ -4,6 +4,9 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.util.Base64
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -19,7 +22,9 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.Executors
 
 @InvokeArg
 internal class OpenFileArgs {
@@ -28,6 +33,41 @@ internal class OpenFileArgs {
 
 @TauriPlugin
 class StoragePlugin(private val host: Activity) : Plugin(host) {
+    private val covers = Executors.newSingleThreadExecutor()
+
+    @Command
+    fun videoCover(invoke: Invoke) {
+        val path = invoke.parseArgs(OpenFileArgs::class.java).path
+        covers.execute {
+            try {
+                val retriever = MediaMetadataRetriever()
+                val frame = try {
+                    File(path).inputStream().use { retriever.setDataSource(it.fd) }
+                    if (Build.VERSION.SDK_INT >= 27) {
+                        retriever.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 512, 512)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        android.media.ThumbnailUtils.createVideoThumbnail(path,
+                            android.provider.MediaStore.Video.Thumbnails.MINI_KIND)
+                    }
+                } finally {
+                    retriever.release()
+                } ?: error("No frame")
+                val bytes = ByteArrayOutputStream()
+                try {
+                    check(frame.compress(Bitmap.CompressFormat.JPEG, 82, bytes))
+                } finally {
+                    frame.recycle()
+                }
+                val result = JSObject()
+                result.put("jpeg", Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP))
+                invoke.resolve(result)
+            } catch (_: Exception) {
+                invoke.reject("无法提取视频封面")
+            }
+        }
+    }
+
     private fun allowed() =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
 

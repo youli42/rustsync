@@ -171,7 +171,10 @@
       return item.availability === 'cloud' && copyStatus(item, repo) !== 'online';
     }
 
-    function getFileIconName(ext) {
+    function getFileIconName(item) {
+      if (item.contentPreview === 'audio') return 'file-audio';
+      if (item.contentPreview === 'video') return 'file-video';
+      if (item.previewType || item.previewAfterDownload || item.contentPreview === 'thumbnail') return 'image';
       const map = {
         rs: 'file-code-2',
         toml: 'file-cog',
@@ -180,11 +183,9 @@
         xlsx: 'file-spreadsheet',
         png: 'image',
         exr: 'image',
-        m4a: 'file-audio',
-        mp4: 'file-video',
         fbx: 'box'
       };
-      return map[ext] || 'file';
+      return map[item.ext] || 'file';
     }
 
     function getVisibleFiles() {
@@ -544,8 +545,10 @@
       container.innerHTML = rows.map(item => {
         const home = item._repo || repo;
         const folder = item.type === 'folder';
-        const icon = folder ? 'folder' : getFileIconName(item.ext);
+        const icon = folder ? 'folder' : getFileIconName(item);
         const thumb = item.previewType ? `<img data-card-thumbnail="${item.id}" alt="" hidden>` : '';
+        const badge = item.contentPreview === 'video'
+          ? '<span class="absolute bottom-1 left-1 rounded bg-slate-950/75 p-1 text-white"><i data-lucide="film" class="w-3 h-3" aria-label="视频"></i></span>' : '';
         const toggle = folder ? `<button type="button" class="file-card-toggle" title="进入文件夹" aria-label="进入文件夹"
           data-on-click="openCardDirectory('${item.id}', event)">
           <i data-lucide="arrow-right" aria-hidden="true"></i>
@@ -565,7 +568,7 @@
           data-on-click="handleRowClick('${item.id}', '${home.id}', event)"
           data-on-dblclick="handleRowDblClick('${item.id}', '${home.id}', event)"
           data-on-contextmenu="openContextMenu('${item.id}', '${home.id}', event)">
-          <div class="file-card-image ${folder ? 'file-card-folder' : ''}"><i data-lucide="${icon}" aria-hidden="true"></i>${thumb}${toggle}</div>
+          <div class="file-card-image ${folder ? 'file-card-folder' : ''}"><i data-lucide="${icon}" aria-hidden="true"></i>${thumb}${badge}${toggle}</div>
           <div class="file-card-text">
             <div class="file-card-name" title="${escapeText(item.name)}">${escapeText(item.name)}</div>
             <div class="file-card-details">${escapeText(cardStatus)}</div>${details}
@@ -707,7 +710,7 @@
 
         const rowBg = rowColor(item.id);
 
-        const iconName = item.type === 'folder' ? (item.expanded ? 'folder-open' : 'folder') : getFileIconName(item.ext);
+        const iconName = item.type === 'folder' ? (item.expanded ? 'folder-open' : 'folder') : getFileIconName(item);
         const iconColor = item.type === 'folder'
           ? 'text-amber-500'
           : isCloud
@@ -1001,7 +1004,7 @@
               </span>
               <span class="font-mono text-slate-400">${item.previewAudio.duration}</span>
             </div>
-            <div class="flex items-end gap-px h-8 px-1">
+            <div class="flex items-center gap-px h-12 px-1" aria-label="试听片段波形">
               ${item.previewAudio.peaks.map(h => `
                 <span class="flex-1 rounded-full bg-rust-500/70" style="height: ${h}%"></span>
               `).join('')}
@@ -1022,7 +1025,7 @@
       } else {
         previewBox = `
           <div class="rounded-xl bg-slate-100/70 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-5 flex flex-col items-center justify-center text-center">
-            <i data-lucide="${getFileIconName(item.ext)}" class="w-9 h-9 text-slate-400 mb-2"></i>
+            <i data-lucide="${getFileIconName(item)}" class="w-9 h-9 text-slate-400 mb-2"></i>
             <span class="text-[11px] text-slate-400">${isCloud ? '本机仅保存文件索引' : '已缓存至本地'}</span>
           </div>
         `;

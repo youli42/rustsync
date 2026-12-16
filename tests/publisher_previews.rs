@@ -130,6 +130,7 @@ async fn remote_receiver_still_gets_thumbnails_after_local_sync() {
     fs::create_dir(&shared).unwrap();
     image(&shared.join("b.png"), Rgb([200, 100, 50]));
     let viewer_state = root.path().join("viewer");
+    image(&shared.join("new.webp"), Rgb([70, 90, 120]));
     let viewer = Receiver::open(&viewer_state).unwrap();
     let publishing = device
         .start_share(&shared, bind(), &[viewer.device_id().unwrap()])
@@ -141,6 +142,68 @@ async fn remote_receiver_still_gets_thumbnails_after_local_sync() {
     viewer.sync(&publishing.info().pairing).await.unwrap();
     let preview = viewer.preview("b.png").unwrap();
     assert!(!preview.jpeg.is_empty());
+    let webp = viewer.preview("new.webp").unwrap();
+    assert_eq!(
+        image::guess_format(&webp.jpeg).unwrap(),
+        image::ImageFormat::Jpeg
+    );
     publishing.stop().await.unwrap();
     source_active.stop().await.unwrap();
+}
+
+#[test]
+fn additional_image_formats_are_bounded_jpeg_thumbnails() {
+    let tmp = tempdir().unwrap();
+    for ext in ["webp", "gif", "bmp", "ico", "tiff", "qoi", "ppm"] {
+        let file = tmp.path().join(format!("sample.{ext}"));
+        if ext == "ico" {
+            image::RgbaImage::from_pixel(64, 32, image::Rgba([10, 200, 30, 255]))
+                .save(&file)
+                .unwrap();
+        } else {
+            image(&file, Rgb([10, 200, 30]));
+        }
+        let bytes = rustsync::browser_thumbnail(&file).unwrap_or_else(|| panic!("{ext}"));
+        assert!(bytes.len() <= 256 * 1024);
+        assert_eq!(
+            image::guess_format(&bytes).unwrap(),
+            image::ImageFormat::Jpeg
+        );
+        let jpeg = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(jpeg.width(), jpeg.height() * 2);
+        fs::write(&file, b"broken").unwrap();
+        assert!(rustsync::browser_thumbnail(&file).is_none());
+    }
+}
+
+#[test]
+#[ignore = "uses ffmpeg to synthesize test tones"]
+fn compressed_audio_produces_bounded_pcm() {
+    let tmp = tempdir().unwrap();
+    for ext in ["mp3", "flac", "ogg", "m4a", "aac"] {
+        let file = tmp.path().join(format!("tone.{ext}"));
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=16",
+                    "-ac",
+                    "2"
+                ])
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bytes = rustsync::audio_clip(fs::File::open(file).unwrap(), ext)
+            .unwrap_or_else(|e| panic!("{ext}: {e}"));
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[36..40], b"data");
+        assert_eq!(bytes.len(), 44 + 44100 * 4 * 15);
+        assert!(bytes[44..].iter().any(|&sample| sample != 0));
+    }
 }

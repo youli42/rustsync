@@ -16,11 +16,16 @@ const MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 8192;
 use crate::IndexQuality;
 
-pub(crate) fn dimensions(root: &Dir, entry: &FileEntry) -> Option<(u32, u32)> {
-    let format = ImageFormat::from_path(&entry.path).ok()?;
-    if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
-        return None;
+fn image_format(path: &Path) -> Option<ImageFormat> {
+    use ImageFormat::*;
+    match ImageFormat::from_path(path).ok()? {
+        format @ (Jpeg | Png | Gif | WebP | Bmp | Ico | Tiff | Qoi | Pnm) => Some(format),
+        _ => None,
     }
+}
+
+pub(crate) fn dimensions(root: &Dir, entry: &FileEntry) -> Option<(u32, u32)> {
+    let format = image_format(Path::new(&entry.path))?;
     let file = root.open(&entry.path).ok()?;
     ImageReader::with_format(std::io::BufReader::new(file), format)
         .into_dimensions()
@@ -28,8 +33,8 @@ pub(crate) fn dimensions(root: &Dir, entry: &FileEntry) -> Option<(u32, u32)> {
 }
 
 pub(crate) fn generate(root: &Dir, entry: &FileEntry, quality: IndexQuality) -> Option<Vec<u8>> {
-    let format = ImageFormat::from_path(&entry.path).ok()?;
-    if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png) || entry.size > MAX_INPUT_BYTES {
+    let format = image_format(Path::new(&entry.path))?;
+    if entry.size > MAX_INPUT_BYTES {
         return None;
     }
 
@@ -43,10 +48,7 @@ pub(crate) fn generate(root: &Dir, entry: &FileEntry, quality: IndexQuality) -> 
 }
 
 pub(crate) fn supported(path: &str) -> bool {
-    matches!(
-        ImageFormat::from_path(path),
-        Ok(ImageFormat::Jpeg | ImageFormat::Png)
-    )
+    image_format(Path::new(path)).is_some()
 }
 
 // Only derive optional data from the exact content named in the current index.
@@ -56,7 +58,8 @@ pub(crate) fn derive(
     preview: bool,
     quality: IndexQuality,
 ) -> Option<([u32; 2], Option<Vec<u8>>)> {
-    if !supported(&entry.path) || entry.size > MAX_INPUT_BYTES {
+    let format = image_format(Path::new(&entry.path))?;
+    if entry.size > MAX_INPUT_BYTES {
         return None;
     }
     let mut bytes = Vec::new();
@@ -64,7 +67,6 @@ pub(crate) fn derive(
     if bytes.len() as u64 != entry.size || blake3::hash(&bytes).to_hex().as_str() != entry.hash {
         return None;
     }
-    let format = ImageFormat::from_path(&entry.path).ok()?;
     let (width, height) = ImageReader::with_format(Cursor::new(&bytes), format)
         .into_dimensions()
         .ok()?;
@@ -98,10 +100,7 @@ pub(crate) fn store_offline(state: &Path, entry: &FileEntry, bytes: &[u8]) -> Re
 }
 
 pub fn browser_thumbnail(path: &Path) -> Option<Vec<u8>> {
-    let format = ImageFormat::from_path(path).ok()?;
-    if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png) {
-        return None;
-    }
+    let format = image_format(path)?;
     let file = File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_INPUT_BYTES {
         return None;
@@ -113,6 +112,12 @@ pub fn browser_thumbnail(path: &Path) -> Option<Vec<u8>> {
     (input.len() as u64 <= MAX_INPUT_BYTES)
         .then(|| encode(&input, format, IndexQuality::Standard))
         .flatten()
+}
+
+/// Windows thumbnail providers can return a bitmap instead of an encoded JPEG.
+pub fn normalize_cover(bytes: &[u8]) -> Option<Vec<u8>> {
+    let format = image::guess_format(bytes).ok()?;
+    encode(bytes, format, IndexQuality::High)
 }
 
 fn encode(input: &[u8], format: ImageFormat, quality: IndexQuality) -> Option<Vec<u8>> {

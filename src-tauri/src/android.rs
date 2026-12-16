@@ -91,6 +91,20 @@ pub(super) mod storage {
     }
 
     impl Storage {
+        pub async fn video_cover(&self, path: &Path) -> Result<Vec<u8>, String> {
+            use base64::prelude::*;
+            #[derive(Deserialize)]
+            struct Cover {
+                jpeg: String,
+            }
+            let cover: Cover = self
+                .plugin
+                .run_mobile_plugin_async("videoCover", serde_json::json!({ "path": path }))
+                .await
+                .map_err(message)?;
+            BASE64_STANDARD.decode(cover.jpeg).map_err(message)
+        }
+
         pub async fn open_file(&self, path: &Path) -> Result<(), String> {
             self.plugin
                 .run_mobile_plugin_async::<()>("openFile", serde_json::json!({ "path": path }))

@@ -24,6 +24,9 @@ const IMAGE_PREVIEWS = new Map([
   ['gif', 'image/gif'], ['webp', 'image/webp'], ['bmp', 'image/bmp'],
   ['avif', 'image/avif'], ['ico', 'image/x-icon'],
 ]);
+const TRANSCODED_IMAGES = new Set('tif tiff qoi pbm pgm ppm pam pnm'.split(' '));
+const VIDEOS = new Set('mp4 m4v mov webm mkv avi 3gp wmv'.split(' '));
+const AUDIO = new Set('wav mp3 flac ogg oga aac m4a'.split(' '));
 
 function dateLabel(ms) {
   if (ms == null || !Number.isFinite(ms)) return undefined;
@@ -57,6 +60,9 @@ export function indexTree(records, repoId, identify, expanded, { localId, direct
     const local = Boolean(record.local);
     const ext = name.includes('.') ? name.split('.').at(-1).toLowerCase() : '';
     const previewType = IMAGE_PREVIEWS.get(ext);
+    const contentPreview = TEXT_PREVIEWS.has(ext) ? 'text' : AUDIO.has(ext) ? 'audio'
+      : VIDEOS.has(ext) ? 'video' : TRANSCODED_IMAGES.has(ext) ? 'thumbnail' : undefined;
+    const generated = local && ['video', 'audio', 'thumbnail'].includes(contentPreview);
     const modified = dateLabel(record.modified_ms);
     const created = dateLabel(record.created_ms);
     parent.children.push({
@@ -64,8 +70,9 @@ export function indexTree(records, repoId, identify, expanded, { localId, direct
       ext, size: record.size, contentHash: record.content_hash, modified,
       meta: { ...(created ? { '创建时间': created } : {}), ...(record.dimensions ? { '图片分辨率': record.dimensions.join(' × ') } : {}) },
       receiving: Boolean(record.receiving), hasPreview: Boolean(record.has_preview),
-      previewType: local && record.size <= 64 * 1024 * 1024 ? previewType : record.has_preview ? 'image/jpeg' : undefined,
-      contentPreview: TEXT_PREVIEWS.has(ext) ? 'text' : ext === 'wav' ? 'wav' : undefined,
+      previewType: generated ? 'image/jpeg' : local && record.size <= 64 * 1024 * 1024 && previewType
+        ? previewType : record.has_preview ? 'image/jpeg' : undefined,
+      contentPreview,
       previewAfterDownload: !local && !record.has_preview && Boolean(previewType),
       availability: local ? 'local' : 'cloud', alwaysOffline: record.pinned, expiresMs: record.expires_ms,
       devices: [...new Set([

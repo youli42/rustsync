@@ -251,12 +251,8 @@ function requestCardImages() {
       continue;
     }
     activeCardRequests += 1;
-    const original = item.availability === 'local' && item.size <= 1024 * 1024
-      && !['jpg', 'jpeg', 'png'].includes(item.ext);
-    void invoke(original ? 'preview_file' : 'card_thumbnail', { id: repo.backendId, path: item.path }).then(bytes => {
-      const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], {
-        type: original ? item.previewType : 'image/jpeg',
-      }));
+    void cardBlob(repo, item).then(blob => {
+      const url = URL.createObjectURL(blob);
       if (cardCache.has(key)) URL.revokeObjectURL(cardCache.get(key));
       cardCache.set(key, url);
       if (cardCache.size > 96) {
@@ -266,7 +262,8 @@ function requestCardImages() {
       }
       showCardImage(img, url);
     }).catch(() => {
-      // The file icon stays visible if a thumbnail cannot be read.
+      // Avoid decoding broken media again on every transfer progress update.
+      if (cardCache.size < 96 && !cardCache.has(key)) cardCache.set(key, null);
     }).finally(() => {
       activeCardRequests -= 1;
       requestCardImages();
@@ -294,7 +291,7 @@ function revokePreviews() {
 }
 
 // The native command returns a bounded clip with a canonical 16-bit PCM header.
-function wavPreview(bytes) {
+function wavPreview(bytes, withPlayer = true) {
   const view = new DataView(bytes);
   const rate = view.getUint32(24, true);
   const count = view.getUint32(40, true) / 2;
@@ -304,19 +301,93 @@ function wavPreview(bytes) {
     const bucket = Math.floor(i * peaks.length / count);
     peaks[bucket] = Math.max(peaks[bucket], Math.abs(view.getInt16(44 + i * 2, true)));
   }
+  const peak = Math.max(1, ...peaks);
   return {
     audio: { duration: seconds.toFixed(1) + ' 秒', codec: 'PCM 16 bit', sampleRate: rate + ' Hz',
-      peaks: peaks.map(value => Math.max(3, Math.round(value * 100 / 32768))) },
-    url: URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' })),
+      peaks: peaks.map(value => Math.max(3, Math.round(value * 100 / peak))) },
+    url: withPlayer ? URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' })) : null,
   };
 }
 
 const drawInspector = window.renderInspector;
+function jpeg(canvas) {
+  return new Promise((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(), 'image/jpeg', .85));
+}
+
+function waveform(bytes) {
+  const { audio } = wavPreview(bytes, false);
+  const canvas = document.createElement('canvas');
+  canvas.width = 288;
+  canvas.height = 160;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#171f30';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = '#fb923c';
+  audio.peaks.forEach((peak, i) => {
+    const height = Math.round(peak * 1.2);
+    ctx.fillRect(1 + i * 6, (canvas.height - height) / 2, 4, height);
+  });
+  return jpeg(canvas);
+}
+
+async function videoCover(bytes, ext) {
+  const data = new Uint8Array(bytes);
+  if (data[0] === 0xff && data[1] === 0xd8) return new Blob([data], { type: 'image/jpeg' });
+  if (data[0] === 0x89 && data[1] === 0x50) return new Blob([data], { type: 'image/png' });
+  // The web service returns a size-limited local video instead of an OS thumbnail.
+  const type = ({ mov: 'quicktime', m4v: 'mp4', mkv: 'x-matroska', '3gp': '3gpp' })[ext] || ext;
+  const url = URL.createObjectURL(new Blob([data], { type: 'video/' + type }));
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(reject, 10000);
+      video.onerror = reject;
+      video.onloadedmetadata = () => {
+        if (Number.isFinite(video.duration) && video.duration > 0) video.currentTime = Math.min(1, video.duration / 4);
+      };
+      video.onloadeddata = () => { if (!video.seeking) resolve(); };
+      video.onseeked = resolve;
+      video.src = url;
+      video.load();
+    });
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1, 512 / Math.max(video.videoWidth, video.videoHeight));
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    return jpeg(canvas);
+  } finally {
+    clearTimeout(timer);
+    video.removeAttribute('src');
+    video.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function cardBlob(repo, item) {
+  const args = { id: repo.backendId, path: item.path };
+  if (item.availability === 'local') {
+    if (item.contentPreview === 'video') return videoCover(await invoke('preview_video', args), item.ext);
+    if (item.contentPreview === 'audio') return waveform(await invoke('preview_wav', args));
+    // Only keep small originals in the 96-entry card cache. Larger files
+    // use the bounded JPEG path or remain available through the inspector.
+    if (item.size <= 1024 * 1024 && ['gif', 'ico', 'avif'].includes(item.ext)) {
+      return new Blob([await invoke('preview_file', args)], { type: item.previewType });
+    }
+  }
+  return new Blob([await invoke('card_thumbnail', args)], { type: 'image/jpeg' });
+}
+
 window.renderInspector = function renderInspector() {
   const found = findItemAcrossRepos(state.inspectedId);
   const item = found?.item;
   const kind = item?.availability === 'local' && item.contentPreview;
-  const command = kind === 'text' ? 'preview_text' : kind === 'wav' ? 'preview_wav' : item?.previewType ? 'preview_file' : null;
+  const command = kind === 'text' ? 'preview_text' : kind === 'audio' ? 'preview_wav'
+    : kind === 'video' ? 'preview_video' : kind === 'thumbnail' ? 'card_thumbnail'
+    : item?.previewType ? 'preview_file' : null;
   const key = command ? item.id + '/' + item.contentHash + '/' + item.availability : null;
   if (key !== inspectedPreview) {
     revokePreviews();
@@ -324,7 +395,7 @@ window.renderInspector = function renderInspector() {
   }
   if (command) {
     const preview = previews.get(item.id);
-    item.previewImage = command === 'preview_file' ? preview?.url : null;
+    item.previewImage = preview?.audio ? null : preview?.url;
     item.previewCode = preview?.text;
     item.previewAudio = preview?.audio;
     item.previewError = preview?.error;
@@ -338,13 +409,18 @@ window.renderInspector = function renderInspector() {
   if (!command || previews.has(item.id) || pendingPreviews.has(item.id)) return;
   const epoch = previewEpoch;
   pendingPreviews.set(item.id, epoch);
-  void invoke(command, { id: found.repo.backendId, path: item.path }).then((bytes) => {
+  void invoke(command, { id: found.repo.backendId, path: item.path }).then(async (bytes) => {
     if (epoch !== previewEpoch) return;
     if (kind === 'text') previews.set(item.id, { text: bytes });
-    else if (kind === 'wav') previews.set(item.id, wavPreview(bytes));
+    else if (kind === 'audio') previews.set(item.id, wavPreview(bytes));
+    else if (kind === 'video') {
+      const blob = await videoCover(bytes, item.ext);
+      if (epoch === previewEpoch) previews.set(item.id, { url: URL.createObjectURL(blob) });
+    }
     else previews.set(item.id, { url: URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: item.previewType })) });
   }).catch(() => {
-    if (epoch === previewEpoch) previews.set(item.id, { error: kind === 'wav' ? '仅支持本机 16 位 PCM WAV 单声道或双声道' :
+    if (epoch === previewEpoch) previews.set(item.id, { error: kind === 'audio' ? '无法解码此音频，请检查文件及声道格式' :
+      kind === 'video' ? '无法提取视频封面，请检查系统解码支持或文件大小' :
       kind === 'text' ? '无法读取文本，请检查文件或 UTF-8 编码' : '无法读取图片' });
   }).finally(() => {
     if (pendingPreviews.get(item.id) === epoch) pendingPreviews.delete(item.id);

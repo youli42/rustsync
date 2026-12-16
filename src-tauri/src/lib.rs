@@ -323,6 +323,7 @@ pub fn run() {
             preview_file,
             preview_text,
             preview_wav,
+            preview_video,
             card_thumbnail,
             download_file,
             cancel_download,

@@ -1,3 +1,5 @@
+mod audio;
+pub use audio::audio_clip;
 pub mod blocks;
 mod catalog;
 mod changes;
@@ -15,7 +17,7 @@ mod thumbnail;
 pub use storage::{Availability, IndexQuality, StorageKind, StorageOptions};
 mod index_task;
 pub use index_task::IndexProgress;
-pub use thumbnail::browser_thumbnail;
+pub use thumbnail::{browser_thumbnail, normalize_cover};
 mod transfer;
 pub use transfer::TransferSnapshot;
 

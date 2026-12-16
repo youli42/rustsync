@@ -747,11 +747,49 @@ async fn preview_wav(
     let repo = desktop.repository(&id).await?;
     async_runtime::spawn_blocking(move || {
         let local = repo.folder.local_path(&path).map_err(message)?;
-        let bytes = preview::wav(fs::File::open(local).map_err(message)?).map_err(message)?;
+        let ext = local.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+        let file = fs::File::open(local).map_err(message)?;
+        let bytes = if ext == "wav" {
+            preview::wav(file).map_err(message)?
+        } else {
+            rustsync::audio_clip(file, &ext).map_err(message)?
+        };
         Ok(Response::new(bytes))
     })
     .await
     .map_err(message)?
+}
+
+#[cfg_attr(any(desktop, mobile), tauri::command)]
+async fn preview_video(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+) -> Result<Response, String> {
+    let repo = desktop.repository(&id).await?;
+    let local = repo.folder.local_path(&path).map_err(message)?;
+    let ext = local.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if !matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "3gp" | "wmv") {
+        return Err("不支持此视频格式".into());
+    }
+    #[cfg(target_os = "android")]
+    let data = desktop.storage.video_cover(&local).await?;
+    #[cfg(windows)]
+    let data = async_runtime::spawn_blocking(move || cloud::video_cover(&local)).await.map_err(message)??;
+    #[cfg(not(any(windows, target_os = "android")))]
+    let data = async_runtime::spawn_blocking(move || -> Result<_, String> {
+        use std::io::Read;
+        // Browser clients extract a frame locally from a bounded blob.
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        let file = fs::File::open(local).map_err(message)?;
+        if file.metadata().map_err(message)?.len() > LIMIT {
+            return Err("视频超过浏览器预览限制".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT).read_to_end(&mut bytes).map_err(message)?;
+        Ok(bytes)
+    }).await.map_err(message)??;
+    Ok(Response::new(data))
 }
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]

@@ -1064,3 +1064,29 @@ fn writable_directories() {
         );
     });
 }
+
+#[test]
+#[ignore = "requires ffmpeg and a Windows video thumbnail provider"]
+fn video_cover_from_local_mp4() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("封面 测试.mp4");
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:duration=2",
+                "-c:v",
+                "libx264"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bytes = video_cover(&path).unwrap();
+    assert!(bytes.starts_with(&[255, 216, 255]) || bytes.starts_with(b"\x89PNG"));
+}

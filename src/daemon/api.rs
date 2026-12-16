@@ -268,6 +268,12 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
                 .into_response());
         }
         "preview_text" => json!(Box::pin(preview_text(State(d), arg!("id"), arg!("path"))).await?),
+        "preview_video" => {
+            return Ok(Box::pin(preview_video(State(d), arg!("id"), arg!("path")))
+                .await?
+                .0
+                .into_response());
+        }
         "preview_wav" => {
             return Ok(Box::pin(preview_wav(State(d), arg!("id"), arg!("path")))
                 .await?
