@@ -503,20 +503,19 @@ body.android {
 }
 .android.compact #leftSidebar { left: 0; }
 .android.compact #rightSidebar { right: 0; }
-.android.compact #leftSidebar.w-60 { width: 19rem; }
+.android:not(.compact) #leftSidebar.w-60 { width: 15rem; }
 .android.compact #rightSidebar.w-72 { width: 22rem; padding: 1rem; }
 .android.compact #leftSidebar :is(button, summary) { min-height: 2.5rem; }
-.android.compact #leftSidebar summary { display: grid; place-items: center; min-width: 2.5rem; }
-.android.compact #leftSidebar button[aria-label="设备列表"] { min-width: 2rem; }
+.android.compact #leftSidebar summary { display: grid; place-items: center; min-width: 2.75rem; }
 .android.compact #leftSidebar button[data-on-click^="browseRepo"] span { font-size: .875rem; }
-.android.compact:has(#settingsView:not(.hidden)) header button[data-on-click="toggleRightSidebar()"] { display: none; }
+.android.in-settings header button[data-on-click="toggleRightSidebar()"] { display: none; }
 .android.compact #fileCardView { padding: .75rem; gap: .625rem; }
 .android.compact #transferDrawerBody { max-height: min(40dvh, 18rem); }
 .android.compact #transferBottomBar > div:first-child { min-height: 3rem; padding-inline: .5rem; }
 .android.compact #transferBottomBar button { min-height: 2.25rem; font-size: .75rem; }
 @media (max-width: 700px) {
   .android header > div:first-child > div,
-  .android header button[data-on-click="toggleTheme()"],
+  .android header button[data-on-click="cycleTheme()"],
   .android #currentRepoBackendPill, .android #currentRepoLockIcon,
   .android #transferBottomBar > div:first-child > div:first-child > span:not(:first-child) { display: none; }
   .android #browserView > div:first-child { padding: .375rem .75rem; gap: .375rem; }
@@ -553,4 +552,79 @@ body.android {
 @media (max-height: 460px) {
   .android header { height: 2.875rem; }
   .android #filterPopover { max-height: calc(100dvh - 8rem); }
+}
+
+
+#settingsTheme { width: auto; }
+.mobile-settings-nav { display: none; }
+.android.compact.in-settings > header { display: none; }
+.android.compact .settings-bar { height: 3.5rem; }
+.android.compact #settingsTitle { font-size: 1rem; }
+.android.compact .settings-nav { display: none; }
+.android.compact .mobile-settings-nav {
+  @apply block shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800;
+}
+.mobile-settings-nav > div:not([hidden]) { display: flex; padding: 0 .5rem; }
+.mobile-settings-nav button {
+  @apply flex-1 text-sm font-medium text-slate-600 dark:text-slate-300 active:bg-orange-50 dark:active:bg-slate-800;
+  min-height: 2.75rem;
+}
+.android.compact #settingsScrollContainer { overscroll-behavior: contain; }
+.android.compact #rightSidebar .settings-button { min-height: 2.75rem; }
+.android.compact #coverageSummary:not([hidden]) { min-height: 2.5rem; }
+.android.compact #rightSidebar { overflow-wrap: anywhere; }
+.android #settingsScrollContainer h2 { scroll-margin-top: 1rem; }
+.android.compact #settingsScrollContainer .setting-row:not(.setting-field):not(.setting-reference) { flex-wrap: wrap; }
+.android.compact #settingsScrollContainer button { min-height: 2.75rem; }
+.android.compact #settingsScrollContainer .settings-heading { flex-wrap: wrap; }
+.android.compact #leftSidebar.w-60 { width: min(23rem, 90vw); max-width: calc(100% - 2rem); }
+.android.compact #repoListContainer { overscroll-behavior: contain; }
+.android.compact #settingsNavBtn { font-size: .9375rem; min-height: 3rem; }
+.android.compact #repoListContainer .repo-menu[open] > div {
+  position: static; width: 100%; margin-block: .25rem; box-shadow: none;
+}
+.android.compact #repoListContainer .repo-menu[open] { display: contents; }
+.android.compact #repoListContainer > div > div:first-child { flex-wrap: wrap; padding-inline: .375rem; }
+.android.compact #repoListContainer .repo-menu button { font-size: .875rem; min-height: 2.75rem; padding-inline: .875rem; }
+.android.compact #repoListContainer [data-peer-id] { min-height: 2rem; font-size: .8125rem; }
+.android.compact #repoListContainer [data-peer-id] > span { font-size: .75rem; }
+.android.compact #leftSidebar button[aria-label="设备列表"] { min-width: 2.5rem; }
+.android.compact #leftSidebar button[aria-label="设备列表"] svg { width: 1rem; margin: auto; }
+
+@media (max-width: 760px) {
+  .android dialog#coverageDialog {
+    margin: 0; width: 100%; height: 100%; max-width: 100%; max-height: 100%;
+    border: none; border-radius: 0; overscroll-behavior: contain; scroll-padding-top: 7rem;
+  }
+  .coverage-heading { display: block; padding: .875rem 1rem .625rem; }
+  .coverage-heading > div:first-child { padding-right: 4rem; }
+  .coverage-heading form { position: absolute; right: 1rem; top: .75rem; }
+  .coverage-heading .coverage-tools { margin-top: .625rem; gap: .375rem; }
+  .coverage-heading .coverage-tools > button { flex: 1; padding-inline: .25rem; }
+  #coverageBody { padding: .75rem; }
+  .coverage-total { margin-bottom: .5rem; }
+  .coverage-metrics { gap: .375rem; }
+  #coverageBody .coverage-metrics button { padding: .675rem .5rem; font-size: .75rem; }
+  #coverageBody .coverage-risks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #coverageBody .coverage-risks button { display: flex; align-items: center; justify-content: space-between; font-size: .8125rem; }
+  .coverage-risks label { grid-column: 1 / -1; }
+  #coverageBody table, #coverageBody tbody { display: block; }
+  #coverageBody thead { @apply sr-only; }
+  #coverageBody tr {
+    @apply mb-3 grid rounded-xl border border-slate-200 dark:border-slate-700;
+    grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+    padding: .25rem .875rem .75rem; column-gap: .625rem;
+  }
+  #coverageBody :is(.device-table, #coverageFiles) td:nth-child(n) {
+    width: auto; min-width: 0; border: none; white-space: normal;
+    padding: 0; font-size: .8125rem; line-height: 1.5;
+  }
+  #coverageBody td:first-child button { font-weight: 600; font-size: .9375rem; padding-block: .5rem; }
+  #coverageBody td:nth-child(2) { @apply text-slate-500 dark:text-slate-400; }
+  #coverageBody td[data-label] { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+  #coverageBody td[data-label]::before { content: attr(data-label); @apply shrink-0 text-xs text-slate-500 dark:text-slate-400; }
+  #coverageBody .device-table td:nth-child(n+3) { grid-column: 1 / -1; min-height: 1.75rem; }
+  #coverageFiles { scroll-margin-top: 2rem; }
+  #coverageBody #coverageFiles td:nth-child(n+3) { grid-column: 1 / -1; padding-top: .375rem; }
+  #coverageBody #coverageFiles td:nth-child(3) { text-align: right; }
 }

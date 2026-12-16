@@ -68,7 +68,7 @@
         </div>
       </details>
       <button
-        data-on-click="toggleTheme()"
+        data-on-click="cycleTheme()"
         class="w-8 h-8 rounded-lg flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
         title="切换暗色/亮色主题"
       >
@@ -328,6 +328,19 @@
           <span id="settingsRepoName" data-settings-scope="repo" hidden class="truncate text-xs text-slate-500 dark:text-slate-400"></span>
         </div>
 
+        <nav class="mobile-settings-nav" aria-label="设置分区">
+          <div data-settings-scope="app" hidden>
+            <button data-on-click="jumpSettings('networkSettingsHeading')">网络监听</button>
+            <button data-on-click="jumpSettings('deviceHeading')">设备与连接</button>
+            <button data-on-click="jumpSettings('appearanceSettingsHeading')">外观</button>
+          </div>
+          <div data-settings-scope="repo" hidden>
+            <button data-on-click="jumpSettings('repoGeneral')">存储</button>
+            <button data-on-click="jumpSettings('repoHistory')">历史</button>
+            <button data-on-click="jumpSettings('repoIndex')">索引</button>
+            <button data-on-click="jumpSettings('repoNetwork')">同步</button>
+          </div>
+        </nav>
         <div id="settingsScrollContainer" class="flex-1 overflow-y-auto px-6 py-6">
           <div data-settings-scope="app" hidden class="max-w-3xl mx-auto space-y-6">
             <section aria-labelledby="networkSettingsHeading">
@@ -387,8 +400,10 @@
               <h2 id="appearanceSettingsHeading" class="settings-heading"><i data-lucide="palette" class="w-4 h-4"></i>外观</h2>
               <div class="settings-card">
                 <label class="setting-toggle">
-                    <span>深色模式<small>同时应用到文件列表、预览和设置页面。</small></span>
-                    <input id="settingsTheme" class="switch" type="checkbox" role="switch" data-on-change="toggleTheme()"/>
+                    <span>主题<small>跟随系统时，外观随设备自动切换。</small></span>
+                    <select id="settingsTheme" class="field-input shrink-0" data-on-change="toggleTheme()">
+                      <option value="system">跟随系统</option><option value="light">亮色</option><option value="dark">暗色</option>
+                    </select>
                   </label>
               </div>
             </section>

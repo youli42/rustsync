@@ -171,12 +171,12 @@ function renderCoverage() {
     </div>
     <h3>设备分布</h3>
     <p class="coverage-note">点击设备名查看文件，点击独占文件数量查看该设备丢失后可能受影响的文件。${all ? '连接与上报时间显示各仓库中的最佳状态和最近时间。' : ''}副本目标仅用于提醒。</p>
-    <table><thead><tr><th>设备</th><th>连接</th><th>持有</th><th>文件大小</th><th>独占文件/大小</th><th>最近上报</th></tr></thead>
+    <table class="device-table"><thead><tr><th>设备</th><th>连接</th><th>持有</th><th>文件大小</th><th>独占文件/大小</th><th>最近上报</th></tr></thead>
     <tbody>${devices.map((d, index) => `<tr>
       <td><button title="${escapeText(d.id)}" data-on-click="inspectCoverage('device', ${index})">${name(d)}</button></td>
-      <td>${connectionLabel(d)}</td><td>${d.count}</td><td>${formatBytes(d.bytes)}</td>
-      <td><button data-on-click="inspectCoverage('risk', ${index})">${d.unique} / ${formatBytes(d.atRisk)}</button></td>
-      <td>${d.local ? '本机索引' : d.reported ? new Date(d.reported).toLocaleString() : '暂无时间'}</td>
+      <td>${connectionLabel(d)}</td><td data-label="持有文件">${d.count}</td><td data-label="文件大小">${formatBytes(d.bytes)}</td>
+      <td data-label="独占文件 / 大小"><button data-on-click="inspectCoverage('risk', ${index})">${d.unique} / ${formatBytes(d.atRisk)}</button></td>
+      <td data-label="最近上报">${d.local ? '本机索引' : d.reported ? new Date(d.reported).toLocaleString() : '暂无时间'}</td>
     </tr>`).join('')}</tbody></table>
     <div id="coverageFiles"></div>`;
 }
@@ -187,6 +187,7 @@ function inspectCoverage(key, index) {
   const device = devices[index];
   const names = { ...copyLabels, all: '全部文件', local: '本机已有', online: '在线设备合计',
     known: '含离线记录', unique: '唯一副本', below: '低于目标' };
+  coverage.origin = document.getElementById('coverageDialog').scrollTop;
   coverage.title = device ? deviceLabel(device, devices) + (key === 'risk' ? ' · 独占文件' : ' · 持有文件') : names[key];
   coverage.matches = stats.rows.filter(({ file, status }) => {
     switch (key) {
@@ -215,10 +216,18 @@ function coveragePage(page) {
     <table><thead><tr><th>仓库 / 路径</th><th>文件大小</th><th>持有设备</th><th>状态</th></tr></thead>
     <tbody>${matches.slice(start, start + 30).map(({ repo, file, status }, i) => `<tr>
       <td><button data-on-click="locateCopy(${start + i})">${escapeText(repo.name + ' / ' + file.path)}</button></td>
-      <td>${formatBytes(file.size)}</td><td>${file.devices.map(id =>
+      <td>${formatBytes(file.size)}</td><td data-label="持有设备">${file.devices.map(id =>
         escapeText(deviceLabel(deviceInRepo(id, repo), repo.devices))).join('、') || '—'}</td>
       <td>${copyLabels[status]}</td></tr>`).join('')}</tbody></table>`;
   pane.scrollIntoView?.({ block: 'start' });
+}
+
+function closeCoverageFiles(dialog) {
+  const pane = dialog.querySelector('#coverageFiles');
+  if (!pane?.childElementCount) return false;
+  pane.replaceChildren();
+  dialog.scrollTop = coverage.origin;
+  return true;
 }
 
 function locateCopy(index) {

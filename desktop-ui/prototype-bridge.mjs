@@ -67,7 +67,7 @@ export function indexTree(records, repoId, identify, expanded, { localId, direct
     const created = dateLabel(record.created_ms);
     parent.children.push({
       id: identify(repoId, `file:${record.path}`), name, path: record.path, type: 'file',
-      ext, size: record.size, contentHash: record.content_hash, modified,
+      ext, size: record.size, contentHash: record.content_hash, modifiedMs: record.modified_ms, modified,
       meta: { ...(created ? { '创建时间': created } : {}), ...(record.dimensions ? { '图片分辨率': record.dimensions.join(' × ') } : {}) },
       receiving: Boolean(record.receiving), hasPreview: Boolean(record.has_preview),
       previewType: generated ? 'image/jpeg' : local && record.size <= 64 * 1024 * 1024 && previewType

@@ -265,7 +265,9 @@ test('安卓跨越宽屏断点恢复并排侧栏和折叠偏好，保留文件�
     assert.equal(type, 'change');
     resize = handler;
   } };
+  const tablet = { matches: false, addEventListener() {} };
   ui.window.matchMedia = query => {
+    if (query === '(min-width: 760px)') return tablet;
     assert.equal(query, '(min-width: 1024px)');
     return media;
   };
@@ -281,6 +283,11 @@ test('安卓跨越宽屏断点恢复并排侧栏和折叠偏好，保留文件�
   ui.closeDrawers();
   assert.equal(ui.byId('drawerShade').hidden, true);
   ui.toggleLeftSidebar();
+  tablet.matches = true;
+  resize();
+  assert.equal(ui.state.compact, false);
+  assert.equal(ui.state.leftCollapsed, false);
+  assert.equal(ui.state.rightCollapsed, true);
   media.matches = true;
   resize();
   assert.equal(ui.byId('drawerShade').hidden, true);
@@ -1818,4 +1825,84 @@ test('多层空目录单独显示，移动后与同级文件共用目录节点',
   assert.deepEqual(moved.children[0].children.map(item => item.name), ['空','file.txt']);
   assert.equal(moved.filesCount, 1);
   assert.equal(moved.totalSize, 3);
+});
+
+
+test('安卓返回依次关闭菜单、抽屉、设置和搜索，根页面交还系统', () => {
+  const ui = desktop([share('A', [])]);
+  ui.configureAndroid();
+  ui.byId('ipConnectModal').classList.contains = () => true;
+  ui.handleSearchInput('photo');
+  ui.showSettings('app');
+  ui.toggleLeftSidebar();
+  ui.byId('menuShade').hidden = false;
+  assert.equal(ui.androidBack(), true);
+  assert.equal(ui.byId('menuShade').hidden, true);
+  assert.equal(ui.state.leftCollapsed, false);
+  assert.equal(ui.androidBack(), true);
+  assert.equal(ui.state.leftCollapsed, true);
+  assert.equal(ui.state.settingsScope, 'app');
+  assert.equal(ui.androidBack(), true);
+  assert.equal(ui.state.settingsScope, null);
+  assert.equal(ui.state.searchQuery, 'photo');
+  assert.equal(ui.androidBack(), true);
+  assert.equal(ui.state.searchQuery, '');
+  assert.equal(ui.androidBack(), false);
+});
+
+test('系统主题实时切换，手动选择优先且可恢复跟随', () => {
+  const ui = desktop([]);
+  let change, dark, saved;
+  const media = { matches: false, addEventListener(_, fn) { change = fn; } };
+  ui.window.matchMedia = () => media;
+  ui.window.addEventListener = () => {};
+  ui.document.documentElement = { style: {}, classList: { toggle(_, value) { dark = value; } } };
+  ui.byId('themeIcon').parentElement = {};
+  ui.localStorage.getItem = () => saved;
+  ui.localStorage.setItem = (_, value) => { saved = value; };
+  ui.initTheme();
+  assert.equal(dark, false);
+  media.matches = true;
+  change();
+  assert.equal(dark, true);
+  ui.byId('settingsTheme').value = 'light';
+  ui.toggleTheme();
+  change();
+  assert.equal(dark, false);
+  ui.byId('settingsTheme').value = 'system';
+  ui.toggleTheme();
+  assert.equal(dark, true);
+});
+
+test('相同内容的仓库刷新不重建卡片，内容哈希改变时刷新缩略图', () => {
+  const ui = desktop([share('A', [{ path: 'a.png', size: 123, local: true }])]);
+  const repo = ui.state.repos[0];
+  ui.state.fileView = 'grid';
+  const container = { dataset: {} };
+  assert.equal(ui.renderFileCards(container, repo.files, repo), true);
+  container.childElementCount = 1;
+  assert.equal(ui.renderFileCards(container, repo.files, repo), false);
+  repo.files[0].contentHash = 'different';
+  assert.equal(ui.renderFileCards(container, repo.files, repo), true);
+});
+
+test('安卓在文件分布明细按返回，先恢复原始滚动位置，再关闭窗口', () => {
+  const ui = desktop([share('A', [{ path: 'a.png', size: 123, local: true }])]);
+  ui.configureAndroid();
+  ui.openCoverage(false);
+  const dialog = ui.byId('coverageDialog');
+  dialog.id = 'coverageDialog';
+  dialog.scrollTop = 312;
+  ui.inspectCoverage('all');
+  dialog.scrollTop = 900;
+  const pane = { childElementCount: 1, replaceChildren() { this.childElementCount = 0; } };
+  dialog.querySelector = () => pane;
+  ui.document.activeElement = { closest: () => dialog };
+  ui.window.Event = Event;
+  dialog.dispatchEvent = e => e.type === 'cancel';
+  assert.equal(ui.androidBack(), true);
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.scrollTop, 312);
+  assert.equal(ui.androidBack(), true);
+  assert.equal(dialog.open, false);
 });

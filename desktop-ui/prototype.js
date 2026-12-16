@@ -247,32 +247,66 @@
     // ==========================================
     // 主题与侧边栏折叠
     // ==========================================
+    let systemTheme;
     function initTheme() {
-      const saved = localStorage.getItem('rustsync-theme');
-      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-      const isDark = saved ? saved === 'dark' : prefersDark;
-      document.documentElement.classList.toggle('dark', isDark);
-      updateThemeIcon();
+      systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
+      systemTheme.addEventListener('change', applyTheme);
+      window.addEventListener('rustsync-theme', applyTheme);
+      applyTheme();
     }
 
     function toggleTheme() {
-      const isDark = document.documentElement.classList.toggle('dark');
-      localStorage.setItem('rustsync-theme', isDark ? 'dark' : 'light');
-      updateThemeIcon();
+      const mode = document.getElementById('settingsTheme').value;
+      localStorage.setItem('rustsync-theme', mode);
+      applyTheme();
     }
 
-    function updateThemeIcon() {
-      const isDark = document.documentElement.classList.contains('dark');
-      document.getElementById('settingsTheme').checked = isDark;
+    function cycleTheme() {
+      const select = document.getElementById('settingsTheme');
+      select.value = { system: 'light', light: 'dark', dark: 'system' }[select.value];
+      toggleTheme();
+    }
+
+    function applyTheme() {
+      const saved = localStorage.getItem('rustsync-theme');
+      const mode = ['light', 'dark'].includes(saved) ? saved : 'system';
+      const dark = mode === 'system' ? window.rustSyncDark ?? systemTheme.matches : mode === 'dark';
+      document.documentElement.classList.toggle('dark', dark);
+      document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+      document.getElementById('settingsTheme').value = mode;
       const icon = document.getElementById('themeIcon');
-      if (icon) {
-        icon.setAttribute('data-lucide', isDark ? 'sun' : 'moon');
-        lucide.createIcons();
-      }
+      icon.setAttribute('data-lucide', { system: 'monitor', light: 'sun', dark: 'moon' }[mode]);
+      icon.parentElement.title = { system: '跟随系统，切换到亮色', light: '亮色，切换到暗色', dark: '暗色，切换到跟随系统' }[mode];
+      lucide.createIcons();
+    }
+
+    // Consume one navigation layer per system back gesture.
+    function androidBack() {
+      const dialog = document.activeElement?.closest('dialog[open]') ||
+        Array.from(document.querySelectorAll('dialog[open]')).at(-1);
+      if (dialog) {
+        if (dialog.id === 'coverageDialog' && closeCoverageFiles(dialog)) return true;
+        if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close();
+      } else if (!document.getElementById('ipConnectModal').classList.contains('hidden')) closeIpConnectModal();
+      else if (!document.getElementById('menuShade').hidden) closeContextMenu();
+      else if (document.querySelector('.repo-menu[open]')) closeRepoMenus();
+      else if (state.filterPopoverOpen) closeFilterPopover();
+      else if (state.compact && (!state.leftCollapsed || !state.rightCollapsed)) closeDrawers();
+      else if (state.settingsScope) closeSettings();
+      else if (state.tablet && !state.rightCollapsed) toggleRightSidebar();
+      else if (state.transferDrawerOpen) toggleTransferDrawer();
+      else if (state.selectedIds.size) clearSelection();
+      else if (state.searchQuery) clearSearch();
+      else if (state.deviceFilter !== 'all' || state.statusFilter !== 'all' || state.replicaOp !== 'all') resetAllFilters();
+      else if (state.cardDirectory && state.fileView !== 'list') {
+        openCardDirectory(cardTrail(getActiveRepo()).at(-2)?.id || '');
+      } else return false;
+      return true;
     }
 
     function closeDrawers() {
       if (!state.compact) return;
+      closeRepoMenus();
       if (!state.leftCollapsed) toggleLeftSidebar();
       if (!state.rightCollapsed) toggleRightSidebar();
     }
@@ -314,7 +348,7 @@
       if (!container) return;
       const openMenu = container.querySelector('.repo-menu[open]')?.dataset.repoId;
 
-      container.innerHTML = state.repos.map(repo => {
+      const markup = state.repos.map(repo => {
         const isActive = repo.id === state.activeRepoId;
         const onlineCount = repo.devices.filter(device => device.online).length;
         const status = repo.paused ? '已暂停' : repo.joinError ? '加入失败' : repo.pending ? '等待设备' : '在线 ' + onlineCount + '/' + repo.devices.length;
@@ -383,6 +417,9 @@
         `;
       }).join('');
 
+      if (container.panelMarkup === markup) return;
+      container.panelMarkup = markup;
+      container.innerHTML = markup;
       lucide.createIcons();
     }
 
@@ -464,6 +501,7 @@
     }
 
     function updateRowColors() {
+      document.getElementById('fileCardView').cardMarkup = null;
       const colors = Object.values(rowColors).flatMap(value => value.split(' '));
       for (const row of document.querySelectorAll('#fileTableBody [data-entry-id], #fileCardView [data-entry-id]')) {
         row.classList.remove(...colors);
@@ -542,11 +580,11 @@
     function renderFileCards(container, rows, repo) {
       const tiles = state.fileView === 'tiles';
       container.dataset.layout = state.fileView;
-      container.innerHTML = rows.map(item => {
+      const markup = rows.map(item => {
         const home = item._repo || repo;
         const folder = item.type === 'folder';
         const icon = folder ? 'folder' : getFileIconName(item);
-        const thumb = item.previewType ? `<img data-card-thumbnail="${item.id}" alt="" hidden>` : '';
+        const thumb = item.previewType ? `<img data-card-thumbnail="${item.id}" data-version="${escapeText(cardVersion(item))}" alt="" hidden>` : '';
         const badge = item.contentPreview === 'video'
           ? '<span class="absolute bottom-1 left-1 rounded bg-slate-950/75 p-1 text-white"><i data-lucide="film" class="w-3 h-3" aria-label="视频"></i></span>' : '';
         const toggle = folder ? `<button type="button" class="file-card-toggle" title="进入文件夹" aria-label="进入文件夹"
@@ -577,6 +615,27 @@
           ${touchMenu(item, home)}
         </article>`;
       }).join('');
+      // Keep loaded and in-flight images alive across index and progress updates.
+      if (container.childElementCount && container.cardMarkup === markup) return false;
+      container.cardMarkup = markup;
+      const images = container.querySelectorAll?.('[data-card-thumbnail]');
+      if (!images?.length) {
+        container.innerHTML = markup;
+      } else {
+        const previous = new Map(Array.from(images, img => [img.dataset.cardThumbnail, img]));
+        const template = document.createElement('template');
+        template.innerHTML = markup;
+        for (const img of template.content.querySelectorAll('[data-card-thumbnail]')) {
+          const old = previous.get(img.dataset.cardThumbnail);
+          if (old?.dataset.version === img.dataset.version) img.replaceWith(old);
+        }
+        container.replaceChildren(template.content);
+      }
+      return true;
+    }
+
+    function cardVersion(item) {
+      return JSON.stringify([item.contentHash ?? item.modifiedMs, item.availability, item.previewType, item.contentPreview]);
     }
 
     function pinActionLabel(item) {
@@ -653,8 +712,7 @@
 
       if (!list) {
         tbody.replaceChildren();
-        renderFileCards(cards, rows, repo);
-        window.observeCardThumbnails?.(cards);
+        if (renderFileCards(cards, rows, repo)) window.observeCardThumbnails?.(cards);
         lucide.createIcons();
         return;
       }
@@ -954,6 +1012,7 @@
 
       const found = state.inspectedId ? findItemAcrossRepos(state.inspectedId) : null;
       if (!found) {
+        container.panelMarkup = null;
         container.innerHTML = `
           <div class="h-full flex flex-col items-center justify-center text-center text-slate-400 py-16">
             <i data-lucide="mouse-pointer-click" class="w-8 h-8 mb-2.5 opacity-30"></i>
@@ -971,6 +1030,7 @@
 
       let previewBox = '';
       if (item.type === 'folder') {
+        container.panelMarkup = null;
         container.innerHTML = `<div class="rounded-xl bg-amber-500/8 border border-amber-500/20 p-5 flex flex-col items-center text-center">
           <i data-lucide="folder-open" class="w-10 h-10 text-amber-500 mb-2"></i>
           <span class="text-sm font-semibold break-all">${escapeText(item.name)}</span>
@@ -1084,7 +1144,7 @@
         </div>
       `).join('');
 
-      const devicesList = (item.devices || []).map(id => {
+      const devicesList = [...(item.devices || [])].sort().map(id => {
         const device = deviceInRepo(id, repo);
         const devName = deviceLabel(device, repo.devices);
         const online = device?.online;
@@ -1099,7 +1159,7 @@
         `;
       }).join('');
 
-      container.innerHTML = `
+      const markup = `
         <div class="space-y-4">
           ${previewBox}
 
@@ -1135,6 +1195,9 @@
         </div>
       `;
 
+      if (container.panelMarkup === markup) return;
+      container.panelMarkup = markup;
+      container.innerHTML = markup;
       lucide.createIcons();
     }
 
@@ -1365,9 +1428,14 @@
     // ==========================================
     // 独立设置视图控制
     // ==========================================
+    function jumpSettings(id) {
+      document.getElementById(id).scrollIntoView({ block: 'start' });
+    }
+
     function showSettings(scope) {
       closeDrawers();
       state.settingsScope = scope;
+      document.body.classList.add('in-settings');
       document.getElementById('browserView').classList.add('hidden');
       document.getElementById('rightSidebar').classList.add('hidden');
       document.getElementById('settingsView').classList.remove('hidden');
@@ -1381,6 +1449,7 @@
     function closeSettings() {
       window.releaseSnapshotComparison?.();
       state.settingsScope = null;
+      document.body.classList.remove('in-settings');
       document.getElementById('browserView').classList.remove('hidden');
       document.getElementById('rightSidebar').classList.remove('hidden');
       document.getElementById('settingsView').classList.add('hidden');

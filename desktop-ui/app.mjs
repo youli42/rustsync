@@ -110,7 +110,7 @@ function repository(backendId, directory, records, { peers = [], inventoryTimes 
     if (!names.has(id)) names.set(id, '成员 ' + id.slice(0, 8));
   }
   names.delete(localDeviceId);
-  for (const [peerId, name] of names) {
+  for (const [peerId, name] of [...names].sort(([a], [b]) => a.localeCompare(b))) {
     devices.push({ id: peerId, peerId, name, reported: inventoryTimes[peerId], ...connectionState(shareId, peerId) });
   }
   return {
@@ -228,7 +228,7 @@ window.observeCardThumbnails = function observeCardThumbnails(container) {
   cardObserver.disconnect();
   queuedCards.clear();
   // A hidden image has no layout box, so observe the visible preview frame until it enters view.
-  container.querySelectorAll('[data-card-thumbnail]').forEach(img => cardObserver.observe(img.parentElement));
+  container.querySelectorAll('[data-card-thumbnail]').forEach(img => !img.src && !img.dataset.loading && cardObserver.observe(img.parentElement));
 };
 
 function requestCardImages() {
@@ -242,7 +242,7 @@ function requestCardImages() {
     const found = findItemAcrossRepos(img.dataset.cardThumbnail);
     if (!found?.item.previewType) continue;
     const { repo, item } = found;
-    const key = [item.id, item.contentHash, item.availability, item.previewType].join('/');
+    const key = item.id + '/' + cardVersion(item);
     if (cardCache.has(key)) {
       const cached = cardCache.get(key);
       cardCache.delete(key);
@@ -250,6 +250,7 @@ function requestCardImages() {
       showCardImage(img, cached);
       continue;
     }
+    img.dataset.loading = 'true';
     activeCardRequests += 1;
     void cardBlob(repo, item).then(blob => {
       const url = URL.createObjectURL(blob);
@@ -265,6 +266,7 @@ function requestCardImages() {
       // Avoid decoding broken media again on every transfer progress update.
       if (cardCache.size < 96 && !cardCache.has(key)) cardCache.set(key, null);
     }).finally(() => {
+      delete img.dataset.loading;
       activeCardRequests -= 1;
       requestCardImages();
     });
@@ -2281,7 +2283,7 @@ const layoutActions = new Set(`batchFreeSelected browseRepo clearSearch clearSel
   sortColumn setDeviceFilter setReplicaOp setReplicaValue setSortBy setSortOrder setStatusFilter setTransferTab
   toggleAlwaysOffline toggleFilterPopover toggleFolderExpand toggleLeftSidebar toggleRepoDevices toggleRightSidebar
   openCoverage refreshCoverage inspectCoverage changeCopyGoal coveragePage locateCopy
-  toggleTheme toggleTransferDrawer toggleUnavailableFilter setFileView toggleSelection`.split(/\s+/));
+  jumpSettings cycleTheme toggleTheme toggleTransferDrawer toggleUnavailableFilter setFileView toggleSelection`.split(/\s+/));
 
 function dispatch(event) {
   const attribute = `data-on-${event.type}`;
@@ -2315,20 +2317,27 @@ function configureAndroid() {
   byId('androidSyncHint').hidden = false;
   byId('globalSearchInput').placeholder = '搜索所有文件';
   const wide = window.matchMedia?.('(min-width: 1024px)');
+  const tablet = window.matchMedia?.('(min-width: 760px)');
   let desktopPanels = [true, true];
+  let tabletPanels = [true, false];
   function adaptLayout() {
-    if (state.compact === false) desktopPanels = [!state.leftCollapsed, !state.rightCollapsed];
-    state.compact = !wide?.matches;
+    const current = [!state.leftCollapsed, !state.rightCollapsed];
+    if (state.tablet) tabletPanels = current;
+    else if (state.compact === false) desktopPanels = current;
+    state.tablet = !wide?.matches && !!tablet?.matches;
+    state.compact = !wide?.matches && !state.tablet;
     document.body.classList.toggle('compact', state.compact);
     closeContextMenu();
     closeFilterPopover();
-    const [left, right] = state.compact ? [false, false] : desktopPanels;
+    const [left, right] = state.compact ? [false, false] : state.tablet ? tabletPanels : desktopPanels;
     if (left === state.leftCollapsed) toggleLeftSidebar();
     if (right === state.rightCollapsed) toggleRightSidebar();
     updateDrawerShade();
+    renderFileTable();
   }
   adaptLayout();
   wide?.addEventListener('change', adaptLayout);
+  tablet?.addEventListener('change', adaptLayout);
   if (state.compact) state.fileView = 'tiles';
   for (const [input, browse] of [['receivePath', 'receiveBrowse'], ['newRepoPathInput', 'share-browse']]) {
     byId(browse).textContent = '手机文件夹';
