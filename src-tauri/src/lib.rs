@@ -10,6 +10,8 @@ mod android;
 #[cfg(windows)]
 mod cloud;
 mod preview;
+#[cfg(windows)]
+mod working_tree;
 
 #[derive(Default)]
 struct DirectFeed(Mutex<Option<async_runtime::JoinHandle<()>>>);

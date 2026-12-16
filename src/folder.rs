@@ -295,6 +295,12 @@ impl FolderReplica {
     }
 
     pub fn index(&self) -> Result<Option<IndexSnapshot>> {
+        self.index_with_local_directories(true)
+    }
+
+    /// UI refreshes on a monitored tree can use signed directory entries.
+    /// Keep verifying availability for each indexed file in either mode.
+    pub fn index_with_local_directories(&self, discover: bool) -> Result<Option<IndexSnapshot>> {
         let Some(mut index) = self.receiver.index()? else {
             return Ok(None);
         };
@@ -308,7 +314,7 @@ impl FolderReplica {
         } else {
             Default::default()
         };
-        if !packed {
+        if discover && !packed {
             index.directories.extend(directories(&root)?);
             index.directories.sort_unstable();
             index.directories.dedup();
@@ -1092,6 +1098,19 @@ impl FolderReplica {
         backup_deleted: bool,
         force: bool,
     ) -> Result<FolderSyncReport> {
+        self.sync_with_local_scan(pairing, backup_deleted, force, true)
+            .await
+    }
+
+    /// Only a monitored, already joined RS3 working tree may skip discovery.
+    /// Always merge peer changes and apply download and retention policies.
+    pub async fn sync_with_local_scan(
+        &self,
+        pairing: &str,
+        backup_deleted: bool,
+        force: bool,
+        scan: bool,
+    ) -> Result<FolderSyncReport> {
         crate::rename::recover_if_needed(&self.receiver.state, &self.directory)?;
         ensure!(
             self.pending_storage()?.is_none(),
@@ -1109,6 +1128,7 @@ impl FolderReplica {
                     .is_ok_and(|id| id == peer.folder_id())
         });
         let scan_first = local.is_some();
+        let discover = force || scan || !scan_first;
         let (peer, mut entries, mut peers) = match local {
             Some((peer, replica)) => (
                 peer,
@@ -1117,15 +1137,16 @@ impl FolderReplica {
             ),
             None => self.receiver.sync_connection(pairing, None, force).await?,
         };
-        if peer.is_repository() {
+        if discover && peer.is_repository() {
             let _guard = self.lock().await?;
             let _sync = self.lock_sync().await?;
             self.import_directories(&catalog)?;
         }
         let mut contributions = Vec::new();
-        let uploaded = self
-            .upload_changes(peer, &mut entries, force, &mut contributions)
-            .await?;
+        let uploaded = discover
+            && self
+                .upload_changes(peer, &mut entries, force, &mut contributions)
+                .await?;
         if scan_first {
             catalog.accept_local_copies(&contributions)?;
             self.track_local(&contributions)?;

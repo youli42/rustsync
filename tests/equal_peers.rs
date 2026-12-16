@@ -588,3 +588,35 @@ async fn index_session_reuse_pause_and_offline_reporting() -> anyhow::Result<()>
     assert_eq!(fs::read(fa.directory.join("offline.txt"))?, b"pending");
     Ok(())
 }
+
+#[tokio::test]
+async fn quiet_tree_pulls_peer_changes_and_force_rediscovers_local_files() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let addr = "127.0.0.1:0".parse()?;
+    let (a, fa) = device(temp.path(), "a");
+    let (b, fb) = device(temp.path(), "b");
+    let _an = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    let key = fa.create_repository().await?;
+    let _sa = fa.serve();
+    fb.join_repository(&fa.share_code(ShareCodeKind::Temporary).await?)
+        .await?;
+    let _sb = fb.serve();
+    fs::write(fa.directory.join("remote.txt"), b"remote")?;
+    Box::pin(fa.sync(&key, true, true)).await?;
+
+    // Simulate a lost notification. A quiet tick must still receive remote files.
+    fs::write(fb.directory.join("missed.txt"), b"local")?;
+    fs::create_dir(fb.directory.join("empty"))?;
+    Box::pin(fb.sync_with_local_scan(&key, true, false, false)).await?;
+    assert_eq!(fs::read(fb.directory.join("remote.txt"))?, b"remote");
+    let before = fb.index_with_local_directories(false)?.unwrap();
+    assert!(!before.files.iter().any(|file| file.path == "missed.txt"));
+    assert!(!before.directories.iter().any(|dir| dir == "empty"));
+
+    Box::pin(fb.sync_with_local_scan(&key, true, true, false)).await?;
+    let after = fb.index_with_local_directories(false)?.unwrap();
+    assert!(after.files.iter().any(|file| file.path == "missed.txt"));
+    assert!(after.directories.iter().any(|dir| dir == "empty"));
+    Ok(())
+}

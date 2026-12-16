@@ -158,6 +158,8 @@ async fn attempt_join(
 
 struct Repository {
     #[cfg(windows)]
+    changes: Mutex<working_tree::Changes>,
+    #[cfg(windows)]
     cloud: cloud::Service,
     config: RepositoryConfig,
     folder: FolderReplica,
@@ -177,6 +179,8 @@ impl Repository {
     fn with_pause(folder: FolderReplica, config: RepositoryConfig, paused: bool) -> Self {
         let registration = Mutex::new((!paused).then(|| folder.serve()));
         Self {
+            #[cfg(windows)]
+            changes: Mutex::default(),
             #[cfg(windows)]
             cloud: Default::default(),
             config,
@@ -232,13 +236,23 @@ impl Repository {
         #[cfg(not(any(desktop, mobile)))]
         check_space(&self.folder.directory)?;
         let backup_deleted = self.folder.backup_deleted().map_err(message)?;
+        #[cfg(windows)]
+        let scan = self.changes.lock().unwrap().begin(&self.folder.directory, force);
+        #[cfg(not(windows))]
+        let scan = true;
         // Keep the large sync future off the Tauri command and scheduler stacks.
-        Box::pin(
-            self.folder
-                .sync(&self.config.pairing, backup_deleted, force),
-        )
-        .await
-        .map_err(message)
+        let result = Box::pin(self.folder.sync_with_local_scan(
+            &self.config.pairing,
+            backup_deleted,
+            force,
+            scan,
+        ))
+        .await;
+        #[cfg(windows)]
+        if scan && result.is_err() {
+            self.changes.lock().unwrap().retry();
+        }
+        result.map_err(message)
     }
 }
 
@@ -503,7 +517,11 @@ async fn folder_list(desktop: &Desktop) -> Result<Vec<RepositoryInfo>, String> {
     };
     let result = async_runtime::spawn_blocking(move || -> Result<_, String> {
         for (id, repo) in repositories {
-            if let Some(index) = repo.folder.index().map_err(message)? {
+            let index = repo
+                .folder
+                .index_with_local_directories(!cfg!(windows))
+                .map_err(message)?;
+            if let Some(index) = index {
                 result.push(RepositoryInfo {
                     #[cfg(windows)]
                     view_deletes: repo.folder.view_deletes().map_err(message)?,
@@ -576,6 +594,7 @@ async fn change_pause(desktop: &Desktop, id: &str, paused: bool) -> Result<(), S
     *repo.backoff.lock().unwrap() = Default::default();
     #[cfg(windows)]
     {
+        *repo.changes.lock().unwrap() = Default::default();
         drop(gate);
         drop(_policy);
         if !paused {
@@ -1595,6 +1614,12 @@ async fn schedule_sync(desktop: &Desktop) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tasks = tokio::task::JoinSet::new();
     loop {
+        #[cfg(windows)]
+        let periodic = tokio::select! {
+            _ = interval.tick() => true,
+            _ = working_tree::changed() => false,
+        };
+        #[cfg(not(windows))]
         interval.tick().await;
         while tasks.try_join_next().is_some() {}
         for repository in desktop.repositories.lock().await.values().cloned() {
@@ -1602,8 +1627,15 @@ async fn schedule_sync(desktop: &Desktop) {
                 continue;
             }
             #[cfg(windows)]
-            cloud::schedule(&repository);
-            if repository.backoff.lock().unwrap().due() && repository.sync.try_lock().is_ok() {
+            if periodic {
+                cloud::schedule(&repository);
+            }
+            #[cfg(windows)]
+            let due = repository.changes.lock().unwrap().notified()
+                || (periodic && repository.backoff.lock().unwrap().due());
+            #[cfg(not(windows))]
+            let due = repository.backoff.lock().unwrap().due();
+            if due && repository.sync.try_lock().is_ok() {
                 tasks.spawn(async move {
                     if let Err(error) = repository.sync(false).await {
                         eprintln!("Sync {}: {error}", repository.folder.directory.display());
