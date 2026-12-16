@@ -1,5 +1,123 @@
 use super::*;
 use rustsync::{FolderReplica, Receiver};
+
+#[test]
+#[ignore = "temporarily registers an isolated working directory with Windows"]
+fn pending_join_retries_and_syncs_when_another_member_returns() {
+    use crate::{Preferences, folder_list, poll_joins, queue_join, remove_share, restore};
+    use rustsync::{ShareCodeKind, SyncMode};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let source = root.join("source");
+    fs::create_dir(&work).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("hello.txt"), "hello").unwrap();
+    let _apt = Apartment::enter().unwrap();
+    struct Cleanup(HSTRING);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = StorageProviderSyncRootManager::Unregister(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root_id(&work).unwrap());
+    tauri::async_runtime::block_on(async {
+        let server = Receiver::open_device(&root.join("server")).unwrap();
+        let _node = server
+            .start_peer("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let origin = FolderReplica::open(&server, &source).unwrap();
+        origin.create_repository().await.unwrap();
+        let share = origin.serve();
+        let code = origin.share_code(ShareCodeKind::Permanent).await.unwrap();
+        let bootstrap = origin.share_code(ShareCodeKind::Temporary).await.unwrap();
+        let alternate = Receiver::open_device(&root.join("alternate")).unwrap();
+        let _listener = alternate
+            .start_peer("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let mirror = root.join("mirror");
+        fs::create_dir(&mirror).unwrap();
+        let member = FolderReplica::open(&alternate, &mirror).unwrap();
+        member.sync(&bootstrap, true, false).await.unwrap();
+        drop(share);
+        let state = root.join("state");
+        let client = Receiver::open_device(&state).unwrap();
+        let _client_node = client
+            .start_peer("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let settings_path = state.join("desktop.json");
+        let open = |prefs| Desktop {
+            settings_path: settings_path.clone(),
+            preferences: Mutex::new(prefs),
+            listener: Default::default(),
+            repositories: Default::default(),
+            folder_changes: Default::default(),
+            startup: tokio::sync::watch::channel(None).0,
+        };
+        let desktop = open(Preferences::default());
+        let id = queue_join(
+            &desktop,
+            &client,
+            code.clone(),
+            work.clone(),
+            SyncMode::Full,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        drop(desktop);
+        let mut prefs: Preferences =
+            serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+        prefs.retain_repositories();
+        let desktop = open(prefs.clone());
+        restore(&desktop, &client, prefs).await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                poll_joins(&desktop, &client).await;
+                if !desktop.preferences.lock().unwrap().pending[&id]
+                    .progress
+                    .lock()
+                    .unwrap()
+                    .backoff
+                    .due()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let list = folder_list(&desktop).await.unwrap();
+        assert!(list[0].pending && list[0].join_error.is_none());
+        // The issuer remains unavailable throughout recovery.
+        let _share = member.serve();
+        let check = async {
+            loop {
+                if fs::read(work.join("hello.txt")).is_ok_and(|bytes| bytes == b"hello") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        tokio::select! {
+            _ = crate::schedule(&desktop, &client) => panic!("scheduler stopped"),
+            result = tokio::time::timeout(Duration::from_secs(40), check) => result.unwrap(),
+        }
+        let list = folder_list(&desktop).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].pending);
+        assert_eq!(list[0].index.as_ref().unwrap().files[0].path, "hello.txt");
+        assert!(!fs::read_to_string(settings_path).unwrap().contains(&code));
+        assert!(remove_share(&desktop, id.clone(), true).await.is_err());
+        remove_share(&desktop, id, false).await.unwrap();
+    });
+}
+
 #[test]
 fn default_root_follows_storage() {
     let work = Path::new(r"C:\work");

@@ -185,6 +185,47 @@ function share(id, entries, names = {}) {
     files: entries, inventory_times, peers: Object.keys(names), member_names: names } };
 }
 
+test('离线添加立即选中等待项，设备上线后原位显示文件列表', async () => {
+  const folders = [share('A', [])];
+  const ui = desktop(folders);
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd === 'invitation_mode') return 'selective';
+    if (cmd === 'join_share') {
+      assert.equal(args.mode, 'selective');
+      folders.push({ id: 'B', directory: args.directory, pending: true, index: null });
+      return 'B';
+    }
+    return invoke(cmd, args);
+  };
+  ui.byId('ipAddressInput').value = 'RS3-test';
+  ui.byId('receivePath').value = 'B';
+  await ui.submitIpConnect();
+  const id = ui.state.activeRepoId;
+  assert.equal(ui.state.repos[1].id, id);
+  assert.match(ui.byId('repoListContainer').innerHTML, /等待设备/);
+  assert.match(ui.byId('emptyStateMessage').textContent, /等待仓库设备上线/);
+  assert.equal(ui.byId('ipAddressInput').value, '');
+  assert.equal(await ui.forceSync(), false);
+  assert.ok(!ui.messages.some(message => message.includes('已同步文件列表')));
+  folders[1] = share('B', [{path:'hello.txt', size:5, local:true}]);
+  await ui.loadFolders();
+  assert.equal(ui.state.activeRepoId, id);
+  assert.deepEqual(ui.visible(), ['hello.txt']);
+  assert.doesNotMatch(ui.byId('repoListContainer').innerHTML, /等待设备/);
+});
+
+test('共享码被拒绝时显示原因并可移除等待项', async () => {
+  const folders = [{id:'A', directory:'A', pending:true, join_error:'共享码已过期', index:null}];
+  const ui = desktop(folders);
+  assert.match(ui.byId('emptyStateMessage').textContent, /共享码已过期/);
+  const menu = ui.byId('repoListContainer').innerHTML;
+  assert.match(menu, /移除等待项/);
+  assert.doesNotMatch(menu, /openShareDialog|openRepoSettings|forceSync/);
+  await ui.removePending(ui.state.activeRepoId);
+  assert.ok(ui.calls.some(c => c.command === 'stop_share' && c.id === 'A' && c.pendingOnly));
+});
+
 test('仅安卓显示后台运行和重新打开后续传的提示', () => {
   const ui = desktop([]);
   assert.match(html, /id="androidSyncHint" hidden[^>]*>[^<]*允许 RustSync 后台运行[^<]*重新打开/);

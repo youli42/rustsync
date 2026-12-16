@@ -58,7 +58,7 @@ export function webBridge() {
         if (free_bytes < 3 * 2 ** 30) line('可用空间不足 3 GiB，已暂停自动同步。', '#b91c1c');
         line('同步文件夹 · ' + repositories.length).style.cssText = 'margin-top:16px;font-weight:600';
         for (const repo of repositories) {
-          const state = repo.paused ? '已暂停' : repo.busy ? '正在同步' : '等待下次同步';
+          const state = repo.paused ? '已暂停' : repo.pending ? repo.join_error || '等待仓库设备上线' : repo.busy ? '正在同步' : '等待下次同步';
           const time = repo.last_run ? ' · ' + new Date(repo.last_run.finished_at).toLocaleTimeString() : '';
           line(repo.directory.split('/').pop() + '　' + state + time);
           const peers = repo.last_run?.peers;

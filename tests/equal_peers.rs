@@ -1,6 +1,159 @@
 use rustsync::{FolderReplica, Receiver, ShareCodeKind, StorageOptions, blocks};
 use std::{collections::BTreeMap, fs, path::Path};
 
+// Include discovery and Windows endpoint startup under parallel test load,
+// but require success before a single unreachable QUIC dial times out (15s).
+const JOIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(14);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn original_permanent_code_discovers_a_later_member_on_lan() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let addr = "127.0.0.1:0".parse()?;
+    let (a, fa) = device(tmp.path(), "a");
+    let (b, fb) = device(tmp.path(), "b");
+    let (c, fc) = device(tmp.path(), "c");
+    let an = a.start_peer(addr).await?;
+    let bn = b.start_peer(addr).await?;
+    let _cn = c.start_peer(addr).await?;
+    let pairing = fa.create_repository().await?;
+    let sa = fa.serve();
+    // The invitation predates B. C has neither B's address nor its identity.
+    let original = fa.share_code(ShareCodeKind::Permanent).await?;
+    fb.join_repository(&original).await?;
+    let sb = fb.serve();
+    fs::write(fb.directory.join("from-b.txt"), b"from a later member")?;
+    fb.sync(&pairing, true, false).await?;
+    drop(sa);
+    an.stop().await?;
+    bn.stop().await?;
+    let _new_port = b.start_peer(addr).await?;
+    let joined = tokio::time::timeout(JOIN_DEADLINE, fc.join_repository(&original)).await??;
+    assert_eq!(joined, pairing);
+    assert_eq!(fc.index()?.unwrap().files[0].path, "from-b.txt");
+    let _sc = fc.serve();
+    fc.sync(&pairing, true, false).await?;
+    assert_eq!(
+        fs::read(fc.directory.join("from-b.txt"))?,
+        b"from a later member"
+    );
+    drop(sb);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn isolated_member_finds_a_peer_that_joined_while_it_was_away() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let addr = "127.0.0.1:0".parse()?;
+    let (a, fa) = device(tmp.path(), "a");
+    let (b, fb) = device(tmp.path(), "b");
+    let (c, fc) = device(tmp.path(), "c");
+    let an = a.start_peer(addr).await?;
+    let bn = b.start_peer(addr).await?;
+    let _cn = c.start_peer(addr).await?;
+    fa.create_repository().await?;
+    let sa = fa.serve();
+    let code = fa.share_code(ShareCodeKind::Permanent).await?;
+    fb.join_repository(&code).await?;
+    bn.stop().await?;
+    drop((fb, b));
+    fc.join_repository(&code).await?;
+    let _sc = fc.serve();
+    drop(sa);
+    an.stop().await?;
+
+    // B only knows A. Resume the existing folder with no invitation.
+    let (b, fb) = device(tmp.path(), "b");
+    // Enable the same direct-session tracking as the desktop app.
+    b.set_device_name("Returning B".into());
+    let _bn = b.start_peer(addr).await?;
+    let mut connections = b.direct_peers();
+    let _sb = fb.serve();
+    let c_id = c.device_id()?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        connections.wait_for(|peers| peers.contains_key(&c_id)),
+    )
+    .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permanent_code_joins_through_either_surviving_member() -> anyhow::Result<()> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let addr = "127.0.0.1:0".parse()?;
+    let (a, fa) = device(root, "a");
+    let (b, fb) = device(root, "b");
+    let (c, fc) = device(root, "c");
+    let (d, fd) = device(root, "d");
+    let (_e, fe) = device(root, "e");
+    let an = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    let _cn = c.start_peer(addr).await?;
+    let _dn = d.start_peer(addr).await?;
+    fs::write(fa.directory.join("shared.txt"), "any member")?;
+    let pairing = fa.create_repository().await?;
+    let sa = fa.serve();
+    for folder in [&fb, &fc] {
+        folder
+            .sync(&fa.share_code(ShareCodeKind::Temporary).await?, true, false)
+            .await?;
+        assert_eq!(
+            fs::read(folder.directory.join("shared.txt"))?,
+            b"any member"
+        );
+    }
+    let sb = fb.serve();
+    let sc = fc.serve();
+    let permanent = fa.share_code(ShareCodeKind::Permanent).await?;
+    let decode = |code: &str| -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::from_slice(
+            &URL_SAFE_NO_PAD.decode(&code[4..])?,
+        )?)
+    };
+    let payload = decode(&permanent)?;
+    assert_eq!(payload["members"].as_array().unwrap().len(), 2);
+    let from_b = decode(&fb.share_code(ShareCodeKind::Permanent).await?)?;
+    assert_eq!(payload["token"], from_b["token"]);
+    let temporary = decode(&fa.share_code(ShareCodeKind::Temporary).await?)?;
+    assert!(temporary.get("members").is_none() && temporary.get("permanent").is_none());
+    assert_ne!(temporary["token"], payload["token"]);
+    for field in ["token", "members", "mode"] {
+        let mut forged = payload.clone();
+        forged[field] = match field {
+            "token" => temporary["token"].clone(),
+            "members" => serde_json::json!([]),
+            _ => serde_json::json!("selective"),
+        };
+        let code = format!(
+            "RS3-{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged)?)
+        );
+        assert!(Receiver::repository_invitation_id(&code).is_err());
+        assert!(fd.join_repository(&code).await.is_err());
+        assert!(fd.repository_pairing()?.is_none());
+    }
+    // A is offline and B is reachable but has paused this share. C alone
+    // must be enough for both the initial index and the file body.
+    drop((sa, sb));
+    an.stop().await?;
+    let join = tokio::time::timeout(JOIN_DEADLINE, fd.join_repository(&permanent)).await??;
+    assert_eq!(join, pairing);
+    assert_eq!(fd.index()?.unwrap().files[0].path, "shared.txt");
+    fd.sync(&pairing, true, false).await?;
+    assert_eq!(fs::read(fd.directory.join("shared.txt"))?, b"any member");
+    // Reuse the exact same invitation with B as the only active member.
+    drop(sc);
+    let _sb = fb.serve();
+    assert_eq!(
+        tokio::time::timeout(JOIN_DEADLINE, fe.join_repository(&permanent)).await??,
+        pairing
+    );
+    assert_eq!(fe.index()?.unwrap().files[0].path, "shared.txt");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resume_on_a_different_peer_after_receiver_restart() -> anyhow::Result<()> {
     use std::time::Duration;

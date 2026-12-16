@@ -144,12 +144,14 @@ function showExplorerActions() {
 
 function updateRepositories(preferred) {
   showExplorerActions();
-  state.repos = folders.map(({ id, directory, index, backup_deleted, sync_mode, paused }) =>
-    repository(id, directory, index.files, {
-      backupDeleted: backup_deleted, syncMode: sync_mode, paused, directories: index.directories,
-      pairing: index.peer, shareId: id, inventoryTimes: index.inventory_times,
-      peers: shareMembers(id, index.peers ?? [], index.member_names),
-    }));
+  state.repos = folders.map(({ id, directory, index, backup_deleted, sync_mode, paused, pending, join_error }) => {
+    const repo = repository(id, directory, index?.files ?? [], {
+      backupDeleted: backup_deleted, syncMode: sync_mode, paused, directories: index?.directories,
+      pairing: index?.peer, shareId: id, inventoryTimes: index?.inventory_times,
+      peers: pending ? [] : shareMembers(id, index.peers ?? [], index.member_names),
+    });
+    return { ...repo, pending, joinError: join_error };
+  });
   const preferredId = repoIds.get(preferred);
   if (preferredId || !state.repos.some((repo) => repo.id === state.activeRepoId)) {
     const nextRepoId = preferredId ?? state.repos[0]?.id ?? null;
@@ -1061,20 +1063,32 @@ async function submitIpConnect() {
       (await invoke('invitation_mode', { pairing })) ?? byId('receiveMode').value;
     const choice = await storageChoice('receive');
     if (!choice) return;
-    if (choice.storage === 'blocks') byId('connectSubmit').textContent = '正在建立分块仓库…';
-    await invoke('join_share', { pairing, directory: target.value.trim(), mode, ...choice });
+    const id = await invoke('join_share', { pairing, directory: target.value.trim(), mode, ...choice });
     closeIpConnectModal();
-    await loadFolders();
-    toasts.success(mode === 'selective' ? '已同步文件列表' : '已载入文件列表，正在后台同步');
+    byId('ipAddressInput').value = '';
+    await loadFolders(id);
+    toasts.success('已添加文件夹，设备上线后将自动同步');
   } catch (error) {
     if (String(error).includes('仓库已添加')) { closeIpConnectModal(); await loadFolders(); }
-    notices.error('建立连接失败', error, { blocking: true });
+    notices.error('添加文件夹失败', error, { blocking: true });
   } finally {
     connecting = false;
-    byId('connectSubmit').textContent = '建立连接';
     byId('connectSubmit').disabled = false;
     byId('receiveBrowse').disabled = false;
     renderTransferBar();
+  }
+}
+
+async function removePending(id) {
+  closeRepoMenus();
+  const repo = state.repos.find(item => item.id === id);
+  if (!repo?.pending) return;
+  try {
+    await invoke('stop_share', { id: repo.backendId, pendingOnly: true });
+    await loadFolders();
+    toasts.success('已移除等待中的文件夹，本地文件已保留');
+  } catch (error) {
+    notices.error('移除失败', error);
   }
 }
 
@@ -1101,7 +1115,7 @@ async function toggleSyncPause(id = state.activeRepoId) {
 async function forceSync(id = state.activeRepoId) {
   closeRepoMenus();
   const repo = state.repos.find(item => item.id === id);
-  if (!repo || repo.paused || syncing.has(id)) return false;
+  if (!repo || repo.pending || repo.paused || syncing.has(id)) return false;
   syncing.add(id);
   renderTransferBar();
   try {
@@ -2180,7 +2194,7 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 
 const actions = {
   startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, openFileHistory, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
-  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, toggleSyncPause,
+  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, toggleSyncPause, removePending,
   cancelDownload, stopFolderDownloads,
   batchPinSelected,
 };

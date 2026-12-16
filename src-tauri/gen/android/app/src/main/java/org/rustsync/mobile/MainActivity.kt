@@ -1,12 +1,30 @@
 package org.rustsync.mobile
 
 import android.os.Bundle
+import android.net.wifi.WifiManager
 import android.view.View
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.activity.enableEdgeToEdge
 
 class MainActivity : TauriActivity() {
+  private var discoveryLock: WifiManager.MulticastLock? = null
+
+  override fun onStart() {
+    super.onStart()
+    // Some Wi-Fi drivers filter multicast while the app is listening.
+    discoveryLock = runCatching {
+      applicationContext.getSystemService(WifiManager::class.java)
+        ?.createMulticastLock("RustSync:Discovery")?.apply { acquire() }
+    }.getOrNull()
+  }
+
+  override fun onStop() {
+    discoveryLock?.let { if (it.isHeld) it.release() }
+    discoveryLock = null
+    super.onStop()
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)

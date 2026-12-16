@@ -367,7 +367,7 @@
                   <input id="relayLimit" type="number" inputmode="numeric" min="0" step="1" max="4294967295" class="field-input" value="0" />
                 </div>
                 <div class="setting-row setting-field">
-                  <label for="predefinedHostsInput">预定义主机<small>每行填写一台设备的 IP 和监听端口，用于直接连接。</small></label>
+                  <label for="predefinedHostsInput">预定义主机<small>每行填写一台设备的 IP 和监听端口。永久码可通过同端口的 TCP 查询成员，文件同步使用 UDP。</small></label>
                   <textarea id="predefinedHostsInput" rows="2" spellcheck="false" autocapitalize="off" placeholder="192.168.1.20:48222&#10;[fd00::20]:48222" class="field-input font-mono"></textarea>
                 </div>
                 <div class="setting-row"><button id="saveDevice" type="submit" class="settings-button settings-apply ml-auto">保存设备设置</button></div>
@@ -623,6 +623,7 @@
       </div>
       <label for="ipAddressInput" class="block text-xs">对等仓库共享码</label>
       <textarea id="ipAddressInput" rows="4" spellcheck="false" placeholder="粘贴 RS3- 开头的共享码" class="w-full text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 outline-none focus:border-rust-500"></textarea>
+      <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">可以先离线添加。仓库永久码会自动查找局域网和预定义主机中的成员。临时码和旧版单设备共享码需等待发码设备上线。</p>
       <label for="receivePath" class="block text-xs">存放位置</label>
       <div class="flex gap-2">
         <input id="receivePath" type="text" required placeholder="选择本地文件夹" class="field-input min-w-0" />
@@ -650,7 +651,7 @@
       </div>
       <div class="flex justify-end gap-2">
         <button data-on-click="closeIpConnectModal()" class="px-3 py-1.5 rounded-lg text-xs text-slate-500">取消</button>
-        <button id="connectSubmit" data-on-click="submitIpConnect()" class="px-4 py-1.5 rounded-lg text-xs font-medium bg-rust-500 text-white">建立连接</button>
+        <button id="connectSubmit" data-on-click="submitIpConnect()" class="px-4 py-1.5 rounded-lg text-xs font-medium bg-rust-500 text-white">添加文件夹</button>
       </div>
     </div>
   </div>
@@ -728,6 +729,7 @@
       <div class="grid gap-2">
         <button type="button" data-share-code="temporary" class="settings-button">生成临时共享码 · 15 分钟内可授权一台设备</button>
         <button type="button" data-share-code="permanent" class="settings-button">生成永久共享码 · 可重复授权设备</button>
+        <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">永久码也能找到后来加入的设备，无需重新生成。局域网发现使用 UDP 48224。跨网段或组播受限时，可在软件设置中添加预定义主机。</p>
       </div>
       <div class="text-right"><button class="settings-button">取消</button></div>
     </form>

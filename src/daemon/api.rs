@@ -126,8 +126,20 @@ fn host_status() -> Value {
 }
 
 async fn status(s: &Server) -> Result<Value, String> {
-    let repos = s.desktop.repositories.lock().await.clone();
     let mut folders = vec![];
+    let repos = {
+        let repos = s.desktop.repositories.lock().await;
+        let prefs = s.desktop.preferences.lock().unwrap();
+        for (id, join) in &prefs.pending {
+            let progress = join.progress.lock().unwrap();
+            folders.push(json!({
+                "id": id, "directory": join.directory, "mode": join.mode,
+                "paused": prefs.paused.contains(id), "busy": progress.task.is_some(),
+                "pending": true, "join_error": progress.error,
+            }));
+        }
+        repos.clone()
+    };
     for (id, repo) in repos {
         folders.push(json!({
             "id": id, "directory": repo.folder.directory,
@@ -153,10 +165,13 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
     if let Some(name) = args["id"].as_str() {
         let prefs = d.preferences.lock().unwrap();
         if !prefs.repositories.contains_key(name)
+            && !prefs.pending.contains_key(name)
             && let Some((id, _)) = prefs
                 .repositories
                 .iter()
-                .find(|(_, c)| c.directory.file_name().is_some_and(|n| n == name))
+                .map(|(id, repo)| (id, &repo.directory))
+                .chain(prefs.pending.iter().map(|(id, join)| (id, &join.directory)))
+                .find(|(_, dir)| dir.file_name().is_some_and(|n| n == name))
         {
             args["id"] = json!(id);
         }
@@ -422,7 +437,9 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
         "get_share_code" => {
             json!(Box::pin(get_share_code(State(d), arg!("id"), arg!("kind"))).await?)
         }
-        "stop_share" => json!(Box::pin(stop_share(State(d), arg!("id"))).await?),
+        "stop_share" => {
+            json!(Box::pin(stop_share(State(d), arg!("id"), arg!("pendingOnly"))).await?)
+        }
         "startup_issues" => json!(Box::pin(startup_issues(State(d))).await?),
         _ => return Err("未知操作".into()),
     };

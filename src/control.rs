@@ -27,6 +27,8 @@ struct Preferences {
     name: String,
     #[serde(rename = "received")]
     repositories: BTreeMap<String, RepositoryConfig>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<String, PendingJoin>,
 }
 
 impl Default for Preferences {
@@ -45,6 +47,7 @@ impl Default for Preferences {
             relay: true,
             relay_kib: 0,
             repositories: BTreeMap::new(),
+            pending: BTreeMap::new(),
         }
     }
 }
@@ -54,7 +57,13 @@ impl Preferences {
         self.repositories.retain(|id, config| {
             Receiver::repository_id(&config.pairing).is_ok_and(|actual| actual == *id)
         });
-        self.paused.retain(|id| self.repositories.contains_key(id));
+        self.pending.retain(|id, join| {
+            !self.repositories.contains_key(id)
+                && Receiver::repository_invitation_id(&join.invitation)
+                    .is_ok_and(|actual| actual == *id)
+        });
+        self.paused
+            .retain(|id| self.repositories.contains_key(id) || self.pending.contains_key(id));
     }
 }
 
@@ -62,6 +71,89 @@ impl Preferences {
 struct RepositoryConfig {
     directory: PathBuf,
     pairing: String,
+}
+
+// A signed invitation identifies a repository, but is not a membership.
+// Only promote it to "received" after redemption and the first verified index.
+#[derive(Clone, Serialize, Deserialize)]
+struct PendingJoin {
+    directory: PathBuf,
+    invitation: String,
+    mode: SyncMode,
+    storage: Option<StorageKind>,
+    mount: Option<PathBuf>,
+    #[serde(skip)]
+    progress: Arc<Mutex<JoinProgress>>,
+}
+
+#[derive(Default)]
+struct JoinProgress {
+    task: Option<tokio::task::JoinHandle<JoinResult>>,
+    backoff: rustsync::SyncBackoff,
+    error: Option<String>,
+    rejected: bool,
+}
+
+type JoinResult = Result<(FolderReplica, String), JoinFailure>;
+enum JoinFailure {
+    Offline,
+    Rejected,
+    Local(String),
+}
+
+impl Drop for JoinProgress {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+impl PendingJoin {
+    async fn cancel(&self) {
+        let task = self.progress.lock().unwrap().task.take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+async fn attempt_join(
+    receiver: Receiver,
+    directory: PathBuf,
+    invitation: String,
+    mode: SyncMode,
+) -> JoinResult {
+    let local = |e| JoinFailure::Local(message(e));
+    if directory.canonicalize().as_ref().ok() != Some(&directory) {
+        return Err(JoinFailure::Local(
+            "无法访问接收目录，请检查路径和权限".into(),
+        ));
+    }
+    let folder = FolderReplica::open(&receiver, &directory).map_err(local)?;
+    let pairing = match folder.repository_pairing().map_err(local)? {
+        // Recover a crash between installation and committing the preferences.
+        Some(current) => {
+            if Receiver::repository_id(&current).map_err(local)?
+                != Receiver::repository_invitation_id(&invitation).map_err(local)?
+            {
+                return Err(JoinFailure::Local("此目录已加入其他仓库".into()));
+            }
+            current
+        }
+        None => Box::pin(folder.join_repository(&invitation))
+            .await
+            .map_err(|error| {
+                if error.is::<rustsync::InvitationRejected>() {
+                    JoinFailure::Rejected
+                } else {
+                    JoinFailure::Offline
+                }
+            })?,
+    };
+    folder.set_sync_mode(mode).map_err(local)?;
+    Ok((folder, pairing))
 }
 
 struct Repository {
@@ -206,7 +298,10 @@ impl Desktop {
         if config
             .repositories
             .values()
-            .map(|entry| &entry.directory)
+            .map(|entry| entry.directory.as_path())
+            .chain(config.pending.values().flat_map(|join| {
+                std::iter::once(join.directory.as_path()).chain(join.mount.as_deref())
+            }))
             .any(|other| directory.starts_with(other) || other.starts_with(directory))
         {
             return Err("同步目录不能重叠，请选择其他目录。".into());
@@ -236,13 +331,12 @@ impl Desktop {
             directory: folder.directory.clone(),
             pairing,
         };
+        let mut repositories = self.repositories.lock().await;
         self.save(|prefs| {
+            prefs.pending.remove(&id);
             prefs.repositories.insert(id.clone(), config.clone());
         })?;
-        self.repositories
-            .lock()
-            .await
-            .insert(id, Arc::new(Repository::new(folder, config)));
+        repositories.insert(id, Arc::new(Repository::new(folder, config)));
         Ok(())
     }
 }
@@ -373,14 +467,41 @@ struct RepositoryInfo {
     backup_deleted: bool,
     sync_mode: SyncMode,
     paused: bool,
-    index: IndexSnapshot,
+    pending: bool,
+    join_error: Option<String>,
+    index: Option<IndexSnapshot>,
 }
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
 async fn list_folders(desktop: State<'_, Desktop>) -> Result<Vec<RepositoryInfo>, String> {
-    let repositories = desktop.repositories.lock().await.clone();
+    folder_list(&desktop).await
+}
+
+async fn folder_list(desktop: &Desktop) -> Result<Vec<RepositoryInfo>, String> {
+    let (repositories, mut result) = {
+        let repositories = desktop.repositories.lock().await;
+        let prefs = desktop.preferences.lock().unwrap();
+        let pending = prefs
+            .pending
+            .iter()
+            .map(|(id, join)| RepositoryInfo {
+                #[cfg(windows)]
+                view_deletes: Default::default(),
+                #[cfg(windows)]
+                view_error: None,
+                id: id.clone(),
+                directory: join.directory.clone(),
+                backup_deleted: false,
+                sync_mode: join.mode,
+                paused: prefs.paused.contains(id),
+                pending: true,
+                join_error: join.progress.lock().unwrap().error.clone(),
+                index: None,
+            })
+            .collect::<Vec<_>>();
+        (repositories.clone(), pending)
+    };
     let result = async_runtime::spawn_blocking(move || -> Result<_, String> {
-        let mut result = Vec::with_capacity(repositories.len());
         for (id, repo) in repositories {
             if let Some(index) = repo.folder.index().map_err(message)? {
                 result.push(RepositoryInfo {
@@ -393,10 +514,13 @@ async fn list_folders(desktop: State<'_, Desktop>) -> Result<Vec<RepositoryInfo>
                     backup_deleted: repo.folder.backup_deleted().map_err(message)?,
                     sync_mode: repo.folder.sync_mode().map_err(message)?,
                     paused: repo.paused(),
-                    index,
+                    pending: false,
+                    join_error: None,
+                    index: Some(index),
                 });
             }
         }
+        result.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(result)
     })
     .await
@@ -415,6 +539,22 @@ async fn set_sync_paused(
 
 async fn change_pause(desktop: &Desktop, id: &str, paused: bool) -> Result<(), String> {
     let _change = desktop.folder_changes.lock().await;
+    let pending = desktop.preferences.lock().unwrap().pending.get(id).cloned();
+    if let Some(join) = pending {
+        desktop.save(|prefs| {
+            if paused {
+                prefs.paused.insert(id.to_owned());
+            } else {
+                prefs.paused.remove(id);
+            }
+        })?;
+        if paused {
+            join.cancel().await;
+        } else {
+            join.progress.lock().unwrap().backoff = Default::default();
+        }
+        return Ok(());
+    }
     let repo = desktop.repository(id).await?;
     let _sync = repo.sync.lock().await;
     let _policy = repo.policy_changes.lock().await;
@@ -459,25 +599,63 @@ async fn join_share(
     mode: SyncMode,
     storage: Option<StorageKind>,
     mount: Option<PathBuf>,
-) -> Result<(), String> {
+) -> Result<String, String> {
+    queue_join(
+        &desktop, &receiver, pairing, directory, mode, storage, mount,
+    )
+    .await
+}
+
+async fn queue_join(
+    desktop: &Desktop,
+    receiver: &Receiver,
+    pairing: String,
+    directory: PathBuf,
+    mode: SyncMode,
+    storage: Option<StorageKind>,
+    mount: Option<PathBuf>,
+) -> Result<String, String> {
     let _guard = desktop.folder_changes.lock().await;
     let id = Receiver::repository_invitation_id(&pairing).map_err(message)?;
+    {
+        let prefs = desktop.preferences.lock().unwrap();
+        if prefs.repositories.contains_key(&id) || prefs.pending.contains_key(&id) {
+            return Err("此共享文件夹已添加。".into());
+        }
+    }
     let directory = desktop.sync_directory(&directory, true).await?;
-    if desktop.repositories.lock().await.contains_key(&id) {
-        return Err("此共享文件夹已添加。".into());
-    }
     desktop.check_overlap(&directory)?;
-    validate_mount(&desktop, &directory, storage, mount.as_deref())?;
-    let folder = FolderReplica::open(&receiver, &directory).map_err(message)?;
-    if folder.repository_pairing().map_err(message)?.is_none() {
+    validate_mount(desktop, &directory, storage, mount.as_deref())?;
+    let mount = if storage == Some(StorageKind::Blocks) {
+        mount
+            .map(|path| path.canonicalize().map_err(message))
+            .transpose()?
+    } else {
+        None
+    };
+    let folder = FolderReplica::open(receiver, &directory).map_err(message)?;
+    if let Some(current) = folder.repository_pairing().map_err(message)? {
+        if Receiver::repository_id(&current).map_err(message)? != id {
+            return Err("此目录已加入其他仓库".into());
+        }
+        folder.set_sync_mode(mode).map_err(message)?;
+        desktop.register_folder(id.clone(), folder, current).await?;
+        finish_creation(desktop, &id, storage, mount).await?;
+    } else {
         folder.initialize_files().map_err(message)?;
+        let join = PendingJoin {
+            directory,
+            invitation: pairing.trim().to_owned(),
+            mode,
+            storage,
+            mount,
+            progress: Default::default(),
+        };
+        desktop.save(|prefs| {
+            prefs.pending.insert(id.clone(), join);
+        })?;
     }
-    let pairing = Box::pin(folder.join_repository(&pairing))
-        .await
-        .map_err(message)?;
-    folder.set_sync_mode(mode).map_err(message)?;
-    desktop.register_folder(id.clone(), folder, pairing).await?;
-    finish_creation(&desktop, &id, storage, mount).await
+    Ok(id)
 }
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
@@ -1172,7 +1350,8 @@ async fn start_share(
     }
     if let Some(pairing) = folder.repository_pairing().map_err(message)? {
         let existing = Receiver::repository_id(&pairing).map_err(message)?;
-        if desktop.repositories.lock().await.contains_key(&existing) {
+        let prefs = desktop.preferences.lock().unwrap();
+        if prefs.repositories.contains_key(&existing) || prefs.pending.contains_key(&existing) {
             return Err("此同步文件夹已添加。".into());
         }
     }
@@ -1202,10 +1381,35 @@ async fn get_share_code(
 }
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
-async fn stop_share(desktop: State<'_, Desktop>, id: String) -> Result<(), String> {
+async fn stop_share(
+    desktop: State<'_, Desktop>,
+    id: String,
+    pending_only: Option<bool>,
+) -> Result<(), String> {
+    remove_share(&desktop, id, pending_only.unwrap_or(false)).await
+}
+
+async fn remove_share(desktop: &Desktop, id: String, pending_only: bool) -> Result<(), String> {
     let _guard = desktop.folder_changes.lock().await;
+    let pending = desktop
+        .preferences
+        .lock()
+        .unwrap()
+        .pending
+        .get(&id)
+        .cloned();
+    if let Some(join) = pending {
+        join.cancel().await;
+        return desktop.save(|prefs| {
+            prefs.pending.remove(&id);
+            prefs.paused.remove(&id);
+        });
+    }
+    if pending_only {
+        return Err("文件夹已结束等待，请刷新列表后重试。".into());
+    }
     #[cfg(windows)]
-    cloud::stop(&desktop, &id).await?;
+    cloud::stop(desktop, &id).await?;
     #[cfg(not(any(desktop, mobile)))]
     let repository = desktop.repositories.lock().await.get(&id).cloned();
     #[cfg(not(any(desktop, mobile)))]
@@ -1289,7 +1493,104 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
     desktop.startup.send_replace(Some(issues));
 }
 
-async fn schedule(desktop: &Desktop) {
+// Only poll completed tasks under folder_changes. An unreachable inviter must
+// never hold up another folder, a pause, or removal of the waiting entry.
+async fn poll_joins(desktop: &Desktop, receiver: &Receiver) {
+    let _guard = desktop.folder_changes.lock().await;
+    let pending = {
+        let prefs = desktop.preferences.lock().unwrap();
+        prefs
+            .pending
+            .iter()
+            .filter(|(id, _)| !prefs.paused.contains(*id))
+            .map(|(id, join)| (id.clone(), join.clone()))
+            .collect::<Vec<_>>()
+    };
+    for (id, join) in pending {
+        #[cfg(target_os = "android")]
+        if !desktop
+            .storage
+            .can_restore(desktop.settings_path.parent().unwrap(), &join.directory)
+            .await
+        {
+            join.progress.lock().unwrap().error =
+                Some("无法访问接收目录，请检查手机文件夹权限。".into());
+            continue;
+        }
+        #[cfg(not(any(desktop, mobile)))]
+        if let Err(error) = server_directory(&desktop.root, &join.directory, false)
+            .and_then(|_| check_space(&desktop.root))
+        {
+            join.progress.lock().unwrap().error = Some(error);
+            continue;
+        }
+        let task = {
+            let mut progress = join.progress.lock().unwrap();
+            if progress.rejected || !progress.backoff.due() {
+                continue;
+            }
+            match &progress.task {
+                Some(task) if !task.is_finished() => continue,
+                Some(_) => progress.task.take().unwrap(),
+                None => {
+                    progress.task = Some(tokio::spawn(attempt_join(
+                        receiver.clone(),
+                        join.directory.clone(),
+                        join.invitation.clone(),
+                        join.mode,
+                    )));
+                    continue;
+                }
+            }
+        };
+        let failure = match task.await {
+            Ok(Ok((folder, pairing))) => {
+                match desktop.register_folder(id.clone(), folder, pairing).await {
+                    Ok(()) => {
+                        if let Err(error) =
+                            finish_creation(desktop, &id, join.storage, join.mount).await
+                        {
+                            #[cfg(windows)]
+                            if let Ok(repo) = desktop.repository(&id).await {
+                                repo.cloud.status.lock().unwrap().1 = Some(error.clone());
+                            }
+                            eprintln!("{}: {error}", join.directory.display());
+                        }
+                        continue;
+                    }
+                    Err(error) => JoinFailure::Local(error),
+                }
+            }
+            Ok(Err(error)) => error,
+            Err(error) => JoinFailure::Local(message(error)),
+        };
+        let mut progress = join.progress.lock().unwrap();
+        progress.backoff.record(None);
+        progress.error = match failure {
+            JoinFailure::Offline => None,
+            JoinFailure::Local(error) => Some(error),
+            JoinFailure::Rejected => {
+                progress.rejected = true;
+                Some("共享码无效、已过期或已使用。请移除此项后使用新共享码添加。".into())
+            }
+        };
+    }
+}
+
+async fn schedule(desktop: &Desktop, receiver: &Receiver) {
+    tokio::join!(schedule_joins(desktop, receiver), schedule_sync(desktop));
+}
+
+async fn schedule_joins(desktop: &Desktop, receiver: &Receiver) {
+    loop {
+        if !desktop.preferences.lock().unwrap().pending.is_empty() {
+            poll_joins(desktop, receiver).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn schedule_sync(desktop: &Desktop) {
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tasks = tokio::task::JoinSet::new();

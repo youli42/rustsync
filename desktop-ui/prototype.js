@@ -301,6 +301,7 @@
       container.innerHTML = state.repos.map(repo => {
         const isActive = repo.id === state.activeRepoId;
         const onlineCount = repo.devices.filter(device => device.online).length;
+        const status = repo.paused ? '已暂停' : repo.joinError ? '加入失败' : repo.pending ? '等待设备' : '在线 ' + onlineCount + '/' + repo.devices.length;
 
         const devicesHtml = repo.expandedInSidebar ? `
           <div class="pl-6 pr-2 py-1 space-y-1">
@@ -328,13 +329,17 @@
               </button>
               <div class="flex items-center gap-1.5 shrink-0">
                 ${repo.blockStorage && repo.repoPassword ? '<i data-lucide="key-round" class="w-3 h-3 text-amber-500/80" title="已设仓库密码"></i>' : ''}
-                <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="在线设备 / 全部设备（含本机）">${repo.paused ? '已暂停' : '在线 ' + onlineCount + '/' + repo.devices.length}</span>
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="${repo.pending ? escapeText(repo.joinError || repo.localPath) : '在线设备 / 全部设备（含本机）'}">${status}</span>
               </div>
               <details class="repo-menu relative shrink-0" data-repo-id="${repo.id}" ${openMenu === repo.id ? 'open' : ''}>
                 <summary class="list-none cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-700" aria-label="${escapeText(repo.name)}的仓库菜单" title="仓库菜单">
                   <i data-lucide="ellipsis" class="w-4 h-4"></i>
                 </summary>
                 <div class="absolute right-0 top-full z-20 mt-1 w-32 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1 shadow-lg">
+                  ${repo.pending ? `
+                  <button type="button" data-on-click="removePending('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                    <i data-lucide="x" class="w-3.5 h-3.5"></i>移除等待项
+                  </button>` : `
                   <button type="button" data-on-click="openShareDialog('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="share-2" class="w-3.5 h-3.5"></i>分享
                   </button>
@@ -343,16 +348,17 @@
                   </button>
                   <button type="button" data-on-click="setRepoAvailability('${repo.id}', 'online')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>释放本地空间
-                  </button>
+                  </button>`}
                   <button type="button" data-on-click="toggleSyncPause('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="${repo.paused ? 'play' : 'pause'}" class="w-3.5 h-3.5"></i>${repo.paused ? '恢复同步' : '暂停同步'}
                   </button>
+                  ${repo.pending ? '' : `
                   <button type="button" ${repo.paused ? 'disabled' : ''} data-on-click="forceSync('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>强制同步
                   </button>
                   <button type="button" data-on-click="openRepoSettings('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="settings" class="w-3.5 h-3.5"></i>仓库设置
-                  </button>
+                  </button>`}
                 </div>
               </details>
             </div>
@@ -607,9 +613,9 @@
         tbody.innerHTML = '';
         cards.replaceChildren();
         window.observeCardThumbnails?.(cards);
-        document.getElementById('emptyStateMessage').textContent = repo.id
-          ? '未找到匹配的文件或目录'
-          : '尚未添加同步文件夹';
+        document.getElementById('emptyStateMessage').textContent = repo.pending
+          ? (repo.paused ? '已暂停连接，恢复后将继续等待设备上线。' : repo.joinError || '正在等待仓库设备上线，连接后将自动同步文件列表。')
+          : repo.id ? '未找到匹配的文件或目录' : '尚未添加同步文件夹';
         emptyState.classList.remove('hidden');
         emptyState.classList.add('flex');
         lucide.createIcons();

@@ -20,10 +20,13 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 iroh = { version = "1.6", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
 iroh-base = "1.6"
 n0-watcher = "1"
+netdev = { version = "0.48", default-features = false }
 noq-udp = "1.6"
+ring = { version = "0.17", features = ["std"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+socket2 = "0.6"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"

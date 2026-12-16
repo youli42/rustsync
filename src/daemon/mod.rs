@@ -169,7 +169,7 @@ async fn serve(args: cli::Options) -> anyhow::Result<()> {
         r=&mut local=>return Ok(r?),
         _=terminate.recv()=>{},
         _=tokio::signal::ctrl_c()=>{},
-        _=schedule(&server.desktop)=>anyhow::bail!("scheduler stopped"),
+        _=schedule(&server.desktop, &server.device)=>anyhow::bail!("scheduler stopped"),
     }
     let _ = stop.send(());
     shutdown.graceful_shutdown(Some(Duration::from_secs(5)));

@@ -89,13 +89,16 @@ pub(super) async fn start_listener(
         share: None,
     };
     let (shutdown, stop) = oneshot::channel();
-    let worker = tokio::spawn(accept_requests(
-        endpoint,
-        service,
-        direct_peers,
-        identity,
-        stop,
-    ));
+    let mut discovery = JoinSet::new();
+    if let Service::Router(router) = &service
+        && !router.identity_state.as_os_str().is_empty()
+    {
+        discovery::listen(&mut discovery, router, &identity, bound);
+    }
+    let worker = tokio::spawn(async move {
+        accept_requests(endpoint, service, direct_peers, identity, stop).await;
+        discovery.shutdown().await;
+    });
     Ok(RunningShare {
         peer,
         bound,

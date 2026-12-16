@@ -34,6 +34,7 @@ use crate::{
 use tokio_stream::StreamExt;
 
 mod changeset;
+pub(crate) mod discovery;
 mod image_index;
 pub(crate) mod invite;
 pub(crate) mod parts;
@@ -529,7 +530,7 @@ pub(crate) async fn start_replica(
 pub(crate) struct Router {
     pub identity_state: PathBuf,
     pub origins: Arc<RwLock<BTreeMap<ShareId, Arc<Origin>>>>,
-    pub replicas: Arc<RwLock<BTreeMap<PathBuf, watch::Sender<()>>>>,
+    pub replicas: Arc<RwLock<BTreeMap<PathBuf, discovery::Registration>>>,
 }
 
 pub(crate) struct Origin {
@@ -773,7 +774,7 @@ async fn handle_routed(
                 .read()
                 .unwrap()
                 .iter()
-                .map(|(path, tx)| (path.clone(), tx.subscribe()))
+                .map(|(path, registration)| (path.clone(), registration.active.subscribe()))
                 .collect();
             paths.into_iter().find(|(state, _)| {
                 Catalog::open(state)
@@ -1265,8 +1266,13 @@ async fn handle_replica(
 ) -> Result<()> {
     let device = conn.remote_id();
     if let Request::Redeem { share, token } = request {
-        let reply = invite::redeem(state, identity_state, identity, device, share, token)
-            .unwrap_or_else(|_| Response::Error("共享码无效、已过期或已使用".into()));
+        let reply = match invite::redeem(state, identity_state, identity, device, share, token) {
+            Ok(reply) => reply,
+            Err(error) if error.is::<crate::InvitationRejected>() => {
+                Response::Error(crate::InvitationRejected.to_string())
+            }
+            Err(_) => Response::Error("暂时无法验证共享码，请稍后重试".into()),
+        };
         write_frame(&mut send, &encode(&reply, RESPONSE_LIMIT)?).await?;
         send.finish()?;
         let _ = timeout(IO_TIMEOUT, send.stopped()).await;

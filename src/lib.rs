@@ -37,6 +37,17 @@ pub use presence::{SharedConnection, SharedConnectionEvent};
 use serde::Serialize;
 pub use share_code::ShareCodeKind;
 
+#[derive(Debug)]
+pub struct InvitationRejected;
+
+impl std::fmt::Display for InvitationRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("共享码无效、已过期或已使用")
+    }
+}
+
+impl std::error::Error for InvitationRejected {}
+
 /// Local device state shared by the CLI and desktop receiver.
 #[derive(Clone)]
 pub struct Receiver {
@@ -816,6 +827,17 @@ impl Receiver {
                     self.direct_peers.device_name.read().unwrap().as_deref(),
                 )?,
             };
+            if origin.is_repository() && matches!(kind, ShareCodeKind::Permanent) {
+                let repository =
+                    Catalog::open(&self.identity_state)?.repository_key(origin, None)?;
+                let members = catalog.routes(route.ticket.share)?;
+                return share_code::encode_permanent(
+                    &repository,
+                    catalog.sync_mode()?,
+                    route,
+                    members,
+                );
+            }
             let token = catalog.share_code(&route.ticket.share, kind)?;
             return share_code::encode_invitation(
                 origin,
@@ -874,11 +896,12 @@ impl Receiver {
     }
 
     pub fn serve_folder(&self) -> ReplicaRegistration {
+        let registration = network::discovery::Registration::new(&self.state, &self.identity_state);
         self.router
             .replicas
             .write()
             .unwrap()
-            .insert(self.state.clone(), Default::default());
+            .insert(self.state.clone(), registration);
         let receiver = self.clone();
         let subscriptions = tokio::spawn(receiver.clone().subscribe_presence());
         let announcements = tokio::spawn(async move {
@@ -1180,6 +1203,15 @@ impl Receiver {
         if let Some((origin, replica)) = catalog.replica_owner()? {
             let hosts = self.received_hosts(&catalog, origin)?;
             let client = self.replica_client(origin, replica)?;
+            // Check on resume and roughly once a minute while isolated.
+            // Connected members already exchange routes through PeerHello.
+            if origin.is_repository()
+                && offset.is_multiple_of(24)
+                && client.group()?.connected().is_empty()
+                && !client.candidates()?.is_empty()
+            {
+                let _ = self.rediscover_members(origin).await;
+            }
             client.announce(&hosts, offset).await?;
         }
         Ok(())
@@ -1267,7 +1299,8 @@ impl Receiver {
         let connection = connection.trim();
         let (peer, mut hosts, token) = if let Some(code) = share_code::decode(connection)? {
             if let Some(route) = code.inviter {
-                self.enroll_via_member(code.peer, route, code.token).await?;
+                self.enroll_via_member(code.peer, route, code.token, code.members)
+                    .await?;
                 (code.peer, code.hosts, None)
             } else {
                 (code.peer, code.hosts, Some(code.token))

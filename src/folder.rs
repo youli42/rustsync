@@ -123,6 +123,18 @@ impl FolderReplica {
         let code = crate::share_code::repository(invitation)?;
         if let Some(current) = self.repository_pairing()? {
             ensure!(current == code.peer.to_string(), "此目录已加入其他仓库");
+        } else if let Some(members) = code.members {
+            // Admission already fetches a verified first index. Do not wait
+            // for a second poll of the offline members before showing it.
+            self.receiver
+                .enroll_via_member(
+                    code.peer,
+                    code.inviter.context("缺少邀请设备")?,
+                    code.token,
+                    Some(members),
+                )
+                .await?;
+            return Ok(code.peer.to_string());
         }
         self.join_directory(invitation).await?;
         Ok(code.peer.to_string())

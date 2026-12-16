@@ -232,7 +232,7 @@ async fn choose_folder(
 }
 
 async fn run_scheduler(handle: tauri::AppHandle) {
-    schedule(&handle.state::<Desktop>()).await;
+    schedule(&handle.state::<Desktop>(), &handle.state::<Receiver>()).await;
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -360,6 +360,131 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[test]
+    fn pending_join_survives_restart_and_can_be_cancelled() {
+        async_runtime::block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let source = root.join("source");
+            let directory = root.join("received");
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(&directory).unwrap();
+            let server = Receiver::open_device(&root.join("server")).unwrap();
+            let node = server
+                .start_peer("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let origin = FolderReplica::open(&server, &source).unwrap();
+            origin.create_repository().await.unwrap();
+            let _share = origin.serve();
+            let code = origin.share_code(ShareCodeKind::Temporary).await.unwrap();
+            let addr = node.bound();
+            node.stop().await.unwrap();
+
+            let state = root.join("state");
+            let device = Receiver::open_device(&state).unwrap();
+            let settings_path = state.join("desktop.json");
+            let open = |prefs| Desktop {
+                settings_path: settings_path.clone(),
+                preferences: Mutex::new(prefs),
+                listener: Default::default(),
+                repositories: Default::default(),
+                folder_changes: Default::default(),
+                startup: tokio::sync::watch::channel(None).0,
+            };
+            let desktop = open(Preferences::default());
+            let add = |code, dir| {
+                queue_join(
+                    &desktop,
+                    &device,
+                    code,
+                    dir,
+                    SyncMode::Selective,
+                    None,
+                    None,
+                )
+            };
+            assert!(add("RS3-invalid".into(), directory.clone()).await.is_err());
+            assert!(!settings_path.exists());
+            let id =
+                tokio::time::timeout(Duration::from_secs(2), add(code.clone(), directory.clone()))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(add(code.clone(), directory.clone()).await.is_err());
+            assert!(
+                desktop
+                    .check_overlap(&directory.canonicalize().unwrap().join("child"))
+                    .is_err()
+            );
+            assert!(desktop.repository(&id).await.is_err());
+            poll_joins(&desktop, &device).await;
+            change_pause(&desktop, &id, true).await.unwrap();
+            drop(desktop);
+
+            let mut prefs: Preferences =
+                serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+            prefs.retain_repositories();
+            let desktop = open(prefs.clone());
+            restore(&desktop, &device, prefs).await;
+            let list = folder_list(&desktop).await.unwrap();
+            assert_eq!(list.len(), 1);
+            assert!(list[0].paused && list[0].pending && list[0].index.is_none());
+            assert_eq!(list[0].sync_mode, SyncMode::Selective);
+            assert!(!serde_json::to_string(&list).unwrap().contains(&code));
+            change_pause(&desktop, &id, false).await.unwrap();
+            poll_joins(&desktop, &device).await;
+            remove_share(&desktop, id, true).await.unwrap();
+            assert!(folder_list(&desktop).await.unwrap().is_empty());
+            assert!(!fs::read_to_string(settings_path).unwrap().contains(&code));
+            assert!(
+                FolderReplica::open(&device, &directory)
+                    .unwrap()
+                    .repository_pairing()
+                    .unwrap()
+                    .is_none()
+            );
+
+            // A structurally valid one-use code may have been consumed while offline.
+            let _node = server.start_peer(addr).await.unwrap();
+            let other = Receiver::open_device(&root.join("other")).unwrap();
+            let other_dir = root.join("other-files");
+            fs::create_dir(&other_dir).unwrap();
+            FolderReplica::open(&other, &other_dir)
+                .unwrap()
+                .join_repository(&code)
+                .await
+                .unwrap();
+            let id = queue_join(
+                &desktop,
+                &device,
+                code,
+                directory,
+                SyncMode::Full,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    poll_joins(&desktop, &device).await;
+                    let list = folder_list(&desktop).await.unwrap();
+                    if let Some(error) = &list[0].join_error {
+                        assert!(error.contains("已使用"));
+                        assert!(list[0].pending && list[0].index.is_none());
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap();
+            remove_share(&desktop, id, true).await.unwrap();
+        });
+    }
 
     #[test]
     fn startup_report_reaches_early_and_late_webviews() {
