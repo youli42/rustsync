@@ -127,6 +127,7 @@ impl FolderReplica {
             options.history_limit = 5;
         }
         let task = crate::index_task::Task::new(state, "重建仓库存储", entries.len());
+        cat.clear_working_copy()?;
         cat.update_storage(|s| s.rebuilding = Some(target))?;
         let mut db = blocks::open(state)?;
         for entry in &entries {

@@ -401,6 +401,24 @@ fn working_tree_roundtrip() {
         repo.sync(true).await.unwrap();
         refresh().await;
         assert_eq!(inspect(&local).InSyncState, CF_IN_SYNC_STATE_IN_SYNC);
+        repo.folder.set_sync_mode(rustsync::SyncMode::Full).unwrap();
+        repo.sync(true).await.unwrap();
+        refresh().await;
+        fs::rename(work.join("docs"), work.join("renamed")).unwrap();
+        fs::rename(work.join("replace.txt"), work.join("moved.txt")).unwrap();
+        fs::remove_file(work.join("remote.bin")).unwrap();
+        refresh().await;
+        assert!(!work.join("remote.bin").exists() && !work.join("docs").exists());
+        repo.sync(true).await.unwrap();
+        refresh().await;
+        assert_eq!(fs::read(work.join("renamed/note.txt")).unwrap(), b"note");
+        assert_eq!(fs::read(work.join("moved.txt")).unwrap(), b"atomic save");
+        assert!(!work.join("replace.txt").exists() && !work.join("docs").exists());
+        assert!(!work.join("remote.bin").exists());
+        assert_eq!(
+            inspect(&work.join("renamed")).InSyncState,
+            CF_IN_SYNC_STATE_IN_SYNC
+        );
         // Without another reachable copy an Explorer release must be rejected.
         drop(_share);
         set_pin(&local, CF_PIN_STATE_UNPINNED);
@@ -413,7 +431,7 @@ fn working_tree_roundtrip() {
         assert_eq!(fs::read(&local).unwrap(), b"paused edit");
         stop(&desktop, &id).await.unwrap();
         assert_eq!(fs::read(&local).unwrap(), b"paused edit");
-        assert_eq!(fs::read(work.join("replace.txt")).unwrap(), b"atomic save");
+        assert_eq!(fs::read(work.join("moved.txt")).unwrap(), b"atomic save");
     });
     drop(cleanup);
     assert!(StorageProviderSyncRootManager::GetSyncRootInformationForId(&key).is_err());

@@ -1,0 +1,326 @@
+use anyhow::Result;
+use rustsync::{Availability, FolderReplica, Receiver, ShareCodeKind, SyncMode, blocks};
+use std::{fs, path::Path};
+
+fn device(root: &Path, id: &str) -> Result<(Receiver, FolderReplica)> {
+    let receiver = Receiver::open_device(&root.join(id))?;
+    let path = root.join(format!("{id}-files"));
+    fs::create_dir_all(&path)?;
+    let folder = FolderReplica::open(&receiver, &path)?;
+    if folder.repository_pairing()?.is_none() {
+        folder.initialize_files()?;
+    }
+    Ok((receiver, folder))
+}
+
+async fn sync(f: &FolderReplica, key: &str) -> Result<()> {
+    Box::pin(f.sync(key, true, false)).await?;
+    Ok(())
+}
+
+fn history(folder: &FolderReplica, path: &str, expected: &[&str]) -> Result<()> {
+    let page = blocks::file_history_page(&folder.directory, path, None)?;
+    let actual = page
+        .versions
+        .iter()
+        .map(|v| v.hash.clone())
+        .collect::<Vec<_>>();
+    let wanted = expected
+        .iter()
+        .map(|v| blake3::hash(v.as_bytes()).to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(actual, wanted, "{:?}/{path}", folder.directory);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_sync_external_changes_and_history_on_both_peers() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, fa) = device(tmp.path(), "a")?;
+    let (b, fb) = device(tmp.path(), "b")?;
+    let addr = "127.0.0.1:0".parse()?;
+    let _an = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    let root = &fa.directory;
+    fs::create_dir_all(root.join("old/sub/empty"))?;
+    fs::create_dir(root.join("blank"))?;
+    fs::write(root.join("old/sub/doc"), "v1")?;
+    fs::write(root.join("same"), "unrelated")?;
+    fs::write(root.join("remove"), "deleted")?;
+    let key = fa.create_repository().await?;
+    let _sa = fa.serve();
+    sync(&fb, &fa.share_code(ShareCodeKind::Permanent).await?).await?;
+    let _sb = fb.serve();
+    for path in ["old/sub/doc", "same"] {
+        fs::write(root.join(path), "v2")?;
+    }
+    sync(&fa, &key).await?;
+    sync(&fb, &key).await?;
+    let other = &fb.directory;
+    fs::remove_file(other.join("remove"))?;
+    fs::rename(other.join("old"), other.join("new"))?;
+    fs::rename(other.join("blank"), other.join("empty"))?;
+    fs::rename(other.join("same"), other.join("renamed"))?;
+    fs::write(other.join("atomic.tmp"), "v3")?;
+    fs::rename(other.join("atomic.tmp"), other.join("new/sub/doc"))?;
+    sync(&fb, &key).await?;
+    sync(&fa, &key).await?;
+    for f in [&fa, &fb] {
+        let dir = &f.directory;
+        for p in ["remove", "old", "blank", "same"] {
+            assert!(!dir.join(p).exists(), "{dir:?}/{p}");
+        }
+        assert!(dir.join("empty").is_dir() && dir.join("new/sub/empty").is_dir());
+        assert_eq!(fs::read(dir.join("new/sub/doc"))?, b"v3");
+        assert_eq!(fs::read(dir.join("renamed"))?, b"v2");
+        assert_eq!(f.index()?.unwrap().files.len(), 2);
+        history(f, "new/sub/doc", &["v2", "v1"])?;
+        history(f, "renamed", &["unrelated"])?;
+        assert!(
+            fs::read_dir(dir.join(".RustSync/backup"))?
+                .filter_map(Result::ok)
+                .any(|e| fs::read(e.path()).is_ok_and(|bytes| bytes == b"deleted"))
+        );
+    }
+    fs::write(root.join("renamed"), "v4")?;
+    fs::remove_dir(root.join("empty"))?;
+    sync(&fa, &key).await?;
+    sync(&fb, &key).await?;
+    for f in [&fa, &fb] {
+        history(f, "renamed", &["v2", "unrelated"])?;
+        assert!(!f.directory.join("empty").exists());
+        assert_eq!(blocks::verify(&f.directory)?.damaged, 0);
+    }
+    // A delete racing with an edit of the same version must not discard the edit.
+    fs::remove_file(root.join("renamed"))?;
+    fs::write(other.join("renamed"), "concurrent")?;
+    sync(&fa, &key).await?;
+    sync(&fb, &key).await?;
+    sync(&fa, &key).await?;
+    for f in [&fa, &fb] {
+        assert_eq!(fs::read(f.directory.join("renamed"))?, b"concurrent");
+    }
+    // Releasing a resident file must never be treated as an external delete.
+    let db = rusqlite::Connection::open(other.join(".RustSync/index.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TRIGGER fail_release BEFORE INSERT ON released_files
+        BEGIN SELECT RAISE(ABORT,'release interrupted'); END;",
+    )?;
+    assert!(
+        format!("{:#}", fb.release("renamed").await.unwrap_err()).contains("release interrupted")
+    );
+    assert!(!other.join("renamed").exists());
+    db.execute_batch("DROP TRIGGER fail_release")?;
+    sync(&fb, &key).await?;
+    assert_eq!(fs::read(other.join("renamed"))?, b"concurrent");
+    fb.release("renamed").await?;
+    sync(&fb, &key).await?;
+    sync(&fa, &key).await?;
+    assert!(!other.join("renamed").exists());
+    assert_eq!(fs::read(root.join("renamed"))?, b"concurrent");
+    Ok(())
+}
+
+#[tokio::test]
+async fn case_only_renames_and_atomic_saves_preserve_history() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_a, f) = device(tmp.path(), "a")?;
+    let dir = &f.directory;
+    fs::create_dir(dir.join("Docs"))?;
+    fs::write(dir.join("Docs/Note"), "before")?;
+    let key = f.create_repository().await?;
+    fs::write(dir.join("temp"), "editor")?;
+    fs::rename(dir.join("temp"), dir.join("Docs/Note"))?;
+    sync(&f, &key).await?;
+    fs::rename(dir.join("Docs"), dir.join("docs"))?;
+    fs::rename(dir.join("docs/Note"), dir.join("docs/NOTE"))?;
+    sync(&f, &key).await?;
+    let index = f.index()?.unwrap();
+    assert_eq!(index.files.len(), 1);
+    assert_eq!(index.files[0].path, "docs/NOTE");
+    assert_eq!(index.directories, ["docs"]);
+    history(&f, "docs/NOTE", &["before"])?;
+    assert_eq!(fs::read(dir.join("docs/NOTE"))?, b"editor");
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_history_move_recovers_without_splitting_the_file_family() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, f) = device(tmp.path(), "a")?;
+    let dir = f.directory.clone();
+    fs::write(dir.join("file"), "one")?;
+    let key = f.create_repository().await?;
+    fs::write(dir.join("file"), "two")?;
+    sync(&f, &key).await?;
+    let db = rusqlite::Connection::open(dir.join(".RustSync/blocks.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TRIGGER stop_move BEFORE UPDATE OF path ON versions
+        BEGIN SELECT RAISE(ABORT,'stop move'); END;",
+    )?;
+    fs::rename(dir.join("file"), dir.join("renamed"))?;
+    fs::write(dir.join("renamed"), "three")?;
+    assert!(format!("{:#}", sync(&f, &key).await.unwrap_err()).contains("stop move"));
+    db.execute_batch("DROP TRIGGER stop_move")?;
+    drop((a, f, db));
+    let (_a, f) = device(tmp.path(), "a")?;
+    sync(&f, &key).await?;
+    history(&f, "renamed", &["two", "one"])?;
+    assert!(!dir.join("file").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_files_without_a_trusted_baseline_are_restored() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_a, f) = device(tmp.path(), "a")?;
+    let dir = &f.directory;
+    fs::write(dir.join("legacy"), "safe")?;
+    let key = f.create_repository().await?;
+    let db = rusqlite::Connection::open(dir.join(".RustSync/index.sqlite3"))?;
+    db.execute("DELETE FROM working_copy", [])?;
+    fs::remove_file(dir.join("legacy"))?;
+    sync(&f, &key).await?;
+    assert_eq!(fs::read(dir.join("legacy"))?, b"safe");
+    db.execute(
+        "UPDATE working_copy SET payload=json_set(payload,'$.root','different volume')",
+        [],
+    )?;
+    fs::remove_file(dir.join("legacy"))?;
+    sync(&f, &key).await?;
+    assert_eq!(fs::read(dir.join("legacy"))?, b"safe");
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_offline_rename_and_edit_then_reuse_the_old_name() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, f) = device(tmp.path(), "a")?;
+    let dir = f.directory.clone();
+    fs::write(dir.join("old"), "before")?;
+    let key = f.create_repository().await?;
+    fs::write(dir.join("old"), "edited")?;
+    sync(&f, &key).await?;
+    f.pin_paths(vec!["old".to_string()])?;
+    drop((a, f));
+    fs::rename(dir.join("old"), dir.join("new"))?;
+    fs::write(dir.join("new"), "after")?;
+    let (_a, f) = device(tmp.path(), "a")?;
+    sync(&f, &key).await?;
+    assert!(f.index()?.unwrap().files[0].pinned);
+    fs::write(dir.join("old"), "edited")?;
+    sync(&f, &key).await?;
+    history(&f, "old", &[])?;
+    history(&f, "new", &["edited", "before"])?;
+    fs::remove_file(dir.join("new"))?;
+    sync(&f, &key).await?;
+    fs::write(dir.join("new"), "after")?;
+    sync(&f, &key).await?;
+    history(&f, "new", &[])?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn selective_and_online_only_missing_files_cannot_delete_remote_data() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_a, f) = device(tmp.path(), "a")?;
+    let path = f.directory.join("local");
+    fs::write(&path, "safe")?;
+    let key = f.create_repository().await?;
+    f.set_sync_mode(SyncMode::Selective)?;
+    fs::remove_file(&path)?;
+    sync(&f, &key).await?;
+    assert_eq!(f.index()?.unwrap().files.len(), 1);
+    f.set_sync_mode(SyncMode::Full)?;
+    sync(&f, &key).await?;
+    assert_eq!(fs::read(&path)?, b"safe");
+    f.set_policy("local", Availability::Online)?;
+    fs::remove_file(&path)?;
+    sync(&f, &key).await?;
+    assert_eq!(f.index()?.unwrap().files.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_refresh_does_not_undo_a_rename_waiting_for_a_watcher_tick() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_a, f) = device(tmp.path(), "a")?;
+    let dir = &f.directory;
+    fs::create_dir_all(dir.join("old/empty"))?;
+    fs::write(dir.join("old/file"), "before")?;
+    let key = f.create_repository().await?;
+    fs::rename(dir.join("old"), dir.join("new"))?;
+    Box::pin(f.sync_with_local_scan(&key, true, false, false)).await?;
+    assert!(!dir.join("old").exists());
+    sync(&f, &key).await?;
+    assert_eq!(f.index()?.unwrap().files[0].path, "new/file");
+    assert!(!dir.join("old").exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn unreadable_move_target_cannot_publish_a_deletion() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir()?;
+    let (_a, f) = device(tmp.path(), "a")?;
+    let dir = &f.directory;
+    fs::write(dir.join("old"), "locked")?;
+    let key = f.create_repository().await?;
+    fs::rename(dir.join("old"), dir.join("new"))?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(dir.join("new"))?;
+    assert!(format!("{:#}", sync(&f, &key).await.unwrap_err()).contains("扫描不完整"));
+    assert_eq!(f.cloud_index()?.unwrap().files[0].path, "old");
+    assert!(!dir.join("old").exists());
+    drop(lock);
+    sync(&f, &key).await?;
+    assert_eq!(fs::read(dir.join("new"))?, b"locked");
+    assert_eq!(f.index()?.unwrap().files[0].path, "new");
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_mirror_history_moves_before_capture_and_trash_is_recoverable() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let receiver = Receiver::open_device(&tmp.path().join("node"))?;
+    let dir = tmp.path().join("plain");
+    fs::create_dir(&dir)?;
+    let f = FolderReplica::open(&receiver, &dir)?;
+    f.set_storage_options(rustsync::StorageOptions {
+        block_store: true,
+        history_limit: 3,
+        ..Default::default()
+    })?;
+    fs::write(dir.join("old"), "v1")?;
+    let key = f.create_repository().await?;
+    fs::rename(dir.join("old"), dir.join("new"))?;
+    fs::write(dir.join("new"), "v2")?;
+    sync(&f, &key).await?;
+    history(&f, "new", &["v1"])?;
+    fs::remove_file(dir.join("new"))?;
+    sync(&f, &key).await?;
+    let trash = rustsync::snapshots::list(&dir, true, None)?;
+    assert_eq!(trash.items.len(), 1);
+    let dest = rustsync::snapshots::recover(&dir, trash.items[0].id)?;
+    assert_eq!(fs::read(dir.join(dest).join("new"))?, b"v2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn replaced_parent_is_not_evidence_of_a_mass_deletion() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_a, f) = device(tmp.path(), "a")?;
+    let parent = f.directory.join("mount");
+    fs::create_dir(&parent)?;
+    fs::write(parent.join("data"), "safe")?;
+    let key = f.create_repository().await?;
+    fs::rename(&parent, tmp.path().join("other-volume"))?;
+    fs::create_dir(&parent)?;
+    sync(&f, &key).await?;
+    assert_eq!(fs::read(parent.join("data"))?, b"safe");
+    assert_eq!(f.index()?.unwrap().files.len(), 1);
+    Ok(())
+}

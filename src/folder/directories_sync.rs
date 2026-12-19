@@ -137,36 +137,43 @@ impl FolderReplica {
         }
         crate::rename::execute_batch(&self.receiver, &self.directory, &checked)
     }
+}
 
-    // Import empty folders on first scan and in recovered snapshots. Stale
-    // scaffolding left by conversion must not revive a signed deletion.
-    pub(super) fn import_directories(&self, cat: &Catalog) -> Result<()> {
-        let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
-        let changes = cat.member_view()?;
-        let managed = cat.load_storage()?.managed_dirs;
-        let candidates: BTreeSet<_> = directories(&root)?
-            .into_iter()
-            .filter(|path| !managed.contains(path) && !changes.pending.contains_key(path))
-            .collect();
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let new = additions(&changes, &candidates)?;
-        if !new.is_empty() {
-            publish_tree_locked(&self.receiver, BTreeMap::new(), &new, None)?;
-        }
-        Ok(())
+// Import empty folders on first scan and in recovered snapshots. Stale
+// scaffolding left by conversion must not revive a signed deletion.
+pub(super) fn new_directories(
+    cat: &Catalog,
+    changes: &View,
+    dirs: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let managed = cat.load_storage()?.managed_dirs;
+    let candidates: BTreeSet<_> = dirs
+        .iter()
+        .filter(|path| {
+            !managed.contains(*path)
+                && !changes
+                    .pending
+                    .get(*path)
+                    .is_some_and(|c| c.directory || c.file.is_some())
+        })
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Default::default());
     }
+    additions(changes, &candidates)
+}
 
-    pub(super) fn install_directories(&self, cat: &mut Catalog, root: &Dir) -> Result<()> {
+impl FolderReplica {
+    pub(super) fn install_directories(
+        &self,
+        cat: &mut Catalog,
+        root: &Dir,
+        discover: bool,
+    ) -> Result<()> {
         let saved = cat.load_storage()?;
         let trees = cat.member_view()?.trees();
         let live = trees.into_keys().collect::<BTreeSet<_>>();
-        if saved.kind != Some(StorageKind::Blocks) {
-            for path in &live {
-                ensure_directory(root, path)?;
-            }
-        }
         for path in saved
             .managed_dirs
             .difference(&live)
@@ -178,6 +185,13 @@ impl FolderReplica {
             if root.canonicalize(path).is_ok_and(|p| p == Path::new(path)) {
                 // Never recurse into untracked data.
                 let _ = root.remove_dir(path);
+            }
+        }
+        if saved.kind != Some(StorageKind::Blocks) {
+            for path in &live {
+                if discover || !saved.managed_dirs.contains(path) {
+                    ensure_directory(root, path)?;
+                }
             }
         }
         if saved.managed_dirs != live {

@@ -461,9 +461,18 @@ pub(crate) fn scan_tree(
     previous: Option<&BTreeMap<String, FileEntry>>,
     force: bool,
 ) -> Result<BTreeMap<String, FileEntry>> {
+    Ok(scan_working_tree(root, previous, force)?.0)
+}
+
+pub(crate) fn scan_working_tree(
+    root: &Dir,
+    previous: Option<&BTreeMap<String, FileEntry>>,
+    force: bool,
+) -> Result<(BTreeMap<String, FileEntry>, bool)> {
     let mut entries = BTreeMap::new();
-    scan_dir(root, "", &mut entries, previous, force)?;
-    Ok(entries)
+    let mut complete = true;
+    scan_dir(root, "", &mut entries, previous, force, &mut complete)?;
+    Ok((entries, complete))
 }
 
 fn scan_dir(
@@ -472,11 +481,13 @@ fn scan_dir(
     entries: &mut BTreeMap<String, FileEntry>,
     previous: Option<&BTreeMap<String, FileEntry>>,
     force: bool,
+    complete: &mut bool,
 ) -> Result<()> {
     for child in dir.entries()? {
         let child = child?;
         let filename = child.file_name();
         let Some(name) = filename.to_str() else {
+            *complete = false;
             eprintln!("skip non-UTF-8 file name under {prefix:?}");
             continue;
         };
@@ -488,19 +499,29 @@ fn scan_dir(
         }
         let path = format!("{prefix}{name}");
         let Ok(kind) = child.file_type() else {
+            *complete = false;
             keep_previous(entries, previous, &path, false);
             continue;
         };
         if kind.is_dir() {
             match dir.open_dir(&filename) {
-                Ok(child) => scan_dir(&child, &format!("{path}/"), entries, previous, force)?,
+                Ok(child) => scan_dir(
+                    &child,
+                    &format!("{path}/"),
+                    entries,
+                    previous,
+                    force,
+                    complete,
+                )?,
                 Err(error) => {
+                    *complete = false;
                     eprintln!("keep {path:?}: {error}");
                     keep_previous(entries, previous, &format!("{path}/"), true);
                 }
             }
         } else if kind.is_file() {
             let Ok(metadata) = child.metadata() else {
+                *complete = false;
                 keep_previous(entries, previous, &path, false);
                 continue;
             };
@@ -525,6 +546,7 @@ fn scan_dir(
                 Some(old) => old.clone(),
                 None => {
                     let Ok(mut file) = dir.open(&filename) else {
+                        *complete = false;
                         keep_previous(entries, previous, &path, false);
                         continue;
                     };
@@ -532,6 +554,7 @@ fn scan_dir(
                     let Ok(size) = io::copy(&mut file, &mut hasher)
                         .with_context(|| format!("hash shared file {path:?}"))
                     else {
+                        *complete = false;
                         keep_previous(entries, previous, &path, false);
                         continue;
                     };
@@ -585,6 +608,7 @@ pub(crate) struct Catalog(Connection, PathBuf);
 pub(crate) enum IndexWrite<'a> {
     Update(Option<&'a [String]>),
     Rename(&'a crate::rename::Pending),
+    Observed(&'a BTreeMap<String, String>),
 }
 
 #[cfg(not(target_os = "android"))]
@@ -762,6 +786,10 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS materialized_files (
                 path TEXT PRIMARY KEY,
                 hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS working_copy (
+                id INTEGER PRIMARY KEY CHECK (id=1),
+                payload TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS explorer_bases (
                 path TEXT PRIMARY KEY,
@@ -1068,6 +1096,45 @@ impl Catalog {
                 write_predefined_hosts(&tx, "received", peer.as_bytes(), hosts)?
             }
             IndexWrite::Update(None) => {}
+            IndexWrite::Observed(moves) => {
+                let mut storage = read_storage(&tx)?;
+                let mut files = Vec::new();
+                for (to, from) in moves {
+                    ensure!(
+                        view.pending
+                            .get(from)
+                            .is_some_and(|e| !e.directory && e.file.is_none()),
+                        "原路径有并发更改"
+                    );
+                    let edit = view.pending.get(to).context("改名目标未发布")?;
+                    ensure!(edit.directory || edit.file.is_some(), "目标路径有并发更改");
+                    if edit.file.is_some() {
+                        tx.execute("DELETE FROM materialized_files WHERE path=?1", [from])?;
+                        tx.execute("DELETE FROM explorer_bases WHERE path=?1", [from])?;
+                        tx.execute(
+                            "UPDATE OR IGNORE replica_holds SET path=?1 WHERE path=?2",
+                            params![to, from],
+                        )?;
+                        files.push((from.clone(), to.clone()));
+                    }
+                    if let Some(value) = storage.policies.remove(from) {
+                        storage.policies.insert(to.clone(), value);
+                    }
+                    if let Some(value) = storage.accessed.remove(from) {
+                        storage.accessed.insert(to.clone(), value);
+                    }
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO storage_settings VALUES (1, ?1)",
+                    [serde_json::to_string(&storage)?],
+                )?;
+                if let Some(plan) = crate::rename::Pending::published_files(files.into_iter()) {
+                    tx.execute(
+                        "INSERT INTO pending_rename VALUES(1,?1,1)",
+                        [serde_json::to_string(&plan)?],
+                    )?;
+                }
+            }
             IndexWrite::Rename(plan) => {
                 let trees = view.trees();
                 for item in plan.items() {
@@ -1965,6 +2032,9 @@ impl Catalog {
     }
 
     pub fn set_sync_mode(&self, mode: SyncMode) -> Result<()> {
+        if mode != self.sync_mode()? {
+            self.clear_working_copy()?;
+        }
         self.0.execute(
             "INSERT OR REPLACE INTO sync_preferences VALUES (1, ?1)",
             [serde_json::to_string(&mode)?],
@@ -2053,6 +2123,25 @@ impl Catalog {
 
     pub fn materialized_files(&self) -> Result<BTreeMap<String, String>> {
         read_materialized(&self.0)
+    }
+
+    pub fn working_copy(&self) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query_row("SELECT payload FROM working_copy WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn remember_working_copy(&self, payload: &str) -> Result<()> {
+        self.0.execute("INSERT INTO working_copy VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload<>excluded.payload", [payload])?;
+        Ok(())
+    }
+
+    pub fn clear_working_copy(&self) -> Result<()> {
+        self.0.execute("DELETE FROM working_copy", [])?;
+        Ok(())
     }
 
     /// A file contributed here has the same retention policy as a manual download.

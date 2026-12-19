@@ -74,11 +74,11 @@ pub(super) fn exclude_metadata(root: &Path) -> Result<()> {
 }
 
 pub(super) fn mark_directory(root: &Path, relative: &str) -> Result<()> {
-    let path = safe_parent(root, relative)?;
-    if !path.try_exists().map_err(message)? {
+    if !root.join(relative).try_exists().map_err(message)? {
         // FolderReplica creates the directory after accepting the signed tree.
         return Ok(());
     }
+    let path = safe_parent(root, relative)?;
     let dir = open_directory(&path)?;
     let handle = HANDLE(dir.as_raw_handle());
     let id = directories::directory_id(&blake3::hash(relative.as_bytes()).to_string())?;
@@ -88,6 +88,23 @@ pub(super) fn mark_directory(root: &Path, relative: &str) -> Result<()> {
     let (old, state) = Protected::open(&path, CF_OPEN_FILE_FLAG_NONE)?.details()?;
     if old[..32] != id[..32] {
         return Err("文件夹标识不匹配".into());
+    }
+    if old != id {
+        // A local directory rename keeps the old path-bound identity on NTFS.
+        unsafe {
+            CfUpdatePlaceholder(
+                handle,
+                None,
+                Some(id.as_ptr().cast()),
+                id.len() as u32,
+                None,
+                CF_UPDATE_FLAG_MARK_IN_SYNC,
+                None,
+                None,
+            )
+        }
+        .map_err(message)?;
+        return Ok(());
     }
     if state.InSyncState != CF_IN_SYNC_STATE_IN_SYNC {
         unsafe {

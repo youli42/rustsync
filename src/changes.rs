@@ -10,6 +10,14 @@ use std::collections::BTreeMap;
 
 type Clock = BTreeMap<EndpointId, u64>;
 
+// Optional, separately signed ancestry keeps the existing RS3 event format
+// verifiable by older peers. Losing this hint must never authorize a deletion.
+#[derive(Clone, Serialize, Deserialize)]
+struct Lineage {
+    id: [u8; 32],
+    signature: Signature,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Change {
     ticket: Ticket,
@@ -21,9 +29,29 @@ pub(crate) struct Change {
     revision: i64,
     clock: Clock,
     signature: Signature,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lineage: Option<Lineage>,
 }
 
 impl Change {
+    pub fn identity(&self) -> [u8; 32] {
+        self.lineage
+            .as_ref()
+            .map_or_else(|| self.fingerprint(), |l| l.id)
+    }
+
+    fn binding(&self, id: &[u8; 32]) -> Vec<u8> {
+        [b"rustsync/lineage/1".as_slice(), &self.fingerprint(), id].concat()
+    }
+
+    pub fn inherit(&mut self, key: &SecretKey, previous: &Self) {
+        let id = previous.identity();
+        self.lineage = Some(Lineage {
+            id,
+            signature: key.sign(&self.binding(&id)),
+        });
+    }
+
     pub fn fingerprint(&self) -> [u8; 32] {
         *blake3::hash(&self.signature.to_bytes()).as_bytes()
     }
@@ -79,12 +107,24 @@ impl Change {
         self.ticket
             .member
             .verify(&self.payload()?, &self.signature)?;
+        if let Some(lineage) = &self.lineage {
+            ensure!(
+                self.file.is_some() && self.revision == 0,
+                "invalid file lineage"
+            );
+            self.ticket
+                .member
+                .verify(&self.binding(&lineage.id), &lineage.signature)?;
+        }
         Ok(())
     }
-    fn rank(&self) -> (i64, u128, EndpointId, [u8; 32]) {
+    fn rank(&self) -> (i64, u128, bool, EndpointId, [u8; 32]) {
         (
             self.revision,
             self.clock.values().map(|&v| v as u128).sum(),
+            // Two peers edited/deleted the same baseline independently.
+            // A later, causally ordered deletion still has a larger clock.
+            self.revision == 0 && (self.file.is_some() || self.directory),
             self.ticket.member,
             self.fingerprint(),
         )
@@ -155,6 +195,7 @@ impl View {
             revision,
             clock,
             signature: key.sign(b""),
+            lineage: None,
         };
         change.signature = key.sign(&change.payload()?);
         Ok(change)
@@ -371,6 +412,42 @@ mod tests {
         let mut restored: View = serde_json::from_slice(&serde_json::to_vec(&view)?)?;
         restored.merge(&[], 0, vec![dir]);
         assert!(restored.trees().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn file_ancestry_is_bound_to_the_event_and_optional_for_legacy_peers() -> Result<()> {
+        let root = SecretKey::generate();
+        let share = *root.public().as_bytes();
+        let author = SecretKey::generate();
+        let ticket = Ticket::issue(&root, share, author.public())?;
+        let mut view = View::default();
+        let original = view.sign(
+            &author,
+            &ticket,
+            0,
+            "report".into(),
+            None,
+            Some(entry(b"one")),
+        )?;
+        view.merge(&[], 0, vec![original.clone()]);
+        let mut next = view.sign(
+            &author,
+            &ticket,
+            0,
+            "report".into(),
+            None,
+            Some(entry(b"two")),
+        )?;
+        next.inherit(&author, &original);
+        next.verify(root.public(), share)?;
+        assert_eq!(next.identity(), original.identity());
+        let mut legacy = next.clone();
+        legacy.lineage = None;
+        legacy.verify(root.public(), share)?;
+        assert_eq!(legacy.fingerprint(), next.fingerprint());
+        next.lineage.as_mut().unwrap().id[0] ^= 1;
+        assert!(next.verify(root.public(), share).is_err());
         Ok(())
     }
 

@@ -376,14 +376,29 @@ pub(crate) fn capture<'a>(
     Ok(())
 }
 
-/// Called only after an explicit local rename. Snapshots and deleted files
+/// Called only for a verified rename. Snapshots and deleted files
 /// sharing a former name retain their original paths.
 pub(crate) fn rename(state: &Path, source: &str, destination: &str) -> Result<()> {
+    rename_many(state, [(source, destination)])
+}
+
+pub(crate) fn rename_many<'a>(
+    state: &Path,
+    moves: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
     if !state.join("blocks.sqlite3").is_file() {
         return Ok(());
     }
     let mut db = open(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (source, destination) in moves {
+        move_family(&tx, source, destination)?;
+    }
+    tx.commit()?;
+    plain::cleanup(&db)
+}
+
+fn move_family(tx: &Connection, source: &str, destination: &str) -> Result<()> {
     // Binary range over the trailing slash, without LIKE wildcards or case folding.
     let heads = tx
         .prepare(
@@ -403,7 +418,7 @@ pub(crate) fn rename(state: &Path, source: &str, destination: &str) -> Result<()
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (path, head, family) in heads {
         let next = format!("{destination}{}", &path[source.len()..]);
-        plain::archive(&tx, &next)?;
+        plain::archive(tx, &next)?;
         // The destination was vacant on disk. Retire any stale cached head,
         // so it can never be mistaken for an ancestor of the incoming file.
         tx.execute(
@@ -416,8 +431,7 @@ pub(crate) fn rename(state: &Path, source: &str, destination: &str) -> Result<()
             params![next, path, head, family],
         )?;
     }
-    tx.commit()?;
-    plain::cleanup(&db)
+    Ok(())
 }
 
 pub(crate) fn forget(state: &Path, path: &str, retain: Option<u32>) -> Result<()> {

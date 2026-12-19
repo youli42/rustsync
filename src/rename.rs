@@ -18,6 +18,21 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
+    // Explorer already moved the files. Insert only as published, in the
+    // index transaction. Recovery must never try to undo a user's move.
+    pub fn published_files(moves: impl Iterator<Item = (String, String)>) -> Option<Self> {
+        let mut items = moves.map(|(source, destination)| Self {
+            source,
+            destination,
+            projected: false,
+            digest: String::new(),
+            more: Vec::new(),
+        });
+        let mut plan = items.next()?;
+        plan.more = items.collect();
+        Some(plan)
+    }
+
     pub fn items(&self) -> impl Iterator<Item = &Self> {
         std::iter::once(self).chain(&self.more)
     }
@@ -198,7 +213,7 @@ pub(crate) fn recover_if_needed(state: &Path, directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn recover(catalog: &Catalog, state: &Path, directory: &Path) -> Result<()> {
+pub(crate) fn recover(catalog: &Catalog, state: &Path, directory: &Path) -> Result<()> {
     let Some((plan, published)) = catalog.pending_rename()? else {
         return Ok(());
     };
@@ -206,8 +221,12 @@ fn recover(catalog: &Catalog, state: &Path, directory: &Path) -> Result<()> {
     if published {
         for item in plan.items() {
             validate(&item.source, &item.destination)?;
-            crate::blocks::rename(state, &item.source, &item.destination)?;
         }
+        crate::blocks::rename_many(
+            state,
+            plan.items()
+                .map(|i| (i.source.as_str(), i.destination.as_str())),
+        )?;
     } else if catalog.load_storage()?.kind != Some(crate::StorageKind::Blocks) {
         let root = Dir::open_ambient_dir(directory, ambient_authority())?;
         // Before publication we can undo only a verified, unchanged move.

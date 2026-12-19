@@ -1763,6 +1763,7 @@ test('Windows 普通文件使用工作目录，断线只重连，不要求选择
   assert.equal(el('explorerDisable').hidden, true);
   assert.equal(el('explorerRefresh').textContent, '重连');
   assert.match(el('explorerHint').textContent, /预览/);
+  assert.match(el('explorerHint').textContent, /始终同步.*其他设备删除.*释放本地空间/);
   el('explorerRefresh').listeners.click();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(actions, ['status', 'refresh']);

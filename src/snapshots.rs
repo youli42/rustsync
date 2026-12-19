@@ -452,6 +452,16 @@ pub fn create(directory: &Path) -> Result<i64> {
     save(&state, &root, files, false)
 }
 
+pub(crate) fn recycle_cached(state: &Path, entry: &catalog::FileEntry) -> Result<()> {
+    let cache = Dir::open_ambient_dir(state.join("cache"), ambient_authority())?;
+    let files = Manifest::from([(
+        entry.path.clone(),
+        (entry.hash.clone(), i64::try_from(entry.size)?),
+    )]);
+    save_from(state, &cache, files, true, Some(&entry.hash))?;
+    Ok(())
+}
+
 pub(crate) fn recycle(state: &Path, root: &Dir, path: &str, expected: &str) -> Result<()> {
     let size = i64::try_from(root.symlink_metadata(path)?.len())?;
     let files = Manifest::from([(path.to_owned(), (expected.to_owned(), size))]);

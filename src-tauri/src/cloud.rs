@@ -1134,8 +1134,15 @@ impl Connection {
             }
             false
         });
+        let full = self.ctx.working_tree
+            && repo.folder.sync_mode().map_err(message)? == rustsync::SyncMode::Full;
         for (id, file) in &items {
             if pending.contains_key(&file.path) {
+                continue;
+            }
+            // The shell may refresh before the filesystem watcher wakes the
+            // sync job. Don't recreate a deleted resident file or its parents.
+            if full && file.local && !self.root.join(&file.path).try_exists().map_err(message)? {
                 continue;
             }
             if let Err(e) = project(&self.ctx, &self.root, file, id, writable) {
