@@ -97,12 +97,31 @@ if ctl create too-full; then exit 1; fi
 location "" 3
 id=$(ctl create sample)
 api status '{}' | grep -Fq "$id"
+api service_plugins '{}' | grep -q 'org.rustsync.webdav'
+dav=127.0.0.1:${RUSTSYNC_DAV_TEST_PORT:-38485}
+api service_command '{"plugin":"org.rustsync.webdav","id":"sample","change":{"action":"grant","name":"editor","root":"","role":"write"}}' |
+    python3 -c 'import json,sys; print("user = \"editor:" + json.load(sys.stdin)["password"] + "\"")' > "$dir/dav-login"
+api service_command "{\"plugin\":\"org.rustsync.webdav\",\"id\":\"sample\",\"change\":{\"action\":\"enable\",\"bind\":\"$dav\"}}" |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["certificate"])' > "$dir/dav.pem"
+dav_request() {
+    curl --noproxy '*' --max-time 10 -sS --cacert "$dir/dav.pem" --config "$dir/dav-login" "$@"
+}
+dav_request -f -T "$dir/dav.pem" "https://$dav/share"
+cmp "$dir/dav.pem" "$dir/root/sample/share"
+test "$(dav_request -X DELETE -o /dev/null -w '%{http_code}' "https://$dav/share")" = 403
+api rebuild_storage '{"id":"sample","target":"blocks","confirmed":true}'
+test ! -e "$dir/root/sample/share"
+dav_request -f "https://$dav/share" | cmp "$dir/dav.pem" -
 api set_sync_paused '{"id":"sample","paused":true}'
 ctl list | grep -q '"paused": true'
 stop
 start
 ctl list | grep -q '"paused": true'
 ctl resume sample
+dav_request -f "https://$dav/share" | cmp "$dir/dav.pem" -
+api rebuild_storage '{"id":"sample","target":"files","confirmed":true}'
+cmp "$dir/dav.pem" "$dir/root/sample/share"
+api service_command '{"plugin":"org.rustsync.webdav","id":"sample","change":{"action":"revoke","name":"editor"}}' | grep -q '"enabled":false'
 api list_folders '{}' | grep -q '"paused":false'
 ctl mode sample selective
 api status '{}' | grep -q '"mode":"selective"'

@@ -1,0 +1,11 @@
+{
+  "id": "example.comic-reader",
+  "api_version": 1,
+  "name": "漫画翻页",
+  "version": "1.0.0",
+  "description": "按文件夹和自然页码阅读图片，或切换到缩略图目录选择页面。",
+  "views": [
+    { "name": "逐页阅读", "layout": "reader", "sort": "path", "extensions": ["jpg", "jpeg", "png", "webp"] },
+    { "name": "页面目录", "layout": "gallery", "sort": "path", "extensions": ["jpg", "jpeg", "png", "webp"] }
+  ]
+}

@@ -9,6 +9,7 @@ use std::{
 };
 
 use rustsync::StorageKind;
+use rustsync::services;
 use rustsync::{
     Availability, FolderReplica, FolderSyncReport, IndexSnapshot, PeerNode, Receiver,
     ReplicaRegistration, ShareCodeKind, StorageOptions, SyncMode, TransferSnapshot,
@@ -17,6 +18,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
+    plugins: rustsync::plugins::Registry,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    services: BTreeMap<String, services::Settings>,
+    #[serde(rename = "webdav", skip_serializing)]
+    legacy_webdav: BTreeMap<String, serde_json::Value>,
     #[cfg(not(any(desktop, mobile)))]
     location: Option<storage::Settings>,
     #[cfg(windows)]
@@ -36,6 +42,9 @@ struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            plugins: Default::default(),
+            services: Default::default(),
+            legacy_webdav: Default::default(),
             #[cfg(windows)]
             cloud_roots: Default::default(),
             #[cfg(not(any(desktop, mobile)))]
@@ -57,17 +66,31 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    fn active_services(&self, id: &str) -> Option<services::Settings> {
+        let mut settings = self.services.get(id)?.clone();
+        settings.retain(|plugin, _| self.plugins.enabled(plugin));
+        Some(settings)
+    }
+
     fn retain_repositories(&mut self) {
         self.repositories.retain(|id, config| {
             Receiver::repository_id(&config.pairing).is_ok_and(|actual| actual == *id)
         });
         self.pending.retain(|id, join| {
             !self.repositories.contains_key(id)
-                && Receiver::saved_invitation_id(&join.invitation)
-                    .is_ok_and(|actual| actual == *id)
+                && Receiver::saved_invitation_id(&join.invitation).is_ok_and(|actual| actual == *id)
         });
         self.paused
             .retain(|id| self.repositories.contains_key(id) || self.pending.contains_key(id));
+        for (id, config) in std::mem::take(&mut self.legacy_webdav) {
+            self.services
+                .entry(id)
+                .or_default()
+                .entry("org.rustsync.webdav".into())
+                .or_insert(config);
+        }
+        self.services
+            .retain(|id, _| self.repositories.contains_key(id));
     }
 }
 
@@ -168,6 +191,7 @@ async fn attempt_join(
 }
 
 struct Repository {
+    services: Mutex<services::Services<Repository>>,
     #[cfg(windows)]
     changes: Mutex<working_tree::Changes>,
     #[cfg(windows)]
@@ -190,6 +214,7 @@ impl Repository {
     fn with_pause(folder: FolderReplica, config: RepositoryConfig, paused: bool) -> Self {
         let registration = Mutex::new((!paused).then(|| folder.serve()));
         Self {
+            services: Mutex::default(),
             #[cfg(windows)]
             changes: Mutex::default(),
             #[cfg(windows)]
@@ -248,7 +273,11 @@ impl Repository {
         self.config.volume.verify(&self.folder.directory, true)?;
         let backup_deleted = self.folder.backup_deleted().map_err(message)?;
         #[cfg(windows)]
-        let scan = self.changes.lock().unwrap().begin(&self.folder.directory, force);
+        let scan = self
+            .changes
+            .lock()
+            .unwrap()
+            .begin(&self.folder.directory, force);
         #[cfg(not(windows))]
         let scan = true;
         // Keep the large sync future off the Tauri command and scheduler stacks.
@@ -265,6 +294,235 @@ impl Repository {
         }
         result.map_err(message)
     }
+}
+
+impl services::Host for Repository {
+    fn folder(&self) -> &FolderReplica {
+        &self.folder
+    }
+    fn sync_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.sync
+    }
+    #[cfg(windows)]
+    fn projection(&self) -> Option<&tokio::sync::Mutex<()>> {
+        Some(&self.cloud.gate)
+    }
+    fn available(&self) -> bool {
+        #[cfg(not(any(desktop, mobile)))]
+        if self
+            .config
+            .volume
+            .verify(&self.folder.directory, true)
+            .is_err()
+        {
+            return false;
+        }
+        !self.paused()
+            && self
+                .folder
+                .repository_pairing()
+                .is_ok_and(|owner| owner.as_deref() == Some(self.config.pairing.as_str()))
+    }
+}
+
+#[cfg_attr(any(desktop, mobile), tauri::command)]
+fn service_plugins(desktop: State<'_, Desktop>) -> Vec<services::Descriptor> {
+    let prefs = desktop.preferences.lock().unwrap();
+    services::Services::<Repository>::default()
+        .catalog()
+        .into_iter()
+        .filter(|p| prefs.plugins.enabled(p.id))
+        .collect()
+}
+
+// Serialize changes with repository startup, pause, removal and per-service commands.
+// Save before touching listeners. No preferences lock is held across await.
+#[cfg_attr(any(desktop, mobile), tauri::command)]
+async fn plugin_manager(
+    desktop: State<'_, Desktop>,
+    request: rustsync::plugins::Request,
+) -> Result<serde_json::Value, String> {
+    use rustsync::plugins::Request;
+    let _guard = desktop.folder_changes.lock().await;
+    let builtins = services::Services::<Repository>::default();
+    let catalog = builtins.catalog();
+    let mut registry = desktop.preferences.lock().unwrap().plugins.clone();
+    let repos = desktop.repositories.lock().await.clone();
+    let toggle = match &request {
+        Request::Toggle { plugin, .. } if catalog.iter().any(|d| d.id == plugin) => {
+            Some(plugin.clone())
+        }
+        _ => None,
+    };
+    // A disconnected Web client can cancel the request at any await point.
+    // Acquire all guards before persisting so the switch always finishes after save.
+    let mut guards = Vec::new();
+    if toggle.is_some() {
+        for repo in repos.values() {
+            guards.push(repo.sync.lock().await);
+        }
+    }
+    let revocation = match &request {
+        Request::Upgrade { manifest } => Some(manifest.id.clone()),
+        Request::Toggle {
+            plugin,
+            enabled: false,
+        }
+        | Request::Remove { plugin } => Some(plugin.clone()),
+        _ => None,
+    };
+    if !matches!(request, Request::List) {
+        registry.apply(request, &catalog).map_err(message)?;
+        desktop.save(|prefs| prefs.plugins = registry.clone())?;
+        if let Some(id) = revocation {
+            rustsync::plugin_io::revoke_plugin(&id);
+        }
+    }
+    let mut warnings = Vec::new();
+    let mut services = Vec::new();
+    for desc in catalog {
+        let enabled = registry.enabled(desc.id);
+        let mut configured = Vec::new();
+        let mut running = Vec::new();
+        for (id, repo) in &repos {
+            let config = desktop
+                .preferences
+                .lock()
+                .unwrap()
+                .services
+                .get(id)
+                .and_then(|s| s.get(desc.id))
+                .cloned();
+            if config
+                .as_ref()
+                .is_some_and(|c| builtins.configured(desc.id, c))
+            {
+                configured.push(id);
+            }
+            if toggle.as_deref() == Some(desc.id)
+                && let Err(e) = repo.services.lock().unwrap().switch(
+                    repo,
+                    desc.id,
+                    enabled && !repo.paused(),
+                    config.as_ref(),
+                )
+            {
+                warnings.push(format!(
+                    "{} · {}：{e}",
+                    desc.name,
+                    repo.folder.directory.display()
+                ));
+            }
+            if repo.services.lock().unwrap().running(desc.id) {
+                running.push(id);
+            }
+        }
+        services.push(serde_json::json!({"descriptor":desc,"enabled":enabled,"configured":configured,"running":running}));
+    }
+    Ok(serde_json::json!({"services":services,"registry":registry,"warnings":warnings}))
+}
+
+#[cfg_attr(any(desktop, mobile), tauri::command)]
+async fn plugin_open(
+    desktop: State<'_, Desktop>,
+    plugin: String,
+    id: String,
+    path: String,
+) -> Result<rustsync::plugin_io::Opened, String> {
+    let _guard = desktop.folder_changes.lock().await;
+    let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let access = {
+        let prefs = desktop.preferences.lock().unwrap();
+        prefs
+            .plugins
+            .installed
+            .get(&plugin)
+            .filter(|m| {
+                m.api_version == 3 && prefs.plugins.enabled(&plugin) && m.extensions.contains(&ext)
+            })
+            .and_then(|m| m.access)
+            .ok_or("插件没有此文件的读取权限")?
+    };
+    if desktop.repository(&id).await?.paused() {
+        return Err("仓库已暂停".into());
+    }
+    let local = local_file(&desktop, &id, &path)
+        .await
+        .map_err(|_| "请先下载本机原件再打开".to_string())?;
+    let permit = rustsync::plugin_io::DECODERS
+        .acquire()
+        .await
+        .map_err(message)?;
+    async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let file = fs::File::open(local).map_err(message)?;
+        rustsync::plugin_io::open(plugin, id, access, name, file).map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[cfg_attr(any(desktop, mobile), tauri::command)]
+async fn plugin_read(
+    token: String,
+    request: rustsync::plugin_io::ReadRequest,
+) -> Result<Response, String> {
+    let permit = rustsync::plugin_io::DECODERS
+        .acquire()
+        .await
+        .map_err(message)?;
+    async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        rustsync::plugin_io::read(&token, request)
+            .map(Response::new)
+            .map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[cfg_attr(any(desktop, mobile), tauri::command)]
+fn plugin_close(token: String) {
+    rustsync::plugin_io::close(&token);
+}
+
+#[cfg_attr(any(desktop, mobile), tauri::command)]
+async fn service_command(
+    desktop: State<'_, Desktop>,
+    id: String,
+    plugin: String,
+    change: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let _change = desktop.folder_changes.lock().await;
+    if !desktop.preferences.lock().unwrap().plugins.enabled(&plugin) {
+        return Err("插件已在软件设置中停用".into());
+    }
+    let repo = desktop.repository(&id).await?;
+    let _guard = repo.sync.lock().await;
+    let config = desktop
+        .preferences
+        .lock()
+        .unwrap()
+        .services
+        .get(&id)
+        .and_then(|settings| settings.get(&plugin))
+        .cloned();
+    repo.services
+        .lock()
+        .unwrap()
+        .command(&repo, &plugin, config.as_ref(), change, |next| {
+            desktop.save(|p| {
+                p.services
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(plugin.clone(), next);
+            })
+        })
+        .map_err(message)
 }
 
 struct Desktop {
@@ -632,6 +890,17 @@ async fn change_pause(desktop: &Desktop, id: &str, paused: bool) -> Result<(), S
     // Dropping the registration also removes inbound service and presence
     // for this repository. Keep the Explorer registration and all local data.
     *repo.registration.lock().unwrap() = (!paused).then(|| repo.folder.serve());
+    let service_errors = if paused {
+        rustsync::plugin_io::revoke_repo(id);
+        repo.services.lock().unwrap().stop();
+        vec![]
+    } else {
+        let settings = desktop.preferences.lock().unwrap().active_services(id);
+        repo.services
+            .lock()
+            .unwrap()
+            .restore(&repo, settings.as_ref())
+    };
     *repo.backoff.lock().unwrap() = Default::default();
     #[cfg(windows)]
     {
@@ -641,6 +910,9 @@ async fn change_pause(desktop: &Desktop, id: &str, paused: bool) -> Result<(), S
         if !paused {
             cloud::resume(&repo);
         }
+    }
+    if !service_errors.is_empty() {
+        return Err(format!("已恢复同步，但{}", service_errors.join("；")));
     }
     Ok(())
 }
@@ -790,7 +1062,11 @@ async fn preview_wav(
     let repo = desktop.repository(&id).await?;
     async_runtime::spawn_blocking(move || {
         let local = repo.folder.local_path(&path).map_err(message)?;
-        let ext = local.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+        let ext = local
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let file = fs::File::open(local).map_err(message)?;
         let bytes = if ext == "wav" {
             preview::wav(file).map_err(message)?
@@ -811,14 +1087,23 @@ async fn preview_video(
 ) -> Result<Response, String> {
     let repo = desktop.repository(&id).await?;
     let local = repo.folder.local_path(&path).map_err(message)?;
-    let ext = local.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
-    if !matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "3gp" | "wmv") {
+    let ext = local
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "3gp" | "wmv"
+    ) {
         return Err("不支持此视频格式".into());
     }
     #[cfg(target_os = "android")]
     let data = desktop.storage.video_cover(&local).await?;
     #[cfg(windows)]
-    let data = async_runtime::spawn_blocking(move || cloud::video_cover(&local)).await.map_err(message)??;
+    let data = async_runtime::spawn_blocking(move || cloud::video_cover(&local))
+        .await
+        .map_err(message)??;
     #[cfg(not(any(windows, target_os = "android")))]
     let data = async_runtime::spawn_blocking(move || -> Result<_, String> {
         use std::io::Read;
@@ -831,7 +1116,9 @@ async fn preview_video(
         let mut bytes = Vec::new();
         file.take(LIMIT).read_to_end(&mut bytes).map_err(message)?;
         Ok(bytes)
-    }).await.map_err(message)??;
+    })
+    .await
+    .map_err(message)??;
     Ok(Response::new(data))
 }
 
@@ -1242,7 +1529,11 @@ fn validate_mount(
                 .map_err(message)?,
             _directory,
         )?;
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        if _mount.is_some() {
+            return Err("服务器无需 Windows 挂载目录".into());
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         return Err("此设备不支持 Windows 挂载目录".into());
     }
     Ok(())
@@ -1259,6 +1550,10 @@ async fn finish_creation(
     let current = repo.folder.storage_kind().map_err(message)?;
     if current == Some(StorageKind::Blocks) && storage != current {
         return Err("该目录已有分块仓库，请到仓库设置中重新挂载".into());
+    }
+    #[cfg(all(target_os = "linux", not(desktop)))]
+    if storage == Some(StorageKind::Blocks) && current != storage {
+        rebuild_server(&repo, StorageKind::Blocks).await?;
     }
     #[cfg(windows)]
     if storage == Some(StorageKind::Blocks) {
@@ -1291,7 +1586,7 @@ async fn storage_options(
         options: repo.folder.storage_options().map_err(message)?,
         kind: repo.folder.storage_kind().map_err(message)?,
         rebuilding: repo.folder.pending_storage().map_err(message)?,
-        supports_blocks: cfg!(windows),
+        supports_blocks: cfg!(any(windows, all(target_os = "linux", not(desktop)))),
     })
 }
 
@@ -1311,11 +1606,32 @@ async fn rebuild_storage(
     {
         cloud::switch(&desktop, &id, target, mount).await
     }
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", not(desktop)))]
+    {
+        if mount.is_some() {
+            return Err("服务器无需 Windows 挂载目录".into());
+        }
+        let repo = desktop.repository(&id).await?;
+        rebuild_server(&repo, target).await
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", not(desktop)))))]
     {
         let _ = (id, target, mount);
         Err("此设备不支持更改挂载类型".into())
     }
+}
+
+#[cfg(all(target_os = "linux", not(desktop)))]
+async fn rebuild_server(repo: &Arc<Repository>, target: StorageKind) -> Result<(), String> {
+    let _sync = repo.sync.lock().await;
+    let _policy = repo.policy_changes.lock().await;
+    repo.require_running()?;
+    repo.config.volume.verify(&repo.folder.directory, true)?;
+    let job = repo.clone();
+    async_runtime::spawn_blocking(move || job.folder.rebuild_storage(target))
+        .await
+        .map_err(message)?
+        .map_err(message)
 }
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
@@ -1510,18 +1826,19 @@ async fn remove_share(desktop: &Desktop, id: String, pending_only: bool) -> Resu
     }
     #[cfg(windows)]
     cloud::stop(desktop, &id).await?;
-    #[cfg(not(any(desktop, mobile)))]
     let repository = desktop.repositories.lock().await.get(&id).cloned();
-    #[cfg(not(any(desktop, mobile)))]
     let _running = match &repository {
         Some(repo) => Some(repo.sync.lock().await),
         None => None,
     };
     desktop.save(|prefs| {
         prefs.repositories.remove(&id);
+        prefs.services.remove(&id);
         prefs.paused.remove(&id);
     })?;
+    rustsync::plugin_io::revoke_repo(&id);
     if let Some(repo) = desktop.repositories.lock().await.remove(&id) {
+        repo.services.lock().unwrap().stop();
         repo.registration.lock().unwrap().take();
     }
     Ok(())
@@ -1541,9 +1858,9 @@ async fn startup_issues(desktop: State<'_, Desktop>) -> Result<Vec<String>, Stri
     startup_report(desktop.startup.subscribe()).await
 }
 
-async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
+async fn restore(desktop: &Desktop, receiver: &Receiver, mut prefs: Preferences) {
     let mut issues = Vec::new();
-    for (id, config) in prefs.repositories {
+    for (id, config) in std::mem::take(&mut prefs.repositories) {
         #[cfg(target_os = "android")]
         if !desktop
             .storage
@@ -1582,6 +1899,16 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, prefs: Preferences) {
                         "「{}」云文件连接失败，普通文件同步仍可使用：{error}",
                         repo.folder.directory.display()
                     ));
+                }
+                if !repo.paused() {
+                    for error in repo
+                        .services
+                        .lock()
+                        .unwrap()
+                        .restore(&repo, prefs.active_services(&id).as_ref())
+                    {
+                        issues.push(format!("「{}」{error}", repo.folder.directory.display()));
+                    }
                 }
                 desktop.repositories.lock().await.insert(id, repo);
             }

@@ -246,6 +246,15 @@ pub fn run() {
     #[cfg(target_os = "android")]
     let builder = builder.plugin(android::storage::init());
     builder
+        .register_asynchronous_uri_scheme_protocol("rsmedia", |_, request, responder| {
+            async_runtime::spawn_blocking(move || {
+                responder.respond(rustsync::plugin_io::media(
+                    request.uri().path().trim_start_matches('/'),
+                    request.method(),
+                    request.headers(),
+                ));
+            });
+        })
         .manage(DirectFeed::default())
         .manage(SharedFeed::default())
         .manage(async_runtime::Mutex::new(ComparisonCache::default()))
@@ -332,6 +341,12 @@ pub fn run() {
             pin_paths,
             refresh_index_only,
             storage_options,
+            plugin_manager,
+            plugin_open,
+            plugin_read,
+            plugin_close,
+            service_plugins,
+            service_command,
             version_timeline,
             version_document,
             #[cfg(desktop)]
@@ -518,6 +533,8 @@ mod tests {
         let mut prefs: Preferences = serde_json::from_value(serde_json::json!({
             "name": "local",
             "published": ["old-publisher"],
+            "webdav": { (id.clone()): {"enabled": true, "key": "legacy"}, "wrong": {} },
+            "services": { (id.clone()): {"future.plugin": {"v": 2}} },
             "received": {
                 "old": { "directory": "old-client", "pairing": format!("{id}@127.0.0.1:48222") },
                 "wrong": { "directory": "wrong", "pairing": pairing },
@@ -529,6 +546,11 @@ mod tests {
         assert_eq!(prefs.repositories.len(), 1);
         assert_eq!(prefs.repositories[&id].directory, PathBuf::from("valid"));
         assert_eq!(prefs.name, "local");
+        let saved = serde_json::to_value(&prefs).unwrap();
+        assert!(saved.get("webdav").is_none());
+        assert_eq!(prefs.services.len(), 1);
+        assert_eq!(prefs.services[&id]["org.rustsync.webdav"]["key"], "legacy");
+        assert_eq!(prefs.services[&id]["future.plugin"]["v"], 2);
         assert!(
             serde_json::to_value(&prefs)
                 .unwrap()

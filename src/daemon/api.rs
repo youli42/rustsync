@@ -21,10 +21,23 @@ pub(super) fn routers(server: Arc<Server>) -> (Router, Router) {
     let web = api
         .clone()
         .route_layer(middleware::from_fn_with_state(server.clone(), authorize))
+        // HTML media elements cannot send the management bearer header.
+        // This endpoint accepts only a temporary random capability for one open media file.
+        .route("/plugin-media/{token}", get(plugin_media))
         .route("/session", post(portable::session).with_state(server))
         .fallback(get(asset))
         .layer(middleware::from_fn(headers));
     (api, web)
+}
+
+async fn plugin_media(Route(token): Route<String>, req: Request) -> Http {
+    let (parts, _) = req.into_parts();
+    tokio::task::spawn_blocking(move || {
+        rustsync::plugin_io::media(&token, &parts.method, &parts.headers)
+            .map(axum::body::Body::from)
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn headers(req: Request, next: Next) -> Http {
@@ -32,7 +45,7 @@ async fn headers(req: Request, next: Next) -> Http {
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
-    h.insert(header::CONTENT_SECURITY_POLICY,"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".parse().unwrap());
+    h.insert(header::CONTENT_SECURITY_POLICY,"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".parse().unwrap());
     res
 }
 
@@ -441,6 +454,36 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
             .await?
         ),
         "storage_options" => json!(Box::pin(storage_options(State(d), arg!("id"))).await?),
+        "plugin_open" => json!(
+            Box::pin(plugin_open(
+                State(d),
+                arg!("plugin"),
+                arg!("id"),
+                arg!("path")
+            ))
+            .await?
+        ),
+        "plugin_read" => {
+            return Ok(Box::pin(plugin_read(arg!("token"), arg!("request")))
+                .await?
+                .0
+                .into_response());
+        }
+        "plugin_close" => {
+            plugin_close(arg!("token"));
+            Value::Null
+        }
+        "plugin_manager" => Box::pin(plugin_manager(State(d), arg!("request"))).await?,
+        "service_plugins" => json!(service_plugins(State(d))),
+        "service_command" => {
+            Box::pin(service_command(
+                State(d),
+                arg!("id"),
+                arg!("plugin"),
+                arg!("change"),
+            ))
+            .await?
+        }
         "rebuild_storage" => json!(
             Box::pin(rebuild_storage(
                 State(d),

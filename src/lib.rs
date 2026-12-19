@@ -8,6 +8,8 @@ mod folder;
 mod hosts;
 mod network;
 mod peer;
+pub mod plugin_io;
+pub mod plugins;
 mod presence;
 mod rename;
 pub mod services;
