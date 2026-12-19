@@ -1,3 +1,5 @@
+import { pluginManager, matchFiles } from '../desktop-ui/plugins.mjs';
+import { webdavPanel } from '../desktop-ui/webdav.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -139,7 +141,7 @@ function desktop(folders, platform = '', server = false) {
       dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {} },
       setAttribute(key,value) { this[key] = value; }, listeners: {}, addEventListener(type, handler) { this.listeners[type] = handler; },
       reportValidity() { return true; }, setCustomValidity() {}, querySelector() {}, querySelectorAll: () => [],
-      append(child) { (this.children ??= []).push(child); },
+      append(...children) { (this.children ??= []).push(...children); },
       replaceChildren(...children) { this.children = children; },
     };
   }
@@ -166,6 +168,8 @@ function desktop(folders, platform = '', server = false) {
     createToasts: () => ({ attachToModal() {}, info: notify, success: notify, warn: notify }),
     createNotices: () => ({ error: notify }),
   };
+  window.pluginManager = pluginManager;
+  window.webdavPanel = webdavPanel;
   window.window = window;
   const state = runInNewContext(prototypeSource + '\nstate', window);
   const moduleBody = appSource.replace(/^import .*$/gm, '').replace('void initialize();', '');
@@ -1272,6 +1276,7 @@ test('本机快照与回收站按仓库分页，恢复需确认，跨仓库忽�
   const calls = [];
   let release;
   ui.core.invoke = async (command, args) => {
+    if (command === 'service_plugins') return [];
     if (command === 'storage_options') return { block_store: true };
     if (command === 'index_sizes') return [0, 0];
     calls.push({ command, ...args });
@@ -1411,6 +1416,7 @@ test('Windows 浏览器管理共享时不调用资源管理器，保留快照恢
   const commands = [];
   ui.core.invoke = async command => {
     commands.push(command);
+    if (command === 'service_plugins') return [{ id:'org.rustsync.webdav', api_version:1 }];
     if (command === 'storage_options') return { kind: 'files', supports_blocks: true };
     if (command === 'index_sizes') return [0, 0];
     if (command === 'local_snapshots') return {items:[{id:8, trash:false, files:1, created_ms:100, bytes:2048}]};
@@ -1419,7 +1425,8 @@ test('Windows 浏览器管理共享时不调用资源管理器，保留快照恢
   await ui.openRepoSettings(ui.state.activeRepoId);
   assert.ok(!commands.includes('explorer_view'));
   assert.equal(ui.byId('explorerPanel').hidden, true);
-  assert.equal(ui.byId('layoutPanel').hidden, true);
+  assert.equal(ui.byId('layoutPanel').hidden, false);
+  assert.equal(ui.byId('davRow').hidden, false);
   assert.equal(ui.byId('repoPathAction').textContent, '复制路径');
   await ui.byId('snapshotList').listeners.click();
   const labels = ui.byId('snapshotItems').children[0].children.map(el => el.textContent);
@@ -1468,6 +1475,7 @@ test('回收站的未完成删除可保全，保全前不得直接清理，失�
   const calls = [];
   let pending = true;
   ui.core.invoke = async (command,args) => {
+    if (command === 'service_plugins') return [];
     if (command === 'storage_options') return { block_store:true };
     if (command === 'index_sizes') return [0,0];
     if (command === 'local_snapshots') {
@@ -1770,6 +1778,56 @@ test('Windows 普通文件使用工作目录，断线只重连，不要求选择
   assert.match(el('explorerStatus').textContent, /12 个文件/);
 });
 
+test('Debian 分块创建需要确认，不选择 Windows 挂载目录', async () => {
+  const ui = desktop([], 'Win32', true);
+  const el = ui.byId;
+  el('newRepoPathInput').value = 'data';
+  el('createStorage').value = 'blocks';
+  el('createStorage').listeners.change();
+  const submit = () => el('share-setup-form').listeners.submit({ preventDefault() {} });
+  await submit();
+  assert.ok(!ui.calls.some(c => c.command === 'start_share'));
+  el('createBlockConsent').checked = true;
+  await submit();
+  assert.ok(!ui.calls.some(c => c.command === 'choose_folder'));
+  const create = ui.calls.find(c => c.command === 'start_share');
+  assert.equal(create.storage, 'blocks');
+  assert.equal(create.mount, undefined);
+});
+
+test('Windows 和 Debian 共享默认只读，切换仓库时清除密码', async () => {
+  for (const server of [true, false]) {
+    const ui = desktop([share('A', []), share('B', [])], 'Win32', server);
+    const el = ui.byId;
+    const changes = [];
+    ui.core.invoke = async (cmd, args) => {
+      if (cmd === 'storage_options') return { kind:'files', supports_blocks:true };
+      if (cmd === 'index_sizes') return [0, 0];
+      if (cmd === 'explorer_view') return {};
+      if (cmd === 'service_plugins') return [{ id:'org.rustsync.webdav', api_version:1 }];
+      if (cmd === 'service_command') {
+        assert.equal(args.plugin, 'org.rustsync.webdav');
+        assert.equal(args.id, 'A');
+        changes.push(args.change);
+        const grant = args.change.action === 'grant';
+        return { bind:'127.0.0.1:8443', users:grant ? [args.change] : [], password:grant ? 'once' : null };
+      }
+    };
+    await ui.openRepoSettings(ui.state.repos[0].id);
+    await el('davOpen').listeners.click();
+    assert.equal(el('davToggle').disabled, true);
+    el('davName').value = 'guest';
+    el('davRoot').value = 'docs';
+    await el('davAdd').listeners.click();
+    assert.equal(changes.at(-1).role, 'read');
+    assert.equal(changes.at(-1).root, 'docs');
+    assert.equal(el('davSecret').textContent, 'once');
+    await ui.openRepoSettings(ui.state.repos[1].id);
+    assert.equal(el('davSecret').textContent, '');
+    assert.equal(el('davPanel').hidden, true);
+  }
+});
+
 test('Windows 分块创建需要确认和独立挂载路径，取消选择不会提交', async () => {
   const ui = desktop([], 'Win32');
   const el = ui.byId;
@@ -1974,4 +2032,92 @@ test('安卓在文件分布明细按返回，先恢复原始滚动位置，再�
   assert.equal(dialog.scrollTop, 312);
   assert.equal(ui.androidBack(), true);
   assert.equal(dialog.open, false);
+});
+
+test('仓库设置只打开宿主提供且版本兼容的服务插件', async () => {
+  const ui = desktop([share('A', [])], 'Win32', false);
+  let catalog = [];
+  ui.core.invoke = async command => {
+    if (command === 'service_plugins') return catalog;
+    if (command === 'storage_options') return {kind:'files'};
+    if (command === 'index_sizes') return [0,0];
+    return {};
+  };
+  for (const api_version of [1, 2, null]) {
+    catalog = api_version ? [{id:'org.rustsync.webdav', api_version}] : [];
+    await ui.openRepoSettings(ui.state.activeRepoId);
+    assert.equal(ui.byId('davRow').hidden, api_version !== 1);
+  }
+});
+
+test('服务插件的延迟授权响应不能把密码显示在另一个仓库', async () => {
+  const ui = desktop([share('A', []), share('B', [])]);
+  let respond;
+  ui.core.invoke = async (command, args) => {
+    if (command === 'storage_options') return {kind:'files'};
+    if (command === 'index_sizes') return [0,0];
+    if (command === 'service_plugins') return [{id:'org.rustsync.webdav', api_version:1}];
+    if (command === 'service_command') {
+      if (args.change.action === 'grant') return new Promise(resolve => { respond = resolve; });
+      return {users:[], bind:'127.0.0.1:8443'};
+    }
+    return {};
+  };
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  await ui.byId('davOpen').listeners.click();
+  const pending = ui.byId('davAdd').listeners.click();
+  await ui.openRepoSettings(ui.state.repos[1].id);
+  respond({password:'late', users:[]});
+  await pending;
+  assert.equal(ui.byId('davSecret').textContent, '');
+  assert.equal(ui.byId('davPanel').hidden, true);
+});
+
+test('插件管理可从设置、侧栏打开并安装、停用、恢复、卸载视图', async () => {
+  const ui = desktop([share('A', [])], 'Win32');
+  const el = ui.byId;
+  const registry = {installed:{},disabled:[]};
+  ui.core.invoke = async (command,{request}) => {
+    assert.equal(command,'plugin_manager');
+    if (request.action === 'install') registry.installed[request.manifest.id] = request.manifest;
+    if (request.action === 'toggle') registry.disabled = request.enabled ? [] : [request.plugin];
+    if (request.action === 'remove') delete registry.installed[request.plugin];
+    return {services:[],registry,warnings:[]};
+  };
+  const click = async id => el(id).listeners.click();
+  const body = () => el('pluginBody').children[0];
+  await click('pluginSettings');
+  assert.ok(el('pluginDialog').open);
+  await click('pluginDiscover');
+  await body().children[0].children[2].listeners.click();
+  assert.match(el('pluginTitle').textContent,/安装 图片画廊/);
+  await body().children[1].children[1].listeners.click();
+  assert.equal(el('pluginShortcuts').children[0].textContent,'图片画廊');
+  await body().children[0].children[2].listeners.click();
+  assert.ok(el('pluginShortcuts').hidden);
+  await click('pluginNav');
+  await body().children[0].children[2].listeners.click();
+  assert.equal(el('pluginShortcuts').hidden,false);
+  await body().children[2].children[1].listeners.click();
+  await body().children[1].children[1].listeners.click();
+  assert.ok(el('pluginShortcuts').hidden);
+  assert.deepEqual(registry.installed,{});
+  const picker = el('pluginFile');
+  picker.files = [{size:4,text:async () => 'oops'}];
+  await picker.listeners.change();
+  assert.match(el('pluginNotice').textContent,/无法读取/);
+  picker.files = [{size:1024,text:async () => readFileSync(new URL('../examples/comic-reader.rsplugin',import.meta.url),'utf8')}];
+  await picker.listeners.change();
+  await body().children[1].children[1].listeners.click();
+  assert.equal(el('pluginShortcuts').children[0].textContent,'漫画翻页');
+});
+
+test('插件视图按扩展名过滤并支持页码、时间和大小排序', () => {
+  const files = [10,2,3].map(i => ({type:'file',path:i+'.jpg',ext:'jpg',size:i,modifiedMs:i===3?50:i}));
+  files.push({type:'folder',ext:'jpg'},{type:'file',ext:'js'});
+  for (const [sort,first] of [['path',2],['size',10],['recent',3]]) {
+    const list=matchFiles(files,{extensions:['jpg'],sort});
+    assert.equal(list.length,3);
+    assert.equal(list[0].size,first);
+  }
 });

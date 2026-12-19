@@ -1,0 +1,86 @@
+.plugin-nav {
+  display:flex; gap:8px; align-items:center; width:100%; padding:8px 12px;
+  border-radius:12px; font-size:12px; font-weight:500; text-align:left;
+  color:#64748b; overflow-wrap:anywhere;
+}
+.plugin-nav svg { width:16px;height:16px;color:#94a3b8 }
+.plugin-nav:hover { background:#94a3b81a }
+.dark .plugin-nav { color:#cbd5e1 }
+#pluginCount { margin-left:auto;font-variant-numeric:tabular-nums }
+#pluginShortcuts { padding:6px 8px; max-height:25vh;overflow:auto;border-top:1px solid #94a3b833 }
+#pluginShortcuts button:before { content:'';width:6px;height:6px;border-radius:50%;background:#e56c39;flex:none }
+#pluginDialog {
+  --surface:#fff;--paper:#f6f8fa;--ink:#172333;--muted:#58697d;--border:#dfe5ec;--accent:#bd4c1b;--tint:#ffefe5;
+  margin:auto;background:var(--surface);color:var(--ink);width:min(680px,95vw);max-height:90dvh;
+  border:1px solid var(--border);border-radius:18px;padding:0;font-size:13px;box-shadow:0 22px 100px #0f172a33;
+}
+.dark #pluginDialog {--surface:#111c2e;--paper:#0c1524;--ink:#f1f5f9;--muted:#adc0d6;--border:#2b394e;--accent:#ffae80;--tint:#44281c;color-scheme:dark}
+#pluginDialog[open] { display:flex;flex-direction:column;overflow:hidden }
+#pluginDialog::backdrop { background:#0b142460;backdrop-filter:blur(3px) }
+#pluginDialog [hidden] {display:none!important}
+#pluginDialog header,#pluginTabs,.plugin-head,.plugin-actions,.plugin-config {
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap
+}
+#pluginDialog header {padding:18px 20px 14px;flex:none}
+#pluginTitle {font-size:18px;font-weight:650;flex:1;min-width:0;overflow-wrap:anywhere}
+#pluginDialog :is(button,select,input) {font-size:12px;font-weight:500;border:1px solid var(--border);border-radius:9px;padding:7px 12px;background:var(--surface);color:var(--ink);max-width:100%}
+#pluginDialog button:hover:not(:disabled) {border-color:var(--accent);color:var(--accent)}
+#pluginDialog button:disabled {opacity:.45}
+#pluginDialog button.plugin-primary {background:#bc4619;color:white;border-color:transparent}
+#pluginDialog button.plugin-primary:hover:not(:disabled) {background:#9c3812;color:white}
+#pluginDialog .plugin-danger,#pluginDialog .plugin-error {color:#df4949}
+#pluginDialog #pluginClose {font-size:21px;line-height:1;padding:6px 9px;border:0;color:var(--muted)}
+#pluginTabs {padding:0 20px 12px;gap:4px}
+#pluginTabs button {border:0;color:var(--muted)}
+#pluginTabs button[aria-pressed=true] {background:var(--tint);color:var(--accent)}
+#pluginSearch {margin-left:auto;min-width:0;width:160px}
+#pluginNotice {padding:10px 20px;overflow-wrap:anywhere;color:var(--muted);white-space:pre-line}
+#pluginBody {padding:18px 20px;overflow:auto;background:var(--paper);border-top:1px solid var(--border);min-height:min(330px,45dvh);overscroll-behavior:contain}
+#pluginBody[inert] {opacity:.65}
+.plugin-card {border:1px solid var(--border);border-radius:14px;background:var(--surface);padding:18px;margin-bottom:12px;overflow-wrap:anywhere}
+.plugin-info {flex:1;min-width:60px}
+.plugin-info h3 {font-weight:650;font-size:15px}
+#pluginDialog small,.plugin-card p,.plugin-empty {color:var(--muted);font-size:12px;line-height:1.75}
+.plugin-card p {white-space:pre-line;margin-top:10px}
+.plugin-card p:first-child {margin-top:0}
+.plugin-icon {display:grid;place-items:center;background:var(--tint);color:var(--accent);border-radius:12px;width:40px;height:40px;font-weight:650;font-size:17px}
+#pluginDialog .plugin-switch {display:flex;align-items:center;gap:7px;border:0;padding:6px;color:var(--muted)}
+.plugin-switch:after {content:'';border-radius:20px;width:34px;height:20px;background:radial-gradient(circle at 10px 50%,white 7px,transparent 8px),#8896a9}
+.plugin-switch[aria-checked=true]:after {background:radial-gradient(circle at 24px 50%,white 7px,transparent 8px),#198367}
+.plugin-actions,.plugin-card .plugin-config {border-top:1px solid var(--border);margin-top:14px;padding-top:14px;justify-content:flex-end}
+.plugin-actions small,.plugin-card .plugin-config small:first-child {margin-right:auto}
+.plugin-config select {min-width:0;width:min(180px,100%)}
+.plugin-empty {padding:40px 0;text-align:center}
+#pluginDialog[data-page=app] {width:min(940px,96vw);height:90dvh}
+#pluginDialog[data-page=app] #pluginBody {flex:1}
+#pluginBody>.plugin-config {justify-content:center;margin-bottom:12px}
+.plugin-grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(124px,1fr));gap:10px}
+.plugin-list {display:grid;gap:6px}
+.plugin-list button {text-align:left;overflow-wrap:anywhere}
+.plugin-grid button {min-width:0}
+.plugin-grid button div {aspect-ratio:1;display:grid;place-items:center;overflow:hidden;background:var(--paper);border-radius:6px}
+.plugin-grid img {width:100%;height:100%;object-fit:contain}
+.plugin-grid span {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:7px}
+.plugin-reader {text-align:center;overflow-wrap:anywhere;user-select:text}
+.plugin-reader img {margin:12px auto;max-width:100%}
+.plugin-reader pre {white-space:pre-wrap;text-align:left;line-height:1.85;padding:16px;user-select:text}
+@media(max-width:520px) {
+  #pluginDialog header,#pluginBody {padding:12px}
+  #pluginTabs {padding:0 12px 12px}
+  #pluginSearch {width:100%;margin-top:4px}
+  .plugin-card {padding:12px}
+  .plugin-card .plugin-config small:first-child {width:100%}
+  .plugin-card .plugin-config select {flex:1}
+  #pluginDialog :is(button,select) {padding:7px 9px}
+}
+
+#pluginBody:has(.js-stage) {display:flex;flex-direction:column;gap:8px;padding:12px}
+#pluginBody>.js-tools {margin:0;flex:none}
+#pluginBody>.js-tools select {flex:1;max-width:48%;width:auto}
+.js-stage {flex:1;min-height:0;overflow:auto;isolation:isolate;contain:layout paint;outline-offset:-2px;overflow-wrap:anywhere;touch-action:pan-y pinch-zoom}
+.js-stage:focus {outline:none}
+.js-stage img {color:#d1d5db}
+#pluginDialog .js-stage button {border-color:transparent;padding:6px 10px}
+#pluginDialog .js-stage input[type=range] {padding:0;accent-color:#7ed6a5}
+#pluginDialog .js-stage button:hover:not(:disabled) {border-color:#a6e8bd}
+@media(max-width:540px){#pluginBody:has(.js-stage){padding:6px}#pluginDialog .js-stage button{padding:5px 8px}}

@@ -1,3 +1,5 @@
+import { pluginManager } from './plugins.mjs';
+import { webdavPanel } from './webdav.mjs';
 import { webBridge } from './web.mjs';
 import { openReview } from './review.mjs';
 import { createNotices } from './notices.mjs';
@@ -1262,16 +1264,21 @@ for (const scope of ['create', 'receive']) {
 }
 
 function resetStorageChoice(scope) {
-  byId(scope + 'StorageRow').hidden = !windowsStorage;
+  byId(scope + 'StorageRow').hidden = !windowsStorage && !bridge.server;
+  if (bridge.server) {
+    byId(scope + 'StorageInfo').textContent = '分块仓库可通过 WebDAV 访问，无需挂载目录。切换存储类型需要重建仓库。';
+    byId(scope + 'BlockInfo').textContent = '经校验的工作文件会转为分块并从原路径移除。请先备份，并预留额外空间。';
+  }
   byId(scope + 'Storage').value = 'files';
   byId(scope + 'BlockNotice').hidden = true;
   byId(scope + 'BlockConsent').checked = false;
 }
 
 async function storageChoice(scope) {
-  if (!windowsStorage) return {};
+  if (!windowsStorage && !bridge.server) return {};
   if (byId(scope + 'Storage').value !== 'blocks') return { storage: 'files' };
   if (!byId(scope + 'BlockConsent').checked) throw new Error('请先阅读并确认原文件转换提示。');
+  if (bridge.server) return { storage: 'blocks' };
   const mount = await invoke('choose_folder', { receiving: false, explorer: true });
   return mount ? { storage: 'blocks', mount } : null;
 }
@@ -1483,7 +1490,7 @@ function displayLayout(options) {
   const kind = layoutKind(options);
   const packed = kind === 'blocks';
   byId('repoPathAction').textContent = state.server || state.android || packed ? '复制路径' : '打开目录';
-  byId('layoutPanel').hidden = state.server || !options.supports_blocks;
+  byId('layoutPanel').hidden = !options.supports_blocks;
   byId('repoStorageKind').value = options.rebuilding || kind;
   displayHistoryMethod(options);
   renderExplorerMode(options, storageView?.explorer);
@@ -1498,7 +1505,8 @@ function showLayoutWarning(options) {
   byId('layoutApply').textContent = options.rebuilding ? '继续重建' : '确认重建';
   byId('layoutHeading').textContent = (options.rebuilding ? '重建尚未完成，继续转换为' : '从' + layoutNames[layoutKind(options)] + '切换为') + layoutNames[target];
   byId('layoutWarning').textContent = '大型仓库可能需要数小时。请先备份并完成同步，为文件、版本历史和临时副本预留足够空间，可能需要原数据的数倍。重建期间暂停同步，请勿编辑文件、移动目录或退出应用。已有历史也将转换，版本仍可恢复。' +
-    (target === 'blocks' ? '转换后将移除已验证的工作文件，使用独立的空目录挂载访问。' :
+    (state.server ? (target === 'blocks' ? '转换后将移除已验证的工作文件，可通过 WebDAV 访问。' : '将还原本地文件。') :
+      target === 'blocks' ? '转换后将移除已验证的工作文件，使用独立的空目录挂载访问。' :
       '将还原本地文件并断开分块挂载，原挂载目录可能保留下载副本。');
 }
 byId('repoStorageKind').addEventListener('change', () => showLayoutWarning(storageView.options));
@@ -1512,7 +1520,7 @@ byId('layoutApply').addEventListener('click', async () => {
   const status = byId('layoutStatus');
   try {
     let mount;
-    if (target === 'blocks' && !view.options.rebuilding) {
+    if (!state.server && target === 'blocks' && !view.options.rebuilding) {
       if (view.explorer?.path && !view.explorer.automatic) throw new Error('请先关闭现有的只读按需浏览目录，再选择空目录。');
       mount = await invoke('choose_folder', { receiving: false, explorer: true });
       if (!mount || storageView !== view || state.settingsScope !== 'repo') return;
@@ -1593,6 +1601,36 @@ function openFileHistory(id, compare = false) {
   if (found?.item.type === 'file') return reviewFile(found.repo.backendId, found.item.path, null, compare);
 }
 
+const servicePanels = [webdavPanel({ byId, document, navigator, notices, toasts, copySetting })];
+const plugins = pluginManager({
+  cardBlob,
+  byId, document, invoke, state, panels: servicePanels, closeDrawers, files: collectAllFiles, formatBytes,
+  async configure(id, panel) {
+    await openRepoSettings(id);
+    if (state.settingsScope === 'repo' && state.activeRepoId === id) await panel.configure();
+  },
+});
+let serviceRequest = 0;
+window.clearServiceSettings = () => {
+  serviceRequest++;
+  for (const panel of servicePanels) panel.clear();
+};
+
+async function loadServices(view) {
+  const request = serviceRequest;
+  try {
+    const catalog = await invoke('service_plugins');
+    if (request !== serviceRequest || storageView !== view) return;
+    for (const panel of servicePanels) {
+      if (catalog?.some(plugin => plugin.id === panel.id && plugin.api_version === panel.apiVersion)) {
+        panel.show(change => invoke('service_command', { id: view.id, plugin: panel.id, change }));
+      }
+    }
+  } catch (error) {
+    if (request === serviceRequest && storageView === view) notices.error('读取服务插件失败', error);
+  }
+}
+
 async function openRepoSettings(repoId, historyPath = null) {
   const repo = state.repos.find(item => item.id === repoId);
   if (!repo) return;
@@ -1600,6 +1638,7 @@ async function openRepoSettings(repoId, historyPath = null) {
   selectRepo(repoId);
   releaseComparison();
   const view = storageView = { id: repo.backendId, sizesRequest: 0, historyPath };
+  window.clearServiceSettings();
   byId('snapshotPanel').hidden = true;
   byId('snapshotItems').replaceChildren();
   for (const id of snapshotControls) byId(id).disabled = false;
@@ -1619,7 +1658,7 @@ async function openRepoSettings(repoId, historyPath = null) {
   byId('storageSaveStatus').textContent = '正在读取设置…';
   const history = historyPath ? showHistory(view) : null;
   try {
-    const [options] = await Promise.all([invoke('storage_options', { id: view.id }), readIndexSizes(view)]);
+    const [options] = await Promise.all([invoke('storage_options', { id: view.id }), readIndexSizes(view), loadServices(view)]);
     if (storageView !== view) return;
     view.options = { ...view.options, ...options };
     displayStorageOptions(options);
@@ -2423,6 +2462,7 @@ async function initialize() {
     const view = localStorage.getItem('rustsync-file-view');
     if (['list', 'tiles', 'grid'].includes(view)) state.fileView = view;
     void reportStartupIssues();
+    void plugins.refresh();
     await Promise.all([loadFolders(), sampleTransfers()]);
     setInterval(async () => {
       if (readingTransfers) return;

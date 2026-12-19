@@ -1434,6 +1434,7 @@
     }
 
     function showSettings(scope) {
+      if (scope !== 'repo') window.clearServiceSettings?.();
       closeDrawers();
       state.settingsScope = scope;
       document.body.classList.add('in-settings');
@@ -1448,6 +1449,7 @@
     }
 
     function closeSettings() {
+      window.clearServiceSettings?.();
       window.releaseSnapshotComparison?.();
       state.settingsScope = null;
       document.body.classList.remove('in-settings');

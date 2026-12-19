@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="prototype.css">
   <link rel="stylesheet" href="notifications.css">
   <link rel="stylesheet" href="review.css">
+  <link rel="stylesheet" href="plugins.css">
   <script defer src="assets/diff.min.js"></script>
   <script defer src="assets/lucide.min.js"></script>
   <script defer src="coverage.js"></script>
@@ -102,8 +103,12 @@
 
       <div id="repoListContainer" class="flex-1 overflow-y-auto px-2 space-y-1"></div>
 
+      <div id="pluginShortcuts" hidden></div>
       <!-- 底部设置入口 -->
       <div class="p-2 border-t border-slate-200/80 dark:border-slate-800">
+        <button id="pluginNav" class="plugin-nav">
+          <i data-lucide="puzzle"></i>插件管理<span id="pluginCount"></span>
+        </button>
         <button
           id="settingsNavBtn"
           data-on-click="openAppSettings()"
@@ -343,6 +348,13 @@
         </nav>
         <div id="settingsScrollContainer" class="flex-1 overflow-y-auto px-6 py-6">
           <div data-settings-scope="app" hidden class="max-w-3xl mx-auto space-y-6">
+            <section aria-labelledby="pluginHeading">
+              <div class="settings-heading"><i data-lucide="puzzle" class="w-4 h-4"></i><h2 id="pluginHeading">插件管理</h2></div>
+              <div class="settings-card setting-row">
+                <span>应用与共享服务<small id="pluginSummary" class="block">管理插件、安装本地文件和配置仓库服务</small></span>
+                <button class="settings-button" id="pluginSettings">管理插件</button>
+              </div>
+            </section>
             <section aria-labelledby="networkSettingsHeading">
               <div class="settings-heading">
                 <i data-lucide="radio" class="w-4 h-4"></i><h2 id="networkSettingsHeading">网络监听</h2>
@@ -451,6 +463,49 @@
                       <option value="full">始终同步全部文件</option>
                       <option value="selective">选择性同步（按需下载）</option>
                     </select>
+                  </div>
+                  <div id="davRow" class="setting-row" hidden>
+                    <span>WebDAV 共享<small>内置服务插件 · 通过 HTTPS 访问本仓库。默认关闭，暂停同步时停止服务。</small></span>
+                    <button type="button" id="davOpen" class="settings-button">管理共享</button>
+                  </div>
+                  <div id="davPanel" hidden>
+                    <div class="setting-row setting-field">
+                      <label for="davBind">监听地址<small>每个仓库使用独立端口。127.0.0.1 仅限本机，局域网访问请填写本机局域网 IP 和端口。</small></label>
+                      <input class="field-input" id="davBind" placeholder="127.0.0.1:8443" />
+                    </div>
+                    <div class="setting-row">
+                      <span id="davStatus" role="status" class="break-all select-all"></span>
+                      <button type="button" id="davToggle" class="settings-button"></button>
+                    </div>
+                    <div class="setting-row" id="davTls" hidden>
+                      <span class="min-w-0">核对自签名证书 SHA-256<small id="davFingerprint" class="font-mono break-all select-all"></small></span>
+                      <button type="button" class="settings-button" id="davCert">复制 PEM</button>
+                    </div>
+                    <div id="davUsers"></div>
+                    <div class="setting-row setting-field">
+                      <label for="davName">新账号<small>为 WebDAV 单独生成密码。</small></label>
+                      <input id="davName" class="field-input" autocomplete="off" maxlength="64" placeholder="例如 reader" />
+                    </div>
+                    <div class="setting-row setting-field">
+                      <label for="davRoot">授权目录<small>使用仓库相对路径，留空共享整个仓库。</small></label>
+                      <input id="davRoot" class="field-input" placeholder="例如 项目/文档" />
+                    </div>
+                    <div class="setting-row setting-field">
+                      <label for="davRole">访问权限<small>修改和删除会同步到所有设备。读写包含覆盖和移动。</small></label>
+                      <select class="field-input" id="davRole">
+                        <option value="read">只读</option>
+                        <option value="write">读写</option>
+                        <option value="manage">读写和删除</option>
+                      </select>
+                    </div>
+                    <div class="setting-row">
+                      <span id="davMessage" role="status"></span>
+                      <button type="button" class="settings-button settings-apply" id="davAdd">添加账号</button>
+                    </div>
+                    <div class="setting-row layout-caution" id="davSecretRow" hidden>
+                      <span class="min-w-0">密码仅显示这一次，请立即保存<small id="davSecret" class="font-mono break-all select-all"></small></span>
+                      <button type="button" class="settings-button" id="davCopy">复制密码</button>
+                    </div>
                   </div>
                   <label class="setting-toggle">
                     <span>保留被远端删除的文件<small>全设备删除时也保留本机副本。使用分块存储时进入本机回收站，否则归档到 .RustSync/backup。关闭后不再生成新备份。</small></span>
@@ -628,6 +683,23 @@
     </aside>
   </div>
 
+  <dialog id="pluginDialog" aria-labelledby="pluginTitle">
+    <header>
+      <button id="pluginBack" hidden aria-label="返回插件管理">‹ 返回</button>
+      <h2 id="pluginTitle">插件管理</h2>
+      <button id="pluginInstall" class="plugin-primary">＋ 从文件安装</button>
+      <input id="pluginFile" type="file" accept=".rsplugin,.json,.js,text/javascript,application/javascript" hidden />
+      <button id="pluginClose" aria-label="关闭插件管理">×</button>
+    </header>
+    <nav id="pluginTabs" aria-label="插件分类">
+      <button id="pluginInstalled">已安装</button>
+      <button id="pluginDiscover">可安装</button>
+      <input id="pluginSearch" type="search" placeholder="搜索插件" aria-label="搜索插件">
+    </nav>
+    <p id="pluginNotice" role="status" hidden></p>
+    <div id="pluginBody"></div>
+  </dialog>
+
   <!-- 右键上下文菜单 -->
   <button id="menuShade" hidden aria-label="关闭操作菜单" data-on-click="closeContextMenu()"></button>
   <div id="contextMenu" class="hidden fixed z-50 w-52 bg-white dark:bg-slate-900 rounded-xl shadow-xl border border-slate-200 dark:border-slate-800 py-1.5 text-xs"></div>
@@ -654,9 +726,9 @@
           <option value="files">普通文件 · 时间戳历史副本</option>
           <option value="blocks">分块存储 · 去重与差异历史</option>
         </select>
-        <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">普通文件会自动将本机目录注册为 Windows 云文件目录。切换存储类型需要重建仓库，可能耗时数小时。</p>
+        <p id="receiveStorageInfo" class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">普通文件会自动将本机目录注册为 Windows 云文件目录。切换存储类型需要重建仓库，可能耗时数小时。</p>
         <div id="receiveBlockNotice" class="layout-caution" hidden>
-          <p>下一步请选择独立的本地空目录作为挂载目录。原目录里的同步文件经校验后会转为分块，只在挂载目录打开和编辑。请先备份，并预留额外空间。</p>
+          <p id="receiveBlockInfo">下一步请选择独立的本地空目录作为挂载目录。原目录里的同步文件经校验后会转为分块，只在挂载目录打开和编辑。请先备份，并预留额外空间。</p>
           <label class="flex gap-2 items-center mt-2"><input type="checkbox" id="receiveBlockConsent">我已了解并同意转换原文件</label>
         </div>
       </div>
@@ -721,9 +793,9 @@
           <option value="files">普通文件 · 时间戳历史副本</option>
           <option value="blocks">分块存储 · 去重与差异历史</option>
         </select>
-        <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">普通文件会自动将本机目录注册为 Windows 云文件目录。切换存储类型需要重建仓库，可能耗时数小时。</p>
+        <p id="createStorageInfo" class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">普通文件会自动将本机目录注册为 Windows 云文件目录。切换存储类型需要重建仓库，可能耗时数小时。</p>
         <div id="createBlockNotice" class="layout-caution" hidden>
-          <p>下一步请选择独立的本地空目录作为挂载目录。原目录里的同步文件经校验后会转为分块，只在挂载目录打开和编辑。请先备份，并预留额外空间。</p>
+          <p id="createBlockInfo">下一步请选择独立的本地空目录作为挂载目录。原目录里的同步文件经校验后会转为分块，只在挂载目录打开和编辑。请先备份，并预留额外空间。</p>
           <label class="flex gap-2 items-center mt-2"><input type="checkbox" id="createBlockConsent">我已了解并同意转换原文件</label>
         </div>
       </div>

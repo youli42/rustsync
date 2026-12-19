@@ -127,6 +127,67 @@ sudo mountpoint -q "$disk" && sudo install -d -o rustsync -g rustsync -m 0700 "$
 
 管理页面位于 `https://<服务器内网IP>:8484/`。先核验自签名证书，再用服务器上 `/etc/rustsync/token` 中的管理令牌登录。仅向受信任的网络开放管理端口。
 
+### 插件管理
+
+从左侧栏的 **插件管理** 或 **软件设置 → 插件管理 → 管理插件** 进入。桌面和 Android 管理本机插件，Web 页面管理所连接服务器的插件，所有管理端共用服务器配置。插件不会随同步仓库传播。
+
+- **已安装** 显示全局开关。停用 WebDAV 会停止所有仓库的监听并保留账号和证书。重新启用后按保存的配置恢复，已暂停的仓库除外。选择仓库并点击“配置仓库”可以管理单个共享。Windows 桌面端和 Linux 服务端内置 WebDAV，Android 暂无此服务。内置插件可以停用，无法卸载。
+- **可安装** 提供离线示例“墨页 · 漫画阅读器”、“图片画廊”和“文档速览”。点击“安装”，核对视图和访问范围后确认。侧栏立即显示启用的应用，打开后选择仓库和视图。文档预览沿用 32 KiB 上限，图片使用现有缩略图或原件预览。停用会隐藏入口，卸载会删除本机插件定义并保留仓库文件。
+- **从文件安装** 支持单文件 JavaScript（`.js`）和 JSON 视图包（`.rsplugin` 或 `.json`），均使用 UTF-8，最大 64 KiB。SDK 3 可确认覆盖同 ID 的脚本插件，保留开关和进度。卸载 JS 插件会清除当前浏览器或设备上的该插件进度。仅安装来源可信的脚本。
+
+#### JavaScript 插件（SDK 3 与 API 2）
+
+新版接口、权限表、分块读取和自定义组件示例见 [插件开发指南](docs/plugin-sdk.md)。[小说阅读器](examples/text-reader.js)、[音频播放器](examples/audio-player.js) 和 [媒体资源墙](examples/media-wall.js) 可直接从文件安装。
+
+选择“可安装 → 墨页 · 漫画阅读器 → 安装并启用”，也可以导入 [ink-reader.js](examples/ink-reader.js)。从侧栏打开，选择仓库、图片文件夹。每个文件夹是一本漫画，支持单页和双页、左右阅读方向、适宽和整页、目录、滑动和方向键。进度按插件、仓库、目录在本机记录。仅显示已有预览或可读取的图片，远程缩略图不等于原图。也可选择本机 CBZ、CBR、ZIP 或 RAR 并点击“打开漫画”。旧版墨页可在已安装列表更新。
+
+插件首行以 `// @rustsync ` 声明元数据，以下为兼容的 API 2，后续代码定义 `createPlugin(context)`，返回同步事件处理函数。下例可另存为 `first.js` 直接导入。
+
+```js
+// @rustsync {"api_version":2,"id":"example.first","name":"看图","version":"1.0","description":"点击切换图片"}
+function createPlugin({files, saved}) {
+  let i = files.findIndex(f => f.name === saved?.name);
+  if (i < 0) i = 0;
+  return event => {
+    if (event.id === 'next') i = (i + 1) % files.length;
+    const f = files[i];
+    return {save:{name:f.name}, ui:{tag:'div', children:[
+      {tag:'button', text:'下一张', action:'next'},
+      {tag:'img', file:f.index, title:f.name, style:{width:'100%'}}
+    ]}};
+  };
+}
+```
+
+- 宿主提供当前目录名 `folder`、目录内图片信息 `files`（index、name、size、modified）及上次返回的 `saved`。不传绝对路径和图片字节。换目录、退出或关闭时销毁 Worker。脚本顶层还会在安装检查时由临时 QuickJS 实例求值。
+- 事件包括 `{type:'start'}`、`{type:'action',id,value}`、`{type:'key',key}` 和 `{type:'swipe',direction}`。每次返回 `{ui,save?}`。界面可组合 div、span、p、strong、h3、small、button、img、range、select。字段包括 text、title、children、action、disabled、style。range 使用 min/max/value，select 使用 options 和选项下标 value，img 使用 file 下标和可选 thumbnail。样式白名单见 `desktop-ui/js-plugin.mjs`。
+- 引擎和漫画示例随应用离线发布，修改 `scripts/plugin-worker.mjs` 或示例后运行 `npm run build:ui`。脚本在独立 Worker 的 QuickJS/WASM 中运行，无法直接访问 DOM、Tauri、网络、任意路径或其他插件。宿主负责渲染和读取图片。单次运算预算 350 ms，QuickJS 堆限制 32 MiB。单屏限 450 个节点、两张原图、总计 30 张图片。单条进度最多 8192 个 JSON 字符，每插件最多保留 100 个目录、总计 131072 个字符。
+
+#### JSON 视图插件（API 1）
+
+可参考 [漫画翻页示例](examples/comic-reader.rsplugin)。每个包使用小写反向域名 ID，允许数字和连字符，保留 `org.rustsync.*`。提供 `api_version: 1`、`name`、`version`、`description` 和 1–8 个 `views`。每个视图用 `name` 命名，用 `extensions` 指定 1–64 个不含点的小写扩展名。布局 `layout` 可选 `gallery`（缩略图）、`list`（路径列表）、`reader`（逐页预览），排序 `sort` 可选 `path`（自然页码）、`recent`（最近修改）、`size`（从大到小）。宿主渲染全部视图，包本身不获得文件句柄或网络权限。每个宿主最多安装 64 个视图插件。
+
+`plugin_manager` 接收 `request`，操作为 `list`、`install`（manifest）、`toggle`（plugin、enabled）、`remove`（plugin）。宿主保存 `plugins.installed` 与 `plugins.disabled`。仓库设置通过 `service_plugins` 获取启用且版本兼容的服务。服务命令示例为 `service_command` 参数 `{"id":"<仓库 ID>","plugin":"org.rustsync.webdav","change":{"action":"status"}}`。配置位于本机 `services[仓库 ID][插件 ID]`，旧 `webdav[仓库 ID]` 配置读取时迁移，下次保存写入新格式。保管好含私钥的宿主配置备份。
+
+新内置服务在 `src/services.rs` 按平台注册 `Service<H>`，提供描述符、运行状态、配置判断、恢复、停止和命令处理。前端在 `desktop-ui/app.mjs` 的 `servicePanels` 注册配置面板。新增视图布局要同步扩展 `src/plugins.rs` 和 `desktop-ui/plugins.mjs`。API 2 的脚本通过受限界面桥扩展，不能注册原生服务。
+
+### WebDAV 共享
+
+Windows 桌面端和 Debian 管理页面均可在 **仓库设置 → 常规与存储 → WebDAV 共享** 中启用。默认关闭，普通文件和分块仓库共用相同的文件视图。Debian 使用分块存储时无需挂载，转换前请备份工作目录并预留重建空间。
+
+1. 点击“管理共享”，添加专用账号。授权目录填写仓库内已有的相对路径，例如 `项目/设计`，留空表示整个仓库。账号只能看到该路径下的内容。授权跟随路径，目录改名后请撤销旧账号并重新授权。
+2. 默认只读。读写还允许新建目录、上传、覆盖、改名和移动。“读写和删除”可删除整个子树，变更会同步到其他设备。立即保存仅显示一次的随机密码，丢失后请撤销并重新创建账号。
+3. 指定本机 IP 和独立端口，例如 `127.0.0.1:8443` 仅供本机使用。局域网访问时填写本机局域网地址，限制防火墙访问范围。开启共享后，复制 PEM 到客户端，核对 SHA-256 指纹并信任该证书。更改地址前先关闭共享，重新开启后重新核对证书。
+4. 在客户端用显示的 HTTPS 地址和专用账号登录。例如将 PEM 保存为 `dav.pem` 后，可用下列命令列目录，密码按提示输入。
+
+```sh
+curl --cacert dav.pem --user reader -X PROPFIND -H 'Depth: 1' https://127.0.0.1:8443/
+```
+
+支持 OPTIONS、PROPFIND（深度 0 或 1）、GET、HEAD、PUT、MKCOL、MOVE 和 DELETE。支持范围读取和 ETag，编辑时建议带上 `If-Match`。MOVE 不覆盖已有目标，不提供 LOCK、COPY 或分段写入。依赖锁或使用临时文件覆盖原文件的客户端可能需要另存再上传。
+
+写入需要本机有完整的已有版本。遇到冲突请先同步或下载文件，刷新后再编辑。普通文件删除时保留在本机 `.RustSync/backup`，分块文件进入回收站。暂停同步会停用共享，恢复同步会尝试重新监听。撤销最后一个账号会关闭共享。管理令牌、配对码和 WebDAV 密码分别使用，仓库内不会同步这些账号或证书私钥。
+
 ## 注意事项与排查
 
 - **移除离线设备。** 展开侧栏共享的设备列表，点离线设备旁的「移除」并确认。仅清理本机在该共享中缓存的连接地址和文件清单，文件、版本和其他共享不受影响。此操作不会撤销访问权限，设备重新建立经验证的连接后会再次显示。

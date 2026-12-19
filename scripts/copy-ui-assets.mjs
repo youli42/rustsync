@@ -19,3 +19,17 @@ for (const [family, sizes] of [['inter', [400, 500, 600, 700]], ['jetbrains-mono
 
 await copyFile(new URL('diff/dist/diff.min.js', modules), new URL('diff.min.js', output));
 await copyFile(new URL('diff/LICENSE', modules), new URL('diff-LICENSE.txt', output));
+
+// Embed the engine and example so installed plugins work without a CDN.
+const { build } = await import('esbuild');
+const { fileURLToPath } = await import('node:url');
+await build({
+  entryPoints: [fileURLToPath(new URL('plugin-worker.mjs', import.meta.url))],
+  platform: 'browser', external: ['fs'], format: 'iife', bundle: true, minify: true, target: 'es2020',
+  outfile: fileURLToPath(new URL('plugin-worker.js', output)),
+});
+for (const name of ['quickjs-emscripten-core', '@jitl/quickjs-singlefile-cjs-release-sync']) {
+  await copyFile(new URL(name+'/LICENSE', modules), new URL(name.split('/').pop()+'-LICENSE.txt', output));
+}
+const example = await readFile(new URL('../examples/ink-reader.js',import.meta.url),'utf8');
+await writeFile(new URL('reader-source.mjs',output),'export default '+JSON.stringify(example)+';\n');
