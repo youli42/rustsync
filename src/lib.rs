@@ -10,10 +10,13 @@ mod network;
 mod peer;
 mod presence;
 mod rename;
+pub mod services;
 mod share_code;
 pub mod snapshots;
 mod storage;
 mod thumbnail;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod webdav;
 pub use storage::{Availability, IndexQuality, StorageKind, StorageOptions};
 mod index_task;
 pub use index_task::IndexProgress;

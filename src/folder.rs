@@ -3,6 +3,8 @@ mod cloud_install;
 mod directories_sync;
 mod external;
 mod layout;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod resources;
 mod view;
 use crate::StorageKind;
 use std::{

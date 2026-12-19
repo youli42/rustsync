@@ -112,13 +112,16 @@ pub(crate) fn move_new(
         "源路径已变更"
     );
     ensure!(absent(root, destination)?, "目标名称已存在");
-    let parent = Path::new(source).parent().unwrap();
-    let parent = if parent.as_os_str().is_empty() {
-        root.try_clone()?
-    } else {
+    let open_parent = |name: &str| -> Result<Dir> {
+        let parent = Path::new(name).parent().unwrap();
+        if parent.as_os_str().is_empty() {
+            return Ok(root.try_clone()?);
+        }
         ensure!(root.canonicalize(parent)? == parent, "父目录已改变");
-        root.open_dir(parent)?
+        Ok(root.open_dir(parent)?)
     };
+    let parent = open_parent(source)?;
+    let target = open_parent(destination)?;
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -140,7 +143,7 @@ pub(crate) fn move_new(
             return Err(io::Error::last_os_error().into());
         }
         // Keep the parent handle open until after MoveFileW.
-        drop(parent);
+        drop((parent, target));
     }
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
@@ -150,7 +153,7 @@ pub(crate) fn move_new(
         rustix::fs::renameat_with(
             &parent,
             from,
-            &parent,
+            &target,
             to,
             rustix::fs::RenameFlags::NOREPLACE,
         )?;
@@ -162,13 +165,13 @@ pub(crate) fn move_new(
         target_vendor = "apple"
     )))]
     {
-        let _ = (parent, directory);
+        let _ = (parent, target, directory);
         return Err(io::Error::new(io::ErrorKind::Unsupported, "此平台暂不支持安全改名").into());
     }
     Ok(())
 }
 
-fn digest(files: &BTreeMap<String, String>) -> Result<String> {
+pub(crate) fn digest(files: &BTreeMap<String, String>) -> Result<String> {
     Ok(blake3::hash(&serde_json::to_vec(files)?)
         .to_hex()
         .to_string())
@@ -176,7 +179,7 @@ fn digest(files: &BTreeMap<String, String>) -> Result<String> {
 
 // The normal scanner can skip unreadable entries. Renames must fail closed:
 // every local file, including untracked children, must match the signed index.
-fn tree_digest(root: &Dir, base: &str) -> Result<String> {
+pub(crate) fn tree_digest(root: &Dir, base: &str) -> Result<String> {
     let mut pending = vec![base.to_owned()];
     let mut files = BTreeMap::new();
     while let Some(path) = pending.pop() {
@@ -281,6 +284,16 @@ pub(crate) fn execute_batch(
     directory: &Path,
     moves: &[(&str, &str, Option<&str>)],
 ) -> Result<()> {
+    let _guard = Catalog::lock_replication(&receiver.state)?;
+    let _sync = Catalog::lock_sync(&receiver.state)?;
+    execute_locked(receiver, directory, moves)
+}
+
+pub(crate) fn execute_locked(
+    receiver: &Receiver,
+    directory: &Path,
+    moves: &[(&str, &str, Option<&str>)],
+) -> Result<()> {
     let mut endpoints = std::collections::BTreeSet::new();
     for &(from, to, _) in moves {
         validate(from, to)?;
@@ -300,8 +313,6 @@ pub(crate) fn execute_batch(
         );
     }
     let state = &receiver.state;
-    let _guard = Catalog::lock_replication(state)?;
-    let _sync = Catalog::lock_sync(state)?;
     let catalog = Catalog::open(state)?;
     recover(&catalog, state, directory)?;
     let (peer, replica) = catalog.replica_owner()?.context("没有可用的文件夹")?;

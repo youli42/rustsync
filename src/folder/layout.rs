@@ -280,7 +280,7 @@ fn verify_block_head(db: &rusqlite::Connection, entry: &FileEntry) -> Result<()>
     Ok(())
 }
 
-fn ensure_body(state: &Path, entry: &FileEntry, mut file: File) -> Result<()> {
+pub(super) fn ensure_body(state: &Path, entry: &FileEntry, mut file: File) -> Result<()> {
     let cache = state.join("cache");
     fs::create_dir_all(&cache)?;
     ensure!(cache.canonicalize()? == cache, "缓存目录路径异常");
@@ -395,19 +395,27 @@ impl FolderReplica {
         &self,
         path: &str,
         expected: Option<&str>,
-        mut file: File,
+        file: File,
     ) -> Result<String> {
-        use crate::catalog::{FileTimestamp, FileTimestamps};
         crate::catalog::validate_path(path)?;
         let state = &self.receiver.state;
         let _replication = Catalog::lock_replication(state)?;
         let _sync = Catalog::lock_sync(state)?;
+        view::packed(&Catalog::open(state)?)?;
+        self.commit_file_locked(path, expected, file, None)
+    }
+
+    pub(super) fn commit_file_locked(
+        &self,
+        path: &str,
+        expected: Option<&str>,
+        mut file: File,
+        plain: Option<&Dir>,
+    ) -> Result<String> {
+        use crate::catalog::{FileTimestamp, FileTimestamps};
+        let state = &self.receiver.state;
         let mut cat = Catalog::open(state)?;
         let saved = cat.load_storage()?;
-        ensure!(
-            saved.kind == Some(StorageKind::Blocks) && saved.rebuilding.is_none(),
-            "分块存储尚未就绪"
-        );
         let (peer, replica) = cat.replica_owner()?.context("未连接本机仓库")?;
         ensure!(peer.is_repository(), "需要 RS3 仓库");
         directories_sync::check_file_path(&cat.member_view()?, path)?;
@@ -442,10 +450,27 @@ impl FolderReplica {
         };
         entry.validate()?;
         file.rewind()?;
+        // Finish staging before publishing. A short write (e.g. a full disk)
+        // must not advance the signed index or remove the working copy.
+        let staged = if let Some(root) = plain
+            && old != Some(&hash)
+        {
+            let (mut temp, _) = temporary_slot(root, &self.directory, "staging")?;
+            blocks::copy_checked(file.try_clone()?, temp.as_file_mut(), &hash, entry.size)?;
+            apply_times(temp.as_file(), &entry)?;
+            temp.as_file().sync_all()?;
+            file.rewind()?;
+            Some(temp)
+        } else {
+            None
+        };
         if old != Some(&hash) {
             // Publish only after a verified body exists; a crash before
             // compaction can recover from the serving cache.
             ensure_body(state, &entry, file.try_clone()?)?;
+            if let Some(root) = plain {
+                ensure!(hash_file(root, path)?.as_deref() == old, "本机文件已变化");
+            }
             publish_locked(
                 &self.receiver,
                 BTreeMap::from([(path.to_owned(), Some(entry.clone()))]),
@@ -454,9 +479,19 @@ impl FolderReplica {
         }
         file.rewind()?;
         let mut db = blocks::open(state)?;
-        blocks::record(&mut db, &entry, file, saved.options.history_limit)?;
+        if let Some(root) = plain {
+            if let Some(temp) = staged {
+                if let Some(old) = old {
+                    remove_verified(root, state, path, old)?;
+                }
+                temp.persist_noclobber(self.directory.join(path))?;
+            }
+            blocks::save_head(&mut db, &entry, None, saved.options.history_limit)?;
+        } else {
+            blocks::record(&mut db, &entry, file, saved.options.history_limit)?;
+            verify_block_head(&db, &entry)?;
+        }
         cat.accept_local_copies(std::slice::from_ref(&entry))?;
-        verify_block_head(&db, &entry)?;
         Ok(hash)
     }
 }
