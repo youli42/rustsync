@@ -91,6 +91,12 @@ impl Preferences {
         }
         self.services
             .retain(|id, _| self.repositories.contains_key(id));
+        self.plugins.migrate_bundled();
+        for id in self.services.values().flat_map(|settings| settings.keys()) {
+            if !self.plugins.disabled.contains(id) {
+                self.plugins.enabled_builtins.insert(id.clone());
+            }
+        }
     }
 }
 
@@ -419,7 +425,9 @@ async fn plugin_manager(
         }
         services.push(serde_json::json!({"descriptor":desc,"enabled":enabled,"configured":configured,"running":running}));
     }
-    Ok(serde_json::json!({"services":services,"registry":registry,"warnings":warnings}))
+    Ok(
+        serde_json::json!({"services":services,"registry":registry,"bundled":rustsync::plugins::bundled(),"warnings":warnings}),
+    )
 }
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
@@ -439,8 +447,7 @@ async fn plugin_open(
         let prefs = desktop.preferences.lock().unwrap();
         prefs
             .plugins
-            .installed
-            .get(&plugin)
+            .manifest(&plugin)
             .filter(|m| {
                 m.api_version == 3 && prefs.plugins.enabled(&plugin) && m.extensions.contains(&ext)
             })

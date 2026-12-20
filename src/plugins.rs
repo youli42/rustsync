@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Registry {
+    pub enabled_builtins: BTreeSet<String>,
     pub disabled: BTreeSet<String>,
     pub installed: BTreeMap<String, Manifest>,
 }
@@ -131,9 +132,56 @@ pub enum Request {
     Toggle { plugin: String, enabled: bool },
 }
 
+pub fn bundled() -> &'static [Manifest] {
+    static APPS: std::sync::LazyLock<Vec<Manifest>> = std::sync::LazyLock::new(|| {
+        let mut apps: Vec<Manifest> =
+            serde_json::from_str(include_str!("bundled-views.json")).unwrap();
+        let source = include_str!("../examples/ink-reader.js");
+        let mut reader: Manifest = serde_json::from_str(
+            source
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("// @rustsync ")
+                .unwrap(),
+        )
+        .unwrap();
+        reader.javascript = Some(source.replace("\r\n", "\n"));
+        apps.push(reader);
+        for app in &apps {
+            app.validate().expect("invalid bundled plugin");
+        }
+        apps
+    });
+    &APPS
+}
+
 impl Registry {
+    pub fn manifest(&self, id: &str) -> Option<&Manifest> {
+        self.installed
+            .get(id)
+            .or_else(|| bundled().iter().find(|app| app.id == id))
+    }
+
+    // Old clients persisted copies of the offline catalog. Preserve custom forks.
+    pub fn migrate_bundled(&mut self) {
+        for app in bundled() {
+            if let Some(old) = self.installed.get(&app.id) {
+                let mut normalized = old.clone();
+                normalized.javascript = normalized.javascript.map(|js| js.replace("\r\n", "\n"));
+                if serde_json::to_value(normalized).unwrap() == serde_json::to_value(app).unwrap() {
+                    if self.enabled(&app.id) {
+                        self.enabled_builtins.insert(app.id.clone());
+                    }
+                    self.installed.remove(&app.id);
+                }
+            }
+        }
+    }
+
     pub fn enabled(&self, id: &str) -> bool {
         !self.disabled.contains(id)
+            && (self.installed.contains_key(id) || self.enabled_builtins.contains(id))
     }
 
     pub fn apply(
@@ -147,7 +195,7 @@ impl Registry {
             Request::Install { manifest } => {
                 manifest.validate()?;
                 ensure!(
-                    !builtin(&manifest.id) && !self.installed.contains_key(&manifest.id),
+                    !builtin(&manifest.id) && self.manifest(&manifest.id).is_none(),
                     "插件已安装，不能覆盖已有插件"
                 );
                 ensure!(self.installed.len() < 64, "已达到 64 个本地插件上限");
@@ -173,12 +221,20 @@ impl Registry {
                     "只能卸载已安装的本地插件"
                 );
                 self.disabled.remove(&plugin);
+                self.enabled_builtins.remove(&plugin);
             }
             Request::Toggle { plugin, enabled } => {
                 ensure!(
-                    builtin(&plugin) || self.installed.contains_key(&plugin),
+                    builtin(&plugin) || self.manifest(&plugin).is_some(),
                     "找不到此插件"
                 );
+                if !self.installed.contains_key(&plugin) {
+                    if enabled {
+                        self.enabled_builtins.insert(plugin.clone());
+                    } else {
+                        self.enabled_builtins.remove(&plugin);
+                    }
+                }
                 if enabled {
                     self.disabled.remove(&plugin);
                 } else {
@@ -186,6 +242,7 @@ impl Registry {
                 }
             }
         }
+        self.migrate_bundled();
         Ok(())
     }
 }
@@ -214,6 +271,57 @@ mod tests {
         assert_eq!(saved.installed[&m.id].javascript, m.javascript);
         m.javascript = Some("x".repeat(65537));
         assert!(m.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn builtins_are_opt_in_and_survive_restart() -> Result<()> {
+        let mut registry = Registry::default();
+        let services = [crate::services::Descriptor {
+            id: "org.rustsync.webdav",
+            name: "WebDAV",
+            api_version: 1,
+        }];
+        for id in bundled()
+            .iter()
+            .map(|app| app.id.as_str())
+            .chain([services[0].id])
+        {
+            assert!(!registry.enabled(id));
+            for enabled in [true, false] {
+                registry.apply(
+                    Request::Toggle {
+                        plugin: id.into(),
+                        enabled,
+                    },
+                    &services,
+                )?;
+                registry = serde_json::from_value(serde_json::to_value(&registry)?)?;
+                assert_eq!(registry.enabled(id), enabled);
+                assert!(registry.installed.is_empty());
+            }
+            assert!(
+                registry
+                    .apply(Request::Remove { plugin: id.into() }, &services)
+                    .is_err()
+            );
+        }
+        let app = &bundled()[0];
+        assert!(
+            registry
+                .apply(
+                    Request::Install {
+                        manifest: app.clone()
+                    },
+                    &services
+                )
+                .is_err()
+        );
+        registry.installed.insert(app.id.clone(), app.clone());
+        registry.disabled.remove(&app.id);
+        registry.migrate_bundled();
+        assert!(registry.enabled(&app.id));
+        assert!(registry.installed.is_empty());
         Ok(())
     }
 

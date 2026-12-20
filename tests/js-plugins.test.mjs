@@ -4,9 +4,9 @@ import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import {readChunk,parseScript,drawTree,checkScript,launchScript} from '../desktop-ui/js-plugin.mjs';
 import {pluginManager} from '../desktop-ui/plugins.mjs';
-import source from '../desktop-ui/assets/reader-source.mjs';
+
 const bundle = readFileSync(new URL('../desktop-ui/assets/plugin-worker.js',import.meta.url),'utf8');
-const sample = readFileSync(new URL('../examples/ink-reader.js',import.meta.url),'utf8');
+const source = readFileSync(new URL('../examples/ink-reader.js',import.meta.url),'utf8');
 
 // Run the shipping browser bundle, including QuickJS WASM, with no Node globals.
 function worker() {
@@ -26,8 +26,8 @@ const files=['10.png','1.png','2.png'].map((name,index)=>({index,name}));
 const start=(saved=null)=>({start:true,source,context:{folder:'测试',files,saved},event:{type:'start'}});
 const action=id=>({event:{type:'action',id}});
 
-test('JS 文件元数据与离线副本一致',()=>{
-  assert.equal(sample.replaceAll('\r\n','\n'),source.replaceAll('\r\n','\n'));
+test('JS 文件元数据兼容 CRLF 与 BOM',()=>{
+  const sample=source;
   assert.equal(parseScript(sample).api_version,3);
   assert.equal(parseScript('\uFEFF'+sample.replace(/\r?\n/g,'\r\n')).id,'example.ink-reader');
   assert.throws(()=>parseScript('alert(1)'));

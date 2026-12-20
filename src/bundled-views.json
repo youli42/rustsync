@@ -1,0 +1,58 @@
+[
+  {
+    "id": "local.photo-shelf",
+    "api_version": 1,
+    "version": "1.0",
+    "name": "图片画廊",
+    "description": "按最近修改时间浏览图片，或按文件名顺序翻页。",
+    "views": [
+      {
+        "name": "最近图片",
+        "layout": "gallery",
+        "sort": "recent",
+        "extensions": [
+          "jpg",
+          "jpeg",
+          "png",
+          "webp",
+          "gif",
+          "bmp"
+        ]
+      },
+      {
+        "name": "顺序阅读",
+        "layout": "reader",
+        "sort": "path",
+        "extensions": [
+          "jpg",
+          "jpeg",
+          "png",
+          "webp",
+          "gif",
+          "bmp"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "local.notes",
+    "api_version": 1,
+    "version": "1.0",
+    "name": "文档速览",
+    "description": "集中浏览文本文档、笔记和日志，预览本机文件的前 32 KiB。",
+    "views": [
+      {
+        "name": "最近编辑",
+        "layout": "list",
+        "sort": "recent",
+        "extensions": [
+          "txt",
+          "md",
+          "log",
+          "csv",
+          "json"
+        ]
+      }
+    ]
+  }
+]

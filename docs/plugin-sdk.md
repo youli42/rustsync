@@ -2,7 +2,7 @@
 
 ## 从测试包开始
 
-Windows x64 需要 WebView2。运行包内 EXE。在「软件设置 → 插件管理」中安装“墨页”，旧版可在已安装列表点“更新”。也可选择「从文件安装」导入 examples 目录的任意 JS。更新会替换同 ID 的脚本并保留本机进度和开关，确认前请核对来源与权限。内置 WebDAV、API 1 视图和 API 2 图片插件继续使用原接口。
+Windows x64 需要 WebView2。运行包内 EXE。在「软件设置 → 插件管理」中直接开启内置的“墨页”，旧版可点“更新”。内置插件默认停用，无需下载。examples/ink-reader.js 是内置源码副本，其他示例通过「从文件安装」导入。更新会替换同 ID 的脚本并保留本机进度和开关，确认前请核对来源与权限。内置 WebDAV、API 1 视图和 API 2 图片插件继续使用原接口。
 
 从应用侧栏打开墨页。选择仓库和图片目录，或选择本机已有的 CBZ/CBR 后点击“打开漫画”。可用方向键、滑动、双页、右起、缩略图和续读。未下载的压缩包、音频和文本要先下载原件。Web 管理端的“本机”指服务器，插件安装与开关由各管理端共享，进度在当前浏览器保存。
 
@@ -53,4 +53,4 @@ QuickJS/WASM 在独立 Worker 中执行，安装检查也会运行顶层代码�
 
 ## 开发验证
 
-修改 scripts/plugin-worker.mjs 或 examples/ink-reader.js 后执行 npm run build:ui，再运行 npm run test:ui 和 cargo test --locked -p rustsync --test plugin_io。修改外部 JS 示例后直接重新导入即可。
+修改 scripts/plugin-worker.mjs 或 examples/ink-reader.js 后执行 npm run build:ui，再运行 npm run test:ui 和 cargo test --locked -p rustsync --test plugin_io。修改内置墨页后还需重新编译 Rust 宿主。修改外部 JS 示例后直接重新导入即可。

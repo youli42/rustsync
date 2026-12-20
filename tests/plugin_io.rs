@@ -156,7 +156,7 @@ fn upgrade_requires_explicit_sdk_permissions_and_preserves_switch() -> anyhow::R
     );
     old.access = None;
     old.extensions.clear();
-    r.apply(Request::Install { manifest: old }, &[])?;
+    r.installed.insert(old.id.clone(), old); // Legacy offline install.
     r.apply(
         Request::Toggle {
             plugin: m.id.clone(),
@@ -166,6 +166,7 @@ fn upgrade_requires_explicit_sdk_permissions_and_preserves_switch() -> anyhow::R
     )?;
     r.apply(upgrade(), &[])?;
     assert!(!r.enabled(&m.id));
-    assert_eq!(r.installed[&m.id].api_version, 3);
+    assert_eq!(r.manifest(&m.id).unwrap().api_version, 3);
+    assert!(r.installed.is_empty());
     Ok(())
 }

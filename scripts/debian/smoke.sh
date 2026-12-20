@@ -97,6 +97,7 @@ if ctl create too-full; then exit 1; fi
 location "" 3
 id=$(ctl create sample)
 api status '{}' | grep -Fq "$id"
+api plugin_manager '{"request":{"action":"toggle","plugin":"org.rustsync.webdav","enabled":true}}' >/dev/null
 api service_plugins '{}' | grep -q 'org.rustsync.webdav'
 dav=127.0.0.1:${RUSTSYNC_DAV_TEST_PORT:-38485}
 api service_command '{"plugin":"org.rustsync.webdav","id":"sample","change":{"action":"grant","name":"editor","root":"","role":"write"}}' |

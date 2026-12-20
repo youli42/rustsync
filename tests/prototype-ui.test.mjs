@@ -2073,35 +2073,36 @@ test('服务插件的延迟授权响应不能把密码显示在另一个仓库',
   assert.equal(ui.byId('davPanel').hidden, true);
 });
 
-test('插件管理可从设置、侧栏打开并安装、停用、恢复、卸载视图', async () => {
+test('内置插件默认停用并可直接开关，外部视图从文件安装和卸载', async () => {
   const ui = desktop([share('A', [])], 'Win32');
   const el = ui.byId;
-  const registry = {installed:{},disabled:[]};
+  const registry = {installed:{},disabled:[],enabled_builtins:[]};
+  const bundled=JSON.parse(readFileSync(new URL('../src/bundled-views.json',import.meta.url),'utf8'));
   ui.core.invoke = async (command,{request}) => {
     assert.equal(command,'plugin_manager');
-    if (request.action === 'install') registry.installed[request.manifest.id] = request.manifest;
-    if (request.action === 'toggle') registry.disabled = request.enabled ? [] : [request.plugin];
+    if (request.action === 'install') {
+      assert.ok(!bundled.some(p=>p.id===request.manifest.id));
+      registry.installed[request.manifest.id] = request.manifest;
+    }
+    if (request.action === 'toggle') registry.enabled_builtins = request.enabled ? [request.plugin] : [];
     if (request.action === 'remove') delete registry.installed[request.plugin];
-    return {services:[],registry,warnings:[]};
+    return {services:[],registry,bundled,warnings:[]};
   };
   const click = async id => el(id).listeners.click();
   const body = () => el('pluginBody').children[0];
   await click('pluginSettings');
   assert.ok(el('pluginDialog').open);
-  await click('pluginDiscover');
+  assert.ok(el('pluginShortcuts').hidden);
+  assert.equal(el('pluginDisabled').textContent,'已停用 2');
+  assert.equal(body().children[2].children.length,1);
+  await click('pluginDisabled');
   await body().children[0].children[2].listeners.click();
-  assert.match(el('pluginTitle').textContent,/安装 图片画廊/);
-  await body().children[1].children[1].listeners.click();
   assert.equal(el('pluginShortcuts').children[0].textContent,'图片画廊');
+  assert.deepEqual(registry.installed,{});
+  await click('pluginEnabled');
   await body().children[0].children[2].listeners.click();
   assert.ok(el('pluginShortcuts').hidden);
   await click('pluginNav');
-  await body().children[0].children[2].listeners.click();
-  assert.equal(el('pluginShortcuts').hidden,false);
-  await body().children[2].children[1].listeners.click();
-  await body().children[1].children[1].listeners.click();
-  assert.ok(el('pluginShortcuts').hidden);
-  assert.deepEqual(registry.installed,{});
   const picker = el('pluginFile');
   picker.files = [{size:4,text:async () => 'oops'}];
   await picker.listeners.change();
@@ -2110,6 +2111,11 @@ test('插件管理可从设置、侧栏打开并安装、停用、恢复、卸�
   await picker.listeners.change();
   await body().children[1].children[1].listeners.click();
   assert.equal(el('pluginShortcuts').children[0].textContent,'漫画翻页');
+  await click('pluginEnabled');
+  await body().children[2].children[1].listeners.click();
+  await body().children[1].children[1].listeners.click();
+  assert.ok(el('pluginShortcuts').hidden);
+  assert.deepEqual(registry.installed,{});
 });
 
 test('插件视图按扩展名过滤并支持页码、时间和大小排序', () => {

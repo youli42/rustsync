@@ -1,14 +1,4 @@
 import { accessLabels, parseScript, checkScript, launchScript, forgetScript } from './js-plugin.mjs';
-import readerSource from './assets/reader-source.mjs';
-export const featured = [
-  {id:'local.photo-shelf', api_version:1, version:'1.0', name:'图片画廊', description:'按最近修改时间浏览图片，或按文件名顺序翻页。',
-   views:[{name:'最近图片', layout:'gallery', sort:'recent', extensions:['jpg','jpeg','png','webp','gif','bmp']},
-          {name:'顺序阅读', layout:'reader', sort:'path', extensions:['jpg','jpeg','png','webp','gif','bmp']}]},
-  {id:'local.notes', api_version:1, version:'1.0', name:'文档速览', description:'集中浏览文本文档、笔记和日志，预览本机文件的前 32 KiB。',
-   views:[{name:'最近编辑', layout:'list', sort:'recent', extensions:['txt','md','log','csv','json']}]},
-  parseScript(readerSource),
-];
-
 export function matchFiles(files, view) {
   const types = new Set(view.extensions);
   const natural = new Intl.Collator('zh-CN', {numeric:true});
@@ -20,7 +10,7 @@ export function matchFiles(files, view) {
 export function pluginManager({cardBlob,byId, document, invoke, state, panels, configure, files, formatBytes, closeDrawers}) {
   const dialog = byId('pluginDialog'), body = byId('pluginBody'), notice = byId('pluginNotice');
   const search = byId('pluginSearch'), picker = byId('pluginFile');
-  let data, tab = 'installed', busy = false, revision = 0, urls = [], page = 'manager', serial = 0;
+  let data, tab = 'all', busy = false, revision = 0, urls = [], page = 'manager', serial = 0;
   function el(tag, text, cls) {
     const node = document.createElement(tag);
     if (text != null) node.textContent = text;
@@ -71,12 +61,14 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, c
     return select;
   }
   function installed() {
+    const bundled=(data.bundled||[]).filter(p=>!Object.hasOwn(data.registry.installed,p.id));
     return [...data.services.map(service => ({...service.descriptor,service,enabled:service.enabled})),
+      ...bundled.map(p=>({...p,builtin:true,enabled:data.registry.enabled_builtins.includes(p.id) && !data.registry.disabled.includes(p.id)})),
       ...Object.values(data.registry.installed).map(p => ({...p,enabled:!data.registry.disabled.includes(p.id)}))];
   }
   function shortcuts() {
     const list = installed(), enabled = list.filter(p => p.enabled);
-    byId('pluginSummary').textContent = '已安装 ' + list.length + ' 个 · 已启用 ' + enabled.length + ' 个';
+    byId('pluginSummary').textContent = '共 ' + list.length + ' 个 · 已启用 ' + enabled.length + ' 个';
     byId('pluginCount').textContent = enabled.length || '';
     const side = byId('pluginShortcuts');
     const apps = enabled.filter(p => !p.service);
@@ -97,10 +89,10 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, c
       if (!dialog.open) return;
       const app = launch && installed().find(p => p.id === launch && p.enabled && !p.service);
       if (app) return run(app);
-      if (changing) {tab = 'installed'; search.value = '';}
+      if (changing && request.action!=='toggle') {tab = 'all'; search.value = '';}
       render();
       if (data.warnings.length) message(data.warnings.join(' · '), true);
-      else if (changing) message({install:'已安装并启用，可从侧栏打开。',remove:'已卸载插件。',toggle:request.enabled?'已启用插件。':'已停用插件。'}[request.action]);
+      else if (changing) message({install:'已安装并启用，可从侧栏打开。',upgrade:'已更新，开关状态已保留。',remove:'已卸载插件。',toggle:request.enabled?'已启用插件。':'已停用插件。'}[request.action]);
     } catch (e) {
       if (ticket === serial && dialog.open) message(String(e), true);
     } finally {
@@ -111,7 +103,7 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, c
     closeDrawers();
     if (!dialog.open) dialog.showModal();
     search.value = '';
-    tab = 'installed';
+    tab = 'all';
     screen('manager','插件管理');
     message('正在读取插件…');
     return load({action:'list'},id);
@@ -136,6 +128,9 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, c
     body.append(section);
   }
   function install(manifest) {
+    if ((data.bundled||[]).some(p=>p.id===manifest?.id) && !Object.hasOwn(data.registry.installed,manifest.id)) {
+      return message('此插件已内置，请直接使用插件列表中的开关。',true);
+    }
     if ([2,3].includes(manifest?.api_version) && typeof manifest.javascript === 'string') {
       const upgrade=manifest.api_version===3 && Object.hasOwn(data.registry.installed,manifest.id);
       return confirm((upgrade?'覆盖更新 ':'安装 ')+manifest.name, manifest.id+' · v'+manifest.version+' · JavaScript\n'+manifest.description+
@@ -172,29 +167,26 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, c
     } else if (!repos().length) details.append(el('small','请先创建或加入仓库。'));
     card.append(details);
   }
-  function cardFor(p, available) {
+  function cardFor(p) {
     const card = el('section',null,'plugin-card');
     const head = el('div',null,'plugin-head');
     const icon = el('span',p.service?'服':p.javascript?'JS':'览','plugin-icon');
     const text = el('div',null,'plugin-info');
-    text.append(el('h3',p.name),el('small',p.service?'内置服务 · API '+p.api_version:(p.javascript?'JavaScript · v':'视图插件 · v')+p.version));
+    text.append(el('h3',p.name),el('small',p.service?'内置服务 · API '+p.api_version:(p.builtin?'内置 · ':'本地安装 · ')+(p.javascript?'JavaScript · v':'视图插件 · v')+p.version));
     head.append(icon,text);
-    if (available) head.append(button('安装',() => install(p),'plugin-primary'));
-    else {
-      const toggle = button(p.enabled?'已启用':'已停用',() => {
-        const req = {action:'toggle',plugin:p.id,enabled:!p.enabled};
-        if (p.service && p.service.configured.length) {
-          confirm((p.enabled?'停用 ':'启用 ')+p.name,p.enabled?'关闭所有仓库的服务监听。保留账号、证书和仓库配置。':
-            '按已保存的配置重新启动服务，暂停中的仓库除外。',p.enabled?'全部停用':'恢复服务',req);
-        } else load(req);
-      },'plugin-switch');
-      toggle.setAttribute('role','switch');
-      toggle.setAttribute('aria-checked',String(p.enabled));
-      toggle.setAttribute('aria-label',p.name+' 全局启用');
-      head.append(toggle);
-      const update=featured.find(f=>f.id===p.id && f.api_version>p.api_version);
-      if(update) head.append(button('更新',()=>install(update)));
-    }
+    const toggle = button(p.enabled?'已启用':'已停用',() => {
+      const req = {action:'toggle',plugin:p.id,enabled:!p.enabled};
+      if (p.service && p.service.configured.length) {
+        confirm((p.enabled?'停用 ':'启用 ')+p.name,p.enabled?'关闭所有仓库的服务监听。保留账号、证书和仓库配置。':
+          '按已保存的配置重新启动服务，暂停中的仓库除外。',p.enabled?'全部停用':'恢复服务',req);
+      } else load(req);
+    },'plugin-switch');
+    toggle.setAttribute('role','switch');
+    toggle.setAttribute('aria-checked',String(p.enabled));
+    toggle.setAttribute('aria-label',p.name+' 全局启用');
+    head.append(toggle);
+    const update=(data.bundled||[]).find(f=>f.id===p.id && f.api_version>p.api_version);
+    if(update) head.append(button('更新',()=>install(update)));
     card.append(head);
     const panel = panels.find(panel => panel.id === p.id);
     card.append(el('p',p.description || panel?.description || '按仓库配置的内置服务。'));
@@ -202,10 +194,8 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, c
     else {
       const row = el('div',null,'plugin-actions');
       row.append(el('small',p.javascript?(accessLabels[p.access]||'图片目录')+' · 本机进度':p.views.map(v => v.name).join(' · ')));
-      if (!available) {
-        row.append(button('卸载',() => confirm('卸载 '+p.name,'移除插件和侧栏入口，仓库文件保持不变。','确认卸载',{action:'remove',plugin:p.id},true)));
-        if (p.enabled) row.append(button('打开',() => run(p),'plugin-primary'));
-      }
+      if (!p.builtin) row.append(button('卸载',() => confirm('卸载 '+p.name,'移除插件和侧栏入口，仓库文件保持不变。','确认卸载',{action:'remove',plugin:p.id},true)));
+      if (p.enabled) row.append(button('打开',() => run(p),'plugin-primary'));
       card.append(row);
     }
     body.append(card);
@@ -214,18 +204,16 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, c
     screen('manager','插件管理');
     if (!data) return;
     const list = installed();
-    const options = featured.filter(p => !list.some(item => item.id === p.id));
-    for (const [id,key,label,count] of [['pluginInstalled','installed','已安装',list.length],['pluginDiscover','discover','可安装',options.length]]) {
+    const enabled = list.filter(p => p.enabled);
+    for (const [id,key,label,count] of [['pluginAll','all','全部',list.length],['pluginEnabled','enabled','已启用',enabled.length],['pluginDisabled','disabled','已停用',list.length-enabled.length]]) {
       byId(id).textContent = label+' '+count;
       byId(id).setAttribute('aria-pressed',String(key === tab));
     }
-    const available = tab === 'discover';
-    const rows = (available?options:list).filter(p => (p.name+' '+p.id).toLowerCase().includes(search.value.trim().toLowerCase()));
-    if (!rows.length) {
-      body.append(el('p',search.value?'没有匹配的插件。':available?'推荐插件均已安装，可从文件添加其他视图。':'还没有插件，点击「可安装」选择应用。','plugin-empty'));
-    }
-    for (const plugin of rows) cardFor(plugin,available);
-    body.append(el('small',(state.server?'管理当前服务器的插件。':'管理本机插件。')+'支持 .js 脚本与 .rsplugin、.json 视图文件，最大 64 KiB。'));
+    const rows = list.filter(p => (tab==='all' || p.enabled===(tab==='enabled')) &&
+      (p.name+' '+p.id).toLowerCase().includes(search.value.trim().toLowerCase()));
+    if (!rows.length) body.append(el('p',search.value?'没有匹配的插件。':tab==='enabled'?'暂无已启用的插件。':'暂无已停用的插件。','plugin-empty'));
+    for (const plugin of rows) cardFor(plugin);
+    body.append(el('small',(state.server?'管理当前服务器的插件。':'管理本机插件。')+'内置插件直接开启即可。外部插件支持 .js 脚本与 .rsplugin、.json 视图文件，最大 64 KiB。'));
   }
   function run(app) {
     screen('app',app.name);
@@ -317,8 +305,10 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, c
       install(/\.js$/i.test(file.name||'') || text.startsWith('// @rustsync') ? parseScript(text) : JSON.parse(text));
     } catch (err) {message('无法读取插件。请检查 UTF-8 编码和文件格式。'+String(err.message || err),true);}
   });
-  byId('pluginInstalled').addEventListener('click',() => {tab='installed';search.value='';render();});
-  byId('pluginDiscover').addEventListener('click',() => {tab='discover';search.value='';render();});
+  for (const [id,filter] of [['pluginAll','all'],['pluginEnabled','enabled'],['pluginDisabled','disabled']]) {
+    byId(id).addEventListener('click',() => {tab=filter;search.value='';render();});
+  }
+
   search.addEventListener('input',render);
   return {refresh:() => load(),open};
 }

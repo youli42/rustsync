@@ -551,6 +551,13 @@ mod tests {
         assert_eq!(prefs.services.len(), 1);
         assert_eq!(prefs.services[&id]["org.rustsync.webdav"]["key"], "legacy");
         assert_eq!(prefs.services[&id]["future.plugin"]["v"], 2);
+        let dav = "org.rustsync.webdav";
+        assert!(!Preferences::default().plugins.enabled(dav));
+        assert!(prefs.plugins.enabled(dav));
+        prefs.plugins.disabled.insert(dav.into());
+        prefs.retain_repositories();
+        assert!(!prefs.plugins.enabled(dav));
+        assert!(!prefs.active_services(&id).unwrap().contains_key(dav));
         assert!(
             serde_json::to_value(&prefs)
                 .unwrap()
