@@ -190,6 +190,17 @@ function share(id, entries, names = {}) {
     files: entries, inventory_times, peers: Object.keys(names), member_names: names } };
 }
 
+test('节点管理仅允许移除离线远端并标出仅存副本',async()=>{
+  const ui=desktop([share('A',[{path:'only.txt',local:false,holders:['old']}],{old:'旧设备'})]);
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  const rows=ui.byId('nodeList').children;
+  assert.equal(rows.length,2);
+  assert.equal(rows[0].children.length,1);
+  rows[1].children[1].listeners.click();
+  assert.match(ui.byId('forgetRisk').textContent,/持有 1 个文件/);
+  assert.ok(!prototypeSource.includes('askForgetPeer('));
+});
+
 test('移除离线设备需要确认，按共享隔离，过期拓扑不能恢复设备', async () => {
   const folders = [share('A', [], { old: '旧电脑' }), share('B', [], { old: '旧电脑' })];
   const ui = desktop(folders, 'Win32', true);

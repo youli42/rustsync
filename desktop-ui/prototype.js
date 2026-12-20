@@ -362,7 +362,6 @@
                   <span class="truncate ${dev.online ? 'text-slate-700 dark:text-slate-300' : 'opacity-60'}" title="${escapeText(dev.id)}">${escapeText(deviceLabel(dev, repo.devices))}</span>
                 </div>
                 ${dev.peerId ? `<span class="shrink-0 text-[10px] ${dev.online ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}">${connectionLabel(dev)}</span>` : ''}
-                ${dev.peerId && !dev.online ? `<button type="button" class="shrink-0 px-1 py-1 text-xs hover:text-red-500" aria-label="移除离线设备 ${escapeText(dev.name)}" data-on-click="askForgetPeer('${repo.id}', '${escapeText(dev.peerId)}')">移除</button>` : ''}
               </div>
             `).join('')}
           </div>

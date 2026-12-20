@@ -344,6 +344,7 @@
             <button data-on-click="jumpSettings('repoHistory')">历史</button>
             <button data-on-click="jumpSettings('repoIndex')">索引</button>
             <button data-on-click="jumpSettings('repoNetwork')">同步</button>
+            <button data-on-click="jumpSettings('repoNodes')">节点管理</button>
             <button data-on-click="jumpSettings('repoPlugins')">插件</button>
           </div>
         </nav>
@@ -520,6 +521,10 @@
                 </div>
               </section>
 
+              <section id="repoNodes">
+                <h2 class="settings-heading">节点管理 <small id="nodeCount"></small></h2>
+                <div class="settings-card" id="nodeList"></div>
+              </section>
               <section id="repoPlugins">
                 <h2 class="settings-heading">插件</h2>
                 <div id="repoPluginList" class="settings-card"></div>
@@ -675,6 +680,7 @@
             </div>
             <nav aria-label="文件夹设置导航" class="settings-nav sticky top-0 w-28 shrink-0 gap-1 text-xs">
               <a href="#repoGeneral" class="settings-button">常规与存储</a>
+              <a href="#repoNodes" class="settings-button">节点管理</a>
               <a href="#repoPlugins" class="settings-button">插件</a>
               <a href="#repoHistory" class="settings-button">版本历史</a>
               <a href="#repoIndex" class="settings-button">本地索引</a>
@@ -840,7 +846,8 @@
       <strong id="forgetPeerName"></strong>
       <small id="forgetPeerId" class="font-mono"></small>
       <small id="forgetPeerTime"></small>
-      <p>只清理本机在此共享中保存的连接地址和文件清单。文件、历史版本和其他共享不受影响。设备重新连接后会再次显示。</p>
+      <p>仅清理本机保存的连接地址和文件清单，不撤销成员身份，不删除任何设备的文件或历史。仅此设备持有的文件可能暂时无法获取。设备重新认证连接后会再次显示。</p>
+      <p id="forgetRisk"></p>
       <div class="flex justify-end gap-2">
         <button autofocus class="settings-button">取消</button>
         <button type="button" class="settings-button" id="forgetPeerConfirm">确认移除</button>

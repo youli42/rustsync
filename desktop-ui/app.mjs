@@ -164,7 +164,7 @@ function updateRepositories(preferred) {
     if (state.settingsScope === 'repo' && nextRepoId !== state.activeRepoId) closeSettings();
     selectRepo(nextRepoId);
   }
-  if (state.settingsScope === 'repo') renderRepoSettings();
+  if (state.settingsScope === 'repo') {renderRepoSettings();renderNodes();}
   if (!findItemAcrossRepos(state.inspectedId)) state.inspectedId = null;
   for (const id of state.selectedIds) if (!findItemAcrossRepos(id)) state.selectedIds.delete(id);
   renderSidebar();
@@ -202,6 +202,7 @@ function updateDirectPeers(active) {
     }
   }
   if (!changed) return;
+  renderNodes();
   renderSidebar();
   renderFileTable();
   renderInspector();
@@ -1162,6 +1163,53 @@ async function submitIpConnect() {
   }
 }
 
+function nodeInventory(repo) {
+  const counts=new Map(repo.devices.map(d=>[d.id,{files:0,unique:0}]));
+  for(const file of collectAllFiles(repo.files)){
+    if(file.type!=='file') continue;
+    for(const id of file.devices||[]){
+      const item=counts.get(id);
+      if(item){item.files++; if(file.devices.length===1) item.unique++;}
+    }
+  }
+  return counts;
+}
+
+function renderNodes(){
+  if(state.settingsScope!=='repo') return;
+  const repo=state.repos.find(r=>r.id===state.activeRepoId);
+  if(!repo) return;
+  const list=byId('nodeList'), counts=nodeInventory(repo);
+  const online=repo.devices.filter(d=>d.online).length;
+  byId('nodeCount').textContent=repo.devices.length+' 个节点 · '+online+' 在线 · '+(repo.devices.length-online)+' 离线';
+  const expanded=new Set(Array.from(list.children||[]).filter(row=>row.firstChild?.open).map(row=>row.dataset.device));
+  list.replaceChildren();
+  for(const d of repo.devices){
+    const row=document.createElement('div'), detail=document.createElement('details');
+    row.className='setting-row';row.dataset.device=d.id;
+    detail.open=expanded.has(d.id);
+    const heading=document.createElement('summary'), info=document.createElement('small');
+    const {files,unique}=counts.get(d.id);
+    const transfer=transfers.active.some(t=>t.folder_id===repo.shareId && t.peer===d.id);
+    const connection=d.local?'本机':d.online?d.direct?'直连':'间接连接':'离线';
+    heading.textContent=d.name+' · '+connection+(d.online?' · 在线':'')+' · '+files+' 个文件';
+    info.className='break-all select-text';
+    info.style.whiteSpace='pre-line';
+    info.textContent=['设备 ID · '+d.id,'当前清单仅此节点持有 '+unique+' 个文件',
+      d.reported?'清单更新 · '+new Date(d.reported).toLocaleString():'清单更新时间未知',
+      d.online?'当前在线':'最后在线时间未知',d.local?'本机路径 · '+repo.localPath:'连接地址未知',
+      repo.paused?'仓库已暂停':transfer?'正在传输':'同步进度未知'].join('\n');
+    detail.append(heading,info);row.append(detail);
+    if(!d.local && !d.online && d.peerId){
+      const remove=document.createElement('button');
+      remove.type='button';remove.className='settings-button';remove.textContent='移除节点';
+      remove.addEventListener('click',()=>askForgetPeer(repo.id,d.peerId));
+      row.append(remove);
+    }
+    list.append(row);
+  }
+}
+
 function askForgetPeer(id, device) {
   const repo = state.repos.find(item => item.id === id);
   const peer = repo?.devices.find(item => item.peerId === device);
@@ -1170,6 +1218,8 @@ function askForgetPeer(id, device) {
   const confirm = byId('forgetPeerConfirm');
   byId('forgetPeerName').textContent = repo.name + ' · ' + peer.name;
   byId('forgetPeerId').textContent = device;
+  const unique=nodeInventory(repo).get(peer.id)?.unique;
+  byId('forgetRisk').textContent='按当前清单，仅该设备持有 '+unique+' 个文件。离线清单可能过期，无法确认未上报的数据。';
   byId('forgetPeerTime').textContent = peer.reported ? '上次清单更新：' + new Date(peer.reported).toLocaleString() : '';
   confirm.onclick = async () => {
     if (confirm.disabled) return;
@@ -1660,6 +1710,7 @@ async function openRepoSettings(repoId, historyPath = null) {
   byId('historyItems').replaceChildren();
   renderRepoSettings();
   showSettings('repo');
+  renderNodes();
   plugins.links();
   byId('explorerPanel').hidden = byId('explorerConfirm').hidden = true;
   if (windowsStorage) void explorerAction(view);
