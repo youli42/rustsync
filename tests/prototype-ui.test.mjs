@@ -178,7 +178,7 @@ function desktop(folders, platform = '', server = false) {
     localDeviceId = 'local';
     folders = __TAURI__.folders;
     updateRepositories();
-    return { loadNetwork, updateSharedConnections, sampleTransfers, loadFolders, configureAndroid, reportStartupIssues };
+    return { loadNetwork, updateSharedConnections, sampleTransfers, loadFolders, configureAndroid, refreshStoragePermission, reportStartupIssues };
   })()`, window);
   return { ...window, ...api, state, byId, calls, messages, core,
     visible: () => Array.from(window.getVisibleFiles(), row => row.path) };
@@ -316,9 +316,32 @@ test('仅安卓显示后台运行和重新打开后续传的提示', () => {
   assert.equal(ui.byId('androidSyncHint').hidden, false);
 });
 
+test('安卓存储权限从系统设置返回后刷新，撤权及旧版 Android 提示可用范围', async () => {
+  const ui = desktop([]);
+  const invoke = ui.core.invoke;
+  let supported = true;
+  ui.core.invoke = async (cmd, args) => cmd === 'storage_permission'
+    ? { supported, granted: args.manage } : invoke(cmd, args);
+  ui.configureAndroid();
+  await ui.refreshStoragePermission();
+  assert.equal(ui.byId('permissionStatus').textContent, '未授权');
+  await ui.refreshStoragePermission(true);
+  assert.equal(ui.byId('permissionStatus').textContent, '已授权');
+  assert.equal(ui.byId('managePermission').textContent, '管理权限');
+  await ui.refreshStoragePermission();
+  assert.equal(ui.byId('permissionStatus').textContent, '未授权');
+  assert.ok(ui.messages.some(m => m.includes('存储权限已撤销')));
+  supported = false;
+  await ui.refreshStoragePermission();
+  assert.equal(ui.byId('managePermission').hidden, true);
+  assert.match(ui.byId('permissionHelp').textContent, /Android 11/);
+});
+
 test('安卓窄屏侧栏互斥，卡片和列表单击本地文件均调用打开方式', async () => {
   const ui = desktop([share('A', [{ path: 'hello.txt', size: 8, local: true, holders: ['local'] }])]);
   ui.configureAndroid();
+  assert.deepEqual(ui.calls.splice(0).filter(c => !c.command.startsWith('preview_')),
+    [{ command: 'storage_permission', manage: false }]);
   assert.equal(ui.byId('share-browse').textContent, '手机文件夹');
   assert.equal(ui.byId('receiveBrowse').textContent, '手机文件夹');
   assert.equal(ui.state.fileView, 'tiles');

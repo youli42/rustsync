@@ -1524,6 +1524,7 @@ function openAppSettings() {
   fillNetworkFields();
   renderListener();
   showSettings('app');
+  if (state.android) void refreshStoragePermission();
   if (windowsStorage) void loadNavigation();
 }
 
@@ -2590,8 +2591,45 @@ function describeLocation(input, receiving) {
     : '输入名称使用应用内目录，卸载时会删除本机副本。也可选择手机文件夹。';
 }
 
+let permissionRequest = 0;
+let storageGranted;
+async function refreshStoragePermission(manage = false) {
+  const request = ++permissionRequest;
+  const button = byId('managePermission');
+  const status = byId('permissionStatus');
+  const help = byId('permissionHelp');
+  button.disabled = true;
+  try {
+    const { supported, granted } = await invoke('storage_permission', { manage });
+    if (request !== permissionRequest) return;
+    button.hidden = !supported;
+    button.textContent = granted ? '管理权限' : '前往设置';
+    status.textContent = !supported ? '不支持' : granted ? '已授权' : '未授权';
+    help.textContent = !supported ? '手机文件夹需要 Android 11 或更高版本。可使用应用内文件夹。'
+      : granted ? '已允许访问共享存储。仅同步你选择并确认的文件夹。'
+        : '同步手机文件夹需要此权限。授权范围覆盖共享存储，应用内文件夹无需授权。';
+    const previous = storageGranted;
+    storageGranted = granted;
+    if (previous && !granted) notices.error('存储权限已撤销', '请在「软件设置 → 存储权限」重新授权，恢复手机文件夹同步。');
+    if (previous === false && granted) await loadFolders();
+  } catch (error) {
+    if (request !== permissionRequest) return;
+    status.textContent = '检查失败';
+    help.textContent = '请在系统设置的特殊应用权限中查看 RustSync 的所有文件访问权限。';
+    if (manage) notices.error('无法管理存储权限', error);
+  } finally {
+    if (request === permissionRequest) button.disabled = false;
+  }
+}
+
 function configureAndroid() {
   state.android = true;
+  byId('permissionSection').hidden = byId('permissionJump').hidden = false;
+  byId('managePermission').addEventListener('click', () => refreshStoragePermission(true));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) void refreshStoragePermission();
+  });
+  void refreshStoragePermission();
   document.body.classList.add('android');
   byId('androidSyncHint').hidden = false;
   byId('globalSearchInput').placeholder = '搜索所有文件';

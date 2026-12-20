@@ -1954,7 +1954,7 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, mut prefs: Preferences)
             .await
         {
             issues.push(format!(
-                "无法访问「{}」，请检查手机文件夹权限。",
+                "无法访问「{}」。请在「软件设置 → 存储权限」允许访问所有文件，并检查文件夹是否存在。",
                 config.directory.display()
             ));
             continue;

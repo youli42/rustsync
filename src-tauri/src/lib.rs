@@ -206,6 +206,34 @@ async fn open_file(desktop: State<'_, Desktop>, id: String, path: String) -> Res
 
 #[cfg(target_os = "android")]
 #[tauri::command]
+async fn storage_permission(
+    desktop: State<'_, Desktop>,
+    receiver: State<'_, Receiver>,
+    manage: bool,
+) -> Result<serde_json::Value, String> {
+    let status = desktop.storage.permission(manage).await?;
+    if status["granted"] == true {
+        // A cold start without storage access skipped public folders. Reopen
+        // only those missing sessions, keeping existing listeners intact.
+        let _guard = desktop.folder_changes.lock().await;
+        if desktop.startup.borrow().is_some() {
+            let mut prefs = desktop.preferences.lock().unwrap().clone();
+            let running = desktop.repositories.lock().await;
+            let private = desktop.settings_path.parent().unwrap().join("Sync");
+            prefs.repositories.retain(|id, repo| {
+                !running.contains_key(id) && repo.directory.parent() != Some(private.as_path())
+            });
+            drop(running);
+            if !prefs.repositories.is_empty() {
+                restore(&desktop, &receiver, prefs).await;
+            }
+        }
+    }
+    Ok(status)
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
 async fn choose_folder(
     desktop: State<'_, Desktop>,
     receiving: bool,
@@ -375,6 +403,8 @@ pub fn run() {
             #[cfg(any(desktop, target_os = "android"))]
             open_file,
             index_sizes,
+            #[cfg(target_os = "android")]
+            storage_permission,
             #[cfg(any(desktop, target_os = "android"))]
             choose_folder,
             get_share_code,

@@ -119,6 +119,27 @@ class StoragePlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
+    fun storagePermission(invoke: Invoke) {
+        val status = JSObject()
+        status.put("supported", Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+        status.put("granted", allowed())
+        invoke.resolve(status)
+    }
+
+    @Command
+    fun manageStorage(invoke: Invoke) {
+        host.runOnUiThread {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) storagePermission(invoke)
+            else requestAccess(invoke, "afterManageStorage")
+        }
+    }
+
+    @ActivityCallback
+    fun afterManageStorage(invoke: Invoke, result: ActivityResult) {
+        storagePermission(invoke)
+    }
+
+    @Command
     fun chooseFolder(invoke: Invoke) {
         host.runOnUiThread {
             when {
@@ -136,14 +157,14 @@ class StoragePlugin(private val host: Activity) : Plugin(host) {
         }
     }
 
-    private fun requestAccess(invoke: Invoke) {
+    private fun requestAccess(invoke: Invoke, callback: String = "afterSettings") {
         val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
             Uri.parse("package:" + host.packageName))
         try {
             try {
-                startActivityForResult(invoke, intent, "afterSettings")
+                startActivityForResult(invoke, intent, callback)
             } catch (_: ActivityNotFoundException) {
-                startActivityForResult(invoke, Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION), "afterSettings")
+                startActivityForResult(invoke, Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION), callback)
             }
         } catch (_: RuntimeException) {
             invoke.reject("无法打开系统设置。请在手机设置的特殊应用权限中允许 RustSync 访问所有文件。")

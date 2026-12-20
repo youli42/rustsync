@@ -150,13 +150,21 @@ pub(crate) fn move_new(
         let _ = directory;
         let from = Path::new(source).file_name().unwrap();
         let to = Path::new(destination).file_name().unwrap();
-        rustix::fs::renameat_with(
+        let result = rustix::fs::renameat_with(
             &parent,
             from,
             &target,
             to,
             rustix::fs::RenameFlags::NOREPLACE,
-        )?;
+        );
+        #[cfg(target_os = "android")]
+        if matches!(
+            result,
+            Err(rustix::io::Errno::INVAL | rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS)
+        ) {
+            return copy_move_new(root, source, destination);
+        }
+        result?;
     }
     #[cfg(not(any(
         windows,
@@ -168,6 +176,45 @@ pub(crate) fn move_new(
         let _ = (parent, target, directory);
         return Err(io::Error::new(io::ErrorKind::Unsupported, "此平台暂不支持安全改名").into());
     }
+    Ok(())
+}
+
+// Some Android shared volumes reject RENAME_NOREPLACE. Never fall back to
+// replacing rename. An interrupted copy must leave the original intact.
+#[cfg(any(target_os = "android", test))]
+fn copy_move_new(root: &Dir, source: &str, destination: &str) -> Result<()> {
+    ensure!(
+        root.symlink_metadata(source)?.is_file(),
+        "当前存储不支持安全改名文件夹，请用系统文件管理器操作"
+    );
+    let before = tree_digest(root, source)?;
+    let mut input = root.open(source)?;
+    let mut output = root.open_with(
+        destination,
+        cap_std::fs::OpenOptions::new().write(true).create_new(true),
+    )?;
+    io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    drop((input, output));
+    ensure!(
+        tree_digest(root, destination)? == before && tree_digest(root, source)? == before,
+        "改名期间文件已变化，已保留两份文件"
+    );
+    root.remove_file(source)?;
+    Ok(())
+}
+
+#[test]
+fn shared_volume_move_preserves_existing_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = Dir::open_ambient_dir(temp.path(), ambient_authority())?;
+    root.write("old", b"original")?;
+    root.write("new", b"other")?;
+    assert!(copy_move_new(&root, "old", "new").is_err());
+    assert_eq!(root.read("new")?, b"other");
+    copy_move_new(&root, "old", "free")?;
+    assert!(absent(&root, "old")?);
+    assert_eq!(root.read("free")?, b"original");
     Ok(())
 }
 

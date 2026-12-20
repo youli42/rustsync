@@ -94,6 +94,18 @@ pub(super) mod storage {
     }
 
     impl Storage {
+        pub async fn permission(&self, manage: bool) -> Result<serde_json::Value, String> {
+            let command = if manage {
+                "manageStorage"
+            } else {
+                "storagePermission"
+            };
+            self.plugin
+                .run_mobile_plugin_async(command, ())
+                .await
+                .map_err(message)
+        }
+
         pub async fn schedule_sync(&self, enabled: bool) -> Result<(), String> {
             self.plugin
                 .run_mobile_plugin_async::<serde_json::Value>(
