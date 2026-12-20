@@ -54,3 +54,24 @@ QuickJS/WASM 在独立 Worker 中执行，安装检查也会运行顶层代码�
 ## 开发验证
 
 修改 scripts/plugin-worker.mjs 或 examples/ink-reader.js 后执行 npm run build:ui，再运行 npm run test:ui 和 cargo test --locked -p rustsync --test plugin_io。修改内置墨页后还需重新编译 Rust 宿主。修改外部 JS 示例后直接重新导入即可。
+
+## 作用域与设置
+
+在首行元数据加入以下字段。scope 可取 global（仅全局）、repository（仅仓库，初始关闭）或 both（默认，允许覆盖）。旧包省略两项仍可加载。更改作用域需重新安装。
+
+```json
+{
+  "scope": "both",
+  "settings": {
+    "rtl": {"kind":"switch","label":"右起","default":false},
+    "size": {"kind":"range","label":"字号","min":12,"max":48,"default":18},
+    "theme": {"kind":"select","label":"主题","choices":["浅色","深色"],"default":"浅色"}
+  }
+}
+```
+
+在 createPlugin({settings, files, saved}, sdk) 读取 settings.rtl 等值。每次启动按声明默认值、全局保存值、当前仓库保存值逐字段合并，切换仓库会重新创建 Worker。启用状态与选项分别保存。升级时按新声明保留同名且合法的值，删除或类型不兼容的字段回退到上层值。更改语义请使用新键名。卸载清除配置。
+
+每包最多 32 项。switch 使用布尔值，number 和 range 使用整数（默认范围 0–100），text 为最多 1024 字节的字符串，color 为 #RRGGBB。select 和 radio 以单选列表呈现，multi 使用字符串数组，choices 最多 128 项。file、directory 仅在仓库表单中选择索引相对路径，空字符串表示自动选择，路径本身不授予读取权。comic 权限的 formats 数组可筛选小写扩展名和“图片目录”，directory 可指定首选分组。
+
+设置存储在客户端或服务器的偏好文件中，普通字段只适合非敏感内容。不要存放密码、密钥或令牌。WebDAV 凭据留在原生服务面板。声明式设置不执行外部表单脚本。
