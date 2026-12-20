@@ -5,6 +5,9 @@ use std::{
 
 use super::message;
 
+#[cfg(target_os = "android")]
+pub(super) mod background;
+
 // Only one child of the private Sync directory can become a share.
 // Never expose the sibling device identity, settings or database.
 pub(super) fn sync_directory(state: &Path, name: &Path) -> Result<PathBuf, String> {
@@ -91,6 +94,17 @@ pub(super) mod storage {
     }
 
     impl Storage {
+        pub async fn schedule_sync(&self, enabled: bool) -> Result<(), String> {
+            self.plugin
+                .run_mobile_plugin_async::<serde_json::Value>(
+                    "scheduleSync",
+                    serde_json::json!({ "enabled": enabled }),
+                )
+                .await
+                .map(|_| ())
+                .map_err(message)
+        }
+
         pub async fn video_cover(&self, path: &Path) -> Result<Vec<u8>, String> {
             use base64::prelude::*;
             #[derive(Deserialize)]

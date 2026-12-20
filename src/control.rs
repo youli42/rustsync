@@ -822,7 +822,8 @@ fn transfer_status(receiver: State<'_, Receiver>) -> TransferSnapshot {
 }
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
-fn invitation_mode(pairing: String) -> Result<Option<SyncMode>, String> {
+async fn invitation_mode(pairing: String) -> Result<Option<SyncMode>, String> {
+    Receiver::wait_for_invitation(&pairing).await.map_err(message)?;
     Receiver::invitation_mode(&pairing).map_err(message)
 }
 
@@ -1028,6 +1029,7 @@ async fn queue_join(
     storage: Option<StorageKind>,
     mount: Option<PathBuf>,
 ) -> Result<String, String> {
+    Receiver::wait_for_invitation(&pairing).await.map_err(message)?;
     let _guard = desktop.folder_changes.lock().await;
     let id = Receiver::repository_invitation_id(&pairing).map_err(message)?;
     {
@@ -2114,6 +2116,8 @@ async fn schedule_sync(desktop: &Desktop) {
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tasks = tokio::task::JoinSet::new();
+    #[cfg(target_os = "android")]
+    let mut scheduled = None;
     loop {
         #[cfg(windows)]
         let periodic = tokio::select! {
@@ -2123,6 +2127,16 @@ async fn schedule_sync(desktop: &Desktop) {
         #[cfg(not(windows))]
         interval.tick().await;
         while tasks.try_join_next().is_some() {}
+        #[cfg(target_os = "android")]
+        {
+            let active = desktop.repositories.lock().await.values().any(|r| !r.paused());
+            if scheduled != Some(active) {
+                match desktop.storage.schedule_sync(active).await {
+                    Ok(()) => scheduled = Some(active),
+                    Err(e) => eprintln!("Schedule background sync: {e}"),
+                }
+            }
+        }
         for repository in desktop.repositories.lock().await.values().cloned() {
             #[cfg(not(any(desktop, mobile)))]
             if repository

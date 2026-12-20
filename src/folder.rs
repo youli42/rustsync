@@ -127,6 +127,7 @@ impl FolderReplica {
         if let Some(current) = self.repository_pairing()? {
             ensure!(current == code.peer.to_string(), "此目录已加入其他仓库");
         } else if let Some(members) = code.members {
+            code.credential.wait_for_activation().await?;
             // Admission already fetches a verified first index. Do not wait
             // for a second poll of the offline members before showing it.
             self.receiver

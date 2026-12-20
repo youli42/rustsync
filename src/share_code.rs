@@ -67,6 +67,13 @@ impl Temporary {
         }
     }
 
+    fn activation_delay(self, time: u64) -> Option<std::time::Duration> {
+        let seconds = self.issued_at.saturating_sub(time);
+        (1..=5)
+            .contains(&seconds)
+            .then(|| std::time::Duration::from_secs(seconds))
+    }
+
     fn check_at(self, time: u64) -> Result<()> {
         ensure!(time >= self.issued_at, "临时共享码尚未生效，请检查设备时间");
         if time - self.issued_at >= TEMPORARY_SECONDS {
@@ -96,6 +103,17 @@ pub(crate) struct Credential {
 }
 
 impl Credential {
+    // Only callers redeeming a code locally may wait. Never extend the
+    // validity window or make a network responder sleep on an incoming code.
+    pub async fn wait_for_activation(self) -> Result<()> {
+        if let Some(window) = self.temporary
+            && let Some(delay) = window.activation_delay(now()?)
+        {
+            tokio::time::sleep(delay).await;
+        }
+        self.check()
+    }
+
     pub fn check(self) -> Result<()> {
         if let Some(window) = self.temporary {
             window.check()?;
@@ -362,9 +380,30 @@ mod tests {
             nonce: [7; 8],
         };
         assert!(window.check_at(999).is_err());
+        assert_eq!(window.activation_delay(994), None);
+        assert_eq!(window.activation_delay(995).unwrap().as_secs(), 5);
+        assert_eq!(window.activation_delay(999).unwrap().as_secs(), 1);
+        assert_eq!(window.activation_delay(1000), None);
+        assert_eq!(window.activation_delay(1900), None);
         assert!(window.check_at(1000).is_ok());
         assert!(window.check_at(1899).is_ok());
         assert!(window.check_at(1900).unwrap_err().is::<InvitationExpired>());
+    }
+
+    #[tokio::test]
+    async fn local_join_waits_for_a_small_clock_difference() -> Result<()> {
+        let mut credential = Credential {
+            temporary: Some(Temporary {
+                issued_at: now()? + 1,
+                nonce: [0; 8],
+            }),
+            token: [0; 32],
+        };
+        credential.wait_for_activation().await?;
+        credential.check()?;
+        credential.temporary.as_mut().unwrap().issued_at = now()? + 60;
+        assert!(credential.wait_for_activation().await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

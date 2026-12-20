@@ -23,16 +23,20 @@ async fn resume_after_reopen_and_retry_corrupt_checkpoint() {
     let partial = state
         .join("cache")
         .join(format!("{}.partial", blake3::hash(&data).to_hex()));
-    for (prefix, bytes) in [
-        (&data[..65536], data.len() - 65536),
-        (&[99; 4096][..], 2 * data.len() - 4096),
+    let interrupted = partial.with_extension("receiving");
+    for (checkpoint, prefix, bytes) in [
+        #[cfg(windows)]
+        (&interrupted, &data[..32768], data.len() - 32768),
+        (&partial, &data[..65536], data.len() - 65536),
+        (&partial, &[99; 4096][..], 2 * data.len() - 4096),
     ] {
-        fs::write(&partial, prefix).unwrap();
+        fs::write(checkpoint, prefix).unwrap();
         let receiver = Receiver::open(&state).unwrap();
         let (file, received) = receiver.get_with_stats("file").await.unwrap();
         assert_eq!(received, bytes as u64);
         assert_eq!(fs::read(file).unwrap(), data);
         assert!(!partial.exists());
+        assert!(!interrupted.exists());
         receiver.release("file").unwrap();
     }
 }

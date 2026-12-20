@@ -803,6 +803,13 @@ impl Receiver {
         Ok(peer.folder_id())
     }
 
+    pub async fn wait_for_invitation(connection: &str) -> Result<()> {
+        if let Some(code) = share_code::decode(connection.trim())? {
+            code.credential.wait_for_activation().await?;
+        }
+        Ok(())
+    }
+
     pub fn repository_invitation_id(invitation: &str) -> Result<String> {
         let code = share_code::repository(invitation)?;
         code.credential.check()?;

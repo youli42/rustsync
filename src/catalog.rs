@@ -1872,7 +1872,13 @@ impl Catalog {
     // Replace the full path/hash set, including an explicitly empty report.
     // A missed poll must never erase another member's last known inventory.
     pub fn save_reports(&self, share: &str, reports: &Reports) -> Result<()> {
-        let tx = self.0.unchecked_transaction()?;
+        if reports.copies.is_empty() {
+            return Ok(());
+        }
+        // Incoming and outgoing inventories can be saved concurrently. Reserve
+        // the writer before reading forgotten peers so SQLite can wait for a
+        // competing writer instead of failing a read-to-write lock upgrade.
+        let tx = rusqlite::Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
         let forgotten = forgotten_peers(&tx, share)?;
         for (device, files) in &reports.copies {
             if forgotten.contains(device) {
@@ -2477,6 +2483,26 @@ fn read_replica(db: &Connection) -> Result<Option<Replica>> {
         .optional()?;
     data.map(|data| Ok(serde_json::from_str(&data)?))
         .transpose()
+}
+
+#[test]
+fn inventory_waits_for_an_existing_writer() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let reader = Catalog::open(tmp.path())?;
+    let writer = Catalog::open(tmp.path())?;
+    writer.0.execute_batch("BEGIN IMMEDIATE")?;
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        writer.0.execute_batch("COMMIT")
+    });
+    let mut reports = Reports::default();
+    reports.copies.insert("phone".into(), BTreeMap::new());
+    reports.times.insert("phone".into(), 42);
+    let saved = reader.save_reports("share", &reports);
+    release.join().unwrap()?;
+    saved?;
+    assert_eq!(reader.reports("share")?.times["phone"], 42);
+    Ok(())
 }
 
 #[test]

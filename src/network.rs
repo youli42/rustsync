@@ -2821,7 +2821,7 @@ async fn transfer_file(
     let offset = match transfers.offset(&key) {
         n if n < entry.size => n,
         _ => {
-            transfers.take_partial(&key);
+            let _ = std::fs::remove_file(key.with_extension("partial"));
             0
         }
     };
@@ -2851,7 +2851,7 @@ async fn transfer_file(
                     );
                     let temp = transfers
                         .take_partial(&key)
-                        .context("interrupted file is in use")?;
+                        .context("could not restore interrupted download")?;
                     ensure!(
                         temp.as_file().metadata()?.len() == start,
                         "partial file changed"
@@ -2859,7 +2859,7 @@ async fn transfer_file(
                     Some(temp)
                 }
                 _ => {
-                    transfers.take_partial(&key);
+                    let _ = std::fs::remove_file(key.with_extension("partial"));
                     None
                 }
             };
@@ -2936,6 +2936,10 @@ async fn receive_file(
     let resumable = matches!(mode, ReceiveMode::Download(_));
     let (temporary, mut basis) = match mode {
         ReceiveMode::Download(Some(file)) => (file, None),
+        ReceiveMode::Download(None) => (
+            crate::transfer::download_file(&cache.join(&entry.hash))?,
+            None,
+        ),
         ReceiveMode::Delta(basis) => (NamedTempFile::new_in(cache)?, Some(basis)),
         _ => (NamedTempFile::new_in(cache)?, None),
     };

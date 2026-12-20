@@ -50,28 +50,84 @@ struct State {
 #[derive(Clone, Default)]
 pub(crate) struct Transfers(Arc<Mutex<State>>);
 
+// A killed process cannot run NamedTempFile's destructor or checkpoint().
+// Keep the in-flight prefix identifiable without publishing it as verified data.
+pub(crate) fn download_file(key: &std::path::Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let cache = key.parent().unwrap();
+    #[cfg(windows)]
+    {
+        let result = tempfile::Builder::new()
+            .prefix(key.file_name().unwrap())
+            .suffix(".receiving")
+            .rand_bytes(0)
+            .tempfile_in(cache);
+        // A second concurrent download must never truncate the first one.
+        if !matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists) {
+            return result;
+        }
+    }
+    tempfile::NamedTempFile::new_in(cache)
+}
+
+#[cfg(windows)]
+fn recover_download(key: &std::path::Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+    };
+    let path = key.with_extension("receiving");
+    // FILE_SHARE_DELETE permits rename, but excludes any live reader/writer.
+    // FILE_FLAG_OPEN_REPARSE_POINT prevents following a substituted link.
+    let Ok(file) = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)
+    else {
+        return;
+    };
+    if file.metadata().is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::rename(path, key.with_extension("partial"));
+    }
+}
+
 impl Transfers {
     pub fn offset(&self, key: &std::path::Path) -> u64 {
+        #[cfg(windows)]
+        recover_download(key);
         key.with_extension("partial")
             .symlink_metadata()
             .ok()
             .filter(|m| m.is_file())
             .map_or(0, |m| m.len())
     }
-    pub fn take_partial(&self, key: &std::path::Path) -> Option<tempfile::NamedTempFile> {
+    pub fn take_partial(&self, key: &std::path::Path) -> std::io::Result<tempfile::NamedTempFile> {
+        self.copy_partial(key, |src, dst| std::io::copy(src, dst).map(|_| ()))
+    }
+
+    fn copy_partial(
+        &self,
+        key: &std::path::Path,
+        copy: impl FnOnce(&mut std::fs::File, &mut std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<tempfile::NamedTempFile> {
         let path = key.with_extension("partial");
-        if !path.symlink_metadata().ok()?.is_file() {
-            return None;
+        if !path.symlink_metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidData.into());
         }
-        let slot = tempfile::NamedTempFile::new_in(key.parent()?)
-            .ok()?
-            .into_temp_path();
-        std::fs::rename(path, &slot).ok()?;
+        let slot = tempfile::NamedTempFile::new_in(key.parent().unwrap())?.into_temp_path();
+        std::fs::rename(&path, &slot)?;
         // Never append through a user-replaced hard link in a shared directory.
-        let mut source = std::fs::File::open(&slot).ok()?;
-        let mut output = tempfile::NamedTempFile::new_in(key.parent()?).ok()?;
-        std::io::copy(&mut source, output.as_file_mut()).ok()?;
-        Some(output)
+        let result = (|| -> std::io::Result<_> {
+            let mut source = std::fs::File::open(&slot)?;
+            let mut output = download_file(key)?;
+            copy(&mut source, output.as_file_mut())?;
+            Ok(output)
+        })();
+        if result.is_err() {
+            // A full disk must not discard the only resumable prefix.
+            let _ = slot.persist_noclobber(path);
+        }
+        result
     }
 
     pub fn snapshot(&self, network: crate::NetworkStatus) -> TransferSnapshot {
@@ -312,6 +368,41 @@ impl Drop for Download<'_> {
 #[cfg(test)]
 mod download_tests {
     use super::Downloads;
+
+    #[test]
+    fn disk_full_preserves_prefix_for_retry() {
+        use std::io::{ErrorKind, Write};
+        let temp = tempfile::tempdir().unwrap();
+        let key = temp.path().join("abc");
+        let partial = key.with_extension("partial");
+        std::fs::write(&partial, b"verified later").unwrap();
+        let transfers = super::Transfers::default();
+        let err = transfers
+            .copy_partial(&key, |_, out| {
+                out.write_all(b"short")?;
+                Err(ErrorKind::StorageFull.into())
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&partial).unwrap(), b"verified later");
+        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
+        let retry = transfers.take_partial(&key).unwrap();
+        assert_eq!(std::fs::read(retry.path()).unwrap(), b"verified later");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_download_is_not_taken_as_a_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let key = temp.path().join("abc");
+        let active = super::download_file(&key).unwrap();
+        active.as_file().set_len(1024).unwrap();
+        assert_eq!(super::Transfers::default().offset(&key), 0);
+        assert_eq!(active.path(), key.with_extension("receiving"));
+        assert!(active.path().exists());
+        let other = super::download_file(&key).unwrap();
+        assert_ne!(active.path(), other.path());
+    }
 
     #[tokio::test]
     async fn deferring_an_active_fetch_does_not_block_a_future_version() {

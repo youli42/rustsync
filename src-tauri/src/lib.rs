@@ -292,6 +292,8 @@ pub fn run() {
             });
             let handle = app.handle().clone();
             async_runtime::spawn(async move {
+                #[cfg(target_os = "android")]
+                android::background::take_over().await;
                 let desktop = handle.state::<Desktop>();
                 {
                     let mut listener = desktop.listener.lock().await;

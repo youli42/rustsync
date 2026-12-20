@@ -27,12 +27,24 @@ import java.io.File
 import java.util.concurrent.Executors
 
 @InvokeArg
+internal class SyncScheduleArgs {
+    var enabled: Boolean = false
+}
+
+@InvokeArg
 internal class OpenFileArgs {
     lateinit var path: String
 }
 
 @TauriPlugin
 class StoragePlugin(private val host: Activity) : Plugin(host) {
+    @Command
+    fun scheduleSync(invoke: Invoke) {
+        val enabled = invoke.parseArgs(SyncScheduleArgs::class.java).enabled
+        if (SyncJob.configure(host, enabled)) invoke.resolve(JSObject())
+        else invoke.reject("系统未能安排后台同步")
+    }
+
     private val covers = Executors.newSingleThreadExecutor()
 
     @Command
