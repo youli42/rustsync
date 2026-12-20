@@ -1726,16 +1726,22 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
   const ui = desktop([share('one', [])]);
   const view = { id: 'one' };
   const calls = [];
+  let reads = 0, error = 'PIN failed';
   const ctx = {
     state: { settingsScope: 'repo' }, storageView: view, byId: ui.byId,
     clearTimeout() {}, setTimeout() {}, notices: { error: assert.fail },
     async invoke(command, args) {
+      if (command === 'navigation_entries') {
+        reads++;
+        return [{id:'one', path:'D:/temp', visible:!!error, preferred_visible:false, error}];
+      }
       calls.push([command, args]);
       if (command === 'choose_folder') return 'D:\\浏览';
       if (args.action === 'disable') return { path: null };
       return { automatic: false, path: 'D:\\浏览', connected: args.action !== 'status', count: 7, cache_bytes: args.action === 'clear_cache' ? 0 : 2097152 };
     },
   };
+  runInNewContext(appSource.slice(appSource.indexOf('let navigationRequest'), appSource.indexOf('function openAppSettings()')), ctx);
   ctx.layoutKind = o => o.kind || 'files';
   view.options = {kind: 'legacy'};
   runInNewContext(appSource.slice(appSource.indexOf('function renderExplorerMode'), appSource.indexOf('function displayLayout')), ctx);
@@ -1744,7 +1750,11 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
   const action = runInNewContext(appSource.slice(start, end) + '\nexplorerAction', ctx);
   await action(view);
   assert.equal(ui.byId('explorerRefresh').textContent, '重连');
+  assert.equal(ui.byId('explorerDisable').hidden, true);
   await action(view, 'enable');
+  assert.equal(reads, 1);
+  assert.equal(ui.byId('explorerDisable').hidden, false);
+  assert.equal(ui.byId('repoNavigationDetail').textContent, 'PIN failed');
   assert.equal(calls.at(-1)[1].directory, 'D:\\浏览');
   assert.equal(calls.at(-1)[1].id, 'one');
   assert.equal(ui.byId('explorerEnable').hidden, true);
@@ -1755,10 +1765,22 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
   assert.equal(ui.byId('explorerConfirm').hidden, true);
   assert.equal(calls.length, 3);
   assert.equal(ui.byId('explorerCacheSize').textContent, '2.0 MiB');
+  error = null;
+  await action(view, 'refresh');
+  assert.equal(reads, 2);
+  assert.doesNotMatch(ui.byId('repoNavigationDetail').textContent, /PIN failed/);
+  assert.equal(ui.byId('repoNavigation').checked, false);
   await action(view, 'clear_cache');
+  assert.equal(reads, 2);
   assert.equal(ui.byId('explorerClear').hidden, true);
   await action(view, 'disable');
+  assert.equal(reads, 3);
   assert.equal(ui.byId('explorerDetails').hidden, true);
+  await action(view);
+  assert.equal(reads, 4);
+  await action(view);
+  assert.equal(reads, 4);
+  await action(view, 'disable');
   const pending = action(view);
   ctx.storageView = { id: 'two' };
   await pending;

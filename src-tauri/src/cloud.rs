@@ -541,6 +541,40 @@ impl Drop for Watch {
     }
 }
 
+// Windows requires disconnect before unregister. Serialize that interval
+// with registration/connection in other RustSync processes for the same ID.
+// Acquire and release on the same blocking thread, never across an await.
+struct RootChange(HANDLE);
+impl RootChange {
+    fn acquire(id: &HSTRING) -> Result<Self> {
+        Self::acquire_for(id, 5000)
+    }
+    fn acquire_for(id: &HSTRING, timeout_ms: u32) -> Result<Self> {
+        let name = HSTRING::from(format!(
+            r"Global\RustSync.RootChange.{}",
+            id.to_string_lossy()
+        ));
+        let handle = unsafe { CreateMutexW(None, false, &name) }.map_err(message)?;
+        match unsafe { WaitForSingleObject(handle, timeout_ms) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
+            _ => {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                Err("其他实例正在更改同步根，请稍后重试".into())
+            }
+        }
+    }
+}
+impl Drop for RootChange {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 pub struct Connection {
     watch: Option<Watch>,
     last_check: Mutex<Option<std::time::Instant>>,
@@ -577,6 +611,7 @@ impl Connection {
         {
             return Err("工作目录仅限普通文件仓库自动连接".into());
         }
+        let _change = RootChange::acquire(&root_id(&root)?)?;
         let created = register_policy(
             &root,
             &name,
@@ -1346,11 +1381,8 @@ async fn attach(
     }
     Ok(dir)
 }
-async fn detach(desktop: &Desktop, repo: &Repository, id: &str, dir: PathBuf) -> Result<()> {
-    let conn = repo.cloud.connection.lock().unwrap().take();
-    unregister(conn, dir.clone()).await?;
-    #[cfg(test)]
-    repo.cloud.test_roots.released(&dir)?;
+async fn detach(desktop: &Desktop, repo: &Arc<Repository>, id: &str, dir: PathBuf) -> Result<()> {
+    unregister(repo, &dir).await?;
     desktop.save(|prefs| {
         prefs.cloud_roots.remove(id);
     })?;
@@ -1358,27 +1390,39 @@ async fn detach(desktop: &Desktop, repo: &Repository, id: &str, dir: PathBuf) ->
     Ok(())
 }
 
-async fn unregister(conn: Option<Arc<Connection>>, dir: PathBuf) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || {
-        drop(conn);
+// cloud.gate serializes local operations. A saved path alone never authorizes removal.
+async fn unregister(repo: &Arc<Repository>, dir: &Path) -> Result<()> {
+    let owner = repo.clone();
+    let path = dir.to_owned();
+    tauri::async_runtime::spawn_blocking(move || -> Result<()> {
         let _apt = Apartment::enter()?;
-        let key = root_id(&dir)?;
-        match StorageProviderSyncRootManager::Unregister(&key) {
-            Ok(()) => Ok(()),
-            Err(e)
-                if e.code() == ERROR_NOT_FOUND.to_hresult()
-                    || e.code() == ERROR_FILE_NOT_FOUND.to_hresult() =>
-            {
-                Ok(())
+        let key = root_id(&path)?;
+        let _change = RootChange::acquire(&key)?;
+        let conn = {
+            let mut slot = owner.cloud.connection.lock().unwrap();
+            let conn = slot
+                .as_ref()
+                .ok_or("本实例未连接该同步根，请先重连再关闭")?;
+            if conn.root != path {
+                return Err("连接目录与待注销目录不一致".into());
             }
-            Err(e) => Err(message(e)),
-        }
+            if Arc::strong_count(conn) != 1 {
+                return Err("同步根仍在使用，请稍后重试".into());
+            }
+            slot.take()
+        };
+        drop(conn);
+        StorageProviderSyncRootManager::Unregister(&key).map_err(message)
     })
     .await
-    .map_err(message)?
+    .map_err(message)??;
+    *repo.cloud.navigation_error.lock().unwrap() = None;
+    #[cfg(test)]
+    repo.cloud.test_roots.released(dir)?;
+    Ok(())
 }
 
-async fn disconnect_files(repo: &Repository) -> Result<()> {
+async fn disconnect_files(repo: &Arc<Repository>) -> Result<()> {
     let folder = repo.folder.explorer_bases().map_err(message)?;
     let conn = repo.cloud.connection.lock().unwrap().clone();
     if let Some(conn) = conn {
@@ -1404,15 +1448,12 @@ async fn disconnect_files(repo: &Repository) -> Result<()> {
         })
         .await
         .map_err(message)??;
-        repo.cloud.connection.lock().unwrap().take();
-        let dir = conn.root.clone();
-        let result = unregister(Some(conn), dir.clone()).await;
+        drop(conn);
+        let result = unregister(repo, &repo.folder.directory).await;
         if result.is_err() {
             *repo.cloud.status.lock().unwrap() = (0, result.as_ref().err().cloned());
         }
         result?;
-        #[cfg(test)]
-        repo.cloud.test_roots.released(&dir)?;
     } else if !folder.is_empty() {
         return Err("请先重连云文件目录并完成同步，以便核对本机修改".into());
     }

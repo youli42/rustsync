@@ -724,13 +724,47 @@ fn explorer_settings() {
                 prefs.cloud_roots.insert(other_id.clone(), view.clone());
             })
             .unwrap();
+        // WinRT may still have a cached registration list. Query the live
+        // filesystem before and after the competing instance attempts removal.
+        let registered_file_id = || {
+            let mut info = CF_SYNC_ROOT_BASIC_INFO::default();
+            unsafe {
+                CfGetSyncRootInfoByPath(
+                    &shell_path(&view).unwrap(),
+                    CF_SYNC_ROOT_INFO_BASIC,
+                    std::ptr::from_mut(&mut info).cast(),
+                    size_of_val(&info) as u32,
+                    None,
+                )
+            }
+            .unwrap();
+            info.SyncRootFileId
+        };
+        let original_id = registered_file_id();
         let contender = second.repository(&other_id).await.unwrap();
         assert!(restore_root(&contender, Some(view.clone())).await.is_err());
         assert!(!navigation::pinned(&key));
         navigation::update(&second, other_id.clone(), false)
             .await
             .unwrap();
-        navigation::update(&second, other_id, true).await.unwrap();
+        navigation::update(&second, other_id.clone(), true)
+            .await
+            .unwrap();
+        let failure = handle_action(&second, other_id.clone(), "disable".into(), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(failure.contains("本实例未连接"), "{failure}");
+        assert_eq!(
+            second.preferences.lock().unwrap().cloud_roots[&other_id],
+            view
+        );
+        assert_eq!(registered_file_id(), original_id);
+        assert_eq!(fs::read(view.join("offline.txt")).unwrap(), b"local copy");
+        assert!(action("status", None).await.unwrap().connected);
+        assert!(unregister(&repo, &alternate).await.is_err());
+        assert!(repo.cloud.connection.lock().unwrap().is_some());
+        navigation::check_stale_write(&view);
         assert!(!navigation::pinned(&key));
         assert!(
             navigation::update(&second, key.clone(), true)
@@ -1190,4 +1224,30 @@ fn video_cover_from_local_mp4() {
     );
     let bytes = video_cover(&path).unwrap();
     assert!(bytes.starts_with(&[255, 216, 255]) || bytes.starts_with(b"\x89PNG"));
+}
+
+#[test]
+fn root_changes_are_exclusive_across_processes() {
+    const CHILD: &str = "RUSTSYNC_TEST_MUTEX_PATH";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let path = PathBuf::from(dir);
+        assert!(RootChange::acquire_for(&root_id(&path).unwrap(), 0).is_err());
+        RootChange::acquire_for(&root_id(&path.join("other")).unwrap(), 0).unwrap();
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let id = root_id(tmp.path()).unwrap();
+    let guard = RootChange::acquire(&id).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cloud::tests::root_changes_are_exclusive_across_processes",
+        ])
+        .env(CHILD, tmp.path())
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+    assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    drop(guard);
+    RootChange::acquire_for(&id, 0).unwrap();
 }

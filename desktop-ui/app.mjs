@@ -1617,7 +1617,7 @@ function renderExplorerMode(options, explorer) {
   const automatic = explorer?.automatic ?? kind === 'files';
   const legacy = !packed && !automatic;
   byId('explorerEnable').hidden = !!explorer?.path || automatic || !!options.rebuilding;
-  byId('explorerDisable').hidden = !legacy || !explorer?.path || !!options.rebuilding;
+  byId('explorerDisable').hidden = !legacy || !explorer?.path || !explorer.connected || !!options.rebuilding;
   byId('explorerAccess').textContent = legacy ? '只读' : automatic ? '自动连接' : '可编辑';
   byId('explorerTitle').textContent = packed ? '分块仓库挂载目录' : automatic ? '工作目录云文件' : '旧版独立浏览目录';
   byId('explorerHint').textContent = packed
@@ -1681,7 +1681,10 @@ byId('layoutApply').addEventListener('click', async () => {
         view.options = await invoke('storage_options', { id: view.id });
         if (storageView === view) {
           displayStorageOptions(view.options);
-          if (windowsStorage) void explorerAction(view);
+          if (windowsStorage && state.settingsScope === 'repo') {
+            void loadNavigation(view);
+            void explorerAction(view);
+          }
         }
       } catch (error) {
         if (storageView === view) notices.error('请重新打开仓库设置检查存储状态', error);
@@ -1857,7 +1860,9 @@ async function explorerAction(view, action = 'status') {
     }
     const result = await invoke('explorer_view', { id: view.id, action, directory });
     if (!current()) return;
+    const previous = view.explorer;
     view.explorer = result;
+    const rootChanged = previous && (previous.path !== result.path || previous.connected !== result.connected);
     renderExplorerMode(view.options || {}, result);
     panel.hidden = false;
     byId('explorerDetails').hidden = !result.path;
@@ -1866,12 +1871,13 @@ async function explorerAction(view, action = 'status') {
     byId('explorerCacheSize').textContent = cache >= 1048576
       ? (cache / 1048576).toFixed(1) + ' MiB' : Math.ceil(cache / 1024) + ' KiB';
     byId('explorerClear').hidden = cache < 65536;
-    if (!result.path || result.automatic) byId('explorerConfirm').hidden = true;
+    if (!result.path || !result.connected || result.automatic) byId('explorerConfirm').hidden = true;
     byId('explorerPath').textContent = result.path ?? '';
     byId('explorerRefresh').textContent = result.connected ? '刷新' : '重连';
     byId('explorerStatus').textContent = result.paused ? '已暂停同步' : result.error ||
       (!result.connected ? '未连接，请重连' : result.busy ? '正在更新…' : '已连接 · ' + result.count + ' 个文件');
-    if (result.path) {
+    if (rootChanged || ['enable', 'disable', 'refresh'].includes(action)) await loadNavigation(view);
+    if (current() && result.path) {
       view.explorerTimer = setTimeout(() => void explorerAction(view), result.busy ? 1200 : 6000);
     }
   } catch (error) {

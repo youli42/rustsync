@@ -5,7 +5,7 @@ use windows_registry::CURRENT_USER;
 const NAMESPACE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace";
 const PIN: &str = "System.IsPinnedToNameSpaceTree";
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Entry {
     class: String,
     path: PathBuf,
@@ -30,6 +30,10 @@ fn read_entry(guid: &str) -> Result<Entry> {
     }
     let class = format!(r"Software\Classes\CLSID\{guid}");
     let key = CURRENT_USER.open(&class).map_err(message)?;
+    read_class(&key, class)
+}
+
+fn read_class(key: &windows_registry::Key, class: String) -> Result<Entry> {
     let path = key
         .open(r"Instance\InitPropertyBag")
         .and_then(|k| k.get_string("TargetFolderPath"))
@@ -102,14 +106,20 @@ fn target(root: &Path) -> Result<Entry> {
 }
 
 impl Entry {
-    fn set(&self, visible: bool) -> Result<()> {
+    fn set(&self, root: &Path, visible: bool) -> Result<()> {
         if self.visible != visible {
-            CURRENT_USER
+            // Re-resolve the unique namespace mapping, then compare the path
+            // and expected PIN on the very handle used to write (also for undo).
+            let key = CURRENT_USER
                 .options()
+                .read()
                 .write()
                 .open(&self.class)
-                .and_then(|key| key.set_u32(PIN, visible.into()))
                 .map_err(message)?;
+            if target(root)? != *self || read_class(&key, self.class.clone())? != *self {
+                return Err("导航栏入口或 PIN 已变化，请刷新后重试".into());
+            }
+            key.set_u32(PIN, visible.into()).map_err(message)?;
             // An empty PIDL identifies the virtual desktop. Refresh its children
             // so open Explorer trees re-read the pin without touching the folder.
             let desktop = 0u16;
@@ -127,7 +137,7 @@ impl Entry {
 }
 
 pub(super) fn restore(repo: &Repository, root: &Path) {
-    let result = target(root).and_then(|e| e.set(!repo.cloud.hidden.load(Ordering::Relaxed)));
+    let result = target(root).and_then(|e| e.set(root, !repo.cloud.hidden.load(Ordering::Relaxed)));
     *repo.cloud.navigation_error.lock().unwrap() = result.err();
 }
 
@@ -223,7 +233,7 @@ pub(super) async fn update(desktop: &Desktop, id: String, visible: bool) -> Resu
             return Err("连接路径已变更".into());
         }
         let entry = target(&conn.root)?;
-        entry.set(visible)?;
+        entry.set(&conn.root, visible)?;
         Some(entry)
     } else {
         None
@@ -241,7 +251,7 @@ pub(super) async fn update(desktop: &Desktop, id: String, visible: bool) -> Resu
             let previous = entry.visible;
             return Err(rollback_error(
                 error,
-                Entry { visible, ..entry }.set(previous),
+                Entry { visible, ..entry }.set(&path, previous),
             ));
         }
         return Err(error);
@@ -264,22 +274,60 @@ fn rollback_error(error: String, result: Result<()>) -> String {
 // roots created by this test after Service has dropped its connection.
 #[cfg(test)]
 #[derive(Default)]
-pub(super) struct TestRoots(Mutex<BTreeMap<String, (PathBuf, String)>>);
+pub(super) struct TestRoots(Mutex<BTreeMap<String, TrackedRoot>>);
+#[cfg(test)]
+#[derive(Default)]
+struct TrackedRoot {
+    path: PathBuf,
+    class: String,
+    unregistered: bool,
+}
+
+#[cfg(test)]
+fn cleanup_all(
+    roots: &mut BTreeMap<String, TrackedRoot>,
+    mut unregister: impl FnMut(&str) -> Result<()>,
+    mut verify: impl FnMut(&str, &TrackedRoot) -> Result<()>,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    roots.retain(|id, root| {
+        if !root.unregistered {
+            if let Err(e) = unregister(id) {
+                errors.push(format!("{id} 注销失败 · {e}"));
+                return true;
+            }
+            root.unregistered = true;
+        }
+        if let Err(e) = verify(id, root) {
+            errors.push(format!("{id} 核验失败 · {e}"));
+            return true;
+        }
+        false
+    });
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
 #[cfg(test)]
 impl TestRoots {
     pub(super) fn track(&self, path: &Path) -> Result<()> {
         let id = root_id(path)?.to_string_lossy();
         let mut roots = self.0.lock().unwrap();
-        let (_, class) = roots
-            .entry(id)
-            .or_insert_with(|| (path.to_owned(), String::new()));
-        *class = target(path)?.class;
+        let tracked = roots.entry(id).or_default();
+        tracked.path = path.to_owned();
+        tracked.unregistered = false;
+        tracked.class = target(path)?.class;
         Ok(())
     }
     pub(super) fn released(&self, path: &Path) -> Result<()> {
         let id = root_id(path)?.to_string_lossy();
-        if let Some((path, class)) = self.0.lock().unwrap().remove(&id) {
-            verify_removed(&id, &path, &class)?;
+        let mut roots = self.0.lock().unwrap();
+        if let Some(root) = roots.get_mut(&id) {
+            root.unregistered = true;
+            verify_removed(&id, &root.path, &root.class)?;
+            roots.remove(&id);
         }
         Ok(())
     }
@@ -289,13 +337,11 @@ impl TestRoots {
             return Ok(());
         }
         let _apt = Apartment::enter()?;
-        while let Some(id) = roots.keys().next() {
-            StorageProviderSyncRootManager::Unregister(&HSTRING::from(id.as_str()))
-                .map_err(message)?;
-            let (id, (path, class)) = roots.pop_first().unwrap();
-            verify_removed(&id, &path, &class)?;
-        }
-        Ok(())
+        cleanup_all(
+            &mut roots,
+            |id| StorageProviderSyncRootManager::Unregister(&HSTRING::from(id)).map_err(message),
+            |id, root| verify_removed(id, &root.path, &root.class),
+        )
     }
 }
 #[cfg(test)]
@@ -303,6 +349,7 @@ fn verify_removed(id: &str, path: &Path, class: &str) -> Result<()> {
     let path = shell_path(path)?;
     let mut info = [0u64; 1600];
     let mut last = None;
+    let mut winrt = None;
     let guid = class
         .rsplit('\\')
         .next()
@@ -327,9 +374,12 @@ fn verify_removed(id: &str, path: &Path, class: &str) -> Result<()> {
         }
         .err()
         .map(|e| e.code());
+        winrt = StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(id))
+            .err()
+            .map(|e| e.code());
         if last == Some(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.to_hresult())
-            && StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(id))
-                .is_err()
+            && (winrt == Some(ERROR_NOT_FOUND.to_hresult())
+                || winrt == Some(ERROR_FILE_NOT_FOUND.to_hresult()))
             && absent(class)
             && absent(&format!(r"{NAMESPACE}\{guid}"))
             && !entries()?.contains_key(id)
@@ -338,7 +388,9 @@ fn verify_removed(id: &str, path: &Path, class: &str) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Err(format!("测试同步根未清理 {id} {class} CFAPI {last:?}"))
+    Err(format!(
+        "测试同步根未清理 {id} {class} CFAPI {last:?} WinRT {winrt:?}"
+    ))
 }
 #[cfg(test)]
 impl Drop for TestRoots {
@@ -394,4 +446,59 @@ pub(super) fn damage_test_pin(path: &Path) -> windows_registry::Key {
     key.set_string(PIN, "bad").unwrap();
     assert!(target(path).is_err());
     key
+}
+
+#[cfg(test)]
+pub(super) fn check_stale_write(path: &Path) {
+    let original = target(path).unwrap();
+    assert!(!original.visible);
+    let stale = Entry {
+        visible: true,
+        ..target(path).unwrap()
+    };
+    assert!(stale.set(path, false).is_err());
+    let wrong = Entry {
+        path: path.join("changed"),
+        ..target(path).unwrap()
+    };
+    assert!(wrong.set(path, true).is_err());
+    assert_eq!(target(path).unwrap(), original);
+}
+
+#[cfg(test)]
+#[test]
+fn cleanup_retries_only_unfinished_steps() {
+    let mut roots =
+        BTreeMap::from(["a", "b", "c"].map(|id| (id.to_owned(), TrackedRoot::default())));
+    let error = cleanup_all(
+        &mut roots,
+        |id| {
+            if id == "a" {
+                Err("busy".into())
+            } else {
+                Ok(())
+            }
+        },
+        |id, _| {
+            if id == "b" {
+                Err("remaining".into())
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("busy") && error.contains("remaining"));
+    assert_eq!(roots.len(), 2);
+    assert!(!roots["a"].unregistered && roots["b"].unregistered);
+    cleanup_all(
+        &mut roots,
+        |id| {
+            assert_eq!(id, "a");
+            Ok(())
+        },
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert!(roots.is_empty());
 }
