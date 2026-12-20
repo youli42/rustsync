@@ -192,7 +192,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
     const scope=JSON.stringify([repo.backendId,dir]);
     let records={};
     try { records=JSON.parse(localStorage.getItem(key)||'{}'); } catch {}
-    const context={access,folder:dir.split('/').pop() || repo.name, saved:records[scope]??null,
+    const context={settings:app.resolveSettings?.(repo)??{},access,folder:dir.split('/').pop() || repo.name, saved:records[scope]??null,
       files:items.map((f,index)=>({index,name:f.name,size:f.size,modified:f.modifiedMs}))};
     if (JSON.stringify(context).length > 2000000) return error('目录过大，请选择较小的文件夹。');
     stage.textContent='正在启动插件…';

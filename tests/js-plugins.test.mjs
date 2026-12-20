@@ -26,6 +26,16 @@ const files=['10.png','1.png','2.png'].map((name,index)=>({index,name}));
 const start=(saved=null)=>({start:true,source,context:{folder:'测试',files,saved},event:{type:'start'}});
 const action=id=>({event:{type:'action',id}});
 
+test('仓库阅读设置覆盖旧进度',async()=>{
+  const request=start({name:'2.png'});
+  request.context.settings={spread:true,rtl:true,background:'#112233',remember:false};
+  const {frame}=await worker()(request);
+  assert.equal(frame.save,undefined);
+  assert.equal(frame.ui.style.backgroundColor,'#112233');
+  assert.equal(frame.ui.children[2].children.length,2);
+  assert.equal(frame.ui.children[2].style.flexDirection,'row-reverse');
+});
+
 test('JS 文件元数据兼容 CRLF 与 BOM',()=>{
   const sample=source;
   assert.equal(parseScript(sample).api_version,3);

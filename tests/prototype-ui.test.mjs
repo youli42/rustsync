@@ -1073,7 +1073,8 @@ test('切换文件夹后忽略前一个文件夹迟到的索引设置', async ()
   let finish;
   ui.core.invoke = async (cmd, args) => {
     if (cmd === 'index_sizes') return [0,0];
-    if (args.id === 'A') return new Promise(resolve => { finish = resolve; });
+    if (cmd==='service_plugins') return [];
+    if (cmd==='storage_options' && args.id === 'A') return new Promise(resolve => { finish = resolve; });
     return {idle_days:7, thumbnails:true, metadata:false, generate_for_peers:false};
   };
   const pending = ui.openRepoSettings(ui.state.repos[0].id);

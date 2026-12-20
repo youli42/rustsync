@@ -1605,11 +1605,21 @@ const servicePanels = [webdavPanel({ byId, document, navigator, notices, toasts,
 const plugins = pluginManager({
   cardBlob,
   byId, document, invoke, state, panels: servicePanels, closeDrawers, files: collectAllFiles, formatBytes,
+  serviceChanged() {
+    if(state.settingsScope==='repo') {
+      window.clearServiceSettings();
+      void loadServices(storageView);
+    }
+  },
   async configure(id, panel) {
     await openRepoSettings(id);
-    if (state.settingsScope === 'repo' && state.activeRepoId === id) await panel.configure();
+    if (state.settingsScope === 'repo' && state.activeRepoId === id) {
+      if (panel) await panel.configure();
+      else jumpSettings('repoPlugins');
+    }
   },
 });
+window.refreshPluginLinks = plugins.links;
 let serviceRequest = 0;
 window.clearServiceSettings = () => {
   serviceRequest++;
@@ -1619,7 +1629,7 @@ window.clearServiceSettings = () => {
 async function loadServices(view) {
   const request = serviceRequest;
   try {
-    const catalog = await invoke('service_plugins');
+    const catalog = await invoke('service_plugins',{id:view.id});
     if (request !== serviceRequest || storageView !== view) return;
     for (const panel of servicePanels) {
       if (catalog?.some(plugin => plugin.id === panel.id && plugin.api_version === panel.apiVersion)) {
@@ -1650,6 +1660,7 @@ async function openRepoSettings(repoId, historyPath = null) {
   byId('historyItems').replaceChildren();
   renderRepoSettings();
   showSettings('repo');
+  plugins.links();
   byId('explorerPanel').hidden = byId('explorerConfirm').hidden = true;
   if (windowsStorage) void explorerAction(view);
   for (const id of ['indexTotalSizeLabel', 'indexMetaSizeText', 'indexThumbSizeText']) byId(id).textContent = '—';
@@ -2464,6 +2475,7 @@ async function initialize() {
     void reportStartupIssues();
     void plugins.refresh();
     await Promise.all([loadFolders(), sampleTransfers()]);
+    plugins.links();
     setInterval(async () => {
       if (readingTransfers) return;
       readingTransfers = true;

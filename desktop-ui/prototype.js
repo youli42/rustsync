@@ -432,6 +432,7 @@
 
     function selectRepo(repoId) {
       state.activeRepoId = repoId;
+      window.refreshPluginLinks?.();
       state.cardDirectory = '';
       state.selectedIds.clear();
       state.deviceFilter = 'all';
