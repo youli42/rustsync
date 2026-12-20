@@ -594,7 +594,16 @@ impl Drop for Connection {
 }
 
 impl Connection {
+    #[cfg(test)]
     fn connect(repo: &Arc<Repository>, root: PathBuf, new: bool) -> Result<Self> {
+        Self::connect_inner(repo, root, new, &mut false)
+    }
+    fn connect_inner(
+        repo: &Arc<Repository>,
+        root: PathBuf,
+        new: bool,
+        registered: &mut bool,
+    ) -> Result<Self> {
         let _apt = Apartment::enter()?;
         let name = repo
             .folder
@@ -619,6 +628,7 @@ impl Connection {
             StorageProviderHydrationPolicy::Partial,
             working_tree,
         )?;
+        *registered = created;
         #[cfg(test)]
         if created {
             repo.cloud.test_roots.track(&root)?;
@@ -690,12 +700,7 @@ impl Connection {
             }
             Err(e) => {
                 CONNECTIONS.lock().unwrap().remove(&token);
-                if created {
-                    StorageProviderSyncRootManager::Unregister(&root_id(&root)?)
-                        .map_err(|cleanup| format!("{e} · {cleanup}"))?;
-                    #[cfg(test)]
-                    repo.cloud.test_roots.released(&root)?;
-                }
+                // No successful connection means no authority to unregister.
                 Err(message(e))
             }
         }
@@ -1274,6 +1279,25 @@ fn configured_root(repo: &Repository, saved: Option<PathBuf>) -> Result<Option<P
     ))
 }
 
+fn cleanup_pending(repo: &Repository, marked: bool) -> Result<bool> {
+    Ok(marked
+        && repo.folder.storage_kind().map_err(message)? == Some(StorageKind::Files)
+        && repo.folder.pending_storage().map_err(message)?.is_none())
+}
+
+pub(super) async fn restore_saved_root(
+    repo: &Arc<Repository>,
+    saved: Option<PathBuf>,
+    marked: bool,
+) -> Result<()> {
+    // Do not silently re-register a retired mount after a crash between
+    // successful Windows removal and the final preferences transaction.
+    if saved.is_some() && cleanup_pending(repo, marked)? {
+        return Err("存储已转换为普通文件，请在按需浏览中处理旧挂载，或仅解除本机配置".into());
+    }
+    restore_root(repo, saved).await
+}
+
 pub(super) async fn restore_root(repo: &Arc<Repository>, saved: Option<PathBuf>) -> Result<()> {
     let Some(root) = configured_root(repo, saved)? else {
         return Ok(());
@@ -1288,22 +1312,37 @@ pub(super) async fn restore_root(repo: &Arc<Repository>, saved: Option<PathBuf>)
 }
 
 pub async fn start(repo: Arc<Repository>, root: PathBuf, new: bool) -> Result<()> {
+    start_attempt(repo, root, new)
+        .await
+        .map_err(|(error, _)| error)
+}
+
+// A new registration must remain discoverable for retry if connection fails.
+async fn start_attempt(
+    repo: Arc<Repository>,
+    root: PathBuf,
+    new: bool,
+) -> std::result::Result<(), (String, bool)> {
     let owner = repo.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        if !root.is_dir() || root.canonicalize().map_err(message)? != root {
-            return Err("请选择未重定向的本地目录".into());
-        }
-        if new && fs::read_dir(&root).map_err(message)?.next().is_some() {
-            return Err("请使用独立的空目录，原有文件不会迁移。".into());
-        }
-        let conn = Connection::connect(&repo, root, new)?;
-        *repo.cloud.connection.lock().unwrap() = Some(Arc::new(conn));
-        Ok(())
+    let (result, registered) = tauri::async_runtime::spawn_blocking(move || {
+        let mut registered = false;
+        let result = (|| -> Result<()> {
+            if !root.is_dir() || root.canonicalize().map_err(message)? != root {
+                return Err("请选择未重定向的本地目录".into());
+            }
+            if new && fs::read_dir(&root).map_err(message)?.next().is_some() {
+                return Err("请使用独立的空目录，原有文件不会迁移。".into());
+            }
+            let conn = Connection::connect_inner(&repo, root, new, &mut registered)?;
+            *repo.cloud.connection.lock().unwrap() = Some(Arc::new(conn));
+            Ok(())
+        })();
+        (result, registered)
     })
     .await
-    .map_err(message)?;
+    .map_err(|e| (message(e), true))?;
     *owner.cloud.status.lock().unwrap() = (0, result.as_ref().err().cloned());
-    result
+    result.map_err(|e| (e, registered))
 }
 
 pub(super) fn resume(repo: &Arc<Repository>) {
@@ -1373,7 +1412,10 @@ async fn attach(
     desktop.save(|prefs| {
         prefs.cloud_roots.insert(id.to_owned(), dir.clone());
     })?;
-    if let Err(e) = start(repo.clone(), dir.clone(), true).await {
+    if let Err((e, registered)) = start_attempt(repo.clone(), dir.clone(), true).await {
+        if registered {
+            return Err(format!("已保留浏览目录配置，请重连或仅解除本机配置 · {e}"));
+        }
         desktop.save(|prefs| {
             prefs.cloud_roots.remove(id);
         })?;
@@ -1383,7 +1425,13 @@ async fn attach(
 }
 async fn detach(desktop: &Desktop, repo: &Arc<Repository>, id: &str, dir: PathBuf) -> Result<()> {
     unregister(repo, &dir).await?;
+    clear_mount(desktop, repo, id)
+        .map_err(|e| format!("已注销目录，但配置保存失败，请仅解除本机配置 · {e}"))
+}
+
+fn clear_mount(desktop: &Desktop, repo: &Repository, id: &str) -> Result<()> {
     desktop.save(|prefs| {
+        prefs.mount_cleanup.remove(id);
         prefs.cloud_roots.remove(id);
     })?;
     *repo.cloud.status.lock().unwrap() = Default::default();
@@ -1482,6 +1530,26 @@ pub(super) async fn stop(desktop: &Desktop, id: &str) -> Result<()> {
     disconnect_files(&repo).await
 }
 
+fn require_mount(
+    repo: &Repository,
+    root: Option<&Path>,
+    pending: Option<StorageKind>,
+) -> Result<()> {
+    let conn = repo.cloud.connection.lock().unwrap();
+    if !conn
+        .as_ref()
+        .is_some_and(|c| !c.ctx.working_tree && Some(c.root.as_path()) == root)
+    {
+        return Err(if pending.is_some() {
+            "请先重连原挂载目录，再继续重建"
+        } else {
+            "请先重连挂载目录，以便保存本机修改"
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub(super) async fn switch(
     desktop: &Desktop,
     id: &str,
@@ -1506,6 +1574,17 @@ pub(super) async fn switch(
         .get(id)
         .cloned();
     let mut attached = false;
+    if current == Some(StorageKind::Files)
+        && pending.is_none()
+        && desktop
+            .preferences
+            .lock()
+            .unwrap()
+            .mount_cleanup
+            .contains(id)
+    {
+        return Err("存储已转换为普通文件，请先在按需浏览中处理旧挂载".into());
+    }
     if target == StorageKind::Blocks {
         if let Some(dir) = &root {
             if pending.is_none() && current != Some(target) {
@@ -1528,17 +1607,33 @@ pub(super) async fn switch(
                 Ok(dir) => root = Some(dir),
                 Err(e) => {
                     drop(gate);
-                    let _ = restore_root(&repo, None).await;
+                    if !desktop
+                        .preferences
+                        .lock()
+                        .unwrap()
+                        .cloud_roots
+                        .contains_key(id)
+                    {
+                        let _ = restore_root(&repo, None).await;
+                    }
                     return Err(e);
                 }
             }
             attached = true;
         }
     }
+    let converting = current == Some(StorageKind::Blocks) && target == StorageKind::Files;
+    if converting {
+        require_mount(&repo, root.as_deref(), pending)?;
+        // Persist intent before the core commits Files. The kind and pending
+        // flag distinguish an interrupted conversion from cleanup-only work.
+        desktop.save(|prefs| {
+            prefs.mount_cleanup.insert(id.to_owned());
+        })?;
+    }
     let source = repo.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        if current == Some(StorageKind::Blocks) && pending.is_none() && target == StorageKind::Files
-        {
+        if converting && pending.is_none() {
             let conn = source
                 .cloud
                 .connection
@@ -1554,6 +1649,9 @@ pub(super) async fn switch(
     .await
     .map_err(message)?;
     if let Err(e) = result {
+        if cleanup_pending(&repo, converting)? {
+            return Err(format!("存储已转换为普通文件，旧挂载清理未完成 · {e}"));
+        }
         if attached
             && repo.folder.pending_storage().map_err(message)?.is_none()
             && let Some(dir) = root
@@ -1564,11 +1662,10 @@ pub(super) async fn switch(
         }
         return Err(e);
     }
-    if target == StorageKind::Files
-        && current == Some(StorageKind::Blocks)
-        && let Some(dir) = root
-    {
-        detach(desktop, &repo, id, dir).await?;
+    if converting && let Some(dir) = root {
+        detach(desktop, &repo, id, dir).await.map_err(|e| {
+            format!("存储已转换为普通文件，旧挂载清理未完成，请在按需浏览中处理 · {e}")
+        })?;
     }
     drop(gate);
     drop(_policy);
@@ -1598,6 +1695,7 @@ pub(super) fn mounted(repo: &Repository) -> Result<Option<PathBuf>> {
 pub struct View {
     paused: bool,
     automatic: bool,
+    cleanup_pending: bool,
     cache_bytes: u64,
     path: Option<String>,
     connected: bool,
@@ -1670,7 +1768,7 @@ async fn handle_action(
             root = Some(dir);
             schedule(&repo);
         }
-        "disable" => {
+        "disable" | "forget" => {
             let dir = root.clone().ok_or("未启用按需浏览")?;
             let _guard = repo
                 .cloud
@@ -1685,7 +1783,14 @@ async fn handle_action(
             {
                 return Err("此目录用于分块存储。请先切换为普通文件。".into());
             }
-            detach(desktop, &repo, &id, dir).await?;
+            if action == "forget" {
+                if repo.cloud.connection.lock().unwrap().is_some() {
+                    return Err("目录已连接，请重新确认关闭操作".into());
+                }
+                clear_mount(desktop, &repo, &id)?;
+            } else {
+                detach(desktop, &repo, &id, dir).await?;
+            }
             drop(_guard);
             root = configured_root(&repo, None)?;
             restore_root(&repo, None).await?;
@@ -1714,9 +1819,17 @@ async fn handle_action(
         "status" => {}
         _ => return Err("操作无效，请刷新设置".into()),
     }
+    let marked = desktop
+        .preferences
+        .lock()
+        .unwrap()
+        .mount_cleanup
+        .contains(&id);
+    let cleanup_pending = cleanup_pending(&repo, marked)?;
     let connection = repo.cloud.connection.lock().unwrap();
     let (count, error) = repo.cloud.status.lock().unwrap().clone();
     Ok(View {
+        cleanup_pending,
         paused: repo.paused(),
         automatic: root.as_ref() == Some(&repo.folder.directory),
         cache_bytes: repo.folder.range_cache_size(),

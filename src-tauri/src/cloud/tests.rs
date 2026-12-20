@@ -759,6 +759,40 @@ fn explorer_settings() {
             second.preferences.lock().unwrap().cloud_roots[&other_id],
             view
         );
+        assert!(action("forget", None).await.is_err());
+        handle_action(&second, other_id.clone(), "forget".into(), None)
+            .await
+            .unwrap();
+        assert!(
+            !second
+                .preferences
+                .lock()
+                .unwrap()
+                .cloud_roots
+                .contains_key(&other_id)
+        );
+        assert!(!navigation::pinned(&key));
+        second
+            .save(|prefs| {
+                prefs
+                    .cloud_roots
+                    .insert(other_id.clone(), root.join("missing"));
+            })
+            .unwrap();
+        handle_action(&second, other_id.clone(), "forget".into(), None)
+            .await
+            .unwrap();
+        crate::remove_share(&second, other_id.clone(), false)
+            .await
+            .unwrap();
+        assert!(
+            !second
+                .preferences
+                .lock()
+                .unwrap()
+                .repositories
+                .contains_key(&other_id)
+        );
         assert_eq!(registered_file_id(), original_id);
         assert_eq!(fs::read(view.join("offline.txt")).unwrap(), b"local copy");
         assert!(action("status", None).await.unwrap().connected);
@@ -794,7 +828,21 @@ fn explorer_settings() {
         navigation::update(&desktop, id.clone(), false)
             .await
             .unwrap();
-        let status = action("disable", None).await.unwrap();
+        // Windows removal succeeded but the settings transaction failed.
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&desktop.settings_path)
+                .unwrap();
+            let error = action("disable", None).await.err().unwrap();
+            assert!(error.contains("已注销目录"), "{error}");
+        }
+        assert_eq!(settings().cloud_roots[&id], view);
+        assert!(!action("status", None).await.unwrap().connected);
+        assert!(action("disable", None).await.is_err());
+        let status = action("forget", None).await.unwrap();
         assert!(!status.connected && status.path.is_none());
         assert!(settings().cloud_roots.is_empty());
         assert_eq!(fs::read(&offline).unwrap(), b"local copy");
@@ -810,9 +858,70 @@ fn explorer_settings() {
         assert!(action("disable", None).await.is_err());
         assert!(!work.join("offline.txt").exists());
         fs::write(&offline, "new data").unwrap();
-        switch(&desktop, &id, StorageKind::Files, None)
+        // Interrupt extraction after the core records the pending layout.
+        let obstruction = work.join("offline.txt");
+        fs::create_dir(&obstruction).unwrap();
+        let interrupted = switch(&desktop, &id, StorageKind::Files, None)
             .await
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(
+            repo.folder.pending_storage().unwrap(),
+            Some(StorageKind::Files),
+            "{interrupted}"
+        );
+        fs::remove_dir(&obstruction).unwrap();
+        drop(repo.cloud.connection.lock().unwrap().take());
+        assert!(action("forget", None).await.is_err());
+        let blocked = switch(&desktop, &id, StorageKind::Files, None)
+            .await
+            .unwrap_err();
+        assert!(blocked.contains("重连原挂载"), "{blocked}");
+        assert_eq!(
+            repo.folder.storage_kind().unwrap(),
+            Some(StorageKind::Blocks)
+        );
+        assert_eq!(
+            repo.folder.pending_storage().unwrap(),
+            Some(StorageKind::Files)
+        );
+        assert_eq!(settings().cloud_roots[&id], view);
+        action("refresh", None).await.unwrap();
+        drop(repo.cloud.gate.lock().await);
+        let held = repo.cloud.connection.lock().unwrap().clone().unwrap();
+        // A busy mount prevents cleanup after conversion, not the conversion itself.
+        let error = switch(&desktop, &id, StorageKind::Files, None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("存储已转换"), "{error}");
+        assert_eq!(
+            repo.folder.storage_kind().unwrap(),
+            Some(StorageKind::Files)
+        );
+        assert!(settings().mount_cleanup.contains(&id));
+        assert!(action("status", None).await.unwrap().cleanup_pending);
+        drop(held);
+        let saved = settings();
+        assert!(
+            switch(&desktop, &id, StorageKind::Files, None)
+                .await
+                .unwrap_err()
+                .contains("存储已转换")
+        );
+        drop(repo.cloud.connection.lock().unwrap().take());
+        let error = restore_saved_root(
+            &repo,
+            saved.cloud_roots.get(&id).cloned(),
+            saved.mount_cleanup.contains(&id),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("处理旧挂载"));
+        assert!(!action("status", None).await.unwrap().connected);
+        action("refresh", None).await.unwrap();
+        drop(repo.cloud.gate.lock().await);
+        let status = action("disable", None).await.unwrap();
+        assert!(!status.cleanup_pending && status.automatic);
+        assert!(settings().mount_cleanup.is_empty());
         assert_eq!(fs::read(work.join("offline.txt")).unwrap(), b"new data");
         drop(repo.cloud.gate.lock().await);
         assert!(action("status", None).await.unwrap().automatic);

@@ -524,6 +524,7 @@
                         <button type="button" class="settings-button" id="explorerOpen">打开目录</button>
                         <button type="button" class="settings-button" id="explorerRefresh">刷新</button>
                         <button type="button" class="settings-button" id="explorerDisable" hidden>关闭独立目录</button>
+                        <button type="button" class="settings-button" id="explorerForget" hidden>仅解除本机配置</button>
                       </div>
                     </div>
                     <div class="setting-row" id="explorerCache" hidden>
@@ -535,7 +536,8 @@
                       <button type="button" class="settings-button shrink-0" id="explorerClear">清理缓存</button>
                     </div>
                     <div class="setting-row" id="explorerConfirm" hidden>
-                      <span>关闭后将移除仅在线占位文件，保留已完整下载的文件。原工作目录和其他设备不受影响。</span>
+                      <span id="explorerCloseHint">关闭后将移除仅在线占位文件，保留已完整下载的文件。原工作目录和其他设备不受影响。</span>
+                      <span id="explorerForgetHint" hidden>仅解除本实例与旧目录的关联。不会注销旧同步根、修改导航栏入口或删除文件。原有系统注册可能仍然存在。</span>
                       <div class="flex gap-2 shrink-0">
                         <button type="button" class="settings-button" id="explorerCancel">取消</button>
                         <button type="button" class="settings-button" id="explorerRemove">确认关闭</button>

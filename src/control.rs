@@ -29,6 +29,9 @@ struct Preferences {
     cloud_roots: BTreeMap<String, PathBuf>,
     #[cfg(windows)]
     hidden_roots: std::collections::BTreeSet<String>,
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    mount_cleanup: std::collections::BTreeSet<String>,
     paused: std::collections::BTreeSet<String>,
     bind: SocketAddr,
     hosts: Vec<SocketAddr>,
@@ -51,6 +54,8 @@ impl Default for Preferences {
             cloud_roots: Default::default(),
             #[cfg(windows)]
             hidden_roots: Default::default(),
+            #[cfg(windows)]
+            mount_cleanup: Default::default(),
             #[cfg(not(any(desktop, mobile)))]
             location: None,
             paused: Default::default(),
@@ -84,6 +89,9 @@ impl Preferences {
             !self.repositories.contains_key(id)
                 && Receiver::saved_invitation_id(&join.invitation).is_ok_and(|actual| actual == *id)
         });
+        #[cfg(windows)]
+        self.mount_cleanup
+            .retain(|id| self.repositories.contains_key(id) && self.cloud_roots.contains_key(id));
         #[cfg(windows)]
         self.hidden_roots.retain(|id| self.repositories.contains_key(id));
         self.paused
@@ -1973,8 +1981,12 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, mut prefs: Preferences)
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 #[cfg(windows)]
-                if let Err(error) =
-                    cloud::restore_root(&repo, prefs.cloud_roots.get(&id).cloned()).await
+                if let Err(error) = cloud::restore_saved_root(
+                    &repo,
+                    prefs.cloud_roots.get(&id).cloned(),
+                    prefs.mount_cleanup.contains(&id),
+                )
+                .await
                 {
                     issues.push(format!(
                         "「{}」云文件连接失败，普通文件同步仍可使用：{error}",

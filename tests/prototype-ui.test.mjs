@@ -1725,17 +1725,22 @@ test('启动时仅提示未能打开的仓库，其他仓库仍可浏览', async
 test('资源管理器按需浏览区分启用、重连、取消和确认关闭，切换仓库后丢弃旧响应', async () => {
   const ui = desktop([share('one', [])]);
   const view = { id: 'one' };
-  const calls = [];
-  let reads = 0, error = 'PIN failed';
+  const calls = [], errors = [], timers = new Set();
+  let cancel = false, failDisable = false, failStatus = false;
+  let reads = 0, error = 'PIN failed', visible = true;
   const ctx = {
     state: { settingsScope: 'repo' }, storageView: view, byId: ui.byId,
-    clearTimeout() {}, setTimeout() {}, notices: { error: assert.fail },
+    clearTimeout(id) { timers.delete(id); }, setTimeout(fn) { timers.add(fn); return fn; }, notices: { error: (...args) => errors.push(args) },
     async invoke(command, args) {
       if (command === 'navigation_entries') {
         reads++;
-        return [{id:'one', path:'D:/temp', visible:!!error, preferred_visible:false, error}];
+        return [{id:'one', path:'D:/temp', visible, preferred_visible:false, error}];
       }
       calls.push([command, args]);
+      if (command === 'choose_folder' && cancel) return null;
+      if (args.action === 'disable' && failDisable) throw Error('unregister failed');
+      if (args.action === 'status' && failStatus) throw Error('status failed');
+      if (args.action === 'forget') return { path:null, connected:false };
       if (command === 'choose_folder') return 'D:\\浏览';
       if (args.action === 'disable') return { path: null };
       return { automatic: false, path: 'D:\\浏览', connected: args.action !== 'status', count: 7, cache_bytes: args.action === 'clear_cache' ? 0 : 2097152 };
@@ -1766,6 +1771,7 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
   assert.equal(calls.length, 3);
   assert.equal(ui.byId('explorerCacheSize').textContent, '2.0 MiB');
   error = null;
+  visible = false;
   await action(view, 'refresh');
   assert.equal(reads, 2);
   assert.doesNotMatch(ui.byId('repoNavigationDetail').textContent, /PIN failed/);
@@ -1781,6 +1787,33 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
   await action(view);
   assert.equal(reads, 4);
   await action(view, 'disable');
+  assert.deepEqual(errors, []);
+  await action(view, 'enable');
+  failDisable = true;
+  visible = null;
+  await action(view, 'disable');
+  assert.match(ui.byId('repoNavigationDetail').textContent, /暂未检测到可用/);
+  assert.deepEqual(calls.slice(-2).map(([,arg]) => arg.action), ['disable','status']);
+  assert.equal(view.explorer.connected, false);
+  assert.equal(ui.byId('explorerDisable').hidden, true);
+  assert.equal(ui.byId('explorerForget').hidden, false);
+  assert.equal(timers.size, 1);
+  assert.match(String(errors[0][1]), /unregister failed/);
+  cancel = true;
+  await action(view, 'enable');
+  assert.equal(timers.size, 1);
+  failStatus = true;
+  const count = calls.length;
+  await action(view, 'status');
+  assert.equal(calls.length, count + 1);
+  assert.equal(timers.size, 1);
+  failStatus = false;
+  await action(view);
+  ui.byId('explorerForget').listeners.click();
+  assert.equal(ui.byId('explorerForgetHint').hidden, false);
+  await ui.byId('explorerRemove').onclick();
+  assert.equal(calls.at(-1)[1].action, 'forget');
+  assert.equal(timers.size, 0);
   const pending = action(view);
   ctx.storageView = { id: 'two' };
   await pending;

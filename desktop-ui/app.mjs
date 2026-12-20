@@ -1472,7 +1472,7 @@ async function loadNavigation(view = null) {
     }
     function detail(row) {
       if (row.error) return row.error;
-      if (row.visible == null) return '尚未注册，连接后应用';
+      if (row.visible == null) return '暂未检测到可用的导航栏入口，连接或刷新后将重新检查';
       if (row.preferred_visible != null && row.visible !== row.preferred_visible)
         return '实际已' + (row.visible ? '显示' : '隐藏') + '，开关表示保存的偏好';
       return '';
@@ -1618,9 +1618,12 @@ function renderExplorerMode(options, explorer) {
   const legacy = !packed && !automatic;
   byId('explorerEnable').hidden = !!explorer?.path || automatic || !!options.rebuilding;
   byId('explorerDisable').hidden = !legacy || !explorer?.path || !explorer.connected || !!options.rebuilding;
+  byId('explorerForget').hidden = !legacy || !explorer?.path || explorer.connected !== false || !!options.rebuilding;
   byId('explorerAccess').textContent = legacy ? '只读' : automatic ? '自动连接' : '可编辑';
   byId('explorerTitle').textContent = packed ? '分块仓库挂载目录' : automatic ? '工作目录云文件' : '旧版独立浏览目录';
-  byId('explorerHint').textContent = packed
+  byId('explorerHint').textContent = explorer?.cleanup_pending
+    ? '存储已转换为普通文件，旧挂载清理尚未完成。请关闭旧目录。无法重连时可仅解除本机配置。'
+    : packed
     ? '可直接编辑、新建、改名或移动文件和文件夹。删除或移出后，请在 RustSync 核对。释放空间只清理挂载缓存。'
     : automatic
       ? '始终同步时，在资源管理器中删除已同步的文件也会从其他设备删除。只想清理本机副本，请用“释放本地空间”。选择性同步时，打开或预览云文件才会按需读取。'
@@ -1674,7 +1677,7 @@ byId('layoutApply').addEventListener('click', async () => {
     toasts.success('本机存储已切换为' + layoutNames[target]);
     await loadFolders();
   } catch (error) {
-    notices.error('无法完成存储重建', error, { blocking: true });
+    notices.error(String(error).includes('存储已转换为普通文件') ? '存储已转换，旧挂载待清理' : '无法完成存储重建', error, { blocking: true });
   } finally {
     if (storageView === view) {
       try {
@@ -1849,6 +1852,8 @@ async function explorerAction(view, action = 'status') {
   }
   clearTimeout(view.explorerTimer);
   view.explorerBusy = true;
+  let failed = false;
+  const changesRoot = ['enable', 'disable', 'forget', 'refresh'].includes(action);
   const panel = byId('explorerPanel');
   const buttons = panel.querySelectorAll('button');
   for (const button of buttons) button.disabled = true;
@@ -1871,31 +1876,57 @@ async function explorerAction(view, action = 'status') {
     byId('explorerCacheSize').textContent = cache >= 1048576
       ? (cache / 1048576).toFixed(1) + ' MiB' : Math.ceil(cache / 1024) + ' KiB';
     byId('explorerClear').hidden = cache < 65536;
-    if (!result.path || !result.connected || result.automatic) byId('explorerConfirm').hidden = true;
+    if (rootChanged || !result.path || result.automatic || changesRoot) byId('explorerConfirm').hidden = true;
     byId('explorerPath').textContent = result.path ?? '';
     byId('explorerRefresh').textContent = result.connected ? '刷新' : '重连';
     byId('explorerStatus').textContent = result.paused ? '已暂停同步' : result.error ||
       (!result.connected ? '未连接，请重连' : result.busy ? '正在更新…' : '已连接 · ' + result.count + ' 个文件');
-    if (rootChanged || ['enable', 'disable', 'refresh'].includes(action)) await loadNavigation(view);
-    if (current() && result.path) {
-      view.explorerTimer = setTimeout(() => void explorerAction(view), result.busy ? 1200 : 6000);
+    if (rootChanged || changesRoot || view.reloadNavigation) {
+      view.reloadNavigation = false;
+      await loadNavigation(view);
     }
   } catch (error) {
-    if (current()) notices.error('资源管理器按需浏览操作失败', error);
+    failed = true;
+    if (current()) {
+      notices.error('资源管理器按需浏览操作失败', error);
+      if (changesRoot) {
+        view.reloadExplorer = true;
+        view.reloadNavigation = true;
+        byId('explorerConfirm').hidden = true;
+      } else if (action === 'status') {
+        byId('explorerStatus').textContent = '状态暂不可用，稍后重试';
+        byId('explorerDisable').hidden = byId('explorerForget').hidden = true;
+        byId('explorerConfirm').hidden = true;
+      }
+    }
   } finally {
     view.explorerBusy = false;
-    if (current()) for (const button of buttons) button.disabled = false;
-    if (current() && view.reloadExplorer) {
+    if (current()) {
+      for (const button of buttons) button.disabled = false;
+      const reload = view.reloadExplorer;
       view.reloadExplorer = false;
-      void explorerAction(view);
+      if (reload && !(failed && action === 'status')) {
+        await explorerAction(view);
+      } else if (failed || view.explorer?.path) {
+        view.explorerTimer = setTimeout(() => void explorerAction(view), !failed && view.explorer?.busy ? 1200 : 6000);
+      }
     }
   }
 }
 
-for (const [button, action] of [['Enable', 'enable'], ['Open', 'open'], ['Refresh', 'refresh'], ['Clear', 'clear_cache'], ['Remove', 'disable']]) {
+for (const [button, action] of [['Enable', 'enable'], ['Open', 'open'], ['Refresh', 'refresh'], ['Clear', 'clear_cache']]) {
   byId('explorer' + button).addEventListener('click', () => void explorerAction(storageView, action));
 }
-byId('explorerDisable').addEventListener('click', () => { byId('explorerConfirm').hidden = false; });
+for (const [button, action] of [['Disable', 'disable'], ['Forget', 'forget']]) {
+  byId('explorer' + button).addEventListener('click', () => {
+    const view = storageView;
+    byId('explorerCloseHint').hidden = action === 'forget';
+    byId('explorerForgetHint').hidden = action !== 'forget';
+    byId('explorerRemove').textContent = action === 'forget' ? '确认解除配置' : '确认关闭';
+    byId('explorerRemove').onclick = () => explorerAction(view, action);
+    byId('explorerConfirm').hidden = false;
+  });
+}
 byId('explorerCancel').addEventListener('click', () => { byId('explorerConfirm').hidden = true; });
 
 function renderRepoSettings() {
