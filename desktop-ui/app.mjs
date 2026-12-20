@@ -1683,7 +1683,11 @@ async function loadServices(view) {
     if (request !== serviceRequest || storageView !== view) return;
     for (const panel of servicePanels) {
       if (catalog?.some(plugin => plugin.id === panel.id && plugin.api_version === panel.apiVersion)) {
-        panel.show(change => invoke('service_command', { id: view.id, plugin: panel.id, change }));
+        panel.show(async change => {
+          const status=await invoke('service_command', { id: view.id, plugin: panel.id, change });
+          if(status && storageView===view && request===serviceRequest) plugins.serviceStatus(panel.id,view.id,status);
+          return status;
+        });
       }
     }
   } catch (error) {

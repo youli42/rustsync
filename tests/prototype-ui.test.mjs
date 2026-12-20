@@ -190,6 +190,37 @@ function share(id, entries, names = {}) {
     files: entries, inventory_times, peers: Object.keys(names), member_names: names } };
 }
 
+test('仓库独立开关使用局部响应，切换仓库恢复侧栏继承',async()=>{
+  const ui=desktop([share('A',[]),share('B',[])]);
+  const bundled=JSON.parse(readFileSync(new URL('../src/bundled-views.json',import.meta.url)));
+  const id=bundled[0].id;
+  bundled[1].scope='global';
+  const registry={installed:{},enabled_builtins:[],disabled:[],overrides:{}};
+  ui.core.invoke=async(cmd,args)=>{
+    if(cmd==='plugin_manager'){
+      const q=args.request;
+      if(q.action==='list')return {registry,bundled,services:[],warnings:[]};
+      assert.equal(q.repo,'A');
+      assert.equal(q.plugin,id);
+      assert.equal(q.enabled,true);
+      return {patch:{overrides:{A:{[id]:{enabled:true,values:{}}}}}};
+    }
+    if(cmd==='storage_options') return {idle_days:0};
+    return [];
+  };
+  await ui.byId('pluginSettings').listeners.click();
+  ui.byId('pluginDialog').close();
+  await ui.openRepoSettings(ui.state.repos[0].id);
+  const rows=ui.byId('repoPluginList').children;
+  assert.equal(rows.length,1);
+  const select=rows[0].children[1];
+  select.value='true';
+  await select.listeners.change();
+  assert.equal(ui.byId('pluginShortcuts').hidden,false);
+  await ui.openRepoSettings(ui.state.repos[1].id);
+  assert.equal(ui.byId('pluginShortcuts').hidden,true);
+});
+
 test('节点管理仅允许移除离线远端并标出仅存副本',async()=>{
   const ui=desktop([share('A',[{path:'only.txt',local:false,holders:['old']}],{old:'旧设备'})]);
   await ui.openRepoSettings(ui.state.activeRepoId);

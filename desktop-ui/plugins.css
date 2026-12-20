@@ -84,3 +84,16 @@
 #pluginDialog .js-stage input[type=range] {padding:0;accent-color:#7ed6a5}
 #pluginDialog .js-stage button:hover:not(:disabled) {border-color:#a6e8bd}
 @media(max-width:540px){#pluginBody:has(.js-stage){padding:6px}#pluginDialog .js-stage button{padding:5px 8px}}
+
+#nodeList summary, .plugin-options summary, .plugin-card summary { cursor:pointer; font-size:13px; padding:6px 0 }
+#nodeList details, #repoPluginList .setting-row>span { min-width:0; overflow-wrap:anywhere }
+#nodeList details { flex:1 }
+#repoPluginList>.setting-row { flex-wrap:wrap }
+#repoPluginList>.setting-row>span { flex:1 1 140px }
+#repoPluginList select { width:auto; max-width:100% }
+.plugin-options[open] { flex-basis:100%; min-width:0 }
+.plugin-options .setting-row { display:flex; align-items:center; flex-wrap:wrap; gap:10px; padding:10px 0 }
+.plugin-options .setting-row>span { flex:1; min-width:90px }
+.plugin-options input, .plugin-options select { accent-color:#15803d; max-width:55%; color:inherit }
+.plugin-options input:not([type=checkbox]), .plugin-options select { border:1px solid #94a3b855; border-radius:8px; padding:4px }
+.plugin-options button { margin:8px 8px 0 0 }

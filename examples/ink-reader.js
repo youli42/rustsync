@@ -1,4 +1,4 @@
-// @rustsync {"api_version":3,"id":"example.ink-reader","name":"墨页 · 漫画阅读器","version":"3.0.0","access":"comic","extensions":["cbz","cbr","zip","rar"],"description":"打开 CBZ、CBR 或图片目录，支持双页、右起、缩略图目录与自动续读。","settings":{"rtl":{"label":"从右向左","kind":"switch","default":false},"spread":{"label":"双页布局","kind":"switch","default":false},"wide":{"label":"适应宽度","kind":"switch","default":false},"background":{"label":"背景颜色","kind":"color","default":"#101721"},"remember":{"label":"自动续读","kind":"switch","default":true}}}
+// @rustsync {"api_version":3,"id":"example.ink-reader","name":"墨页 · 漫画阅读器","version":"3.0.0","access":"comic","extensions":["cbz","cbr","zip","rar"],"description":"打开 CBZ、CBR 或图片目录，支持双页、右起、缩略图目录与自动续读。","settings":{"rtl":{"label":"从右向左","kind":"switch","default":false},"spread":{"label":"双页布局","kind":"switch","default":false},"wide":{"label":"适应宽度","kind":"switch","default":false},"background":{"label":"背景颜色","kind":"color","default":"#101721"},"remember":{"label":"自动续读","kind":"switch","default":true},"directory":{"label":"默认阅读目录","kind":"directory","default":""},"formats":{"label":"显示格式","kind":"multi","choices":["cbz","cbr","zip","rar","图片目录"],"default":["cbz","cbr","zip","rar","图片目录"]},"swipe":{"label":"滑动翻页","kind":"switch","default":true}}}
 function createPlugin({files, saved, folder, settings={}}, sdk) {
   // All reader behavior and layout live in this file. No DOM or native commands.
   if(settings.remember===false) saved=null;
@@ -27,7 +27,7 @@ function createPlugin({files, saved, folder, settings={}}, sdk) {
   return function render(event) {
     const step=spread?2:1;
     let id=event.id;
-    if(event.type==='swipe') id=event.direction==='left'?'right':'left';
+    if(event.type==='swipe' && settings.swipe!==false) id=event.direction==='left'?'right':'left';
     if(event.type==='key') id=({ArrowRight:'right',ArrowLeft:'left',Home:'first',End:'last',PageUp:'prev',PageDown:'next'})[event.key];
     if(id==='left') id=rtl?'next':'prev';
     if(id==='right') id=rtl?'prev':'next';
@@ -75,7 +75,7 @@ function createPlugin({files, saved, folder, settings={}}, sdk) {
     }else{
       content=row(pages.slice(page,page+count).map((f,i)=>h('img',{file:f.index,title:f.name,
         action:count===1||i===1?'next':'prev',style:{width:count===2?'49.5%':'100%',height:wide?'auto':'100%',minHeight:'0',objectFit:'contain',cursor:'pointer'}})),
-        {flexDirection:rtl?'row-reverse':'row',gap:'2px',flexWrap:'nowrap',flex:wide?'none':'1 1 0%',minHeight:'80px',backgroundColor:'#080d14',alignItems:'flex-start'});
+        {flexDirection:rtl?'row-reverse':'row',gap:'2px',flexWrap:'nowrap',flex:wide?'none':'1 1 0%',minHeight:'80px',backgroundColor:settings.background||'#080d14',alignItems:'flex-start'});
     }
     return {save:settings.remember===false?undefined:{name:pages[page].name,spread,rtl,wide},ui:h('div',{style:{...outer,height:grid||wide?'auto':'100%'}},[
       title, nav, content,

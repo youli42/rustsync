@@ -75,13 +75,15 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
     return {...result,...data.registry.defaults?.[p.id],...override(p,r)?.values};
   }
   function options(p,r) {
-    const box=el('details'), fields=[];
+    const box=el('details',null,'plugin-options'), fields=[];
     box.append(el('summary','设置'));
     const own=(r?override(p,r)?.values:data.registry.defaults?.[p.id])||{};
     const inherited=r?values(p):Object.fromEntries(Object.entries(p.settings).map(([k,f])=>[k,f.default]));
     for(const [k,f] of Object.entries(p.settings)){
       const line=el('div',null,'setting-row');
-      const input=el(f.choices?.length?'select':'input');
+      const path=['file','directory'].includes(f.kind);
+      if(path && !r) continue;
+      const input=el(path||f.choices?.length?'select':'input');
       const reset=el('input');
       input.setAttribute('aria-label',f.label);
       reset.setAttribute('aria-label',f.label+' 恢复继承');
@@ -91,11 +93,24 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
       for(const c of f.choices||[]) {
         const opt=el('option',c); opt.value=c; input.append(opt);
       }
-      if(!f.choices?.length) input.type=f.kind==='switch'?'checkbox':f.kind;
+      if(path){
+        const initial=own[k]??inherited[k];
+        const add=value=>{const opt=el('option',value||'自动选择');opt.value=value;input.append(opt);};
+        add('');
+        if(initial) add(initial);
+        input.addEventListener('focus',()=>{
+          const paths=new Set(['',initial]);
+          for(const file of files(r.files)){
+            const value=f.kind==='file'?file.path:file.path.split('/').slice(0,-1).join('/');
+            if(!paths.has(value)){paths.add(value);add(value);}
+          }
+        },{once:true});
+      }
+      if(!path && !f.choices?.length) input.type=f.kind==='switch'?'checkbox':f.kind;
       if(['range','number'].includes(f.kind)){input.min=f.min??0;input.max=f.max??100;}
       const write=v=>{
         if(f.kind==='switch') input.checked=v;
-        else if(f.kind==='multi') for(const o of input.options) o.selected=v.includes(o.value);
+        else if(f.kind==='multi') for(const o of input.children) o.selected=v.includes(o.value);
         else input.value=v;
       };
       write(own[k]??inherited[k]);
@@ -105,6 +120,7 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
       box.append(line);
       fields.push([k,input,reset,f.kind]);
     }
+    if(!fields.length) {box.hidden=true;return box;}
     const save=values=>load({action:'set',plugin:p.id,repo:r?.backendId,values});
     box.append(button(r?'恢复继承':'恢复默认',()=>save({}),'settings-button'),
       button('保存',()=>save(Object.fromEntries(fields.filter(([, ,reset])=>!reset.checked).map(([k,i,,kind])=>
@@ -137,7 +153,7 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
     repositoryPage();
     const list = installed(), enabled = list.filter(p => p.enabled);
     byId('pluginSummary').textContent = '共 ' + list.length + ' 个 · 已启用 ' + enabled.length + ' 个';
-    byId('pluginCount').textContent = enabled.length || '';
+    byId('pluginCount').textContent = list.filter(p=>effective(p,active())).length || '';
     const side = byId('pluginShortcuts');
     const apps = list.filter(p => !p.service && effective(p,active()));
     side.hidden = !apps.length;
@@ -167,7 +183,7 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
       render();
       if(request.action==='set') body.scrollTop=scroll;
       if (data.warnings.length) message(data.warnings.join(' · '), true);
-      else if (changing) message({set:'已保存',install:'已安装并启用，可从侧栏打开。',upgrade:'已更新，开关状态已保留。',remove:'已卸载插件。',toggle:request.enabled?'已启用插件。':'已停用插件。'}[request.action]);
+      else if (changing) message({set:'已保存',install:request.manifest?.scope==='repository'?'已安装，请到仓库设置中启用。':'已安装并启用，可从侧栏打开。',upgrade:'已更新，开关状态已保留。',remove:'已卸载插件。',toggle:request.enabled?'已启用插件。':'已停用插件。'}[request.action]);
     } catch (e) {
       if (ticket === serial && dialog.open) message(String(e), true);
       else if(request.action==='set'){repositoryPage();byId('repoPluginNotice').textContent=String(e);}
@@ -211,7 +227,7 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
       const upgrade=manifest.api_version===3 && Object.hasOwn(data.registry.installed,manifest.id);
       return confirm((upgrade?'覆盖更新 ':'安装 ')+manifest.name, manifest.id+' · v'+manifest.version+' · JavaScript\n'+manifest.description+
         '\n\n权限 · '+(accessLabels[manifest.access]||'图片目录预览')+' '+(manifest.extensions||[]).join(', ')+'\n可访问对应文件元数据和本机进度。脚本在 QuickJS 中执行，不提供网络、文件写入或原生命令。'+
-        (state.server?'\n将安装到当前服务器，供其他管理端使用。':''),upgrade?'覆盖并保留开关状态':'安装并启用',{action:upgrade?'upgrade':'install',manifest});
+        (state.server?'\n将安装到当前服务器，供其他管理端使用。':''),upgrade?'覆盖并保留开关状态':manifest.scope==='repository'?'安装':'安装并启用',{action:upgrade?'upgrade':'install',manifest});
     }
     if (manifest?.api_version !== 1 || typeof manifest.name !== 'string' || !Array.isArray(manifest.views)
         || !manifest.views.length || manifest.views.some(v => !v || !Array.isArray(v.extensions))) {
@@ -256,7 +272,14 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
       if (p.service && p.service.configured.length) {
         confirm((p.enabled?'停用 ':'启用 ')+p.name,p.enabled?'关闭继承全局设置的仓库监听。保留账号、证书和仓库配置。':
           '按已保存的配置重新启动服务，暂停中的仓库除外。',p.enabled?'停用全局默认':'恢复服务',req);
-      } else load(req);
+      } else {
+        toggle.textContent='保存中…';
+        toggle.setAttribute('aria-checked',String(req.enabled));
+        return load(req).finally(()=>{
+          toggle.textContent=p.enabled?'已启用':'已停用';
+          toggle.setAttribute('aria-checked',String(p.enabled));
+        });
+      }
     },'plugin-switch');
     toggle.setAttribute('role','switch');
     toggle.setAttribute('aria-checked',String(p.enabled));
@@ -280,9 +303,13 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
     if(p.scope!=='repository' && Object.keys(p.settings||{}).length) card.append(options(p));
     if(p.scope!=='global' && repos().length){
       const links=el('details'); links.append(el('summary','仓库状态'));
-      for(const r of repos()) links.append(button(r.name+' · '+(effective(p,r)?'已启用':'已停用'),()=>{
-        dialog.close();return configure(r.id);
-      },'settings-button'));
+      links.addEventListener('toggle',()=>{
+        if(!links.open) return;
+        const summary=links.firstChild;
+        links.replaceChildren(summary,...repos().map(r=>button(r.name+' · '+(effective(p,r)?'已启用':'已停用'),()=>{
+          dialog.close();return configure(r.id);
+        },'settings-button')));
+      });
       card.append(links);
     }
     body.append(card);
@@ -307,7 +334,8 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
     const allowed=repos().filter(r=>effective(app,r));
     if (!allowed.length) {body.append(el('p','请先创建或加入仓库。')); return;}
     if (app.javascript) {
-      stopScript = launchScript({cardBlob,app:{...app,resolveSettings:r=>values(app,r)},body,repos:()=>allowed,pick:repoSelect(null,allowed),files,invoke,message});
+      stopScript = launchScript({cardBlob,app:{...app,resolveSettings:r=>values(app,r),
+        authorize:r=>invoke('plugin_manager',{request:{action:'resolve',plugin:app.id,repo:r.backendId,version:app.version}})},body,repos:()=>allowed,pick:repoSelect(null,allowed),files,invoke,message});
       return;
     }
     const bar = el('div',null,'plugin-config'), pick = repoSelect(() => draw(0),allowed), views = el('select');
@@ -398,5 +426,14 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
   }
 
   search.addEventListener('input',render);
-  return {refresh:() => load(),links:shortcuts,open};
+  function serviceStatus(plugin,repo,status) {
+    const service=data?.services.find(s=>s.descriptor.id===plugin);
+    if(!service) return;
+    for(const [key,on] of [['running',status.running],['configured',status.enabled]]){
+      service[key]=service[key].filter(id=>id!==repo);
+      if(on) service[key].push(repo);
+    }
+    repositoryPage();
+  }
+  return {refresh:() => load(),links:shortcuts,open,serviceStatus};
 }

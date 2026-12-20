@@ -360,6 +360,21 @@ async fn plugin_manager(
     request: rustsync::plugins::Request,
 ) -> Result<serde_json::Value, String> {
     use rustsync::plugins::Request;
+    if let Request::Resolve {
+        plugin,
+        repo,
+        version,
+    } = &request
+    {
+        desktop.repository(repo).await?;
+        return desktop
+            .preferences
+            .lock()
+            .unwrap()
+            .plugins
+            .resolve(plugin, repo, version)
+            .map_err(message);
+    }
     let _guard = desktop.folder_changes.lock().await;
     let builtins = services::Services::<Repository>::default();
     let catalog = builtins.catalog();

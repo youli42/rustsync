@@ -107,6 +107,11 @@ impl Field {
                 a.len() <= self.choices.len()
                     && a.iter().all(|x| self.choices.iter().any(|c| x == c))
             }),
+            "file" | "directory" => v.as_str().is_some_and(|s| {
+                s.len() <= 4096
+                    && !s.contains(['\\', ':', '\0'])
+                    && (s.is_empty() || s.split('/').all(|part| !matches!(part, "" | "." | "..")))
+            }),
             "text" => v.as_str().is_some_and(|s| s.len() <= 1024),
             "color" => v.as_str().is_some_and(|s| {
                 s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
@@ -123,6 +128,11 @@ impl Manifest {
                     && k.len() <= 64
                     && k != "__proto__"
                     && !f.label.is_empty()
+                    && f.label.len() <= 128
+                    && f.choices.len() <= 128
+                    && matches!(f.kind.as_str(), "radio" | "select" | "multi")
+                        != f.choices.is_empty()
+                    && f.choices.iter().all(|v| !v.is_empty() && v.len() <= 128)
                     && f.accepts(&f.default)),
             "插件设置声明无效"
         );
@@ -186,6 +196,11 @@ impl Manifest {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
+    Resolve {
+        plugin: String,
+        repo: String,
+        version: String,
+    },
     Set {
         plugin: String,
         repo: Option<String>,
@@ -266,6 +281,33 @@ impl Registry {
         }
     }
 
+    pub fn resolve(&self, id: &str, repo: &str, version: &str) -> Result<serde_json::Value> {
+        let app = self
+            .manifest(id)
+            .ok_or_else(|| anyhow::anyhow!("插件不存在"))?;
+        ensure!(
+            app.version == version && self.effective(id, repo),
+            "插件已更新或在此仓库停用，请重新打开"
+        );
+        let local = self.overrides.get(repo).and_then(|r| r.get(id));
+        let global = self.defaults.get(id);
+        let mut values = serde_json::Map::new();
+        for (key, field) in &app.settings {
+            let value = local
+                .filter(|_| app.scope != Scope::Global)
+                .and_then(|o| o.values.get(key))
+                .filter(|v| field.accepts(v))
+                .or_else(|| {
+                    global
+                        .filter(|_| app.scope != Scope::Repository)
+                        .and_then(|g| g.get(key))
+                        .filter(|v| field.accepts(v))
+                })
+                .unwrap_or(&field.default);
+            values.insert(key.clone(), value.clone());
+        }
+        Ok(values.into())
+    }
     pub fn effective(&self, id: &str, repo: &str) -> bool {
         let scope = self.manifest(id).map_or(Scope::Both, |m| m.scope);
         if scope != Scope::Global
@@ -288,6 +330,7 @@ impl Registry {
     ) -> Result<()> {
         let builtin = |id: &str| builtins.iter().any(|b| b.id == id);
         match request {
+            Request::Resolve { .. } => anyhow::bail!("只读请求"),
             Request::List => {}
             Request::Set {
                 plugin,
@@ -304,6 +347,10 @@ impl Registry {
                         m.scope == Scope::Repository
                     }),
                     "不支持此作用域"
+                );
+                ensure!(
+                    values.is_none() || enabled.is_none(),
+                    "开关和选项应分别保存"
                 );
                 if let Some(ref opts) = values {
                     ensure!(
@@ -437,6 +484,20 @@ mod tests {
         assert!(r.effective(id, "A") && !r.effective(id, "B"));
         assert_eq!(r.overrides["A"][id].values["rtl"], true);
         assert!(r.overrides["B"][id].values.is_empty());
+        let version = r.manifest(id).unwrap().version.clone();
+        assert!(r.resolve(id, "B", &version).is_err());
+        r.apply(
+            set(
+                None,
+                None,
+                Some(BTreeMap::from([("spread".into(), true.into())])),
+            ),
+            &[],
+        )?;
+        let opts = r.resolve(id, "A", &version)?;
+        assert_eq!(opts["rtl"], true);
+        assert_eq!(opts["spread"], true);
+        assert_eq!(opts["wide"], false);
         r.apply(set(Some("B"), None, None), &[])?;
         assert!(r.effective(id, "B"));
         Ok(())

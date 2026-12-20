@@ -173,3 +173,36 @@ fn upgrade_requires_explicit_sdk_permissions_and_preserves_switch() -> anyhow::R
     assert!(r.installed.is_empty());
     Ok(())
 }
+
+#[test]
+fn package_scopes_are_enforced_and_removed() -> anyhow::Result<()> {
+    use rustsync::plugins::{Manifest, Registry, Request, Scope};
+    for scope in [Scope::Global, Scope::Repository] {
+        let mut registry = Registry::default();
+        let mut manifest: Manifest =
+            serde_json::from_str(include_str!("../examples/comic-reader.rsplugin"))?;
+        manifest.scope = scope;
+        let plugin = manifest.id.clone();
+        registry.apply(Request::Install { manifest }, &[])?;
+        let set = |repo| Request::Set {
+            plugin: plugin.clone(),
+            repo,
+            enabled: Some(true),
+            values: None,
+        };
+        let global = scope == Scope::Global;
+        assert_eq!(registry.effective(&plugin, "A"), global);
+        assert_eq!(registry.apply(set(None), &[]).is_ok(), global);
+        assert_eq!(registry.apply(set(Some("A".into())), &[]).is_ok(), !global);
+        assert!(registry.effective(&plugin, "A"));
+        assert_eq!(registry.effective(&plugin, "B"), global);
+        registry.apply(
+            Request::Remove {
+                plugin: plugin.clone(),
+            },
+            &[],
+        )?;
+        assert!(!registry.effective(&plugin, "A"));
+    }
+    Ok(())
+}

@@ -558,6 +558,22 @@ mod tests {
         prefs.retain_repositories();
         assert!(!prefs.plugins.enabled(dav));
         assert!(!prefs.active_services(&id).unwrap().contains_key(dav));
+        prefs.plugins.enabled_builtins.remove(dav);
+        prefs.plugins.disabled.remove(dav);
+        prefs
+            .plugins
+            .overrides
+            .entry(id.clone())
+            .or_default()
+            .entry(dav.into())
+            .or_default()
+            .enabled = Some(true);
+        let mut restarted: Preferences =
+            serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        restarted.retain_repositories();
+        assert!(!restarted.plugins.enabled(dav));
+        assert!(restarted.active_services(&id).unwrap().contains_key(dav));
+        assert!(!restarted.plugins.effective(dav, "unconfigured"));
         assert!(
             serde_json::to_value(&prefs)
                 .unwrap()

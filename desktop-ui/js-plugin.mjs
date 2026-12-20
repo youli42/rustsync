@@ -172,6 +172,13 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
       return;
     }
     const [dir,images,file]=group;
+    const requestRevision=revision;
+    let settings;
+    if(app.authorize){
+      try {settings=await app.authorize(repo);}
+      catch(e){if(requestRevision===revision) error(e);return;}
+      if(requestRevision!==revision) return;
+    }
     let items=images;
     if (file) {
       openButton.hidden=false;
@@ -192,7 +199,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
     const scope=JSON.stringify([repo.backendId,dir]);
     let records={};
     try { records=JSON.parse(localStorage.getItem(key)||'{}'); } catch {}
-    const context={settings:app.resolveSettings?.(repo)??{},access,folder:dir.split('/').pop() || repo.name, saved:records[scope]??null,
+    const context={settings:settings??app.resolveSettings?.(repo)??{},access,folder:dir.split('/').pop() || repo.name, saved:records[scope]??null,
       files:items.map((f,index)=>({index,name:f.name,size:f.size,modified:f.modifiedMs}))};
     if (JSON.stringify(context).length > 2000000) return error('目录过大，请选择较小的文件夹。');
     stage.textContent='正在启动插件…';
@@ -260,14 +267,17 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
   }
   function choose() {
     currentRepo=repos().find(r=>r.id===pick.value);
+    const settings=currentRepo && app.resolveSettings?.(currentRepo);
+    const formats=access==='comic' && Array.isArray(settings?.formats)?settings.formats:null;
     const map=new Map(), singles=[];
     for (const f of currentRepo?files(currentRepo.files):[]) {
       if (f.type!=='file') continue;
       const matches=app.extensions?.includes(f.ext);
       if (matches && access!=='gallery' && access!=='images' && f.availability==='local') {
-        singles.push([f.path,null,f]);
+        if(!formats || formats.includes(f.ext)) singles.push([f.path,null,f]);
         continue;
       }
+      if(formats && !formats.includes('图片目录')) continue;
       if (!f.previewType && !(access==='gallery' && ['audio','video'].includes(f.contentPreview))) continue;
       if (access==='gallery' ? !matches : !['comic','images'].includes(access) || !/^(png|jpe?g|gif|webp|bmp|avif|ico)$/.test(f.ext)) continue;
       const dir=f.path.slice(0,Math.max(0,f.path.lastIndexOf('/')));
@@ -282,6 +292,8 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
       opt.textContent=file?dir:(dir||'根目录')+' · '+items.length+' 张';
       return opt;
     }));
+    const initial=groups.findIndex(([dir])=>dir && dir===settings?.directory);
+    if(initial>=0) folder.value=String(initial);
     folder.disabled=!groups.length;
     start();
   }
