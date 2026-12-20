@@ -1427,11 +1427,88 @@ function fillNetworkFields() {
   byId('relayLimit').value = network.relay_kib ?? 0;
 }
 
+let navigationRequest = 0;
+async function loadNavigation(view = null) {
+  const request = ++navigationRequest;
+  const current = () => request === navigationRequest &&
+    (view ? storageView === view && state.settingsScope === 'repo' : state.settingsScope === 'app');
+  byId('repoNavigationRow').hidden = true;
+  byId('navigationJump').hidden = byId('navigationSection').hidden = true;
+  try {
+    const rows = await invoke('navigation_entries');
+    if (!current()) return;
+    const controls = new Map();
+    const managed = rows.filter(row => !row.unmanaged);
+    const buttons = [byId('showRoots'), byId('hideRoots')];
+    function refresh(busy) {
+      for (const [row, input] of controls) {
+        input.checked = row.visible;
+        input.disabled = busy;
+      }
+      buttons.forEach((button, index) => {
+        button.disabled = busy || managed.every(row => row.visible === (index === 0));
+      });
+    }
+    async function apply(targets, visible) {
+      const errors = [];
+      refresh(true);
+      for (const row of targets) {
+        if (row.visible === visible) continue;
+        try {
+          await invoke('set_navigation', {id: row.id, visible});
+          row.visible = visible;
+        } catch (error) { errors.push(row.path + ' · ' + error); }
+      }
+      if (current()) refresh(false);
+      if (errors.length) notices.error('部分导航栏设置未能保存', errors.join('\n'));
+    }
+    function bind(row, input) {
+      controls.set(row, input);
+      input.onchange = () => apply([row], input.checked);
+    }
+    if (view) {
+      const row = managed.find(item => item.id === view.id);
+      if (!row) return;
+      bind(row, byId('repoNavigation'));
+      byId('repoNavigationRow').hidden = false;
+    } else {
+      const list = byId('navigationList'), other = byId('otherRootList');
+      list.replaceChildren();
+      other.replaceChildren();
+      for (const row of rows) {
+        const label = document.createElement('label');
+        label.className = 'setting-toggle';
+        const title = document.createElement('span');
+        title.className = 'min-w-0 break-all';
+        title.textContent = state.repos.find(repo => repo.backendId === row.id)?.name || row.path.split(/[\\/]/).pop();
+        const path = document.createElement('small');
+        path.textContent = row.path;
+        title.append(path);
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.className = 'switch';
+        input.setAttribute('role', 'switch');
+        bind(row, input);
+        label.append(title, input);
+        (row.unmanaged ? other : list).append(label);
+      }
+      if (!managed.length) list.textContent = '暂无仓库';
+      byId('otherRoots').hidden = !other.childElementCount;
+      buttons.forEach((button, index) => { button.onclick = () => apply(managed, index === 0); });
+      byId('navigationJump').hidden = byId('navigationSection').hidden = false;
+    }
+    refresh(false);
+  } catch (error) {
+    if (current()) notices.error('无法读取资源管理器导航栏设置', error);
+  }
+}
+
 function openAppSettings() {
   releaseComparison();
   fillNetworkFields();
   renderListener();
   showSettings('app');
+  if (windowsStorage) void loadNavigation();
 }
 
 // save_device writes the entire record. A relay toggle must not submit other drafts.
@@ -1714,6 +1791,7 @@ async function openRepoSettings(repoId, historyPath = null) {
   byId('historyItems').replaceChildren();
   renderRepoSettings();
   showSettings('repo');
+  if (windowsStorage) void loadNavigation(view);
   renderNodes();
   plugins.links();
   byId('explorerPanel').hidden = byId('explorerConfirm').hidden = true;

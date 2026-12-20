@@ -336,6 +336,7 @@
         <nav class="mobile-settings-nav" aria-label="设置分区">
           <div data-settings-scope="app" hidden>
             <button data-on-click="jumpSettings('networkSettingsHeading')">网络监听</button>
+            <button id="navigationJump" hidden data-on-click="jumpSettings('navigationHeading')">资源管理器导航栏</button>
             <button data-on-click="jumpSettings('deviceHeading')">设备与连接</button>
             <button data-on-click="jumpSettings('appearanceSettingsHeading')">外观</button>
           </div>
@@ -378,6 +379,25 @@
                   <button type="submit" class="settings-button settings-apply">应用监听设置</button>
                 </div>
               </form>
+            </section>
+
+            <section id="navigationSection" hidden aria-labelledby="navigationHeading">
+              <h2 id="navigationHeading" class="settings-heading"><i data-lucide="folder" class="w-4 h-4"></i>资源管理器导航栏</h2>
+              <div class="settings-card">
+                <div class="setting-row">
+                  <span>仓库入口<small>只控制左侧导航栏显示，不影响同步和按需浏览。未挂载的仓库将在连接后应用。</small></span>
+                  <div class="flex gap-2 shrink-0 flex-wrap">
+                    <button type="button" class="settings-button" id="showRoots">全部显示</button>
+                    <button type="button" class="settings-button" id="hideRoots">全部隐藏</button>
+                  </div>
+                </div>
+                <div id="navigationList"></div>
+              </div>
+              <div id="otherRoots" hidden>
+                <h3 class="settings-caption mt-4">其他 RustSync 入口</h3>
+                <p class="settings-help">这些目录可能来自测试或其他实例，不参与批量操作。可单独隐藏，不会删除文件。</p>
+                <div class="settings-card" id="otherRootList"></div>
+              </div>
             </section>
 
             <section aria-labelledby="deviceHeading">
@@ -491,6 +511,10 @@
                       </div>
                       <button class="settings-button shrink-0" type="button" id="explorerEnable" hidden>选择空目录</button>
                     </div>
+                    <label class="setting-toggle" id="repoNavigationRow" hidden>
+                      <span>在资源管理器导航栏中显示<small>隐藏入口后仍可从原路径按需访问文件。</small></span>
+                      <input class="switch" id="repoNavigation" type="checkbox" role="switch" />
+                    </label>
                     <div class="setting-row" id="explorerDetails" hidden>
                       <div class="min-w-0">
                         <div id="explorerPath" class="font-mono break-all select-all text-xs"></div>

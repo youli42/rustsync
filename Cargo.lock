@@ -4757,6 +4757,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "windows",
+ "windows-registry",
 ]
 
 [[package]]

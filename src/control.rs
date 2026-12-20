@@ -27,6 +27,8 @@ struct Preferences {
     location: Option<storage::Settings>,
     #[cfg(windows)]
     cloud_roots: BTreeMap<String, PathBuf>,
+    #[cfg(windows)]
+    hidden_roots: std::collections::BTreeSet<String>,
     paused: std::collections::BTreeSet<String>,
     bind: SocketAddr,
     hosts: Vec<SocketAddr>,
@@ -47,6 +49,8 @@ impl Default for Preferences {
             legacy_webdav: Default::default(),
             #[cfg(windows)]
             cloud_roots: Default::default(),
+            #[cfg(windows)]
+            hidden_roots: Default::default(),
             #[cfg(not(any(desktop, mobile)))]
             location: None,
             paused: Default::default(),
@@ -80,6 +84,8 @@ impl Preferences {
             !self.repositories.contains_key(id)
                 && Receiver::saved_invitation_id(&join.invitation).is_ok_and(|actual| actual == *id)
         });
+        #[cfg(windows)]
+        self.hidden_roots.retain(|id| self.repositories.contains_key(id));
         self.paused
             .retain(|id| self.repositories.contains_key(id) || self.pending.contains_key(id));
         for (id, config) in std::mem::take(&mut self.legacy_webdav) {
@@ -1900,6 +1906,8 @@ async fn remove_share(desktop: &Desktop, id: String, pending_only: bool) -> Resu
     };
     desktop.save(|prefs| {
         prefs.repositories.remove(&id);
+        #[cfg(windows)]
+        prefs.hidden_roots.remove(&id);
         prefs.services.remove(&id);
         prefs.plugins.overrides.remove(&id);
         prefs.paused.remove(&id);
@@ -1959,6 +1967,11 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, mut prefs: Preferences)
                     config,
                     prefs.paused.contains(&id),
                 ));
+                #[cfg(windows)]
+                repo.cloud.hidden.store(
+                    prefs.hidden_roots.contains(&id),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 #[cfg(windows)]
                 if let Err(error) =
                     cloud::restore_root(&repo, prefs.cloud_roots.get(&id).cloned()).await

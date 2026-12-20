@@ -313,6 +313,10 @@ pub fn run() {
             #[cfg(windows)]
             cloud::explorer_view,
             #[cfg(windows)]
+            cloud::navigation::navigation_entries,
+            #[cfg(windows)]
+            cloud::navigation::set_navigation,
+            #[cfg(windows)]
             cloud::resolve_explorer_deletes,
             device_id,
             watch_direct_peers,

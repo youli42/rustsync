@@ -1,6 +1,7 @@
 //! Files use their existing working tree. Packed stores have a separate
 //! writable mount. Old independent read-only views stay until explicitly closed.
 mod directories;
+pub mod navigation;
 mod working;
 mod writeback;
 use super::{Desktop, Repository, message};
@@ -583,6 +584,13 @@ impl Connection {
             StorageProviderHydrationPolicy::Partial,
             working_tree,
         )?;
+        #[cfg(test)]
+        if created {
+            repo.cloud.test_roots.track(&root)?;
+        }
+        if let Err(error) = navigation::restore(&root, repo.cloud.hidden.load(Ordering::Relaxed)) {
+            eprintln!("资源管理器导航栏设置失败 · {error}");
+        }
         let token = NEXT.fetch_add(1, Ordering::Relaxed);
         let ctx = Arc::new(Context {
             working_tree,
@@ -1185,7 +1193,10 @@ impl Connection {
 
 #[derive(Default)]
 pub struct Service {
+    pub(super) hidden: std::sync::atomic::AtomicBool,
     connection: Mutex<Option<Arc<Connection>>>,
+    #[cfg(test)]
+    test_roots: navigation::TestRoots,
     pub(super) gate: Arc<tokio::sync::Mutex<()>>,
     pub(super) status: Mutex<(usize, Option<String>)>,
 }

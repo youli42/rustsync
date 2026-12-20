@@ -2170,3 +2170,44 @@ test('插件视图按扩展名过滤并支持页码、时间和大小排序', ()
     assert.equal(list[0].size,first);
   }
 });
+
+test('导航栏批量操作仅覆盖当前仓库，单仓库可独立恢复显示', async () => {
+  const rows = [
+    {id:'a', path:'D:/first/books', visible:true},
+    {id:'b', path:'D:/second/books', visible:true},
+    {id:'old', path:'D:/test/books', visible:true, unmanaged:true},
+  ];
+  const element = () => ({
+    children: [], append(...items) { this.children.push(...items); },
+    replaceChildren() { this.children = []; }, setAttribute() {},
+    get childElementCount() { return this.children.length; },
+  });
+  const elements = {};
+  const byId = id => elements[id] ??= element();
+  const state = {settingsScope:'app', repos:[]};
+  const storageView = {id:'b'};
+  const calls = [];
+  const context = {state, storageView, byId, document:{createElement:element},
+    notices:{error:assert.fail},
+    async invoke(command, args) {
+      if (command === 'navigation_entries') return structuredClone(rows);
+      assert.equal(command, 'set_navigation');
+      calls.push([args.id, args.visible]);
+      rows.find(row => row.id === args.id).visible = args.visible;
+    },
+  };
+  runInNewContext(appSource.slice(appSource.indexOf('let navigationRequest'), appSource.indexOf('function openAppSettings()')), context);
+  await context.loadNavigation();
+  assert.equal(byId('navigationList').childElementCount, 2);
+  assert.equal(byId('otherRootList').childElementCount, 1);
+  await byId('hideRoots').onclick();
+  assert.equal(byId('hideRoots').disabled, true);
+  state.settingsScope = 'repo';
+  await context.loadNavigation(storageView);
+  const toggle = byId('repoNavigation');
+  assert.equal(toggle.checked, false);
+  toggle.checked = true;
+  await toggle.onchange();
+  assert.deepEqual(calls, [['a',false], ['b',false], ['b',true]]);
+  assert.equal(rows[2].visible, true);
+});

@@ -680,9 +680,20 @@ fn explorer_settings() {
             .unwrap()
         };
         assert_eq!(settings().cloud_roots[&id], view);
+        let key = root_id(&view).unwrap().to_string_lossy();
+        navigation::update(&desktop, id.clone(), false)
+            .await
+            .unwrap();
+        assert!(settings().hidden_roots.contains(&id));
+        assert!(!navigation::pinned(&key));
         assert!(desktop.check_overlap(&view.join("sub")).is_err());
         let offline = view.join("offline.txt");
         assert_eq!(fs::read(&offline).unwrap(), b"local copy");
+        navigation::update(&desktop, id.clone(), true)
+            .await
+            .unwrap();
+        assert!(!settings().hidden_roots.contains(&id));
+        assert!(navigation::pinned(&key));
         let status = action("disable", None).await.unwrap();
         assert!(!status.connected && status.path.is_none());
         assert!(settings().cloud_roots.is_empty());
