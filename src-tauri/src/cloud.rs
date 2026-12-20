@@ -588,9 +588,6 @@ impl Connection {
         if created {
             repo.cloud.test_roots.track(&root)?;
         }
-        if let Err(error) = navigation::restore(&root, repo.cloud.hidden.load(Ordering::Relaxed)) {
-            eprintln!("资源管理器导航栏设置失败 · {error}");
-        }
         let token = NEXT.fetch_add(1, Ordering::Relaxed);
         let ctx = Arc::new(Context {
             working_tree,
@@ -645,18 +642,24 @@ impl Connection {
             )
         };
         match key {
-            Ok(key) => Ok(Self {
-                watch: Watch::new(&path, working_tree),
-                last_check: Default::default(),
-                root,
-                key,
-                token,
-                ctx,
-            }),
+            Ok(key) => {
+                navigation::restore(repo, &root);
+                Ok(Self {
+                    watch: Watch::new(&path, working_tree),
+                    last_check: Default::default(),
+                    root,
+                    key,
+                    token,
+                    ctx,
+                })
+            }
             Err(e) => {
                 CONNECTIONS.lock().unwrap().remove(&token);
                 if created {
-                    let _ = StorageProviderSyncRootManager::Unregister(&root_id(&root)?);
+                    StorageProviderSyncRootManager::Unregister(&root_id(&root)?)
+                        .map_err(|cleanup| format!("{e} · {cleanup}"))?;
+                    #[cfg(test)]
+                    repo.cloud.test_roots.released(&root)?;
                 }
                 Err(message(e))
             }
@@ -1193,6 +1196,7 @@ impl Connection {
 
 #[derive(Default)]
 pub struct Service {
+    navigation_error: Mutex<Option<String>>,
     pub(super) hidden: std::sync::atomic::AtomicBool,
     connection: Mutex<Option<Arc<Connection>>>,
     #[cfg(test)]
@@ -1344,7 +1348,9 @@ async fn attach(
 }
 async fn detach(desktop: &Desktop, repo: &Repository, id: &str, dir: PathBuf) -> Result<()> {
     let conn = repo.cloud.connection.lock().unwrap().take();
-    unregister(conn, dir).await?;
+    unregister(conn, dir.clone()).await?;
+    #[cfg(test)]
+    repo.cloud.test_roots.released(&dir)?;
     desktop.save(|prefs| {
         prefs.cloud_roots.remove(id);
     })?;
@@ -1400,11 +1406,13 @@ async fn disconnect_files(repo: &Repository) -> Result<()> {
         .map_err(message)??;
         repo.cloud.connection.lock().unwrap().take();
         let dir = conn.root.clone();
-        let result = unregister(Some(conn), dir).await;
+        let result = unregister(Some(conn), dir.clone()).await;
         if result.is_err() {
             *repo.cloud.status.lock().unwrap() = (0, result.as_ref().err().cloned());
         }
         result?;
+        #[cfg(test)]
+        repo.cloud.test_roots.released(&dir)?;
     } else if !folder.is_empty() {
         return Err("请先重连云文件目录并完成同步，以便核对本机修改".into());
     }
@@ -1646,6 +1654,8 @@ async fn handle_action(
             let gate = repo.cloud.gate.lock().await;
             if repo.cloud.connection.lock().unwrap().is_none() {
                 start(repo.clone(), root.clone().ok_or("未启用按需浏览")?, false).await?;
+            } else if let Some(c) = repo.cloud.connection.lock().unwrap().as_ref() {
+                navigation::restore(&repo, &c.root);
             }
             drop(gate);
             resume(&repo)

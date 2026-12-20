@@ -5,13 +5,59 @@ use windows_registry::CURRENT_USER;
 const NAMESPACE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace";
 const PIN: &str = "System.IsPinnedToNameSpaceTree";
 
+#[derive(Debug)]
 struct Entry {
     class: String,
     path: PathBuf,
     visible: bool,
 }
 
-fn entries() -> Result<BTreeMap<String, Entry>> {
+type Entries = BTreeMap<String, Result<Entry>>;
+
+fn valid_guid(guid: &str) -> bool {
+    guid.len() == 38
+        && guid.bytes().enumerate().all(|(i, c)| match i {
+            0 => c == b'{',
+            37 => c == b'}',
+            9 | 14 | 19 | 24 => c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+fn read_entry(guid: &str) -> Result<Entry> {
+    if !valid_guid(guid) {
+        return Err("无效的 CLSID".into());
+    }
+    let class = format!(r"Software\Classes\CLSID\{guid}");
+    let key = CURRENT_USER.open(&class).map_err(message)?;
+    let path = key
+        .open(r"Instance\InitPropertyBag")
+        .and_then(|k| k.get_string("TargetFolderPath"))
+        .map_err(message)?;
+    let pin = key.get_value(PIN).map_err(message)?;
+    if pin.ty() != windows_registry::Type::U32 {
+        return Err("PIN 类型错误".into());
+    }
+    let visible = match u32::try_from(pin).map_err(message)? {
+        0 => false,
+        1 => true,
+        _ => return Err("PIN 值错误".into()),
+    };
+    Ok(Entry {
+        class,
+        path: path.into(),
+        visible,
+    })
+}
+
+fn insert(entries: &mut Entries, id: String, entry: Result<Entry>) {
+    entries
+        .entry(id)
+        .and_modify(|v| *v = Err("重复的同步根 ID".into()))
+        .or_insert(entry);
+}
+
+fn entries() -> Result<Entries> {
     let prefix = format!("RustSync!{}!", user_sid().map_err(message)?);
     let ns = match CURRENT_USER.open(NAMESPACE) {
         Ok(ns) => ns,
@@ -26,28 +72,33 @@ fn entries() -> Result<BTreeMap<String, Entry>> {
         if !id.starts_with(&prefix) {
             continue;
         }
-        let class = format!(r"Software\Classes\CLSID\{guid}");
-        // Explorer can remove a class while enumerating the namespace.
-        let key = match CURRENT_USER.open(&class) {
-            Ok(key) => key,
-            Err(e) if e.code().0 == ERROR_FILE_NOT_FOUND.to_hresult().0 => continue,
-            Err(e) => return Err(message(e)),
-        };
-        let path = key
-            .open(r"Instance\InitPropertyBag")
-            .and_then(|k| k.get_string("TargetFolderPath"))
-            .map_err(message)?;
-        let visible = key.get_u32(PIN).map_err(message)? != 0;
-        result.insert(
-            id,
-            Entry {
-                class,
-                path: path.into(),
-                visible,
-            },
-        );
+        if blake3::Hash::from_hex(&id[prefix.len()..]).is_ok() {
+            insert(&mut result, id, read_entry(&guid));
+        }
     }
     Ok(result)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| shell_path(p).map(|s| PathBuf::from(s.to_string_lossy().to_lowercase()));
+    a.is_absolute() && b.is_absolute() && matches!((norm(a),norm(b)),(Ok(a),Ok(b)) if a==b)
+}
+
+fn checked(entry: Result<Entry>, root: &Path) -> Result<Entry> {
+    let entry = entry?;
+    if !same_path(&entry.path, root) {
+        return Err("入口路径与同步根不一致".into());
+    }
+    Ok(entry)
+}
+
+fn target(root: &Path) -> Result<Entry> {
+    checked(
+        entries()?
+            .remove(&root_id(root)?.to_string_lossy())
+            .ok_or("导航栏入口尚不可用，请刷新重试")?,
+        root,
+    )
 }
 
 impl Entry {
@@ -75,19 +126,18 @@ impl Entry {
     }
 }
 
-pub(super) fn restore(root: &Path, hidden: bool) -> Result<()> {
-    let id = root_id(root)?.to_string_lossy();
-    if let Some(entry) = entries()?.get(&id) {
-        entry.set(!hidden)?;
-    }
-    Ok(())
+pub(super) fn restore(repo: &Repository, root: &Path) {
+    let result = target(root).and_then(|e| e.set(!repo.cloud.hidden.load(Ordering::Relaxed)));
+    *repo.cloud.navigation_error.lock().unwrap() = result.err();
 }
 
 #[derive(serde::Serialize)]
 pub struct Row {
     id: String,
     path: PathBuf,
-    visible: bool,
+    visible: Option<bool>,
+    preferred_visible: Option<bool>,
+    error: Option<String>,
     unmanaged: bool,
 }
 
@@ -95,23 +145,45 @@ pub struct Row {
 pub async fn navigation_entries(desktop: tauri::State<'_, Desktop>) -> Result<Vec<Row>> {
     let _change = desktop.folder_changes.lock().await;
     let mut other = entries()?;
+    let repos = desktop.repositories.lock().await;
     let prefs = desktop.preferences.lock().unwrap();
     let mut rows = Vec::new();
     for (id, config) in &prefs.repositories {
         let path = prefs.cloud_roots.get(id).unwrap_or(&config.directory);
-        let entry = other.remove(&root_id(path)?.to_string_lossy());
+        let entry = other
+            .remove(&root_id(path)?.to_string_lossy())
+            .map(|e| checked(e, path))
+            .transpose();
+        let error = entry.as_ref().err().cloned().or_else(|| {
+            repos
+                .get(id)?
+                .cloud
+                .navigation_error
+                .lock()
+                .unwrap()
+                .clone()
+        });
         rows.push(Row {
             id: id.clone(),
             path: path.clone(),
-            visible: entry.map_or_else(|| !prefs.hidden_roots.contains(id), |e| e.visible),
+            visible: entry.ok().flatten().map(|e| e.visible),
+            preferred_visible: Some(!prefs.hidden_roots.contains(id)),
+            error,
             unmanaged: false,
         });
     }
-    rows.extend(other.into_iter().map(|(id, entry)| Row {
-        id,
-        path: entry.path,
-        visible: entry.visible,
-        unmanaged: true,
+    rows.extend(other.into_iter().map(|(id, entry)| {
+        Row {
+            path: entry
+                .as_ref()
+                .map(|e| e.path.clone())
+                .unwrap_or_else(|_| id.clone().into()),
+            id,
+            visible: entry.as_ref().ok().map(|e| e.visible),
+            preferred_visible: None,
+            error: entry.err(),
+            unmanaged: true,
+        }
     }));
     Ok(rows)
 }
@@ -128,8 +200,8 @@ pub async fn set_navigation(
 pub(super) async fn update(desktop: &Desktop, id: String, visible: bool) -> Result<()> {
     let _change = desktop.folder_changes.lock().await;
 
-    // Only accept identifiers found in this user's RustSync namespace. Never
-    // accept a registry path from the webview or unregister a disconnected root.
+    // Configuration authorizes preference changes. Only a live connection
+    // authorizes a PIN change, even if the path has a matching registration.
     let path = {
         let prefs = desktop.preferences.lock().unwrap();
         prefs
@@ -137,18 +209,25 @@ pub(super) async fn update(desktop: &Desktop, id: String, visible: bool) -> Resu
             .get(&id)
             .map(|c| prefs.cloud_roots.get(&id).unwrap_or(&c.directory).clone())
     };
-    let Some(path) = path else {
-        return entries()?
-            .remove(&id)
-            .ok_or("导航栏入口已失效")?
-            .set(visible);
+    let path = path.ok_or("仅可设置当前实例的仓库")?;
+    let repo = desktop.repositories.lock().await.get(&id).cloned();
+    let _gate = match &repo {
+        Some(r) => Some(r.cloud.gate.lock().await),
+        None => None,
     };
-    let repo = desktop.repository(&id).await?;
-    let _gate = repo.cloud.gate.lock().await;
-    let entry = entries()?.remove(&root_id(&path)?.to_string_lossy());
-    if let Some(entry) = &entry {
+    let conn = repo
+        .as_ref()
+        .and_then(|r| r.cloud.connection.lock().unwrap().clone());
+    let entry = if let Some(conn) = &conn {
+        if !same_path(&path, &conn.root) {
+            return Err("连接路径已变更".into());
+        }
+        let entry = target(&conn.root)?;
         entry.set(visible)?;
-    }
+        Some(entry)
+    } else {
+        None
+    };
     if let Err(error) = desktop.save(|prefs| {
         if visible {
             prefs.hidden_roots.remove(&id);
@@ -160,37 +239,159 @@ pub(super) async fn update(desktop: &Desktop, id: String, visible: bool) -> Resu
             && entry.visible != visible
         {
             let previous = entry.visible;
-            Entry { visible, ..entry }.set(previous)?;
+            return Err(rollback_error(
+                error,
+                Entry { visible, ..entry }.set(previous),
+            ));
         }
         return Err(error);
     }
-    repo.cloud.hidden.store(!visible, Ordering::Relaxed);
+    if let Some(repo) = &repo {
+        repo.cloud.hidden.store(!visible, Ordering::Relaxed);
+        *repo.cloud.navigation_error.lock().unwrap() = None;
+    }
     Ok(())
+}
+
+fn rollback_error(error: String, result: Result<()>) -> String {
+    match result {
+        Ok(()) => error,
+        Err(e) => format!("{error}；导航栏回滚失败 · {e}"),
+    }
 }
 
 // Keep registrations through reconnects within one test, then release only
 // roots created by this test after Service has dropped its connection.
 #[cfg(test)]
 #[derive(Default)]
-pub(super) struct TestRoots(Mutex<Vec<HSTRING>>);
+pub(super) struct TestRoots(Mutex<BTreeMap<String, (PathBuf, String)>>);
 #[cfg(test)]
 impl TestRoots {
     pub(super) fn track(&self, path: &Path) -> Result<()> {
-        self.0.lock().unwrap().push(root_id(path)?);
+        let id = root_id(path)?.to_string_lossy();
+        let mut roots = self.0.lock().unwrap();
+        let (_, class) = roots
+            .entry(id)
+            .or_insert_with(|| (path.to_owned(), String::new()));
+        *class = target(path)?.class;
+        Ok(())
+    }
+    pub(super) fn released(&self, path: &Path) -> Result<()> {
+        let id = root_id(path)?.to_string_lossy();
+        if let Some((path, class)) = self.0.lock().unwrap().remove(&id) {
+            verify_removed(&id, &path, &class)?;
+        }
+        Ok(())
+    }
+    pub(super) fn finish(&self) -> Result<()> {
+        let mut roots = self.0.lock().unwrap();
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let _apt = Apartment::enter()?;
+        while let Some(id) = roots.keys().next() {
+            StorageProviderSyncRootManager::Unregister(&HSTRING::from(id.as_str()))
+                .map_err(message)?;
+            let (id, (path, class)) = roots.pop_first().unwrap();
+            verify_removed(&id, &path, &class)?;
+        }
         Ok(())
     }
 }
 #[cfg(test)]
+fn verify_removed(id: &str, path: &Path, class: &str) -> Result<()> {
+    let path = shell_path(path)?;
+    let mut info = [0u64; 1600];
+    let mut last = None;
+    let guid = class
+        .rsplit('\\')
+        .next()
+        .filter(|g| valid_guid(g))
+        .ok_or("未捕获测试 CLSID")?;
+    for _ in 0..40 {
+        let absent = |key: &str| {
+            CURRENT_USER
+                .open(key)
+                .is_err_and(|e| e.code().0 == ERROR_FILE_NOT_FOUND.to_hresult().0)
+        };
+        // WinRT caches registrations. Check the filesystem separately and
+        // never treat access denied or a failed query as proof of removal.
+        last = unsafe {
+            CfGetSyncRootInfoByPath(
+                &path,
+                CF_SYNC_ROOT_INFO_STANDARD,
+                info.as_mut_ptr().cast(),
+                size_of_val(&info) as u32,
+                None,
+            )
+        }
+        .err()
+        .map(|e| e.code());
+        if last == Some(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.to_hresult())
+            && StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(id))
+                .is_err()
+            && absent(class)
+            && absent(&format!(r"{NAMESPACE}\{guid}"))
+            && !entries()?.contains_key(id)
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(format!("测试同步根未清理 {id} {class} CFAPI {last:?}"))
+}
+#[cfg(test)]
 impl Drop for TestRoots {
     fn drop(&mut self) {
-        let _apartment = Apartment::enter().ok();
-        for id in self.0.get_mut().unwrap() {
-            let _ = StorageProviderSyncRootManager::Unregister(id);
+        if let Err(e) = self.finish() {
+            if std::thread::panicking() {
+                eprintln!("{e}")
+            } else {
+                panic!("{e}")
+            }
         }
     }
 }
 
 #[cfg(test)]
+#[test]
+fn isolate_records_and_validate_targets() {
+    let mut records = Entries::new();
+    let entry = || {
+        Ok(Entry {
+            path: r"C:\Temp\Root".into(),
+            class: String::new(),
+            visible: true,
+        })
+    };
+    insert(&mut records, "broken".into(), Err("missing PIN".into()));
+    insert(&mut records, "good".into(), entry());
+    assert!(
+        checked(
+            records.remove("good").unwrap(),
+            Path::new(r"\\?\c:\temp\root")
+        )
+        .unwrap()
+        .visible
+    );
+    assert!(checked(entry(), Path::new(r"C:\Temp\Other")).is_err());
+    insert(&mut records, "broken".into(), entry());
+    assert!(records["broken"].as_ref().unwrap_err().contains("重复"));
+    assert!(!valid_guid("{bad}"));
+    let error = rollback_error("save".into(), Err("rollback".into()));
+    assert!(error.contains("save") && error.contains("rollback"));
+}
+
+#[cfg(test)]
 pub(super) fn pinned(id: &str) -> bool {
-    entries().unwrap()[id].visible
+    entries().unwrap()[id].as_ref().unwrap().visible
+}
+
+#[cfg(test)]
+pub(super) fn damage_test_pin(path: &Path) -> windows_registry::Key {
+    let entry = target(path).unwrap();
+    let key = CURRENT_USER.options().write().open(entry.class).unwrap();
+    key.set_string(PIN, "bad").unwrap();
+    assert!(target(path).is_err());
+    key
 }

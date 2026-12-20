@@ -2174,7 +2174,7 @@ test('插件视图按扩展名过滤并支持页码、时间和大小排序', ()
 test('导航栏批量操作仅覆盖当前仓库，单仓库可独立恢复显示', async () => {
   const rows = [
     {id:'a', path:'D:/first/books', visible:true},
-    {id:'b', path:'D:/second/books', visible:true},
+    {id:'b', path:'D:/second/books', visible:false, preferred_visible:true},
     {id:'old', path:'D:/test/books', visible:true, unmanaged:true},
   ];
   const element = () => ({
@@ -2186,6 +2186,8 @@ test('导航栏批量操作仅覆盖当前仓库，单仓库可独立恢复显�
   const byId = id => elements[id] ??= element();
   const state = {settingsScope:'app', repos:[]};
   const storageView = {id:'b'};
+  let release;
+  const delay = new Promise(resolve => { release = resolve; });
   const calls = [];
   const context = {state, storageView, byId, document:{createElement:element},
     notices:{error:assert.fail},
@@ -2193,21 +2195,43 @@ test('导航栏批量操作仅覆盖当前仓库，单仓库可独立恢复显�
       if (command === 'navigation_entries') return structuredClone(rows);
       assert.equal(command, 'set_navigation');
       calls.push([args.id, args.visible]);
-      rows.find(row => row.id === args.id).visible = args.visible;
+      if (args.id === 'a') await delay;
+      Object.assign(rows.find(row => row.id === args.id), {visible:args.visible, preferred_visible:args.visible});
     },
   };
   runInNewContext(appSource.slice(appSource.indexOf('let navigationRequest'), appSource.indexOf('function openAppSettings()')), context);
   await context.loadNavigation();
   assert.equal(byId('navigationList').childElementCount, 2);
   assert.equal(byId('otherRootList').childElementCount, 1);
-  await byId('hideRoots').onclick();
+  assert.equal(byId('otherRootList').children[0].children[1].disabled, true);
+  const writing = byId('hideRoots').onclick();
+  await Promise.resolve();
   assert.equal(byId('hideRoots').disabled, true);
   state.settingsScope = 'repo';
-  await context.loadNavigation(storageView);
+  const loading = context.loadNavigation(storageView);
+  await Promise.resolve();
+  assert.equal(byId('repoNavigationRow').hidden, true);
+  release();
+  await Promise.all([writing, loading]);
+  assert.equal(rows[1].preferred_visible, false);
   const toggle = byId('repoNavigation');
   assert.equal(toggle.checked, false);
   toggle.checked = true;
   await toggle.onchange();
   assert.deepEqual(calls, [['a',false], ['b',false], ['b',true]]);
+  // Save and rollback both failed. Re-read the persisted choice and actual PIN.
+  const errors = [];
+  context.notices.error = (...args) => errors.push(args);
+  context.invoke = async command => {
+    if (command === 'navigation_entries') return structuredClone(rows);
+    rows[1].visible = false;
+    throw new Error('save · rollback');
+  };
+  toggle.checked = false;
+  await toggle.onchange();
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.disabled, false);
+  assert.match(byId('repoNavigationDetail').textContent, /实际已隐藏/);
+  assert.match(errors[0][1], /save · rollback/);
   assert.equal(rows[2].visible, true);
 });

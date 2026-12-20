@@ -395,7 +395,7 @@
               </div>
               <div id="otherRoots" hidden>
                 <h3 class="settings-caption mt-4">其他 RustSync 入口</h3>
-                <p class="settings-help">这些目录可能来自测试或其他实例，不参与批量操作。可单独隐藏，不会删除文件。</p>
+                <p class="settings-help">这些目录可能来自测试或其他实例，仅显示当前状态。请在连接该目录的实例中修改。</p>
                 <div class="settings-card" id="otherRootList"></div>
               </div>
             </section>
@@ -512,7 +512,7 @@
                       <button class="settings-button shrink-0" type="button" id="explorerEnable" hidden>选择空目录</button>
                     </div>
                     <label class="setting-toggle" id="repoNavigationRow" hidden>
-                      <span>在资源管理器导航栏中显示<small>隐藏入口后仍可从原路径按需访问文件。</small></span>
+                      <span>在资源管理器导航栏中显示<small id="repoNavigationDetail">隐藏入口后仍可从原路径按需访问文件。</small></span>
                       <input class="switch" id="repoNavigation" type="checkbox" role="switch" />
                     </label>
                     <div class="setting-row" id="explorerDetails" hidden>

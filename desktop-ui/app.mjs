@@ -1428,6 +1428,7 @@ function fillNetworkFields() {
 }
 
 let navigationRequest = 0;
+let navigationWrites = Promise.resolve();
 async function loadNavigation(view = null) {
   const request = ++navigationRequest;
   const current = () => request === navigationRequest &&
@@ -1435,32 +1436,46 @@ async function loadNavigation(view = null) {
   byId('repoNavigationRow').hidden = true;
   byId('navigationJump').hidden = byId('navigationSection').hidden = true;
   try {
+    await navigationWrites;
+    if (!current()) return;
     const rows = await invoke('navigation_entries');
     if (!current()) return;
     const controls = new Map();
     const managed = rows.filter(row => !row.unmanaged);
     const buttons = [byId('showRoots'), byId('hideRoots')];
+    const matches = (row, value) => (row.preferred_visible ?? row.visible) === value &&
+      (row.visible == null || row.visible === value) && !row.error;
     function refresh(busy) {
       for (const [row, input] of controls) {
-        input.checked = row.visible;
-        input.disabled = busy;
+        input.checked = row.preferred_visible ?? row.visible ?? false;
+        input.disabled = busy || !!row.unmanaged;
       }
       buttons.forEach((button, index) => {
-        button.disabled = busy || managed.every(row => row.visible === (index === 0));
+        button.disabled = busy || managed.every(row => matches(row, index === 0));
       });
     }
     async function apply(targets, visible) {
+      if (!current()) return;
       const errors = [];
       refresh(true);
-      for (const row of targets) {
-        if (row.visible === visible) continue;
-        try {
-          await invoke('set_navigation', {id: row.id, visible});
-          row.visible = visible;
-        } catch (error) { errors.push(row.path + ' · ' + error); }
-      }
-      if (current()) refresh(false);
+      navigationWrites = navigationWrites.then(async () => {
+        for (const row of targets) {
+          if (row.unmanaged || matches(row, visible)) continue;
+          try {
+            await invoke('set_navigation', {id: row.id, visible});
+          } catch (error) { errors.push(row.path + ' · ' + error); }
+        }
+      });
+      await navigationWrites;
+      if (current()) await loadNavigation(view);
       if (errors.length) notices.error('部分导航栏设置未能保存', errors.join('\n'));
+    }
+    function detail(row) {
+      if (row.error) return row.error;
+      if (row.visible == null) return '尚未注册，连接后应用';
+      if (row.preferred_visible != null && row.visible !== row.preferred_visible)
+        return '实际已' + (row.visible ? '显示' : '隐藏') + '，开关表示保存的偏好';
+      return '';
     }
     function bind(row, input) {
       controls.set(row, input);
@@ -1469,6 +1484,7 @@ async function loadNavigation(view = null) {
     if (view) {
       const row = managed.find(item => item.id === view.id);
       if (!row) return;
+      byId('repoNavigationDetail').textContent = detail(row) || '隐藏入口后仍可从原路径按需访问文件。';
       bind(row, byId('repoNavigation'));
       byId('repoNavigationRow').hidden = false;
     } else {
@@ -1482,7 +1498,7 @@ async function loadNavigation(view = null) {
         title.className = 'min-w-0 break-all';
         title.textContent = state.repos.find(repo => repo.backendId === row.id)?.name || row.path.split(/[\\/]/).pop();
         const path = document.createElement('small');
-        path.textContent = row.path;
+        path.textContent = [row.path, detail(row)].filter(Boolean).join(' · ');
         title.append(path);
         const input = document.createElement('input');
         input.type = 'checkbox';

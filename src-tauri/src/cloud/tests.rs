@@ -14,13 +14,6 @@ fn pending_join_retries_and_syncs_when_another_member_returns() {
     fs::create_dir(&source).unwrap();
     fs::write(source.join("hello.txt"), "hello").unwrap();
     let _apt = Apartment::enter().unwrap();
-    struct Cleanup(HSTRING);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = StorageProviderSyncRootManager::Unregister(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(root_id(&work).unwrap());
     tauri::async_runtime::block_on(async {
         let server = Receiver::open_device(&root.join("server")).unwrap();
         let _node = server
@@ -161,13 +154,6 @@ fn working_tree_roundtrip() {
     let _apt = Apartment::enter().unwrap();
     let key = root_id(&work).unwrap();
     eprintln!("temporary root: {}", work.display());
-    struct Cleanup(HSTRING);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = StorageProviderSyncRootManager::Unregister(&self.0);
-        }
-    }
-    let cleanup = Cleanup(key.clone());
     tauri::async_runtime::block_on(async {
         let addr = "127.0.0.1:0".parse().unwrap();
         let server = Receiver::open_device(&root.join("server")).unwrap();
@@ -433,7 +419,6 @@ fn working_tree_roundtrip() {
         assert_eq!(fs::read(&local).unwrap(), b"paused edit");
         assert_eq!(fs::read(work.join("moved.txt")).unwrap(), b"atomic save");
     });
-    drop(cleanup);
     assert!(StorageProviderSyncRootManager::GetSyncRootInformationForId(&key).is_err());
 }
 
@@ -480,13 +465,6 @@ fn explorer_roundtrip() {
     fs::create_dir(dir.join("资料")).unwrap();
     fs::write(dir.join("资料/example.bin"), &data).unwrap();
     let _apt = Apartment::enter().unwrap();
-    struct Cleanup(HSTRING);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = StorageProviderSyncRootManager::Unregister(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(root_id(&view).unwrap());
     tauri::async_runtime::block_on(async {
         let device = Receiver::open_device(&tmp.path().join("device")).unwrap();
         let folder = FolderReplica::open(&device, &dir).unwrap();
@@ -527,7 +505,11 @@ fn explorer_roundtrip() {
             false,
         )
         .unwrap();
+        repo.cloud.test_roots.track(&view).unwrap();
+        repo.cloud.hidden.store(true, Ordering::Relaxed);
+        let key = root_id(&view).unwrap().to_string_lossy();
         let connection = Connection::connect(&repo, view.clone(), false).unwrap();
+        assert!(!navigation::pinned(&key));
         assert_eq!(connection.refresh(&repo).unwrap(), 1);
         let path = view.join("资料/example.bin");
         let check = || {
@@ -587,6 +569,7 @@ fn explorer_roundtrip() {
         assert!(!work.join("资料/example.bin").exists());
         drop(connection);
         let connection = Connection::connect(&repo, view.clone(), false).unwrap();
+        assert!(!navigation::pinned(&key));
         assert_eq!(connection.refresh(&repo).unwrap(), 1);
         let replacement = b"next revision";
         fs::write(dir.join("资料/example.bin"), replacement).unwrap();
@@ -617,6 +600,8 @@ fn explorer_roundtrip() {
         assert_eq!(connection.refresh(&repo).unwrap(), 0);
         assert!(!path.exists());
         assert!(!work.join("资料/example.bin").exists());
+        drop(connection);
+        repo.cloud.test_roots.finish().unwrap();
     });
 }
 
@@ -634,13 +619,6 @@ fn explorer_settings() {
     fs::write(work.join("empty.txt"), b"").unwrap();
     fs::write(work.join("online.txt"), "remote copy").unwrap();
     let _apt = Apartment::enter().unwrap();
-    struct Cleanup(HSTRING);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = StorageProviderSyncRootManager::Unregister(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(root_id(&view).unwrap());
     tauri::async_runtime::block_on(async {
         let device = Receiver::open_device(&state).unwrap();
         let folder = FolderReplica::open(&device, &work).unwrap();
@@ -680,11 +658,96 @@ fn explorer_settings() {
             .unwrap()
         };
         assert_eq!(settings().cloud_roots[&id], view);
+        // A damaged, unrelated registration must not block this repository.
+        let broken = root.join("broken");
+        fs::create_dir(&broken).unwrap();
+        let damaged = navigation::TestRoots::default();
+        assert!(
+            register_policy(
+                &broken,
+                "broken",
+                true,
+                StorageProviderHydrationPolicy::Partial,
+                false
+            )
+            .unwrap()
+        );
+        damaged.track(&broken).unwrap();
+        navigation::damage_test_pin(&broken);
         let key = root_id(&view).unwrap().to_string_lossy();
         navigation::update(&desktop, id.clone(), false)
             .await
             .unwrap();
         assert!(settings().hidden_roots.contains(&id));
+        damaged.finish().unwrap();
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&desktop.settings_path)
+                .unwrap();
+            assert!(
+                navigation::update(&desktop, id.clone(), true)
+                    .await
+                    .is_err()
+            );
+            assert!(!navigation::pinned(&key));
+        }
+        // Another runtime has its own settings and no connection to A's view.
+        let second_dir = root.join("second");
+        fs::create_dir(&second_dir).unwrap();
+        let second = Desktop {
+            settings_path: second_dir.join("desktop.json"),
+            preferences: Mutex::new(settings()),
+            listener: Default::default(),
+            repositories: Default::default(),
+            folder_changes: Default::default(),
+            startup: tokio::sync::watch::channel(None).0,
+        };
+        navigation::update(&second, id.clone(), true).await.unwrap();
+        assert!(!navigation::pinned(&key));
+        let alternate = root.join("alternate");
+        fs::create_dir(&alternate).unwrap();
+        let second_device = Receiver::open_device(&second_dir).unwrap();
+        let other = FolderReplica::open(&second_device, &alternate).unwrap();
+        let other_pairing = other.create_repository().await.unwrap();
+        let other_id = Receiver::repository_id(&other_pairing).unwrap();
+        second
+            .register_folder(other_id.clone(), other, other_pairing)
+            .await
+            .unwrap();
+        second
+            .save(|prefs| {
+                prefs.repositories.remove(&id);
+                prefs.cloud_roots.remove(&id);
+                prefs.cloud_roots.insert(other_id.clone(), view.clone());
+            })
+            .unwrap();
+        let contender = second.repository(&other_id).await.unwrap();
+        assert!(restore_root(&contender, Some(view.clone())).await.is_err());
+        assert!(!navigation::pinned(&key));
+        navigation::update(&second, other_id.clone(), false)
+            .await
+            .unwrap();
+        navigation::update(&second, other_id, true).await.unwrap();
+        assert!(!navigation::pinned(&key));
+        assert!(
+            navigation::update(&second, key.clone(), true)
+                .await
+                .is_err()
+        );
+        assert!(settings().hidden_roots.contains(&id));
+
+        // Retry a failed restore on an already connected root.
+        let pin = navigation::damage_test_pin(&view);
+        action("refresh", None).await.unwrap();
+        assert!(repo.cloud.navigation_error.lock().unwrap().is_some());
+        pin.set_u32("System.IsPinnedToNameSpaceTree", 1).unwrap();
+        drop(pin);
+        action("refresh", None).await.unwrap();
+        drop(repo.cloud.gate.lock().await);
+        assert!(repo.cloud.navigation_error.lock().unwrap().is_none());
         assert!(!navigation::pinned(&key));
         assert!(desktop.check_overlap(&view.join("sub")).is_err());
         let offline = view.join("offline.txt");
@@ -694,6 +757,9 @@ fn explorer_settings() {
             .unwrap();
         assert!(!settings().hidden_roots.contains(&id));
         assert!(navigation::pinned(&key));
+        navigation::update(&desktop, id.clone(), false)
+            .await
+            .unwrap();
         let status = action("disable", None).await.unwrap();
         assert!(!status.connected && status.path.is_none());
         assert!(settings().cloud_roots.is_empty());
@@ -702,7 +768,6 @@ fn explorer_settings() {
         assert!(work.join("online.txt").exists());
         let view = root.join("packed");
         fs::create_dir(&view).unwrap();
-        let _packed_cleanup = Cleanup(root_id(&view).unwrap());
         let offline = view.join("offline.txt");
         switch(&desktop, &id, StorageKind::Blocks, Some(view.clone()))
             .await
@@ -719,6 +784,27 @@ fn explorer_settings() {
         assert!(action("status", None).await.unwrap().automatic);
         stop(&desktop, &id).await.unwrap();
         assert!(settings().cloud_roots.is_empty());
+        repo.cloud.test_roots.finish().unwrap();
+        desktop.repositories.lock().await.remove(&id);
+        drop(repo);
+        // Rebuild the runtime from disk with no registered root.
+        navigation::update(&desktop, id.clone(), true)
+            .await
+            .unwrap();
+        navigation::update(&desktop, id.clone(), false)
+            .await
+            .unwrap();
+        let saved = settings();
+        assert!(saved.hidden_roots.contains(&id));
+        crate::restore(&desktop, &device, saved).await;
+        let restored = desktop.repository(&id).await.unwrap();
+        drop(restored.cloud.gate.lock().await);
+        assert!(action("status", None).await.unwrap().connected);
+        assert!(!navigation::pinned(
+            &root_id(&work).unwrap().to_string_lossy()
+        ));
+        stop(&desktop, &id).await.unwrap();
+        restored.cloud.test_roots.finish().unwrap();
     });
 }
 
@@ -736,13 +822,6 @@ fn writable_blocks() {
     blake3::Hasher::new().finalize_xof().fill(&mut bytes);
     fs::write(work.join("doc.bin"), &bytes).unwrap();
     let _apt = Apartment::enter().unwrap();
-    struct Cleanup(HSTRING);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = StorageProviderSyncRootManager::Unregister(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(root_id(&view).unwrap());
     tauri::async_runtime::block_on(async {
         let device = Receiver::open_device(&base.join("state")).unwrap();
         let folder = FolderReplica::open(&device, &work).unwrap();
@@ -996,13 +1075,6 @@ fn writable_directories() {
     fs::create_dir(&work).unwrap();
     fs::create_dir(&view).unwrap();
     let _apt = Apartment::enter().unwrap();
-    struct Cleanup(HSTRING);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = StorageProviderSyncRootManager::Unregister(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(root_id(&view).unwrap());
     tauri::async_runtime::block_on(async {
         let device = Receiver::open_device(&base.join("state")).unwrap();
         let folder = FolderReplica::open(&device, &work).unwrap();
