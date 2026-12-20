@@ -95,7 +95,10 @@ fn file_and_media() -> anyhow::Result<()> {
     assert!(read(&g.token, bytes(0, 65537)).is_err());
     let mut headers = HeaderMap::new();
     assert_eq!(media(&g.token, &Method::GET, &headers).status(), 403);
-    close(&g.token);
+    revoke_scoped("text", |repo| repo == "music");
+    assert!(read(&g.token, bytes(0, 1)).is_ok());
+    revoke_scoped("text", |_| false);
+    assert!(read(&g.token, bytes(0, 1)).is_err());
     let g = open(
         "player".into(),
         "music".into(),

@@ -68,7 +68,7 @@ impl Default for Preferences {
 impl Preferences {
     fn active_services(&self, id: &str) -> Option<services::Settings> {
         let mut settings = self.services.get(id)?.clone();
-        settings.retain(|plugin, _| self.plugins.enabled(plugin));
+        settings.retain(|plugin, _| self.plugins.effective(plugin, id));
         Some(settings)
     }
 
@@ -92,6 +92,13 @@ impl Preferences {
         self.services
             .retain(|id, _| self.repositories.contains_key(id));
         self.plugins.migrate_bundled();
+        self.plugins
+            .overrides
+            .retain(|id, _| self.repositories.contains_key(id));
+        if self.plugins.migrated_services {
+            return;
+        }
+        self.plugins.migrated_services = true;
         for id in self.services.values().flat_map(|settings| settings.keys()) {
             if !self.plugins.disabled.contains(id) {
                 self.plugins.enabled_builtins.insert(id.clone());
@@ -332,12 +339,16 @@ impl services::Host for Repository {
 }
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
-fn service_plugins(desktop: State<'_, Desktop>) -> Vec<services::Descriptor> {
+fn service_plugins(desktop: State<'_, Desktop>, id: Option<String>) -> Vec<services::Descriptor> {
     let prefs = desktop.preferences.lock().unwrap();
     services::Services::<Repository>::default()
         .catalog()
         .into_iter()
-        .filter(|p| prefs.plugins.enabled(p.id))
+        .filter(|p| {
+            prefs
+                .plugins
+                .effective(p.id, id.as_deref().unwrap_or_default())
+        })
         .collect()
 }
 
@@ -354,34 +365,59 @@ async fn plugin_manager(
     let catalog = builtins.catalog();
     let mut registry = desktop.preferences.lock().unwrap().plugins.clone();
     let repos = desktop.repositories.lock().await.clone();
-    let toggle = match &request {
-        Request::Toggle { plugin, .. } if catalog.iter().any(|d| d.id == plugin) => {
+    let target = match &request {
+        Request::Set { plugin, repo, .. } => {
+            if let Some(id) = repo
+                && !repos.contains_key(id)
+            {
+                return Err("仓库不存在".into());
+            }
             Some(plugin.clone())
         }
+        Request::Toggle { plugin, .. } => Some(plugin.clone()),
         _ => None,
     };
-    // A disconnected Web client can cancel the request at any await point.
-    // Acquire all guards before persisting so the switch always finishes after save.
-    let mut guards = Vec::new();
-    if toggle.is_some() {
-        for repo in repos.values() {
-            guards.push(repo.sync.lock().await);
-        }
-    }
-    let revocation = match &request {
+    let compact = matches!(request, Request::Set { .. })
+        && !catalog.iter().any(|d| Some(d.id) == target.as_deref());
+    let revoke = match &request {
         Request::Upgrade { manifest } => Some(manifest.id.clone()),
-        Request::Toggle {
-            plugin,
-            enabled: false,
-        }
-        | Request::Remove { plugin } => Some(plugin.clone()),
+        Request::Remove { plugin } => Some(plugin.clone()),
         _ => None,
     };
-    if !matches!(request, Request::List) {
+    let changing = !matches!(request, Request::List);
+    if changing {
         registry.apply(request, &catalog).map_err(message)?;
+    }
+    let affected: Vec<_> = {
+        let prefs = desktop.preferences.lock().unwrap();
+        repos
+            .keys()
+            .filter(|id| {
+                target.as_ref().is_some_and(|p| {
+                    prefs.services.get(*id).is_some_and(|s| s.contains_key(p))
+                        && prefs.plugins.effective(p, id) != registry.effective(p, id)
+                })
+            })
+            .cloned()
+            .collect()
+    };
+    // Finish all fallible awaits before committing and switching listeners.
+    let mut guards = Vec::new();
+    for id in &affected {
+        guards.push(repos[id].sync.lock().await);
+    }
+    if changing {
         desktop.save(|prefs| prefs.plugins = registry.clone())?;
-        if let Some(id) = revocation {
+        if let Some(id) = revoke {
             rustsync::plugin_io::revoke_plugin(&id);
+        }
+        if let Some(id) = &target {
+            rustsync::plugin_io::revoke_scoped(id, |repo| registry.effective(id, repo));
+        }
+        if compact {
+            return Ok(
+                serde_json::json!({"patch":{"disabled":registry.disabled,"enabled_builtins":registry.enabled_builtins,"defaults":registry.defaults,"overrides":registry.overrides}}),
+            );
         }
     }
     let mut warnings = Vec::new();
@@ -405,11 +441,12 @@ async fn plugin_manager(
             {
                 configured.push(id);
             }
-            if toggle.as_deref() == Some(desc.id)
+            if target.as_deref() == Some(desc.id)
+                && affected.contains(id)
                 && let Err(e) = repo.services.lock().unwrap().switch(
                     repo,
                     desc.id,
-                    enabled && !repo.paused(),
+                    registry.effective(desc.id, id) && !repo.paused(),
                     config.as_ref(),
                 )
             {
@@ -449,7 +486,9 @@ async fn plugin_open(
             .plugins
             .manifest(&plugin)
             .filter(|m| {
-                m.api_version == 3 && prefs.plugins.enabled(&plugin) && m.extensions.contains(&ext)
+                m.api_version == 3
+                    && prefs.plugins.effective(&plugin, &id)
+                    && m.extensions.contains(&ext)
             })
             .and_then(|m| m.access)
             .ok_or("插件没有此文件的读取权限")?
@@ -505,7 +544,13 @@ async fn service_command(
     change: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let _change = desktop.folder_changes.lock().await;
-    if !desktop.preferences.lock().unwrap().plugins.enabled(&plugin) {
+    if !desktop
+        .preferences
+        .lock()
+        .unwrap()
+        .plugins
+        .effective(&plugin, &id)
+    {
         return Err("插件已在软件设置中停用".into());
     }
     let repo = desktop.repository(&id).await?;
@@ -1841,6 +1886,7 @@ async fn remove_share(desktop: &Desktop, id: String, pending_only: bool) -> Resu
     desktop.save(|prefs| {
         prefs.repositories.remove(&id);
         prefs.services.remove(&id);
+        prefs.plugins.overrides.remove(&id);
         prefs.paused.remove(&id);
     })?;
     rustsync::plugin_io::revoke_repo(&id);

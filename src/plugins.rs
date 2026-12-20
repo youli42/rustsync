@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Registry {
+    pub defaults: BTreeMap<String, Options>,
+    pub overrides: BTreeMap<String, BTreeMap<String, Override>>,
+    pub migrated_services: bool,
     pub enabled_builtins: BTreeSet<String>,
     pub disabled: BTreeSet<String>,
     pub installed: BTreeMap<String, Manifest>,
@@ -14,6 +17,10 @@ pub struct Registry {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
+    #[serde(default)]
+    pub scope: Scope,
+    #[serde(default)]
+    pub settings: BTreeMap<String, Field>,
     pub id: String,
     pub api_version: u32,
     pub name: String,
@@ -63,8 +70,62 @@ pub enum Access {
     Gallery,
 }
 
+type Options = BTreeMap<String, serde_json::Value>;
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct Override {
+    pub enabled: Option<bool>,
+    pub values: Options,
+}
+#[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    Global,
+    Repository,
+    #[default]
+    Both,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Field {
+    label: String,
+    kind: String,
+    default: serde_json::Value,
+    #[serde(default)]
+    choices: Vec<String>,
+    min: Option<i32>,
+    max: Option<i32>,
+}
+impl Field {
+    fn accepts(&self, v: &serde_json::Value) -> bool {
+        match self.kind.as_str() {
+            "switch" => v.is_boolean(),
+            "number" | "range" => v.as_i64().is_some_and(|n| {
+                (self.min.unwrap_or(0) as i64..=self.max.unwrap_or(100) as i64).contains(&n)
+            }),
+            "select" | "radio" => self.choices.iter().any(|c| v == c),
+            "multi" => v.as_array().is_some_and(|a| {
+                a.len() <= self.choices.len()
+                    && a.iter().all(|x| self.choices.iter().any(|c| x == c))
+            }),
+            "text" => v.as_str().is_some_and(|s| s.len() <= 1024),
+            "color" => v.as_str().is_some_and(|s| {
+                s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+            }),
+            _ => false,
+        }
+    }
+}
 impl Manifest {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.settings.len() <= 32
+                && self.settings.iter().all(|(k, f)| !k.is_empty()
+                    && k.len() <= 64
+                    && k != "__proto__"
+                    && !f.label.is_empty()
+                    && f.accepts(&f.default)),
+            "插件设置声明无效"
+        );
         if self.api_version == 3 {
             ensure!(
                 self.access.is_some()
@@ -125,11 +186,26 @@ impl Manifest {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
+    Set {
+        plugin: String,
+        repo: Option<String>,
+        enabled: Option<bool>,
+        values: Option<Options>,
+    },
     List,
-    Install { manifest: Manifest },
-    Upgrade { manifest: Manifest },
-    Remove { plugin: String },
-    Toggle { plugin: String, enabled: bool },
+    Install {
+        manifest: Manifest,
+    },
+    Upgrade {
+        manifest: Manifest,
+    },
+    Remove {
+        plugin: String,
+    },
+    Toggle {
+        plugin: String,
+        enabled: bool,
+    },
 }
 
 pub fn bundled() -> &'static [Manifest] {
@@ -169,6 +245,17 @@ impl Registry {
             if let Some(old) = self.installed.get(&app.id) {
                 let mut normalized = old.clone();
                 normalized.javascript = normalized.javascript.map(|js| js.replace("\r\n", "\n"));
+                // The original SDK 3 reader predates settings. Only migrate the exact shipped source.
+                if app.id == "example.ink-reader"
+                    && normalized.settings.is_empty()
+                    && normalized.javascript.as_ref().is_some_and(|js| {
+                        blake3::hash(js.as_bytes()).to_hex().as_str()
+                            == "9d1177e0e865cd1dbf84a64785c14b02a68e4f5b8ec3a389934ab62bf11e04d3"
+                    })
+                {
+                    normalized.javascript.clone_from(&app.javascript);
+                    normalized.settings.clone_from(&app.settings);
+                }
                 if serde_json::to_value(normalized).unwrap() == serde_json::to_value(app).unwrap() {
                     if self.enabled(&app.id) {
                         self.enabled_builtins.insert(app.id.clone());
@@ -179,6 +266,16 @@ impl Registry {
         }
     }
 
+    pub fn effective(&self, id: &str, repo: &str) -> bool {
+        let scope = self.manifest(id).map_or(Scope::Both, |m| m.scope);
+        if scope != Scope::Global
+            && let Some(value) = self.overrides.get(repo).and_then(|r| r.get(id))
+            && let Some(on) = value.enabled
+        {
+            return on;
+        }
+        scope != Scope::Repository && self.enabled(id)
+    }
     pub fn enabled(&self, id: &str) -> bool {
         !self.disabled.contains(id)
             && (self.installed.contains_key(id) || self.enabled_builtins.contains(id))
@@ -192,6 +289,53 @@ impl Registry {
         let builtin = |id: &str| builtins.iter().any(|b| b.id == id);
         match request {
             Request::List => {}
+            Request::Set {
+                plugin,
+                repo,
+                enabled,
+                values,
+            } => {
+                let m = self.manifest(&plugin);
+                ensure!(builtin(&plugin) || m.is_some(), "未知插件");
+                ensure!(
+                    !m.is_some_and(|m| if repo.is_some() {
+                        m.scope == Scope::Global
+                    } else {
+                        m.scope == Scope::Repository
+                    }),
+                    "不支持此作用域"
+                );
+                if let Some(ref opts) = values {
+                    ensure!(
+                        m.is_some_and(|m| opts
+                            .iter()
+                            .all(|(k, v)| m.settings.get(k).is_some_and(|f| f.accepts(v)))),
+                        "设置值无效"
+                    );
+                }
+                if let Some(id) = repo {
+                    let entries = self.overrides.entry(id).or_default();
+                    let item = entries.entry(plugin.clone()).or_default();
+                    if let Some(opts) = values {
+                        item.values = opts;
+                    } else {
+                        item.enabled = enabled;
+                    }
+                    if item.values.is_empty() && item.enabled.is_none() {
+                        entries.remove(&plugin);
+                    }
+                } else if let Some(opts) = values {
+                    self.defaults.insert(plugin, opts);
+                } else {
+                    self.apply(
+                        Request::Toggle {
+                            plugin,
+                            enabled: enabled.unwrap_or(false),
+                        },
+                        builtins,
+                    )?;
+                }
+            }
             Request::Install { manifest } => {
                 manifest.validate()?;
                 ensure!(
@@ -213,6 +357,17 @@ impl Registry {
                             .is_some_and(|old| old.api_version >= 2),
                     "仅能更新已安装的脚本插件"
                 );
+                ensure!(
+                    self.installed[&manifest.id].scope == manifest.scope,
+                    "更改作用域需重新安装"
+                );
+                for opts in self.defaults.get_mut(&manifest.id).into_iter().chain(
+                    self.overrides
+                        .values_mut()
+                        .filter_map(|r| r.get_mut(&manifest.id).map(|e| &mut e.values)),
+                ) {
+                    opts.retain(|k, v| manifest.settings.get(k).is_some_and(|f| f.accepts(v)));
+                }
                 self.installed.insert(manifest.id.clone(), manifest);
             }
             Request::Remove { plugin } => {
@@ -220,6 +375,10 @@ impl Registry {
                     !builtin(&plugin) && self.installed.remove(&plugin).is_some(),
                     "只能卸载已安装的本地插件"
                 );
+                self.defaults.remove(&plugin);
+                for entries in self.overrides.values_mut() {
+                    entries.remove(&plugin);
+                }
                 self.disabled.remove(&plugin);
                 self.enabled_builtins.remove(&plugin);
             }
@@ -227,6 +386,12 @@ impl Registry {
                 ensure!(
                     builtin(&plugin) || self.manifest(&plugin).is_some(),
                     "找不到此插件"
+                );
+                ensure!(
+                    !self
+                        .manifest(&plugin)
+                        .is_some_and(|m| m.scope == Scope::Repository),
+                    "仅支持仓库设置"
                 );
                 if !self.installed.contains_key(&plugin) {
                     if enabled {
@@ -251,6 +416,31 @@ impl Registry {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn scoped_options_survive_restart() -> Result<()> {
+        let mut r = Registry::default();
+        let id = "example.ink-reader";
+        let set = |repo: Option<&str>, enabled, values| Request::Set {
+            plugin: id.into(),
+            repo: repo.map(String::from),
+            enabled,
+            values,
+        };
+        r.apply(set(Some("A"), Some(true), None), &[])?;
+        assert!(r.effective(id, "A") && !r.effective(id, "B"));
+        r.apply(set(Some("B"), Some(false), None), &[])?;
+        r.apply(set(None, Some(true), None), &[])?;
+        let fields = |v| Some(BTreeMap::from([("rtl".into(), v)]));
+        r.apply(set(Some("A"), None, fields(true.into())), &[])?;
+        assert!(r.apply(set(None, None, fields(1.into())), &[]).is_err());
+        r = serde_json::from_value(serde_json::to_value(r)?)?;
+        assert!(r.effective(id, "A") && !r.effective(id, "B"));
+        assert_eq!(r.overrides["A"][id].values["rtl"], true);
+        assert!(r.overrides["B"][id].values.is_empty());
+        r.apply(set(Some("B"), None, None), &[])?;
+        assert!(r.effective(id, "B"));
+        Ok(())
+    }
     #[test]
     fn javascript_is_versioned_and_bounded() -> Result<()> {
         let mut m: Manifest = serde_json::from_str(SAMPLE)?;

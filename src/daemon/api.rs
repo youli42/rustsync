@@ -474,7 +474,7 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
             Value::Null
         }
         "plugin_manager" => Box::pin(plugin_manager(State(d), arg!("request"))).await?,
-        "service_plugins" => json!(service_plugins(State(d))),
+        "service_plugins" => json!(service_plugins(State(d), arg!("id"))),
         "service_command" => {
             Box::pin(service_command(
                 State(d),

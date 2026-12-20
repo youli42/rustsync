@@ -352,6 +352,12 @@ fn lookup(token: &str) -> Result<Arc<Mutex<Resource>>> {
 pub fn close(token: &str) {
     GRANTS.lock().unwrap().remove(token);
 }
+pub fn revoke_scoped(id: &str, keep: impl Fn(&str) -> bool) {
+    GRANTS
+        .lock()
+        .unwrap()
+        .retain(|_, g| g.plugin != id || keep(&g.repo));
+}
 pub fn revoke_plugin(id: &str) {
     GRANTS.lock().unwrap().retain(|_, g| g.plugin != id);
 }
