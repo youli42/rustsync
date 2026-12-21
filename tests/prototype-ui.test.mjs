@@ -192,6 +192,32 @@ function share(id, entries, names = {}) {
     files: entries, inventory_times, peers: Object.keys(names), member_names: names } };
 }
 
+test('导入后刷新列表期间收到的下一次分享仍会弹出确认框', async () => {
+  const folders = [share('A', [])];
+  const ui = desktop(folders);
+  ui.state.android = true;
+  const dialog = ui.byId('importDialog');
+  dialog.close = function () {
+    this.open = false;
+    queueMicrotask(() => this.listeners.close());
+  };
+  let pending;
+  ui.core.invoke = async command => {
+    if (command === 'import_files') return [1, []];
+    if (command === 'incoming_files') return pending;
+    if (command === 'list_folders') {
+      await new Promise(resolve => setImmediate(resolve));
+      pending = {ticket:'next',count:2};
+      return folders;
+    }
+  };
+  ui.byId('addFiles').listeners.click();
+  await ui.byId('importConfirm').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(dialog.open, true);
+  assert.equal(ui.byId('importTitle').textContent, '接收分享的 2 个文件');
+});
+
 test('添加文件默认选中当前卡片目录，明确确认后才调用原生导入', async () => {
   const ui = desktop([share('A', [{path:'docs/a.txt'}]), share('B', [])]);
   ui.state.fileView = 'grid';

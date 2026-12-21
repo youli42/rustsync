@@ -2776,10 +2776,14 @@ byId('importConfirm').addEventListener('click', async () => {
   byId('importHint').textContent = '正在等待选择或复制文件…';
   try {
     const [added, errors] = await invoke('import_files', {id:importRepo.value, directory:importDir.value, ticket:incomingTicket});
+    // Closing checks for the next Android share. Finish refreshing first so
+    // the close event cannot consume that notification while we are busy.
+    if (added) {
+      toasts.success(`已添加 ${added} 个文件`);
+      await loadFolders().catch(error => notices.error('刷新文件列表失败', error));
+    }
     importDialog.close();
-    if (added) toasts.success(`已添加 ${added} 个文件`);
     if (errors.length) notices.error(`${errors.length} 个文件未添加`, errors.join('\n'), {blocking:true});
-    if (added) await loadFolders();
   } catch (error) {
     byId('importHint').textContent = String(error);
   } finally {
