@@ -1223,23 +1223,27 @@
         class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2">
         <i data-lucide="${icon}" class="w-3.5 h-3.5"></i>${label}</button>`;
       menu.innerHTML = [
-        state.android ? `<div class="menu-filename">${escapeText(item.name)}</div>` : '',
-        state.android ? action(state.selectedIds.has(fileId) ? '取消选中' : '多选', 'list-checks', `toggleSelection('${fileId}')`) : '',
-        folderBusy ? action('停止文件夹下载', 'square', `stopFolderDownloads('${fileId}', event)`) : '',
-        state.android && !folderBusy && !state.activeDownloads[fileId] && !fullyLocal(item) &&
-          (item.type === 'file' || item.filesCount) && (!item.receiving || repo.received)
-          ? action('下载到本地', 'download', `startDownload('${fileId}', event)`) : '',
-        state.android ? '' : action(state.server ? '查看服务器路径' : '在资源管理器中显示', 'folder-open', `revealEntry('${item.id}')`),
-        state.activeDownloads[item.id] ? action('停止下载', 'square', `cancelDownload('${item.id}', event)`) : '',
+        [
+          state.android ? `<div class="menu-filename">${escapeText(item.name)}</div>` : '',
+          state.android ? action(state.selectedIds.has(fileId) ? '取消选中' : '多选', 'list-checks', `toggleSelection('${fileId}')`) : '',
+          action('重命名', 'pencil', `openRename('${item.id}')`),
+          state.android ? '' : action(state.server ? '查看服务器路径' : '在资源管理器中显示', 'folder-open', `revealEntry('${item.id}')`),
+          action('属性', 'info', `showEntryProperties('${item.id}')`),
+        ].join(''),
         item.type === 'file' ? action('本机历史版本', 'history', `openFileHistory('${item.id}')`) : '',
-        action('重命名', 'pencil', `openRename('${item.id}')`),
-        action('释放本地空间', 'cloud-off', `setEntryAvailability('${item.id}', 'online')`),
-        item.alwaysOffline ? '' : action('离线', 'download', `setEntryAvailability('${item.id}', 'offline')`),
-        action(pinActionLabel(item), 'pin', `toggleAlwaysOffline('${item.id}')`),
-        action('属性', 'info', `showEntryProperties('${item.id}')`),
+        [
+          folderBusy ? action('停止文件夹下载', 'square', `stopFolderDownloads('${fileId}', event)`) : '',
+          state.android && !folderBusy && !state.activeDownloads[fileId] && !fullyLocal(item) &&
+            (item.type === 'file' || item.filesCount) && (!item.receiving || repo.received)
+            ? action('下载到本地', 'download', `startDownload('${fileId}', event)`) : '',
+          state.activeDownloads[item.id] ? action('停止下载', 'square', `cancelDownload('${item.id}', event)`) : '',
+          item.alwaysOffline ? '' : action('离线', 'download', `setEntryAvailability('${item.id}', 'offline')`),
+          action(pinActionLabel(item), 'pin', `toggleAlwaysOffline('${item.id}')`),
+          action('释放本地空间', 'cloud-off', `setEntryAvailability('${item.id}', 'online')`),
+        ].join(''),
         !item.receiving && (item.type === 'file' || item.filesCount) ?
           action('在所有设备中删除', 'trash-2', `openDelete('${item.id}')`) : '',
-      ].join('');
+      ].filter(Boolean).join('<hr class="my-1 border-slate-200 dark:border-slate-700">');
       menu.classList.remove('hidden');
       document.getElementById('menuShade').hidden = !state.android;
       menu.scrollTop = 0;
@@ -1475,6 +1479,27 @@
     function closeIpConnectModal() {
       document.getElementById('ipConnectModal').classList.add('hidden');
     }
+
+    document.addEventListener('toggle', ({ target }) => {
+      if (!target.open || !target.matches('.android.compact #repoListContainer .repo-menu')) return;
+      const list = target.closest('#repoListContainer').getBoundingClientRect();
+      const trigger = target.getBoundingClientRect();
+      const panel = target.querySelector('div');
+      const above = trigger.top - list.top;
+      const below = list.bottom - trigger.bottom;
+      panel.style.maxHeight = '';
+      const upwards = below < panel.offsetHeight + 8 && above > below;
+      panel.classList.toggle('opens-up', upwards);
+      panel.style.maxHeight = Math.max(0, (upwards ? above : below) - 8) + 'px';
+    }, true);
+
+    // 文件行的自定义菜单在 body 处理并停止冒泡。
+    document.addEventListener('contextmenu', event => {
+      if (event.defaultPrevented) return;
+      closeContextMenu();
+      closeRepoMenus();
+      if (!event.target.isContentEditable && !event.target.closest('input, textarea')) event.preventDefault();
+    });
 
     // 全局键盘快捷键与点击空白关闭菜单
     document.addEventListener('click', (event) => {

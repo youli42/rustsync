@@ -421,6 +421,52 @@ test('安卓跨越宽屏断点恢复并排侧栏和折叠偏好，保留文件�
   assert.equal(ui.state.fileView, 'grid');
 });
 
+test('空白处右键关闭菜单并阻止浏览器菜单，编辑区域保留原生操作', () => {
+  const ui = desktop([]);
+  for (const editable of [false, true]) {
+    let prevented = false;
+    ui.byId('menuShade').hidden = false;
+    ui.document.listeners.contextmenu({
+      target: { closest: selector => editable && selector.includes('input') },
+      preventDefault() { prevented = true; },
+    });
+    assert.equal(prevented, !editable);
+    assert.equal(ui.byId('menuShade').hidden, true);
+  }
+});
+
+test('文件菜单按常用操作、历史、离线和删除分组，目录省略历史组', () => {
+  const ui = desktop([share('A', [{path:'dir/a', size:1, local:true}])]);
+  const repo = ui.state.repos[0];
+  const dir = repo.files[0];
+  for (const item of [dir, dir.children[0]]) {
+    ui.openContextMenu(item.id, repo.id, {preventDefault(){}, stopPropagation(){}});
+    const groups = ui.byId('contextMenu').innerHTML.split(/<hr[^>]*>/);
+    assert.match(groups.shift(), /重命名.*在资源管理器中显示.*属性/s);
+    if (item !== dir) assert.match(groups.shift(), /本机历史版本/);
+    assert.match(groups.shift(), /始终离线.*释放本地空间/s);
+    assert.match(groups.shift(), /在所有设备中删除/);
+    assert.equal(groups.length, 0);
+  }
+});
+
+test('手机仓库菜单按列表剩余空间选择展开方向，限制高度', () => {
+  const ui = desktop([]);
+  const panel = ui.byId('panel');
+  panel.offsetHeight = 280;
+  let upwards;
+  panel.classList.toggle = (_, value) => { upwards = value; };
+  for (const top of [350, 50]) {
+    ui.document.listeners.toggle({target: {
+      open: true, matches: () => true, querySelector: () => panel,
+      closest: () => ({getBoundingClientRect: () => ({top: 0, bottom: 440})}),
+      getBoundingClientRect: () => ({top, bottom: top + 40}),
+    }});
+    assert.equal(upwards, top === 350);
+    assert.equal(panel.style.maxHeight, '342px');
+  }
+});
+
 test('安卓多选时点击文件切换选中状态，退出后恢复单击打开', async () => {
   const ui = desktop([share('A', ['a', 'b'].map(path => ({ path, size: 1, local: true })))]);
   ui.configureAndroid();

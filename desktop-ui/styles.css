@@ -482,6 +482,7 @@ body.android {
 .android #fileCardView[data-layout="grid"] { grid-template-columns: repeat(auto-fill, minmax(min(100%, 8.25rem), 1fr)); }
 .android :is(#drawerShade, #menuShade) { @apply absolute inset-0 bg-slate-950/40; }
 .android #menuShade { position: fixed; z-index: 45; }
+#contextMenu { max-height: calc(100dvh - 1rem); overflow-y: auto; }
 .android #contextMenu {
   inset: auto 0 env(safe-area-inset-bottom) !important;
   width: min(100%, 28rem); max-height: 80dvh; margin-inline: auto;
@@ -581,10 +582,12 @@ body.android {
 .android.compact #repoListContainer { overscroll-behavior: contain; }
 .android.compact #settingsNavBtn { font-size: .9375rem; min-height: 3rem; }
 .android.compact #repoListContainer .repo-menu[open] > div {
-  position: static; width: 100%; margin-block: .25rem; box-shadow: none;
+  width: min(12rem, 75vw); overflow-y: auto; overscroll-behavior: contain;
 }
-.android.compact #repoListContainer .repo-menu[open] { display: contents; }
-.android.compact #repoListContainer > div > div:first-child { flex-wrap: wrap; padding-inline: .375rem; }
+.android.compact #repoListContainer .repo-menu > .opens-up {
+  top: auto; bottom: 100%; margin-block: 0 .25rem;
+}
+.android.compact #repoListContainer > div > div:first-child { padding-inline: .375rem; }
 .android.compact #repoListContainer .repo-menu button { font-size: .875rem; min-height: 2.75rem; padding-inline: .875rem; }
 .android.compact #repoListContainer [data-peer-id] { min-height: 2rem; font-size: .8125rem; }
 .android.compact #repoListContainer [data-peer-id] > span { font-size: .75rem; }
