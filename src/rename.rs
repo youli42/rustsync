@@ -450,7 +450,7 @@ pub(crate) fn execute_locked(
                 crate::blocks::verify_packed_head(db, &file)?;
             } else {
                 ensure!(
-                    crate::catalog::local_body(state, &file)?.is_some(),
+                    crate::catalog::local_body(state, &file, saved.kind)?.is_some(),
                     "请先下载需要重命名的文件"
                 );
             }

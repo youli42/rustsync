@@ -775,9 +775,15 @@ async fn handle_routed(
                 .read()
                 .unwrap()
                 .iter()
-                .map(|(path, registration)| (path.clone(), registration.active.subscribe()))
+                .map(|(path, registration)| {
+                    (
+                        path.clone(),
+                        registration.active.subscribe(),
+                        registration.verified.clone(),
+                    )
+                })
                 .collect();
-            paths.into_iter().find(|(state, _)| {
+            paths.into_iter().find(|(state, _, _)| {
                 Catalog::open(state)
                     .and_then(|catalog| catalog.replica_owner())
                     .is_ok_and(|current| {
@@ -787,11 +793,11 @@ async fn handle_routed(
         }
         _ => None,
     };
-    if let Some((state, mut registration)) = state {
+    if let Some((state, mut registration, verified)) = state {
         tokio::select! {
             biased;
             _=registration.changed()=>Ok(()),
-            result=handle_replica(conn,&state,&router.identity_state,direct_peers,identity,(send,recv,request))=>result,
+            result=handle_replica(conn,&state,&router.identity_state,direct_peers,identity,verified,(send,recv,request))=>result,
         }
     } else {
         write_frame(
@@ -1257,12 +1263,15 @@ fn remember_announcement(
     catalog.routes(share)
 }
 
+type VerifiedCopies = Arc<std::sync::Mutex<BTreeMap<String, (String, crate::catalog::ScanStamp)>>>;
+
 async fn handle_replica(
     conn: Connection,
     state: &Path,
     identity_state: &Path,
     direct_peers: &DirectPeers,
     identity: &SecretKey,
+    verified: VerifiedCopies,
     (mut send, recv, request): (SendStream, RecvStream, Request),
 ) -> Result<()> {
     let device = conn.remote_id();
@@ -1377,24 +1386,46 @@ async fn handle_replica(
             }
             Request::LocalCopies => {
                 let state = state.to_owned();
+                let verified = verified.clone();
                 let member = identity.public().to_string();
                 let reports = tokio::task::spawn_blocking(move || -> Result<Reports> {
                     let catalog = Catalog::open(&state)?;
                     let (_, entries) = catalog.replica_index(share)?;
                     let stored = crate::blocks::cached_hashes(&state)?;
+                    let live = if catalog.load_storage()?.kind == Some(crate::StorageKind::Files) {
+                        Some((
+                            catalog.resident_files()?,
+                            cap_std::fs::Dir::open_ambient_dir(
+                                state.parent().context("missing working tree")?,
+                                cap_std::ambient_authority(),
+                            )?,
+                        ))
+                    } else {
+                        None
+                    };
                     let mut files = BTreeMap::new();
+                    let mut previous = verified.lock().unwrap();
+                    let mut next = BTreeMap::new();
                     for entry in entries {
                         if !catalog.is_released(&entry)?
                             && (stored.contains(&entry.hash)
-                                || state
-                                    .join("cache")
-                                    .join(&entry.hash)
-                                    .metadata()
-                                    .is_ok_and(|m| m.is_file() && m.len() == entry.size))
+                                || live.as_ref().is_some_and(|(resident, root)| {
+                                    resident.get(&entry.path) == Some(&entry.hash)
+                                        && crate::catalog::verified_working_copy(
+                                            &state, root, &entry, &previous, &mut next,
+                                        )
+                                        .unwrap_or(false)
+                                })
+                                || crate::catalog::body_is_valid(
+                                    &state.join("cache").join(&entry.hash),
+                                    &entry,
+                                )
+                                .unwrap_or(false))
                         {
                             files.insert(entry.path, entry.hash);
                         }
                     }
+                    *previous = next;
                     Ok(Reports {
                         copies: BTreeMap::from([(member, files)]),
                         times: BTreeMap::new(),

@@ -787,6 +787,7 @@ impl Catalog {
                 path TEXT PRIMARY KEY,
                 hash TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS materialized_hash ON materialized_files(hash);
             CREATE TABLE IF NOT EXISTS working_copy (
                 id INTEGER PRIMARY KEY CHECK (id=1),
                 payload TEXT NOT NULL
@@ -1040,7 +1041,7 @@ impl Catalog {
                 .map(|change| change.path.as_str()),
         )?;
         for file in conflicts {
-            if let Some(mut source) = local_body(&self.1, &file)? {
+            if let Some(mut source) = local_body(&self.1, &file, read_storage(&tx)?.kind)? {
                 let directory = self.1.parent().context("missing local root")?;
                 ensure!(
                     self.1.file_name().is_some_and(|n| n == ".RustSync"),
@@ -1473,7 +1474,7 @@ impl Catalog {
         hash: &str,
     ) -> Result<(FileEntry, File)> {
         let entry = self.readable_entry(share, path, hash)?;
-        let Some(file) = local_body(&self.1, &entry)? else {
+        let Some(file) = local_body(&self.1, &entry, self.load_storage()?.kind)? else {
             return Err(StaleFile.into());
         };
         Ok((entry, file))
@@ -2014,6 +2015,12 @@ impl Catalog {
         Ok(())
     }
 
+    pub(crate) fn cache_reserved(&self, hash: &str) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_holds WHERE hash=?1) OR EXISTS(SELECT 1 FROM delta_bases WHERE hash=?1)",
+            [hash], |r| r.get(0))?)
+    }
+
     pub fn is_held(&self, hash: &str) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT EXISTS (SELECT 1 FROM replica_holds WHERE hash = ?1)",
@@ -2077,6 +2084,22 @@ impl Catalog {
             params![entry.path, entry.hash],
             |row| row.get(0),
         )?)
+    }
+
+    // Matching bytes may be reused, but never infer a rename or a version
+    // family from the hash. Each path has its own signed identity.
+    pub(crate) fn matching_working_body(&self, entry: &FileEntry) -> Result<Option<File>> {
+        let mut query = self.0.prepare(
+            "SELECT path FROM materialized_files AS m
+            WHERE hash=?1 AND path<>?2 AND NOT EXISTS
+            (SELECT 1 FROM released_files WHERE path=m.path AND hash=m.hash)",
+        )?;
+        for path in query.query_map(params![entry.hash, entry.path], |r| r.get::<_, String>(0))? {
+            if let Ok(Some(file)) = working_body(&self.1, &path?, &entry.hash, entry.size) {
+                return Ok(Some(file));
+            }
+        }
+        Ok(None)
     }
 
     pub fn resident_files(&self) -> Result<BTreeMap<String, String>> {
@@ -2606,11 +2629,134 @@ pub(crate) fn body_is_valid(path: &Path, entry: &FileEntry) -> Result<bool> {
     Ok(verified_body(path, entry)?.is_some())
 }
 
-pub(crate) fn local_body(state: &Path, entry: &FileEntry) -> Result<Option<File>> {
+pub(crate) fn local_body(
+    state: &Path,
+    entry: &FileEntry,
+    kind: Option<crate::StorageKind>,
+) -> Result<Option<File>> {
+    if kind == Some(crate::StorageKind::Files)
+        && let Some(file) = working_body(state, &entry.path, &entry.hash, entry.size)?
+    {
+        return Ok(Some(file));
+    }
     if let Some(file) = verified_body(&state.join("cache").join(&entry.hash), entry)? {
         return Ok(Some(file));
     }
     Ok(crate::blocks::cached(state, entry)?.map(NamedTempFile::into_file))
+}
+
+// Only reuse a hash verified during this registration. A restored mtime
+// alone cannot hide an edit because the OS change time must also match.
+pub(crate) fn verified_working_copy(
+    state: &Path,
+    root: &Dir,
+    entry: &FileEntry,
+    previous: &BTreeMap<String, (String, ScanStamp)>,
+    next: &mut BTreeMap<String, (String, ScanStamp)>,
+) -> Result<bool> {
+    let path = Path::new(&entry.path);
+    let meta = root.symlink_metadata(path)?;
+    if !meta.is_file() || needs_recall(&meta) || meta.len() != entry.size {
+        return Ok(false);
+    }
+    let stamp = meta.modified().ok().and_then(|modified| {
+        Some(ScanStamp {
+            modified: modified.into_std(),
+            created: meta.created().ok().map(|t| t.into_std()),
+            changed: change_time(root, path.as_os_str(), &meta)?,
+        })
+    });
+    let unchanged = previous
+        .get(&entry.path)
+        .is_some_and(|(hash, old)| hash == &entry.hash && Some(*old) == stamp);
+    if !unchanged && working_body(state, &entry.path, &entry.hash, entry.size)?.is_none() {
+        return Ok(false);
+    }
+    if let Some(stamp) = stamp {
+        next.insert(entry.path.clone(), (entry.hash.clone(), stamp));
+    }
+    Ok(true)
+}
+
+#[test]
+fn copy_report_rechecks_equal_length_edits_with_restored_mtime() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = Dir::open_ambient_dir(tmp.path(), ambient_authority())?;
+    let state = tmp.path().join(".RustSync");
+    let path = tmp.path().join("doc");
+    fs::write(&path, b"old")?;
+    let modified = fs::metadata(&path)?.modified()?;
+    let entry = scan_tree(&root, None, true)?.remove("doc").unwrap();
+    let mut verified = BTreeMap::new();
+    assert!(verified_working_copy(
+        &state,
+        &root,
+        &entry,
+        &BTreeMap::new(),
+        &mut verified
+    )?);
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&path, b"new")?;
+    File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(modified)?;
+    let mut next = BTreeMap::new();
+    assert!(!verified_working_copy(
+        &state, &root, &entry, &verified, &mut next
+    )?);
+    assert!(next.is_empty());
+    Ok(())
+}
+
+// Only an unchanged, resident regular file can serve a signed revision.
+// Never hydrate a placeholder or follow a redirected component.
+pub(crate) fn working_body(
+    state: &Path,
+    path: &str,
+    hash: &str,
+    size: u64,
+) -> Result<Option<File>> {
+    validate_path(path)?;
+    ensure!(
+        state.file_name().is_some_and(|n| n == ".RustSync"),
+        "invalid repository root"
+    );
+    let root = Dir::open_ambient_dir(state.parent().context("missing root")?, ambient_authority())?;
+    let meta = match root.symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file()
+        || needs_recall(&meta)
+        || meta.len() != size
+        || root.canonicalize(path)? != Path::new(path)
+    {
+        return Ok(None);
+    }
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    let mut file = root.open_with(path, &opts)?.into_std();
+    let mut digest = blake3::Hasher::new();
+    digest.update_reader(&mut file)?;
+    if digest.finalize().to_hex().as_str() != hash {
+        return Ok(None);
+    }
+    file.rewind()?;
+    Ok(Some(file))
 }
 
 fn verified_body(path: &Path, entry: &FileEntry) -> Result<Option<File>> {

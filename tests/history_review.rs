@@ -13,6 +13,13 @@ async fn review_reads_both_layouts_and_never_restores_during_export() -> anyhow:
     let path = work.join(name);
     fs::write(&path, "第一版")?;
     let key = folder.create_repository().await?;
+    // Migrate a cached pre-upgrade revision after its working copy was edited.
+    let cache = work.join(".RustSync/cache");
+    fs::create_dir_all(&cache)?;
+    fs::write(
+        cache.join(blake3::hash("第一版".as_bytes()).to_string()),
+        "第一版",
+    )?;
     fs::write(&path, "second")?;
     folder.sync(&key, true, true).await?;
     let list = blocks::timeline(&work, name, None)?;
@@ -23,9 +30,11 @@ async fn review_reads_both_layouts_and_never_restores_during_export() -> anyhow:
         blocks::document(&work, name, head, true)?.text.unwrap(),
         "unsynced"
     );
+    // Never present uncommitted changes as the last signed revision.
+    assert!(blocks::document(&work, name, head, false).is_err());
     assert_eq!(
-        blocks::document(&work, name, head, false)?.text.unwrap(),
-        "second"
+        blocks::document(&work, name, old, false)?.text.unwrap(),
+        "第一版"
     );
     assert!(blocks::document(&work, name, old, true).is_err());
     assert!(blocks::document(&work, "another", old, false).is_err());

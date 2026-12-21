@@ -19,7 +19,35 @@ async fn sync(folder: &FolderReplica, key: &str, force: bool) -> Result<()> {
 }
 
 #[tokio::test]
-async fn missing_plain_head_is_reconstructed_before_edit_and_restart() -> Result<()> {
+async fn migration_seeds_all_paths_before_retiring_a_shared_cache_body() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let device = Receiver::open_device(&tmp.path().join("device"))?;
+    let dir = tmp.path().join("legacy");
+    fs::create_dir(&dir)?;
+    let folder = FolderReplica::open(&device, &dir)?;
+    for path in ["a", "b"] {
+        fs::write(dir.join(path), "original")?;
+    }
+    // Legacy repositories have a shared cache body, but no plain version heads.
+    let key = folder.create_repository().await?;
+    let cache = dir
+        .join(".RustSync/cache")
+        .join(blake3::hash(b"original").to_string());
+    assert!(cache.exists());
+    fs::write(dir.join("b"), "edited")?;
+    folder.enable_file_history()?;
+    sync(&folder, &key, true).await?;
+    let history = blocks::file_history_page(&dir, "b", None)?;
+    assert_eq!(history.history_count, 1);
+    let copy = blocks::recover_copy(&dir, history.versions[0].id)?;
+    assert_eq!(fs::read(dir.join(copy).join("b"))?, b"original");
+    assert_eq!(fs::read(dir.join("b"))?, b"edited");
+    assert!(!cache.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn plain_migration_removes_duplicates_and_preserves_overwritten_legacy_body() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (a, folder) = device(temp.path(), "a")?;
     let doc = folder.directory.join("doc");
@@ -29,14 +57,19 @@ async fn missing_plain_head_is_reconstructed_before_edit_and_restart() -> Result
         .directory
         .join(".RustSync/cache")
         .join(blake3::hash(b"v1").to_string());
-    fs::remove_file(&body)?;
-    sync(&folder, &key, false).await?;
-    assert_eq!(fs::read(&body)?, b"v1");
-    fs::write(&body, "xx")?;
-    sync(&folder, &key, true).await?;
-    assert_eq!(fs::read(&body)?, b"v1");
+    assert!(!body.exists());
+    assert_eq!(blocks::inspect(&folder.directory)?.stored_bytes, 0);
+    fs::create_dir_all(body.parent().unwrap())?;
+    for force in [false, true] {
+        fs::write(&body, "v1")?;
+        sync(&folder, &key, force).await?;
+        assert!(!body.exists());
+    }
+    // An upgrade after an external edit must archive the only old bytes.
+    fs::write(&body, "v1")?;
     fs::write(&doc, "v2")?;
     sync(&folder, &key, true).await?;
+    assert!(!body.exists());
     drop((a, folder));
     let (_a, folder) = device(temp.path(), "a")?;
     for force in [false, true] {
@@ -76,7 +109,7 @@ async fn restored_file_requires_a_fresh_peer_check_before_release() -> Result<()
 }
 
 #[tokio::test]
-async fn edit_before_cache_repair_preserves_the_missing_version_identity() -> Result<()> {
+async fn offline_overwrite_retains_version_identity_until_matching_content_returns() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (a, folder) = device(temp.path(), "a")?;
     let doc = folder.directory.join("doc");
@@ -84,7 +117,7 @@ async fn edit_before_cache_repair_preserves_the_missing_version_identity() -> Re
     let key = folder.create_repository().await?;
     let hash = blake3::hash(b"old").to_string();
     let cache = folder.directory.join(".RustSync/cache").join(&hash);
-    fs::remove_file(&cache)?;
+    assert!(!cache.exists());
     fs::write(&doc, "new")?;
     sync(&folder, &key, true).await?;
     drop((a, folder));
@@ -175,5 +208,78 @@ async fn ordinary_sync_detects_same_length_edit_with_restored_mtime() -> Result<
     }
     assert_eq!(fs::read(&doc)?, b"v2");
     assert_eq!(fs::read(fb.directory.join("doc"))?, b"v2");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_peers_keep_only_working_heads_and_can_restore_replaced_bytes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, fa) = device(tmp.path(), "sender")?;
+    let (b, fb) = device(tmp.path(), "receiver")?;
+    let addr = "127.0.0.1:0".parse()?;
+    let _an = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    let old = vec![17_u8; 512 * 1024];
+    let new = vec![23_u8; old.len()];
+    fs::write(fa.directory.join("doc"), &old)?;
+    let key = fa.create_repository().await?;
+    let _sa = fa.serve();
+    sync(&fb, &fa.share_code(ShareCodeKind::Temporary).await?, false).await?;
+    let _sb = fb.serve();
+    for f in [&fa, &fb] {
+        assert_eq!(fs::read(f.directory.join("doc"))?, old);
+        assert_eq!(blocks::inspect(&f.directory)?.stored_bytes, 0);
+        assert!(
+            !f.directory
+                .join(".RustSync/cache")
+                .join(blake3::hash(&old).to_string())
+                .exists()
+        );
+    }
+    fs::write(fa.directory.join("doc"), &new)?;
+    sync(&fa, &key, true).await?;
+    sync(&fb, &key, true).await?;
+    for f in [&fa, &fb] {
+        assert_eq!(fs::read(f.directory.join("doc"))?, new);
+        assert!(
+            !f.directory
+                .join(".RustSync/cache")
+                .join(blake3::hash(&new).to_string())
+                .exists()
+        );
+        assert_eq!(blocks::verify(&f.directory)?.damaged, 0);
+        let history = blocks::file_history_page(&f.directory, "doc", None)?;
+        assert_eq!(history.history_count, 1);
+        assert_eq!(history.versions[0].hash, blake3::hash(&old).to_string());
+        let copy = blocks::recover_copy(&f.directory, history.versions[0].id)?;
+        assert_eq!(fs::read(f.directory.join(copy).join("doc"))?, old);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_history_can_be_filled_from_a_returning_peer_without_touching_the_head()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, fa) = device(tmp.path(), "origin")?;
+    let (b, fb) = device(tmp.path(), "other")?;
+    let addr = "127.0.0.1:0".parse()?;
+    let _an = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    fs::write(fa.directory.join("doc"), "first")?;
+    let key = fa.create_repository().await?;
+    let _sa = fa.serve();
+    sync(&fb, &fa.share_code(ShareCodeKind::Temporary).await?, false).await?;
+    // The other repository has not started serving yet.
+    fs::write(fa.directory.join("doc"), "later")?;
+    sync(&fa, &key, false).await?;
+    let id = blocks::file_history_page(&fa.directory, "doc", None)?.versions[0].id;
+    assert!(blocks::recover_copy(&fa.directory, id).is_err());
+    let _sb = fb.serve();
+    fa.ensure_history_body(id).await?;
+    let copy = blocks::recover_copy(&fa.directory, id)?;
+    assert_eq!(fs::read(fa.directory.join(copy).join("doc"))?, b"first");
+    assert_eq!(fs::read(fa.directory.join("doc"))?, b"later");
+    assert_eq!(blocks::verify(&fa.directory)?.damaged, 0);
     Ok(())
 }

@@ -70,6 +70,7 @@ fn existing(device: &Receiver, directory: &std::path::Path) -> Result<(FolderRep
     let pairing = folder
         .repository_pairing()?
         .context("请先使用 repo 创建仓库，或使用 --join 加入")?;
+    folder.enable_file_history()?;
     Ok((folder, pairing))
 }
 
@@ -102,6 +103,7 @@ async fn run() -> Result<()> {
             permanent,
         } => {
             let folder = FolderReplica::open(&receiver, &directory)?;
+            folder.enable_file_history()?;
             let node = receiver.start_peer(bind).await?;
             let pairing = if joining {
                 join(&folder).await?
@@ -146,6 +148,7 @@ async fn run() -> Result<()> {
         } => {
             let (folder, pairing) = if joining {
                 let folder = FolderReplica::open(&receiver, &directory)?;
+                folder.enable_file_history()?;
                 let pairing = join(&folder).await?;
                 (folder, pairing)
             } else {

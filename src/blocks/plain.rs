@@ -1,8 +1,5 @@
-//! Plain-file revisions share version IDs, families and retention with block
-//! revisions. A live head refers to the immutable serving cache. Only a
-//! superseded head gets a user-readable, timestamp-suffixed history file.
-//! If the old bytes were already lost, retain the cache reference for
-//! integrity reporting and recovery if the same body becomes available again.
+//! Ordinary file heads refer to the working tree. A named archive is created
+//! only on retirement. Older installations may still have hash-addressed bodies.
 use super::*;
 use chrono::Local;
 use std::{fs, io, path::PathBuf};
@@ -82,13 +79,30 @@ pub(super) fn read(
     else {
         return Ok(false);
     };
+    catalog::validate_hash(hash)?;
     let dir = state(db)?;
-    let path = if let Some(name) = name {
-        checked_path(&dir.join("history"), &name)?
+    let source = if let Some(name) = name {
+        File::open(checked_path(&dir.join("history"), &name)?)?
     } else {
-        checked_path(&dir.join("cache"), hash)?
+        let (path, current): (String, bool) =
+            db.query_row("SELECT path,current FROM versions WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let live = if current {
+            catalog::working_body(&dir, &path, hash, size)?
+        } else {
+            None
+        };
+        if let Some(file) = live {
+            file
+        } else {
+            File::open(
+                checked_path(&dir.join("cache"), hash)
+                    .context("本机缺少此版本，需从其他设备恢复")?,
+            )?
+        }
     };
-    copy_checked(File::open(path)?, out, hash, size)?;
+    copy_checked(source, out, hash, size)?;
     Ok(true)
 }
 
@@ -111,14 +125,55 @@ pub(super) fn archive(db: &Connection, path: &str) -> Result<()> {
         return Ok(());
     };
     catalog::validate_hash(&hash)?;
-    let cache = state(db)?.join("cache").join(&hash);
-    if !cache.try_exists()? {
-        // A local edit may predate the first repair scan. Never archive the
-        // new bytes as the old version or block every subsequent sync.
+    let root = state(db)?;
+    let live = catalog::working_body(&root, path, &hash, size.try_into()?)?;
+    if live.is_none() && !root.join("cache").join(&hash).try_exists()? {
+        // An offline external overwrite can leave only revision metadata.
         eprintln!("「{path}」历史版本 #{id} 缺少正文，已保留版本记录");
         return Ok(());
     }
-    write_archive(db, id, path, &hash, size, Local::now())
+    write_archive(db, id, path, &hash, size, Local::now(), live)
+}
+
+// Apply a peer response only to the revision requested, never to a newer
+// head. Identical bytes can also repair a missing, already retired revision.
+pub(crate) fn recover_plain(
+    db: &mut Connection,
+    entry: &FileEntry,
+    mut file: File,
+    current: bool,
+) -> Result<bool> {
+    use std::io::Seek;
+    if !current && !super::needed_by_plain_history(db, &entry.hash)? {
+        return Ok(false);
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let ids = tx
+        .prepare(
+            "SELECT id,path FROM versions JOIN plain_versions ON version=id
+        WHERE hash=?1 AND size=?2 AND current=?3 AND name IS NULL AND (?3=0 OR path=?4)",
+        )?
+        .query_map(
+            params![entry.hash, i64::try_from(entry.size)?, current, entry.path],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let recovered = !ids.is_empty();
+    for (id, path) in ids {
+        catalog::validate_path(&path)?;
+        file.rewind()?;
+        write_archive(
+            &tx,
+            id,
+            &path,
+            &entry.hash,
+            entry.size.try_into()?,
+            Local::now(),
+            Some(file.try_clone()?),
+        )?;
+    }
+    tx.commit()?;
+    Ok(recovered)
 }
 
 fn write_archive(
@@ -128,6 +183,7 @@ fn write_archive(
     hash: &str,
     size: i64,
     stamp: chrono::DateTime<Local>,
+    source: Option<File>,
 ) -> Result<()> {
     let root = state(db)?;
     let history = checked_dir(&root, "history")?;
@@ -151,7 +207,6 @@ fn write_archive(
     let name = format!("{base}{suffix}");
     let target = parent.join(&name);
     if target.try_exists()? {
-        read_version(db, id, io::sink())?;
         copy_checked(
             File::open(checked_path(&parent, &name)?)?,
             io::sink(),
@@ -160,7 +215,11 @@ fn write_archive(
         )?;
     } else {
         create_archive(&parent, &name, cfg!(target_os = "android"), |out| {
-            read_version(db, id, out)
+            if let Some(file) = source {
+                copy_checked(file, out, hash, size.try_into()?)
+            } else {
+                read_version(db, id, out)
+            }
         })?;
     }
     db.execute(
@@ -226,12 +285,19 @@ pub(crate) fn convert_history(db: &mut Connection, packed: bool) -> Result<()> {
             },
         )?;
         catalog::validate_path(&path)?;
+        catalog::validate_hash(&hash)?;
         if packed {
             let name: Option<String> = tx.query_row(
                 "SELECT name FROM plain_versions WHERE version=?1",
                 [id],
                 |r| r.get(0),
             )?;
+            // An offline overwrite may legitimately have only a version
+            // identity. Preserve that record for later peer recovery.
+            if name.is_none() && !root.join("cache").join(&hash).try_exists()? {
+                task.advance(1);
+                continue;
+            }
             let src = match &name {
                 Some(name) => checked_path(&root.join("history"), name)?,
                 None => checked_path(&root.join("cache"), &hash)
@@ -261,7 +327,7 @@ pub(crate) fn convert_history(db: &mut Connection, packed: bool) -> Result<()> {
             let stamp = chrono::DateTime::from_timestamp_millis(stamp)
                 .context("版本时间超出范围")?
                 .with_timezone(&Local);
-            write_archive(&tx, id, &path, &hash, size, stamp)?;
+            write_archive(&tx, id, &path, &hash, size, stamp, None)?;
             tx.execute("DELETE FROM range_index WHERE version=?1", [id])?;
             tx.execute("DELETE FROM parts WHERE version=?1", [id])?;
         }

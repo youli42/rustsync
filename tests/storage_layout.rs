@@ -11,6 +11,10 @@ async fn files_blocks_files_preserves_versions_without_a_working_mirror() -> any
     let path = work.join("doc.txt");
     fs::write(&path, "first")?;
     let key = folder.create_repository().await?;
+    // Simulate a pre-upgrade revision that survives an external overwrite.
+    let legacy = work.join(".RustSync/cache");
+    fs::create_dir_all(&legacy)?;
+    fs::write(legacy.join(blake3::hash(b"first").to_string()), b"first")?;
     fs::write(&path, "second")?;
     folder.sync(&key, true, true).await?;
     let before = blocks::file_history_page(&work, "doc.txt", None)?;
@@ -247,6 +251,12 @@ async fn corrupt_history_stops_conversion_before_removal_and_retry_verifies_agai
     let doc = work.join("报告.final.txt");
     fs::write(&doc, "version one")?;
     let key = folder.create_repository().await?;
+    let legacy = work.join(".RustSync/cache");
+    fs::create_dir_all(&legacy)?;
+    fs::write(
+        legacy.join(blake3::hash(b"version one").to_string()),
+        b"version one",
+    )?;
     fs::write(&doc, "unpublished")?;
     assert!(folder.rebuild_storage(StorageKind::Blocks).is_err());
     assert_eq!(folder.pending_storage()?, None);

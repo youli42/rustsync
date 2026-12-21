@@ -35,7 +35,6 @@ impl FolderReplica {
         entries: &[FileEntry],
         manifest: &BTreeMap<String, String>,
         root: &Dir,
-        force: bool,
     ) -> Result<()> {
         let state = &self.receiver.state;
         let saved = Storage::load(state)?;
@@ -48,33 +47,79 @@ impl FolderReplica {
             .prepare("SELECT path, hash FROM versions WHERE current=1")?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        // A legacy cache body may be the only record of several paths.
+        // Seed every head before retiring any shared content address.
+        let mut cached = Vec::new();
         for e in entries {
             if resident.get(&e.path) != Some(&e.hash) {
                 continue;
             }
             let current = heads.get(&e.path) == Some(&e.hash);
             let cache = state.join("cache").join(&e.hash);
-            // A plain head is only a reference. Check the body independently,
-            // while the working file can still repair it before the next edit.
-            if current
-                && !force
-                && cache
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() == e.size)
+            let has_cache = cache.try_exists()?;
+            if !current
+                && (hash_file(root, &e.path)?.as_ref() == Some(&e.hash)
+                    || (has_cache && crate::catalog::body_is_valid(&cache, e)?))
             {
-                continue;
-            }
-            if !crate::catalog::body_is_valid(&cache, e)? {
-                if hash_file(root, &e.path)?.as_ref() != Some(&e.hash) {
-                    continue;
-                }
-                ensure_body(state, e, root.open(&e.path)?.into_std())?;
-            }
-            if !current {
                 blocks::save_head(&mut db, e, None, saved.options.history_limit)?;
+            }
+            if has_cache {
+                cached.push(e);
+            }
+        }
+        for e in cached {
+            if hash_file(root, &e.path)?.as_ref() == Some(&e.hash) {
+                retire_cache(state, &db, e)?;
             }
         }
         Ok(())
+    }
+
+    /// Retry an offline overwrite without exposing private history over the
+    /// network. Peers still enforce their own live, signed path and hash.
+    pub async fn ensure_history_body(&self, id: i64) -> Result<()> {
+        let state = &self.receiver.state;
+        if !state.join("blocks.sqlite3").is_file() {
+            return Ok(());
+        }
+        let Some(entry) = blocks::open(state)?
+            .query_row(
+                "SELECT path,hash,size FROM versions JOIN plain_versions ON version=id
+             WHERE id=?1 AND current=0 AND name IS NULL",
+                [id],
+                |r| {
+                    Ok(FileEntry {
+                        path: r.get(0)?,
+                        hash: r.get(1)?,
+                        size: r.get::<_, i64>(2)? as u64,
+                        preview_hash: None,
+                        times: None,
+                        scan: None,
+                    })
+                },
+            )
+            .optional()?
+        else {
+            return Ok(());
+        };
+        entry.validate()?;
+        if crate::catalog::body_is_valid(&state.join("cache").join(&entry.hash), &entry)? {
+            return Ok(());
+        }
+        let catalog = Catalog::open(state)?;
+        let (peer, replica) = catalog.replica_owner()?.context("仓库未连接")?;
+        let client = self.receiver.replica_client(peer, replica)?;
+        for candidate in client
+            .candidates()?
+            .into_iter()
+            .take(crate::peer::MAX_ROUTES)
+        {
+            if let Ok((body, _)) = Box::pin(client.file(candidate, &entry, None)).await {
+                blocks::recover_plain(&mut blocks::open(state)?, &entry, body.into_file(), false)?;
+                return Ok(());
+            }
+        }
+        anyhow::bail!("没有在线设备仍在共享此版本。请在保留旧版的设备上从历史记录恢复副本。")
     }
 
     pub fn initialize_files(&self) -> Result<()> {
@@ -135,7 +180,7 @@ impl FolderReplica {
             let source = if file.is_some() {
                 root.open(&entry.path)?.into_std()
             } else {
-                crate::catalog::local_body(state, entry)?
+                crate::catalog::local_body(state, entry, saved.kind)?
                     .with_context(|| format!("「{}」缺少可验证的本地内容", entry.path))?
             };
             match target {
@@ -144,14 +189,10 @@ impl FolderReplica {
                     verify_block_head(&db, entry)?;
                 }
                 StorageKind::Files => {
-                    ensure_body(state, entry, source)?;
                     if file.is_none() {
                         crate::network::prepare_target(&root, Path::new(&entry.path))?;
                         let (mut tmp, _) = temporary_slot(&root, &self.directory, "staging")?;
-                        io::copy(
-                            &mut File::open(state.join("cache").join(&entry.hash))?,
-                            tmp.as_file_mut(),
-                        )?;
+                        blocks::copy_checked(source, tmp.as_file_mut(), &entry.hash, entry.size)?;
                         apply_times(tmp.as_file(), entry)?;
                         tmp.as_file_mut().sync_all()?;
                         tmp.persist_noclobber(self.directory.join(&entry.path))?;
@@ -161,6 +202,7 @@ impl FolderReplica {
                         "恢复时文件已改变"
                     );
                     blocks::save_head(&mut db, entry, None, options.history_limit)?;
+                    retire_cache(state, &db, entry)?;
                 }
             }
             task.advance(1);
@@ -216,8 +258,13 @@ impl FolderReplica {
             let file = root.open(&entry.path)?.into_std();
             match kind {
                 StorageKind::Files => {
-                    ensure_body(state, entry, file)?;
                     blocks::save_head(&mut db, entry, None, saved.options.history_limit)?;
+                    blocks::recover_plain(&mut db, entry, file, false)?;
+                    if state.join("cache").join(&entry.hash).try_exists()?
+                        && hash_file(&root, &entry.path)?.as_ref() == Some(&entry.hash)
+                    {
+                        retire_cache(state, &db, entry)?;
+                    }
                 }
                 StorageKind::Blocks => {
                     blocks::record(&mut db, entry, file, saved.options.history_limit)?;
@@ -245,17 +292,46 @@ impl FolderReplica {
                 Ok(true)
             }
             Some(StorageKind::Files) => {
-                blocks::save_head(
-                    &mut blocks::open(state)?,
-                    entry,
-                    None,
-                    saved.options.history_limit,
-                )?;
+                blocks::preserve_before_replace(state, &entry.path, Some(&entry.hash))?;
                 Ok(false)
             }
             None => Ok(false),
         }
     }
+}
+
+// The caller has verified the working copy or archived the previous
+// revision. Another path sharing this hash may still need migration.
+pub(super) fn retire_cache(
+    state: &Path,
+    db: &rusqlite::Connection,
+    entry: &FileEntry,
+) -> Result<()> {
+    let cached = state.join("cache").join(&entry.hash);
+    if cached.try_exists()?
+        && cached.symlink_metadata()?.is_file()
+        && cached.canonicalize()? == cached
+        && !blocks::needed_by_plain_history(db, &entry.hash)?
+        && !Catalog::open(state)?.cache_reserved(&entry.hash)?
+    {
+        let mut stmt = db.prepare(
+            "SELECT path FROM versions JOIN plain_versions ON version=id
+            WHERE current=1 AND name IS NULL AND hash=?1 AND path<>?2",
+        )?;
+        for other in stmt.query_map(rusqlite::params![entry.hash, entry.path], |row| {
+            row.get::<_, String>(0)
+        })? {
+            if crate::catalog::working_body(state, &other?, &entry.hash, entry.size)?.is_none() {
+                return Ok(());
+            }
+        }
+        if let Err(e) = fs::remove_file(cached)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("缓存将在下次扫描重试清理: {e}");
+        }
+    }
+    Ok(())
 }
 
 fn verify_block_head(db: &rusqlite::Connection, entry: &FileEntry) -> Result<()> {
@@ -470,6 +546,7 @@ impl FolderReplica {
             ensure_body(state, &entry, file.try_clone()?)?;
             if let Some(root) = plain {
                 ensure!(hash_file(root, path)?.as_deref() == old, "本机文件已变化");
+                blocks::preserve_before_replace(state, path, Some(&entry.hash))?;
             }
             publish_locked(
                 &self.receiver,
@@ -487,6 +564,7 @@ impl FolderReplica {
                 temp.persist_noclobber(self.directory.join(path))?;
             }
             blocks::save_head(&mut db, &entry, None, saved.options.history_limit)?;
+            retire_cache(state, &db, &entry)?;
         } else {
             blocks::record(&mut db, &entry, file, saved.options.history_limit)?;
             verify_block_head(&db, &entry)?;

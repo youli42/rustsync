@@ -1529,6 +1529,15 @@ async fn version_document(
     version: i64,
     working: bool,
 ) -> Result<rustsync::blocks::Document, String> {
+    if !working {
+        desktop
+            .repository(&id)
+            .await?
+            .folder
+            .ensure_history_body(version)
+            .await
+            .map_err(message)?;
+    }
     let dir = repository_directory(&desktop, &id).await?;
     async_runtime::spawn_blocking(move || {
         rustsync::blocks::document(&dir, &path, version, working).map_err(message)
@@ -1561,6 +1570,12 @@ async fn local_versions(
     let _sync = repo.mutation_guard().await?;
     #[cfg(windows)]
     let _projection = repo.cloud.gate.lock().await;
+    if matches!(action.as_str(), "restore" | "copy") {
+        repo.folder
+            .ensure_history_body(version.ok_or("缺少版本")?)
+            .await
+            .map_err(message)?;
+    }
     let directory = repo.config.directory.clone();
     let repository = repo.clone();
     async_runtime::spawn_blocking(move || {

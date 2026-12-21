@@ -34,6 +34,48 @@ fn history(folder: &FolderReplica, path: &str, expected: &[&str]) -> Result<()> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_rename_to_online_destination_keeps_the_last_copy() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, fa) = device(tmp.path(), "a")?;
+    let (b, fb) = device(tmp.path(), "b")?;
+    let addr = "127.0.0.1:0".parse()?;
+    let _an = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    fs::write(fa.directory.join("old"), "only copy")?;
+    let key = fa.create_repository().await?;
+    let _sa = fa.serve();
+    sync(&fb, &fa.share_code(ShareCodeKind::Permanent).await?).await?;
+    let _sb = fb.serve();
+    sync(&fa, &key).await?;
+    fa.set_policy("new", Availability::Online)?;
+    fb.rename("old", "new").await?;
+    // The rename is published, but the publisher loses its copy before A syncs.
+    fs::remove_file(fb.directory.join("new"))?;
+    for force in [false, true] {
+        Box::pin(fa.sync(&key, false, force)).await?;
+        assert!(!fa.directory.join("old").exists());
+        assert_eq!(fs::read(fa.directory.join("new"))?, b"only copy");
+    }
+    fb.download("new").await?;
+    assert_eq!(fs::read(fb.directory.join("new"))?, b"only copy");
+    Box::pin(fa.sync(&key, false, true)).await?;
+    assert!(!fa.directory.join("new").exists());
+    Ok(())
+}
+
+// A deleted working file can only be rehydrated from another device.
+async fn keep_replica(root: &Path, a: &Receiver, f: &FolderReplica) -> Result<impl Sized> {
+    let (b, other) = device(root, "replica")?;
+    let addr = "127.0.0.1:0".parse()?;
+    let an = a.start_peer(addr).await?;
+    let bn = b.start_peer(addr).await?;
+    let sa = f.serve();
+    sync(&other, &f.share_code(ShareCodeKind::Temporary).await?).await?;
+    let sb = other.serve();
+    Ok((an, bn, sa, sb, b, other))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_sync_external_changes_and_history_on_both_peers() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let (a, fa) = device(tmp.path(), "a")?;
@@ -177,6 +219,7 @@ async fn missing_files_without_a_trusted_baseline_are_restored() -> Result<()> {
     let dir = &f.directory;
     fs::write(dir.join("legacy"), "safe")?;
     let key = f.create_repository().await?;
+    let _peer = keep_replica(tmp.path(), &_a, &f).await?;
     let db = rusqlite::Connection::open(dir.join(".RustSync/index.sqlite3"))?;
     db.execute("DELETE FROM working_copy", [])?;
     fs::remove_file(dir.join("legacy"))?;
@@ -227,6 +270,7 @@ async fn selective_and_online_only_missing_files_cannot_delete_remote_data() -> 
     let path = f.directory.join("local");
     fs::write(&path, "safe")?;
     let key = f.create_repository().await?;
+    let _peer = keep_replica(tmp.path(), &_a, &f).await?;
     f.set_sync_mode(SyncMode::Selective)?;
     fs::remove_file(&path)?;
     sync(&f, &key).await?;
@@ -317,6 +361,7 @@ async fn replaced_parent_is_not_evidence_of_a_mass_deletion() -> Result<()> {
     fs::create_dir(&parent)?;
     fs::write(parent.join("data"), "safe")?;
     let key = f.create_repository().await?;
+    let _peer = keep_replica(tmp.path(), &_a, &f).await?;
     fs::rename(&parent, tmp.path().join("other-volume"))?;
     fs::create_dir(&parent)?;
     sync(&f, &key).await?;

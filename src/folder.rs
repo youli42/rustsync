@@ -287,7 +287,9 @@ impl FolderReplica {
         {
             return Ok(file);
         }
-        if let Some(file) = crate::catalog::local_body(&self.receiver.state, &entry)? {
+        if let Some(file) =
+            crate::catalog::local_body(&self.receiver.state, &entry, catalog.load_storage()?.kind)?
+        {
             return Ok(file);
         }
         let (temp, _) = self.receiver.fetch_body(&mut catalog, peer, &entry).await?;
@@ -746,6 +748,7 @@ impl FolderReplica {
             self.install_file(&root, &entry, &cached, previous)?;
         } else {
             apply_existing_times(&root, &entry)?;
+            self.finish_plain_download(&entry)?;
         }
         catalog.mark_materialized(&entry)?;
         if self.storage_kind()? == Some(StorageKind::Blocks) {
@@ -777,7 +780,21 @@ impl FolderReplica {
             ensure_parents(root, &self.directory, parent)?;
         }
         let (mut temp, slot) = temporary_slot(root, &self.directory, "staging")?;
-        io::copy(&mut File::open(cached)?, temp.as_file_mut())?;
+        // Two paths can finish a download of the same hash before either
+        // acquires the install lock. The first install retires the shared cache.
+        let source = match File::open(cached) {
+            Ok(file) => file,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && self.storage_kind()? == Some(StorageKind::Files) =>
+            {
+                Catalog::open(&self.receiver.state)?
+                    .matching_working_body(entry)?
+                    .ok_or(error)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        crate::blocks::copy_checked(source, temp.as_file_mut(), &entry.hash, entry.size)?;
         apply_times(temp.as_file(), entry)?;
         temp.as_file_mut().sync_all()?;
         let meta = match root.symlink_metadata(target) {
@@ -792,7 +809,7 @@ impl FolderReplica {
             ensure!(root.canonicalize(target)? == target, "文件路径已改变");
             cloud_install::retire(&self.directory.join(target), path)?;
             temp.persist_noclobber(self.directory.join(target))?;
-            return Ok(());
+            return self.finish_plain_download(entry);
         }
         if let Some(meta) = meta
             && (!meta.is_file() || hash_file(root, path)?.as_ref() != previous)
@@ -800,12 +817,21 @@ impl FolderReplica {
             archive(root, &self.directory, path, "conflicts")?;
         }
         root.rename(slot, root, target)?;
+        drop(temp);
+        self.finish_plain_download(entry)?;
         crate::blocks::capture(
             &self.receiver.state,
             root,
             std::iter::once(entry),
             self.storage_options()?,
         )?;
+        Ok(())
+    }
+
+    fn finish_plain_download(&self, entry: &FileEntry) -> Result<()> {
+        if self.storage_kind()? == Some(StorageKind::Files) {
+            self.track_local(std::slice::from_ref(entry))?;
+        }
         Ok(())
     }
 
@@ -864,7 +890,9 @@ impl FolderReplica {
         let manifest = catalog.materialized_files()?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let state = self.receiver.state.clone();
-        self.seed_history(entries, &manifest, &root, force)?;
+        self.seed_history(entries, &manifest, &root)?;
+        let storage = catalog.load_storage()?;
+        let plain = storage.kind == Some(StorageKind::Files);
         let (local, complete) = self.scan_local(&root, force).await?;
         let mut uploaded = false;
         let mut view = catalog.member_view()?;
@@ -875,7 +903,7 @@ impl FolderReplica {
             let mut complete = true;
             for change in view.pending.values() {
                 let Some(entry) = &change.file else { continue };
-                if let Some(file) = crate::catalog::local_body(&state, entry)?
+                if let Some(file) = crate::catalog::local_body(&state, entry, storage.kind)?
                     && client
                         .upload(&hosts, entry, change.base.as_deref(), file)
                         .await?
@@ -919,6 +947,11 @@ impl FolderReplica {
                 continue;
             }
             let mut file = root.open(&entry.path)?.into_std();
+            if plain && peer.is_repository() {
+                edits.insert(entry.path.clone(), Some(entry.clone()));
+                contributions.push(entry);
+                continue;
+            }
             // Capture the submitted version so the node can serve it as a replica immediately.
             let cache = state.join("cache");
             fs::create_dir_all(&cache)?;
@@ -960,7 +993,17 @@ impl FolderReplica {
             }
             let new_dirs = directories_sync::new_directories(&catalog, &view, &dirs)?;
             if !edits.is_empty() || !new_dirs.is_empty() {
-                if backup {
+                if plain {
+                    Box::pin(plan.preserve_plain(self, entries, &edits, backup)).await?;
+                    // Fetching old revisions can take time. Revalidate edits
+                    // before signing a body that is served from the live path.
+                    for entry in edits.values().flatten() {
+                        ensure!(
+                            hash_file(&root, &entry.path)?.as_ref() == Some(&entry.hash),
+                            "同步期间文件已变化，请重试"
+                        );
+                    }
+                } else if backup {
                     plan.backup(self, &catalog, &root)?;
                 }
                 plan.verify(&root)?;
@@ -1045,6 +1088,9 @@ impl FolderReplica {
             if local != previous {
                 archive(root, &self.directory, path, "conflicts")?;
             } else {
+                if self.storage_kind()? == Some(StorageKind::Files) {
+                    crate::blocks::preserve_before_replace(&self.receiver.state, path, None)?;
+                }
                 remove_copy(root, &self.receiver.state, path, previous, backup)?;
             }
         }
@@ -1779,6 +1825,31 @@ mod release_tests {
         root.write("document/new", b"unsynced")?;
         assert!(remove_verified(&root, &state, "document", "hash").is_err());
         assert_eq!(root.read("document/new")?, b"unsynced");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn second_install_can_reuse_the_first_path_after_cache_retirement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let device = Receiver::open_device(&dir.path().join("state"))?;
+        let working = dir.path().join("repo");
+        fs::create_dir(&working)?;
+        fs::write(working.join("first"), "local")?;
+        let repo = FolderReplica::open(&device, &working)?;
+        repo.initialize_files()?;
+        repo.create_repository().await?;
+        let root = Dir::open_ambient_dir(&working, ambient_authority())?;
+        let mut entry = Catalog::open(&repo.receiver.state)?.lookup("first")?.1;
+        let cached = repo.receiver.state.join("cache").join(&entry.hash);
+        assert!(!cached.exists());
+        entry.path = "second".into();
+        repo.install_file(&root, &entry, &cached, None)?;
+        assert_eq!(root.read("second")?, b"local");
+        root.write("first", b"other")?;
+        assert_eq!(root.read("second")?, b"local");
+        entry.path = "third".into();
+        assert!(repo.install_file(&root, &entry, &cached, None).is_err());
+        assert!(!working.join("third").exists());
         Ok(())
     }
 

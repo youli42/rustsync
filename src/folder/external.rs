@@ -312,6 +312,63 @@ impl Plan {
         Ok(plan)
     }
 
+    // External edits have already displaced the working bytes. Ask peers
+    // before publishing, while their signed index may still serve the old file.
+    pub async fn preserve_plain(
+        &self,
+        folder: &FolderReplica,
+        entries: &[FileEntry],
+        edits: &BTreeMap<String, Option<FileEntry>>,
+        backup: bool,
+    ) -> Result<()> {
+        let state = &folder.receiver.state;
+        let mut catalog = Catalog::open(state)?;
+        let history = catalog.load_storage()?.options.history_limit > 0;
+        if !backup && !history {
+            return Ok(());
+        }
+        let peer = catalog.source()?.context("未连接仓库")?;
+        let root = Dir::open_ambient_dir(&folder.directory, ambient_authority())?;
+        let destinations: BTreeMap<_, _> = self.moves.iter().map(|(to, from)| (from, to)).collect();
+        let mut db = crate::blocks::open(state)?;
+        for old in entries {
+            let Some(edit) = edits.get(&old.path) else {
+                continue;
+            };
+            let next = destinations.get(&old.path).copied().unwrap_or(&old.path);
+            let deleted = edit.is_none() && next == &old.path;
+            if (!history && !(deleted && backup))
+                || edits
+                    .get(next)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|e| e.hash == old.hash)
+                || !catalog.is_resident(old)?
+            {
+                continue;
+            }
+            let body = if let Some(file) =
+                crate::catalog::local_body(state, old, Some(StorageKind::Files))?
+            {
+                file
+            } else if let Some(file) = catalog.matching_working_body(old)? {
+                file
+            } else {
+                match Box::pin(folder.receiver.fetch_body(&mut catalog, peer, old)).await {
+                    Ok((body, _)) => body.into_file(),
+                    Err(e) if e.is::<MissingBody>() => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            if deleted && backup {
+                backup_body(folder, &root, old, body.try_clone()?)?;
+            }
+            if history && crate::blocks::recover_plain(&mut db, old, body, true)? {
+                layout::retire_cache(state, &db, old)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn backup(&self, folder: &FolderReplica, cat: &Catalog, root: &Dir) -> Result<()> {
         if !self.deleted.is_empty() {
             let blocks = cat.load_storage()?.options.block_store;
@@ -356,14 +413,20 @@ fn backup_missing(
     blocks: bool,
 ) -> Result<()> {
     let state = &folder.receiver.state;
-    let Some(mut body) = crate::catalog::local_body(state, file)? else {
+    let Some(body) = crate::catalog::local_body(state, file, None)? else {
         return Ok(());
     };
     if blocks && state.join("cache").join(&file.hash).try_exists()? {
         return crate::snapshots::recycle_cached(state, file);
     }
+    backup_body(folder, root, file, body)
+}
+
+fn backup_body(folder: &FolderReplica, root: &Dir, file: &FileEntry, mut body: File) -> Result<()> {
     let (mut tmp, slot) = temporary_slot(root, &folder.directory, "staging")?;
-    io::copy(&mut body, tmp.as_file_mut())?;
+    use std::io::Seek;
+    body.rewind()?;
+    crate::blocks::copy_checked(body, tmp.as_file_mut(), &file.hash, file.size)?;
     tmp.as_file().sync_all()?;
     archive_copy(root, slot, Path::new(&file.path))
 }
@@ -389,6 +452,8 @@ pub(super) fn follow_history(
             .or_insert(Some(&edit.path));
     }
     let mut moves = Vec::new();
+    let storage = cat.load_storage()?;
+    let root = Dir::open_ambient_dir(&folder.directory, ambient_authority())?;
     for (path, old) in &prior.paths {
         if let Some(id) = &old.family
             && manifest.contains_key(path)
@@ -399,6 +464,31 @@ pub(super) fn follow_history(
             && let Some(Some(dest)) = live.get(id)
             && !manifest.contains_key(*dest)
         {
+            // Archive before moving the version family away from the only
+            // path that still contains these bytes.
+            if storage.kind == Some(StorageKind::Files)
+                && let Some(next) = view.pending[*dest].file.as_ref()
+            {
+                if manifest[path] != next.hash {
+                    crate::blocks::preserve_before_replace(
+                        &folder.receiver.state,
+                        path,
+                        Some(&next.hash),
+                    )?;
+                } else if root
+                    .symlink_metadata(*dest)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    && hash_file(&root, path)?.as_ref() == Some(&next.hash)
+                {
+                    // The peer publishing a rename may be online-only. Keep
+                    // our only copy rather than deleting and downloading it.
+                    crate::network::prepare_target(&root, Path::new(dest))?;
+                    crate::rename::move_new(&root, &folder.directory, path, dest)?;
+                    // Even online-only destinations must pass release_copy's
+                    // remote verification before we can discard these bytes.
+                    cat.mark_materialized(next)?;
+                }
+            }
             moves.push((path.as_str(), dest.as_str()));
         }
     }

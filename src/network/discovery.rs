@@ -23,6 +23,7 @@ type Query = [u8; 64];
 #[derive(Default)]
 pub(crate) struct Registration {
     pub(super) active: watch::Sender<()>,
+    pub(super) verified: super::VerifiedCopies,
     discovery: Option<DiscoveryKeys>,
 }
 

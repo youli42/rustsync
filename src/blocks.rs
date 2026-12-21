@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
 use fastcdc::v2020::StreamCDC;
-pub(crate) use plain::{convert_history, copy_checked};
+pub(crate) use plain::{convert_history, copy_checked, recover_plain};
 pub use review::{Document, document, export_version, timeline};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
@@ -57,6 +57,7 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
         CREATE UNIQUE INDEX IF NOT EXISTS head ON versions(path) WHERE current=1;
         CREATE INDEX IF NOT EXISTS by_path ON versions(path,id);
         CREATE INDEX IF NOT EXISTS retired_hash ON versions(hash) WHERE current=0;
+        CREATE INDEX IF NOT EXISTS live_hash ON versions(hash) WHERE current=1;
         CREATE TABLE IF NOT EXISTS version_family(
             version INTEGER PRIMARY KEY REFERENCES versions ON DELETE CASCADE,
             family INTEGER NOT NULL);
@@ -434,6 +435,23 @@ fn move_family(tx: &Connection, source: &str, destination: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn preserve_before_replace(state: &Path, path: &str, next: Option<&str>) -> Result<()> {
+    if !state.join("blocks.sqlite3").is_file() {
+        return Ok(());
+    }
+    let mut db = open(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM versions WHERE current=1 AND path=?1 AND hash=?2)",
+        params![path, next],
+        |r| r.get::<_, bool>(0),
+    )? {
+        plain::archive(&tx, path)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn forget(state: &Path, path: &str, retain: Option<u32>) -> Result<()> {
     if !state.join("blocks.sqlite3").is_file() {
         return Ok(());
@@ -646,7 +664,7 @@ fn stats(directory: &Path, history_only: bool, before: Option<i64>) -> Result<Bl
     let tx = db.transaction()?;
     let (blocks, stored_bytes) = tx.query_row(
         "SELECT count(*),coalesce(sum(length(data)),0) +
-         (SELECT coalesce(sum(size),0) FROM versions JOIN plain_versions ON version=id) FROM blocks",
+         (SELECT coalesce(sum(size),0) FROM versions JOIN plain_versions ON version=id WHERE name IS NOT NULL) FROM blocks",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -813,6 +831,8 @@ fn restore_file(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    plain::archive(&tx, &path)?;
+    tx.commit()?;
     root.rename(slot, &root, &path)?;
     Ok(())
 }

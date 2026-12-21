@@ -131,6 +131,13 @@ async fn export_version(
     };
     let parent = parent.canonicalize().map_err(message)?;
     desktop.check_overlap(&parent)?;
+    desktop
+        .repository(&id)
+        .await?
+        .folder
+        .ensure_history_body(version)
+        .await
+        .map_err(message)?;
     async_runtime::spawn_blocking(move || {
         rustsync::blocks::export_version(&dir, &path, version, &parent)
             .map(|p| Some(format!("已导出到 {}", p.display())))
