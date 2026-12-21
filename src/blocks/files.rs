@@ -1,0 +1,252 @@
+use super::*;
+use std::{
+    fs,
+    io::{self, Seek},
+    path::PathBuf,
+};
+
+// A manifest rollback cannot undo a rename. Keep the hashes outside SQLite
+// until a subsequent writer has checked which files actually became live.
+#[derive(Default)]
+pub(crate) struct Batch(Option<(File, PathBuf)>);
+
+impl Batch {
+    fn record(&mut self, db: &Connection, hash: &str) -> Result<&Path> {
+        if self.0.is_none() {
+            let root = plain::checked_dir(&plain::state(db)?, "block-staging")?;
+            let journal = tempfile::Builder::new()
+                .rand_bytes(12)
+                .prefix("publish-")
+                .tempfile_in(&root)?;
+            self.0 = Some((journal.keep()?.0, root));
+        }
+        let (log, root) = self.0.as_mut().unwrap();
+        log.write_all(hash.as_bytes())?;
+        log.sync_data()?;
+        Ok(root)
+    }
+}
+
+fn path(db: &Connection, hash: &str, create: bool) -> Result<PathBuf> {
+    catalog::validate_hash(hash)?;
+    let mut dir = plain::state(db)?;
+    for name in ["blocks", &hash[..2]] {
+        dir.push(name);
+        if create && !dir.try_exists()? {
+            fs::create_dir(&dir)?;
+        }
+        ensure!(
+            dir.symlink_metadata()?.is_dir() && dir.canonicalize()? == dir,
+            "分块目录已重定向"
+        );
+    }
+    Ok(dir.join(&hash[2..]))
+}
+
+fn verified(file: &mut File, hash: &str, size: usize) -> Result<Vec<u8>> {
+    ensure!((1..=262144).contains(&size), "数据块长度异常");
+    let mut bytes = Vec::with_capacity(size);
+    file.take(size as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() == size && blake3::hash(&bytes).to_hex().as_str() == hash,
+        "数据块校验失败"
+    );
+    Ok(bytes)
+}
+
+pub(crate) fn read(db: &Connection, hash: &str, size: u32) -> Result<Vec<u8>> {
+    let file = path(db, hash, false)?;
+    ensure!(file.symlink_metadata()?.is_file(), "数据块路径异常");
+    verified(&mut File::open(file)?, hash, size as usize)
+}
+
+// All publishers hold the SQLite write lock until their manifest commits.
+impl Batch {
+    pub(crate) fn publish(&mut self, db: &Connection, hash: &str, bytes: &[u8]) -> Result<()> {
+        ensure!(!db.is_autocommit(), "写入分块需要事务");
+        let file = path(db, hash, true)?;
+        match file.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "数据块路径异常");
+                if verified(&mut File::open(&file)?, hash, bytes.len()).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        let root = self.record(db, hash)?;
+        let mut temp = tempfile::Builder::new()
+            .rand_bytes(12)
+            .prefix("writing-")
+            .tempfile_in(root)?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        temp.rewind()?;
+        verified(temp.as_file_mut(), hash, bytes.len())?;
+        temp.persist(&file)?;
+        #[cfg(unix)]
+        File::open(file.parent().unwrap())?.sync_all()?;
+        Ok(())
+    }
+}
+
+// The queue survives a crash between metadata commit and unlink. Recheck
+// ownership under a write lock in case another writer reclaimed a chunk.
+pub(crate) fn cleanup(db: &Connection) -> Result<()> {
+    let root = plain::state(db)?.join("block-staging");
+    let pending = if root.try_exists()? {
+        ensure!(
+            root.symlink_metadata()?.is_dir() && root.canonicalize()? == root,
+            "分块目录已重定向"
+        );
+        fs::read_dir(&root)?
+            .filter_map(|entry| match entry {
+                Ok(e) if is_pending(&e.file_name().to_string_lossy()) => Some(Ok(e.path())),
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            })
+            .collect::<io::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    if pending.is_empty()
+        && !db.query_row("SELECT EXISTS(SELECT 1 FROM expired_blocks)", [], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    for item in pending {
+        let meta = match item.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(meta.is_file(), "分块暂存路径异常");
+        if item
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("publish-")
+        {
+            let mut reader = io::BufReader::new(File::open(&item)?);
+            let mut buf = [0; 64];
+            let mut exists = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM blocks WHERE hash=?1) OR EXISTS(SELECT 1 FROM incoming WHERE hash=?1)")?;
+            loop {
+                match reader.read_exact(&mut buf) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e.into()),
+                }
+                let hash = std::str::from_utf8(&buf)?;
+                if !exists.query_row([hash], |r| r.get::<_, bool>(0))? {
+                    unlink(&tx, hash)?;
+                }
+            }
+        }
+        fs::remove_file(item)?;
+    }
+    {
+        let mut stmt = tx.prepare(
+            "SELECT hash FROM expired_blocks e WHERE NOT EXISTS (SELECT 1 FROM blocks WHERE hash=e.hash)
+            AND NOT EXISTS (SELECT 1 FROM incoming WHERE hash=e.hash)",
+        )?;
+        for hash in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            unlink(&tx, &hash?)?;
+        }
+    }
+    tx.execute("DELETE FROM expired_blocks", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn is_pending(name: &str) -> bool {
+    name.strip_prefix("publish-")
+        .or_else(|| name.strip_prefix("writing-"))
+        .is_some_and(|suffix| {
+            suffix.len() == 12 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+fn unlink(db: &Connection, hash: &str) -> Result<()> {
+    let result = path(db, hash, false).and_then(|p| Ok(fs::remove_file(p)?));
+    match result {
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_and_pending_transfer_respect_shared_chunks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = open(dir.path())?;
+        let hash = blake3::hash(b"payload").to_string();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Batch::default().publish(&tx, &hash, b"payload")?;
+        let chunk = path(&tx, &hash, false)?;
+        tx.rollback()?;
+        assert!(chunk.exists());
+        drop(db);
+        let mut db = open(dir.path())?;
+        assert!(!chunk.exists());
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Batch::default().publish(&tx, &hash, b"payload")?;
+        tx.execute("INSERT INTO blocks VALUES(?1,7)", [&hash])?;
+        tx.execute(
+            "INSERT INTO incoming(target,hash,size) VALUES('target',?1,7)",
+            [&hash],
+        )?;
+        gc(&tx)?;
+        tx.commit()?;
+        cleanup(&db)?;
+        assert_eq!(read(&db, &hash, 7)?, b"payload");
+        db.execute("DELETE FROM incoming", [])?;
+        cleanup(&db)?;
+        assert!(!chunk.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn bad_write_cannot_replace_verified_content() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = open(dir.path())?;
+        let hash = blake3::hash(b"payload").to_string();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut batch = Batch::default();
+        assert!(batch.publish(&tx, &hash, b"bad").is_err());
+        assert!(!path(&tx, &hash, false)?.exists());
+        batch.publish(&tx, &hash, b"payload")?;
+        assert!(batch.publish(&tx, &hash, b"bad").is_err());
+        assert_eq!(read(&tx, &hash, 7)?, b"payload");
+        assert!(read(&tx, "../outside", 7).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn old_blob_store_is_left_untouched() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Connection::open(dir.path().join("blocks.sqlite3"))?;
+        db.execute_batch(
+            "CREATE TABLE blocks(hash TEXT PRIMARY KEY,data BLOB NOT NULL);
+            INSERT INTO blocks VALUES('old',x'ff');",
+        )?;
+        assert!(open(dir.path()).is_err());
+        assert!(!db.table_exists(None, "versions")?);
+        assert_eq!(
+            db.query_row("SELECT data FROM blocks", [], |r| r.get::<_, Vec<u8>>(0))?,
+            [255]
+        );
+        Ok(())
+    }
+}

@@ -139,7 +139,6 @@ struct PendingJoin {
     invitation: String,
     mode: SyncMode,
     storage: Option<StorageKind>,
-    mount: Option<PathBuf>,
     #[serde(skip)]
     progress: Arc<Mutex<JoinProgress>>,
 }
@@ -663,9 +662,7 @@ impl Desktop {
             .repositories
             .values()
             .map(|entry| entry.directory.as_path())
-            .chain(config.pending.values().flat_map(|join| {
-                std::iter::once(join.directory.as_path()).chain(join.mount.as_deref())
-            }))
+            .chain(config.pending.values().map(|join| join.directory.as_path()))
             .any(|other| directory.starts_with(other) || other.starts_with(directory))
         {
             return Err("同步目录不能重叠，请选择其他目录。".into());
@@ -1012,10 +1009,10 @@ async fn join_share(
     directory: PathBuf,
     mode: SyncMode,
     storage: Option<StorageKind>,
-    mount: Option<PathBuf>,
+    confirmed: Option<bool>,
 ) -> Result<String, String> {
     queue_join(
-        &desktop, &receiver, pairing, directory, mode, storage, mount,
+        &desktop, &receiver, pairing, directory, mode, storage, confirmed,
     )
     .await
 }
@@ -1027,7 +1024,7 @@ async fn queue_join(
     directory: PathBuf,
     mode: SyncMode,
     storage: Option<StorageKind>,
-    mount: Option<PathBuf>,
+    confirmed: Option<bool>,
 ) -> Result<String, String> {
     Receiver::wait_for_invitation(&pairing).await.map_err(message)?;
     let _guard = desktop.folder_changes.lock().await;
@@ -1040,14 +1037,7 @@ async fn queue_join(
     }
     let directory = desktop.sync_directory(&directory, true).await?;
     desktop.check_overlap(&directory)?;
-    validate_mount(desktop, &directory, storage, mount.as_deref())?;
-    let mount = if storage == Some(StorageKind::Blocks) {
-        mount
-            .map(|path| path.canonicalize().map_err(message))
-            .transpose()?
-    } else {
-        None
-    };
+    validate_creation(&directory, storage, confirmed)?;
     let folder = FolderReplica::open(receiver, &directory).map_err(message)?;
     if let Some(current) = folder.repository_pairing().map_err(message)? {
         if Receiver::repository_id(&current).map_err(message)? != id {
@@ -1055,7 +1045,7 @@ async fn queue_join(
         }
         folder.set_sync_mode(mode).map_err(message)?;
         desktop.register_folder(id.clone(), folder, current).await?;
-        finish_creation(desktop, &id, storage, mount).await?;
+        finish_creation(desktop, &id, storage).await?;
     } else {
         folder.initialize_files().map_err(message)?;
         let join = PendingJoin {
@@ -1065,7 +1055,6 @@ async fn queue_join(
             invitation: pairing.trim().to_owned(),
             mode,
             storage,
-            mount,
             progress: Default::default(),
         };
         desktop.save(|prefs| {
@@ -1639,28 +1628,25 @@ async fn local_versions(
     .map_err(message)?
 }
 
-fn validate_mount(
-    _desktop: &Desktop,
-    _directory: &Path,
+// Check before FolderReplica::open creates metadata or the invitation is queued.
+fn validate_creation(
+    directory: &Path,
     storage: Option<StorageKind>,
-    _mount: Option<&Path>,
+    confirmed: Option<bool>,
 ) -> Result<(), String> {
-    if storage == Some(StorageKind::Blocks) {
-        #[cfg(windows)]
-        cloud::validate_root(
-            _desktop,
-            &_mount
-                .ok_or("请选择独立空目录用于挂载")?
-                .canonicalize()
-                .map_err(message)?,
-            _directory,
-        )?;
-        #[cfg(target_os = "linux")]
-        if _mount.is_some() {
-            return Err("服务器无需 Windows 挂载目录".into());
+    if storage != Some(StorageKind::Blocks) {
+        return Ok(());
+    }
+    if !cfg!(any(windows, all(target_os = "linux", not(desktop)))) {
+        return Err("此设备不支持分块存储".into());
+    }
+    if confirmed != Some(true) {
+        for entry in fs::read_dir(directory).map_err(message)? {
+            let entry = entry.map_err(message)?;
+            if entry.file_name() != ".RustSync" || !entry.file_type().map_err(message)?.is_dir() {
+                return Err("BLOCK_CONVERSION_REQUIRED".into());
+            }
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        return Err("此设备不支持 Windows 挂载目录".into());
     }
     Ok(())
 }
@@ -1669,13 +1655,12 @@ async fn finish_creation(
     desktop: &Desktop,
     id: &str,
     storage: Option<StorageKind>,
-    _mount: Option<PathBuf>,
 ) -> Result<(), String> {
     let repo = desktop.repository(id).await?;
     repo.folder.enable_file_history().map_err(message)?;
     let current = repo.folder.storage_kind().map_err(message)?;
     if current == Some(StorageKind::Blocks) && storage != current {
-        return Err("该目录已有分块仓库，请到仓库设置中重新挂载".into());
+        return Err("该目录已有分块仓库，请选择分块存储".into());
     }
     #[cfg(all(target_os = "linux", not(desktop)))]
     if storage == Some(StorageKind::Blocks) && current != storage {
@@ -1683,7 +1668,7 @@ async fn finish_creation(
     }
     #[cfg(windows)]
     if storage == Some(StorageKind::Blocks) {
-        cloud::switch(desktop, id, StorageKind::Blocks, _mount)
+        cloud::switch(desktop, id, StorageKind::Blocks)
             .await
             .map_err(|e| format!("仓库已添加，分块存储尚未就绪。请在仓库设置中重试。{e}"))?;
     } else {
@@ -1721,7 +1706,6 @@ async fn rebuild_storage(
     desktop: State<'_, Desktop>,
     id: String,
     target: StorageKind,
-    mount: Option<PathBuf>,
     confirmed: bool,
 ) -> Result<(), String> {
     if !confirmed {
@@ -1730,19 +1714,16 @@ async fn rebuild_storage(
     let _guard = desktop.folder_changes.lock().await;
     #[cfg(windows)]
     {
-        cloud::switch(&desktop, &id, target, mount).await
+        cloud::switch(&desktop, &id, target).await
     }
     #[cfg(all(target_os = "linux", not(desktop)))]
     {
-        if mount.is_some() {
-            return Err("服务器无需 Windows 挂载目录".into());
-        }
         let repo = desktop.repository(&id).await?;
         rebuild_server(&repo, target).await
     }
     #[cfg(not(any(windows, all(target_os = "linux", not(desktop)))))]
     {
-        let _ = (id, target, mount);
+        let _ = (id, target);
         Err("此设备不支持更改挂载类型".into())
     }
 }
@@ -1880,12 +1861,12 @@ async fn start_share(
     directory: PathBuf,
     mode: SyncMode,
     storage: Option<StorageKind>,
-    mount: Option<PathBuf>,
+    confirmed: Option<bool>,
 ) -> Result<String, String> {
     let _guard = desktop.folder_changes.lock().await;
     let directory = desktop.sync_directory(&directory, false).await?;
     desktop.check_overlap(&directory)?;
-    validate_mount(&desktop, &directory, storage, mount.as_deref())?;
+    validate_creation(&directory, storage, confirmed)?;
     let folder = FolderReplica::open(&receiver, &directory).map_err(message)?;
     if folder.repository_pairing().map_err(message)?.is_none() {
         folder.initialize_files().map_err(message)?;
@@ -1903,7 +1884,7 @@ async fn start_share(
         .map_err(message)?;
     let id = Receiver::repository_id(&pairing).map_err(message)?;
     desktop.register_folder(id.clone(), folder, pairing).await?;
-    finish_creation(&desktop, &id, storage, mount).await?;
+    finish_creation(&desktop, &id, storage).await?;
     Ok(id)
 }
 
@@ -1931,7 +1912,29 @@ async fn stop_share(
     remove_share(&desktop, id, pending_only.unwrap_or(false)).await
 }
 
+#[cfg_attr(any(desktop, mobile), tauri::command)]
+async fn delete_repository(
+    desktop: State<'_, Desktop>,
+    id: String,
+    directory: PathBuf,
+    confirmed: bool,
+) -> Result<(), String> {
+    if !confirmed {
+        return Err("请确认删除本机仓库".into());
+    }
+    remove_local(&desktop, id, false, Some(directory)).await
+}
+
 async fn remove_share(desktop: &Desktop, id: String, pending_only: bool) -> Result<(), String> {
+    remove_local(desktop, id, pending_only, None).await
+}
+
+async fn remove_local(
+    desktop: &Desktop,
+    id: String,
+    pending_only: bool,
+    delete: Option<PathBuf>,
+) -> Result<(), String> {
     let _guard = desktop.folder_changes.lock().await;
     let pending = desktop
         .preferences
@@ -1941,6 +1944,9 @@ async fn remove_share(desktop: &Desktop, id: String, pending_only: bool) -> Resu
         .get(&id)
         .cloned();
     if let Some(join) = pending {
+        if delete.is_some() {
+            return Err("等待中的仓库只能移除等待项".into());
+        }
         join.cancel().await;
         return desktop.save(|prefs| {
             prefs.pending.remove(&id);
@@ -1950,25 +1956,105 @@ async fn remove_share(desktop: &Desktop, id: String, pending_only: bool) -> Resu
     if pending_only {
         return Err("文件夹已结束等待，请刷新列表后重试。".into());
     }
-    #[cfg(windows)]
-    cloud::stop(desktop, &id).await?;
     let repository = desktop.repositories.lock().await.get(&id).cloned();
     let _running = match &repository {
         Some(repo) => Some(repo.sync.lock().await),
         None => None,
     };
-    desktop.save(|prefs| {
+    let _policy = match &repository {
+        Some(repo) => Some(repo.policy_changes.lock().await),
+        None => None,
+    };
+    if let Some(directory) = &delete {
+        let repo = repository.as_ref().ok_or("仓库已停止，请刷新")?;
+        if directory != &repo.folder.directory
+            || repo.config.directory != *directory
+            || Receiver::repository_id(&repo.config.pairing).map_err(message)? != id
+        {
+            return Err("删除目标已变化，请刷新后重试".into());
+        }
+        #[cfg(not(any(desktop, mobile)))]
+        repo.config.volume.verify(directory, true)?;
+        repo.folder
+            .check_removal(&repo.config.pairing)
+            .map_err(message)?;
+    }
+    #[cfg(windows)]
+    if let Some(repo) = &repository {
+        cloud::stop(desktop, &id, repo, delete.is_some()).await?;
+    }
+    let staged = if let Some(directory) = delete {
+        let repo = repository.as_ref().ok_or("仓库已停止")?.clone();
+        // Keep a failed export visible and paused, so restored files cannot be
+        // published to peers and the user can resolve conflicts and retry.
+        desktop.save(|prefs| {
+            prefs.paused.insert(id.clone());
+            #[cfg(windows)]
+            {
+                prefs.cloud_roots.remove(&id);
+                prefs.mount_cleanup.remove(&id);
+            }
+        })?;
+        rustsync::plugin_io::revoke_repo(&id);
+        repo.registration.lock().unwrap().take();
+        repo.services.lock().unwrap().stop();
+        #[cfg(windows)]
+        {
+            *repo.changes.lock().unwrap() = Default::default();
+        }
+        let path = async_runtime::spawn_blocking(move || {
+            repo.folder
+                .stage_removal(&repo.config.pairing)
+                .map_err(message)
+        })
+        .await
+        .map_err(message)?
+        .map_err(|e| format!("仓库已暂停，元数据仍保留。{e}"))?;
+        Some((directory, path))
+    } else {
+        None
+    };
+    if let Err(error) = desktop.save(|prefs| {
         prefs.repositories.remove(&id);
         #[cfg(windows)]
-        prefs.hidden_roots.remove(&id);
+        {
+            prefs.hidden_roots.remove(&id);
+            prefs.cloud_roots.remove(&id);
+            prefs.mount_cleanup.remove(&id);
+        }
         prefs.services.remove(&id);
         prefs.plugins.overrides.remove(&id);
         prefs.paused.remove(&id);
-    })?;
+    }) {
+        if let Some((directory, path)) = &staged {
+            fs::rename(path, directory.join(".RustSync")).map_err(|e| {
+                format!("{error}，请保留暂存目录 {}，恢复失败 · {e}", path.display())
+            })?;
+            let _ = fs::remove_dir(path.parent().unwrap());
+        }
+        return Err(error);
+    }
     rustsync::plugin_io::revoke_repo(&id);
     if let Some(repo) = desktop.repositories.lock().await.remove(&id) {
         repo.services.lock().unwrap().stop();
         repo.registration.lock().unwrap().take();
+    }
+    if let Some((_, path)) = staged {
+        async_runtime::spawn_blocking(move || {
+            if !path.symlink_metadata().is_ok_and(|m| m.is_dir())
+                || !path.canonicalize().is_ok_and(|p| p == path)
+            {
+                return Err(format!(
+                    "已移除仓库，但暂存目录路径异常，已跳过清理 · {}",
+                    path.display()
+                ));
+            }
+            fs::remove_dir_all(&path)
+                .and_then(|_| fs::remove_dir(path.parent().unwrap()))
+                .map_err(|e| format!("已移除仓库，但暂存目录清理失败 · {} · {e}", path.display()))
+        })
+        .await
+        .map_err(message)??;
     }
     Ok(())
 }
@@ -2109,7 +2195,7 @@ async fn poll_joins(desktop: &Desktop, receiver: &Receiver) {
                 match desktop.register_folder(id.clone(), folder, pairing).await {
                     Ok(()) => {
                         if let Err(error) =
-                            finish_creation(desktop, &id, join.storage, join.mount).await
+                            finish_creation(desktop, &id, join.storage).await
                         {
                             #[cfg(windows)]
                             if let Ok(repo) = desktop.repository(&id).await {

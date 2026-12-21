@@ -1,5 +1,4 @@
-//! Files use their existing working tree. Packed stores have a separate
-//! writable mount. Old independent read-only views stay until explicitly closed.
+//! Files use their working tree. Packed stores can optionally project a writable mount.
 mod directories;
 pub mod navigation;
 mod working;
@@ -122,6 +121,43 @@ pub(super) fn video_cover(path: &Path) -> Result<Vec<u8>> {
         .ok_or_else(|| format!("无法解码视频封面 ({:02x?})", &bytes[..bytes.len().min(8)]))
 }
 
+fn root_policy(
+    path: &HSTRING,
+    marker: &blake3::Hash,
+) -> Result<Option<CF_HYDRATION_POLICY_PRIMARY>> {
+    let mut buffer = [0u64; 1600];
+    let mut returned = 0;
+    if unsafe {
+        CfGetSyncRootInfoByPath(
+            path,
+            CF_SYNC_ROOT_INFO_STANDARD,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            Some(&mut returned),
+        )
+    }
+    .is_ok()
+    {
+        let start = offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity);
+        let info = unsafe { buffer.as_ptr().cast::<CF_SYNC_ROOT_STANDARD_INFO>().read() };
+        if info.SyncRootIdentityLength == 32
+            && returned as usize >= start + 32
+            && unsafe {
+                buffer
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(start)
+                    .cast::<[u8; 32]>()
+                    .read_unaligned()
+            } == *marker.as_bytes()
+        {
+            return Ok(Some(info.HydrationPolicy.Primary));
+        }
+        return Err("目录已属于其他云盘，请选择独立的本地空目录".into());
+    }
+    Ok(None)
+}
+
 fn register_policy(
     root: &Path,
     name: &str,
@@ -135,42 +171,14 @@ fn register_policy(
     // Explorer caches WinRT registrations. Query the file system as well,
     // so an immediate restart can reconnect without taking over a foreign root.
     let marker = blake3::hash(id.to_string_lossy().as_bytes());
-    let mut buffer = [0u64; 1600];
-    let mut returned = 0;
-    if unsafe {
-        CfGetSyncRootInfoByPath(
-            &path,
-            CF_SYNC_ROOT_INFO_STANDARD,
-            buffer.as_mut_ptr().cast(),
-            size_of_val(&buffer) as u32,
-            Some(&mut returned),
-        )
-    }
-    .is_ok()
-    {
-        let start = offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity);
-        let info = unsafe { buffer.as_ptr().cast::<CF_SYNC_ROOT_STANDARD_INFO>().read() };
-        if !new
-            && info.SyncRootIdentityLength == 32
-            && returned as usize >= start + 32
-            && unsafe {
-                buffer
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(start)
-                    .cast::<[u8; 32]>()
-                    .read_unaligned()
-            } == *marker.as_bytes()
-        {
-            if info.HydrationPolicy.Primary == CF_HYDRATION_POLICY_PARTIAL {
-                return Ok(false);
-            }
-            // Re-register the same identity in place. Unregister would delete
-            // online placeholders and disconnect pinned copies.
-            upgrade = true;
-        } else {
-            return Err("目录已属于其他云盘，请选择独立的本地空目录".into());
+    if let Some(primary) = root_policy(&path, &marker)? {
+        if new {
+            return Err("目录已注册，请选择独立的本地空目录".into());
         }
+        if primary == CF_HYDRATION_POLICY_PARTIAL {
+            return Ok(false);
+        }
+        upgrade = true;
     }
     if !upgrade
         && let Ok(existing) = StorageProviderSyncRootManager::GetSyncRootInformationForId(&id)
@@ -1095,7 +1103,7 @@ impl Connection {
         let last = *self.last_check.lock().unwrap();
         let due = notified || last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
         if writable && due {
-            self.flush_edits(repo)?;
+            self.flush_edits(repo, true)?;
         }
         let pending = if writable {
             self.observe_deletes(repo)?
@@ -1460,7 +1468,7 @@ async fn unregister(repo: &Arc<Repository>, dir: &Path) -> Result<()> {
             slot.take()
         };
         drop(conn);
-        StorageProviderSyncRootManager::Unregister(&key).map_err(message)
+        navigation::unregister_locked(&key, &path)
     })
     .await
     .map_err(message)??;
@@ -1512,22 +1520,82 @@ async fn disconnect_files(repo: &Arc<Repository>) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn stop(desktop: &Desktop, id: &str) -> Result<()> {
-    let repo = desktop.repository(id).await?;
-    let _sync = repo.sync.lock().await;
+// remove_share holds the sync lock through removal of the repository.
+pub(super) async fn stop(
+    desktop: &Desktop,
+    id: &str,
+    repo: &Arc<Repository>,
+    deleting: bool,
+) -> Result<()> {
     let _gate = repo.cloud.gate.lock().await;
-    if desktop
+    let saved = desktop
         .preferences
         .lock()
         .unwrap()
         .cloud_roots
-        .contains_key(id)
-        || repo.folder.storage_kind().map_err(message)? == Some(StorageKind::Blocks)
+        .get(id)
+        .cloned();
+    if let Some(dir) = saved {
+        if repo.cloud.connection.lock().unwrap().is_none() {
+            if deleting {
+                // A disconnected writable projection may have unimported edits.
+                if dir.is_dir()
+                    && repo.folder.storage_kind().map_err(message)? == Some(StorageKind::Blocks)
+                {
+                    return Err("请先重连挂载目录，保存本机编辑后再删除仓库".into());
+                }
+                return unregister_inactive(dir).await;
+            }
+            return Ok(());
+        }
+        flush_mount(repo, &dir).await?;
+        return unregister(repo, &dir).await;
+    }
+    if repo.folder.storage_kind().map_err(message)? == Some(StorageKind::Blocks)
         || repo.folder.pending_storage().map_err(message)?.is_some()
     {
-        return Err("请先关闭旧版独立浏览目录，或将分块仓库重建为普通文件。".into());
+        return Ok(());
     }
-    disconnect_files(&repo).await
+    let disconnected = repo.cloud.connection.lock().unwrap().is_none();
+    disconnect_files(repo).await?;
+    if deleting && disconnected {
+        unregister_inactive(repo.folder.directory.clone()).await?;
+    }
+    Ok(())
+}
+
+async fn unregister_inactive(root: PathBuf) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _apt = Apartment::enter()?;
+        navigation::unregister_saved(&root, None)
+    })
+    .await
+    .map_err(message)?
+}
+
+// Caller holds the sync and projection locks. A failed import keeps the mount connected.
+async fn flush_mount(repo: &Arc<Repository>, dir: &Path) -> Result<()> {
+    if repo.folder.storage_kind().map_err(message)? != Some(StorageKind::Blocks) {
+        return Ok(());
+    }
+    require_mount(repo, Some(dir), None)?;
+    let owner = repo.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = owner
+            .cloud
+            .connection
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("挂载目录未连接")?;
+        // Unregister removes online-only placeholders. Do not dehydrate the
+        // edited copies we just imported when closing this mount.
+        conn.flush_edits(&owner, false)?;
+        conn.observe_deletes(&owner)?;
+        Ok(())
+    })
+    .await
+    .map_err(message)?
 }
 
 fn require_mount(
@@ -1550,12 +1618,7 @@ fn require_mount(
     Ok(())
 }
 
-pub(super) async fn switch(
-    desktop: &Desktop,
-    id: &str,
-    target: StorageKind,
-    mount: Option<PathBuf>,
-) -> Result<()> {
+pub(super) async fn switch(desktop: &Desktop, id: &str, target: StorageKind) -> Result<()> {
     let repo = desktop.repository(id).await?;
     let _sync = repo.sync.lock().await;
     let _policy = repo.policy_changes.lock().await;
@@ -1566,14 +1629,13 @@ pub(super) async fn switch(
     if pending.is_some_and(|p| p != target) {
         return Err("请先完成上一次重建".into());
     }
-    let mut root = desktop
+    let root = desktop
         .preferences
         .lock()
         .unwrap()
         .cloud_roots
         .get(id)
         .cloned();
-    let mut attached = false;
     if current == Some(StorageKind::Files)
         && pending.is_none()
         && desktop
@@ -1585,46 +1647,25 @@ pub(super) async fn switch(
     {
         return Err("存储已转换为普通文件，请先在按需浏览中处理旧挂载".into());
     }
-    if target == StorageKind::Blocks {
-        if let Some(dir) = &root {
-            if pending.is_none() && current != Some(target) {
-                return Err("请先在下方关闭只读按需浏览，再选择空目录作为可编辑挂载目录".into());
-            }
-            if repo.cloud.connection.lock().unwrap().is_none() {
-                start(repo.clone(), dir.clone(), false).await?
-            }
-        } else {
-            let mount = mount.ok_or("请选择挂载目录")?;
-            validate_root(
-                desktop,
-                &mount.canonicalize().map_err(message)?,
-                &repo.folder.directory,
-            )?;
-            if current == Some(StorageKind::Files) {
-                disconnect_files(&repo).await?;
-            }
-            match attach(desktop, &repo, id, mount).await {
-                Ok(dir) => root = Some(dir),
-                Err(e) => {
-                    drop(gate);
-                    if !desktop
-                        .preferences
-                        .lock()
-                        .unwrap()
-                        .cloud_roots
-                        .contains_key(id)
-                    {
-                        let _ = restore_root(&repo, None).await;
-                    }
-                    return Err(e);
-                }
-            }
-            attached = true;
+    if current == Some(target) && pending.is_none() {
+        return Ok(());
+    }
+    if target == StorageKind::Blocks && pending.is_none() {
+        if root.is_some() {
+            return Err("请先在仓库设置中关闭独立浏览目录".into());
+        }
+        if current == Some(StorageKind::Files) {
+            disconnect_files(&repo).await?;
         }
     }
-    let converting = current == Some(StorageKind::Blocks) && target == StorageKind::Files;
+    let converting =
+        root.is_some() && current == Some(StorageKind::Blocks) && target == StorageKind::Files;
     if converting {
-        require_mount(&repo, root.as_deref(), pending)?;
+        if pending.is_some() {
+            require_mount(&repo, root.as_deref(), pending)?;
+        } else if let Some(dir) = &root {
+            flush_mount(&repo, dir).await?;
+        }
         // Persist intent before the core commits Files. The kind and pending
         // flag distinguish an interrupted conversion from cleanup-only work.
         desktop.save(|prefs| {
@@ -1633,17 +1674,6 @@ pub(super) async fn switch(
     }
     let source = repo.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        if converting && pending.is_none() {
-            let conn = source
-                .cloud
-                .connection
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or("请先重连挂载目录，以便保存本机修改")?;
-            conn.flush_edits(&source)?;
-            conn.observe_deletes(&source)?;
-        }
         source.folder.rebuild_storage(target).map_err(message)
     })
     .await
@@ -1652,11 +1682,9 @@ pub(super) async fn switch(
         if cleanup_pending(&repo, converting)? {
             return Err(format!("存储已转换为普通文件，旧挂载清理未完成 · {e}"));
         }
-        if attached
+        if target == StorageKind::Blocks
             && repo.folder.pending_storage().map_err(message)?.is_none()
-            && let Some(dir) = root
         {
-            detach(desktop, &repo, id, dir).await?;
             drop(gate);
             let _ = restore_root(&repo, None).await;
         }
@@ -1688,7 +1716,7 @@ pub(super) fn mounted(repo: &Repository) -> Result<Option<PathBuf>> {
         .unwrap()
         .as_ref()
         .map(|conn| Some(conn.root.clone()))
-        .ok_or_else(|| "分块仓库未挂载，请在仓库设置中重连".into())
+        .ok_or_else(|| "分块仓库未挂载，请在仓库设置中选择挂载目录或重连".into())
 }
 
 #[derive(serde::Serialize)]
@@ -1769,6 +1797,7 @@ async fn handle_action(
             schedule(&repo);
         }
         "disable" | "forget" => {
+            let _sync = repo.sync.lock().await;
             let dir = root.clone().ok_or("未启用按需浏览")?;
             let _guard = repo
                 .cloud
@@ -1778,10 +1807,8 @@ async fn handle_action(
             if dir == repo.folder.directory {
                 return Err("普通文件仓库自动连接工作目录".into());
             }
-            if repo.folder.storage_kind().map_err(message)? == Some(StorageKind::Blocks)
-                || repo.folder.pending_storage().map_err(message)?.is_some()
-            {
-                return Err("此目录用于分块存储。请先切换为普通文件。".into());
+            if repo.folder.pending_storage().map_err(message)?.is_some() {
+                return Err("请先完成存储重建".into());
             }
             if action == "forget" {
                 if repo.cloud.connection.lock().unwrap().is_some() {
@@ -1789,6 +1816,7 @@ async fn handle_action(
                 }
                 clear_mount(desktop, &repo, &id)?;
             } else {
+                flush_mount(&repo, &dir).await?;
                 detach(desktop, &repo, &id, dir).await?;
             }
             drop(_guard);

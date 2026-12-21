@@ -16,6 +16,7 @@ fn database(directory: &Path) -> Result<Option<Connection>> {
     );
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(3))?;
+    check_format(&db)?;
     Ok(Some(db))
 }
 

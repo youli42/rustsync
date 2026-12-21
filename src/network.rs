@@ -74,6 +74,7 @@ pub(crate) struct DirectPeers {
     reverse: Arc<ReverseLinks>,
     pub(crate) polls: polling::Pool,
     listener: Arc<RwLock<Option<Endpoint>>>,
+    advertised: Arc<RwLock<Option<Addresses>>>,
     #[cfg(test)]
     allowed: Arc<RwLock<Option<BTreeSet<EndpointId>>>>,
 }
@@ -1350,7 +1351,22 @@ async fn handle_replica(
     else {
         bail!("expected peer introduction");
     };
-    let routes = remember_announcement(state, origin, ticket, announcement)?;
+    let mut routes = remember_announcement(state, origin, ticket, announcement)?;
+    // Send our own fresh route as well. The compact invitation only supplies
+    // bootstrap addresses, and the sender is usually absent from its own catalog.
+    if origin.as_bytes() == &share
+        && let Some(addresses) = direct_peers.advertised.read().unwrap().clone()
+    {
+        let (_, replica) = Catalog::open(state)?
+            .replica_owner()?
+            .context("missing membership")?;
+        routes.retain(|route| route.ticket.member != identity.public());
+        routes.truncate(peer::MAX_ROUTES - 1);
+        routes.push(Route {
+            ticket: replica.ticket,
+            announcement: direct_peers.announcement(identity, origin, addresses)?,
+        });
+    }
     write_frame(
         &mut send,
         &encode(&Response::Members(routes), RESPONSE_LIMIT)?,

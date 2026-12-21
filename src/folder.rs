@@ -126,21 +126,11 @@ impl FolderReplica {
         let code = crate::share_code::repository(invitation)?;
         if let Some(current) = self.repository_pairing()? {
             ensure!(current == code.peer.to_string(), "此目录已加入其他仓库");
-        } else if let Some(members) = code.members {
-            code.credential.wait_for_activation().await?;
-            // Admission already fetches a verified first index. Do not wait
-            // for a second poll of the offline members before showing it.
+        } else {
             self.receiver
-                .enroll_via_member(
-                    code.peer,
-                    code.inviter.context("缺少邀请设备")?,
-                    code.credential,
-                    Some(members),
-                )
+                .join_with_hints(code.peer, code.hints, code.credential)
                 .await?;
-            return Ok(code.peer.to_string());
         }
-        self.join_directory(invitation).await?;
         Ok(code.peer.to_string())
     }
 
@@ -1720,20 +1710,46 @@ pub(crate) fn remove_verified(root: &Dir, state: &Path, path: &str, expected: &s
         Ok(())
     })();
     if let Err(error) = outcome {
-        // A hard link fails if a new file already occupies the path. Never
-        // rename over that file, even on a volume without hard-link support.
-        if !staged.symlink_metadata(name).is_ok_and(|m| m.is_file())
-            || staged.hard_link(name, root, path).is_err()
-        {
+        // Never replace a file recreated by the user during verification.
+        if restore_staged(&staged, name, root, path).is_err() {
             return Err(error.context(format!("已保留暂存副本，请检查 {}", slot.display())));
         }
-        let _ = staged.remove_file(name);
         drop(staged);
         let _ = root.remove_dir(&relative);
         return Err(error);
     }
     drop(staged);
     let _ = root.remove_dir(&relative);
+    Ok(())
+}
+
+fn restore_staged(staged: &Dir, name: &str, root: &Dir, path: &str) -> Result<()> {
+    ensure!(staged.symlink_metadata(name)?.is_file(), "暂存文件已改变");
+    #[cfg(target_os = "android")]
+    {
+        // Android can deny hard links even within the same writable directory.
+        // Resolve the parent under the capability before using renameat2.
+        let path = Path::new(path);
+        let parent = path.parent().context("缺少原目录")?;
+        let target = if parent.as_os_str().is_empty() {
+            root.try_clone()?
+        } else {
+            ensure!(root.canonicalize(parent)? == parent, "原目录已改变");
+            root.open_dir(parent)?
+        };
+        rustix::fs::renameat_with(
+            staged,
+            name,
+            &target,
+            path.file_name().context("文件名无效")?,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )?;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        staged.hard_link(name, root, path)?;
+        let _ = staged.remove_file(name);
+    }
     Ok(())
 }
 
@@ -1827,6 +1843,20 @@ mod release_tests {
         remove_verified(&root, &state, path, &updated)?;
         assert!(!dir.path().join(path).exists());
         assert!(fs::read_dir(&state)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn release_rollback_preserves_a_recreated_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Dir::open_ambient_dir(dir.path(), ambient_authority())?;
+        root.create_dir("staged")?;
+        let staged = root.open_dir("staged")?;
+        staged.write("file", b"late edit")?;
+        root.write("file", b"replacement")?;
+        assert!(restore_staged(&staged, "file", &root, "file").is_err());
+        assert_eq!(root.read("file")?, b"replacement");
+        assert_eq!(staged.read("file")?, b"late edit");
         Ok(())
     }
 

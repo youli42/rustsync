@@ -128,7 +128,8 @@ test('server disk choices are independent and default uses the configured subdir
   };
   globalThis.document = {
     getElementById(id) {
-      const input = { value: 'a/b', addEventListener() {}, parentElement: {
+      const input = { value: 'a/b', addEventListener(type, fn) { this[type] = fn; },
+        dispatchEvent(event) { this[event.type](); }, parentElement: {
         before(select) { input.select = select; },
         after(preview) { input.preview = preview; }
       }};

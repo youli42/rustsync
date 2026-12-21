@@ -53,8 +53,17 @@ async fn dedup_restore_prune_and_detect_corruption() {
         .unwrap();
     blocks::remove_history(&dir, old.id).unwrap();
     let db = rusqlite::Connection::open(dir.join(".RustSync/blocks.sqlite3")).unwrap();
-    db.execute("UPDATE blocks SET data=zeroblob(length(data))", [])
+    let mut stmt = db.prepare("SELECT hash FROM blocks").unwrap();
+    for hash in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+        let hash = hash.unwrap();
+        fs::write(
+            dir.join(".RustSync/blocks")
+                .join(&hash[..2])
+                .join(&hash[2..]),
+            [0],
+        )
         .unwrap();
+    }
     let current = blocks::inspect(&dir)
         .unwrap()
         .versions
@@ -204,9 +213,12 @@ async fn reopened_chunk_download_skips_only_verified_blocks() {
         } else {
             reused += data.len();
         }
+        let shard = target.join(".RustSync/blocks").join(&block[..2]);
+        fs::create_dir_all(&shard).unwrap();
+        fs::write(shard.join(&block[2..]), &data).unwrap();
         db.execute(
-            "INSERT INTO incoming(target,hash,data) VALUES(?1,?2,?3)",
-            rusqlite::params![hash, block, data],
+            "INSERT INTO incoming(target,hash,size) VALUES(?1,?2,?3)",
+            rusqlite::params![hash, block, data.len() as i64],
         )
         .unwrap();
     }

@@ -327,7 +327,7 @@ test('离线添加立即选中等待项，设备上线后原位显示文件列�
     }
     return invoke(cmd, args);
   };
-  ui.byId('ipAddressInput').value = 'RS3-test';
+  ui.byId('ipAddressInput').value = 'RS4-test';
   ui.byId('receivePath').value = 'B';
   await ui.submitIpConnect();
   const id = ui.state.activeRepoId;
@@ -1877,7 +1877,7 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
   };
   runInNewContext(appSource.slice(appSource.indexOf('let navigationRequest'), appSource.indexOf('function openAppSettings()')), ctx);
   ctx.layoutKind = o => o.kind || 'files';
-  view.options = {kind: 'legacy'};
+  view.options = {kind: 'blocks'};
   runInNewContext(appSource.slice(appSource.indexOf('function renderExplorerMode'), appSource.indexOf('function displayLayout')), ctx);
   const start = appSource.indexOf('async function explorerAction');
   const end = appSource.indexOf('function renderRepoSettings()', start);
@@ -2005,21 +2005,40 @@ test('Windows 普通文件使用工作目录，断线只重连，不要求选择
   assert.match(el('explorerStatus').textContent, /12 个文件/);
 });
 
-test('Debian 分块创建需要确认，不选择 Windows 挂载目录', async () => {
-  const ui = desktop([], 'Win32', true);
-  const el = ui.byId;
-  el('newRepoPathInput').value = 'data';
-  el('createStorage').value = 'blocks';
-  el('createStorage').listeners.change();
-  const submit = () => el('share-setup-form').listeners.submit({ preventDefault() {} });
-  await submit();
-  assert.ok(!ui.calls.some(c => c.command === 'start_share'));
-  el('createBlockConsent').checked = true;
-  await submit();
-  assert.ok(!ui.calls.some(c => c.command === 'choose_folder'));
-  const create = ui.calls.find(c => c.command === 'start_share');
-  assert.equal(create.storage, 'blocks');
-  assert.equal(create.mount, undefined);
+test('Windows 和 Debian 只在非空目录确认转换，同意不会沿用到新目录', async () => {
+  for (const server of [false, true]) {
+    const ui = desktop([], 'Win32', server);
+    const el = ui.byId;
+    const invoke = ui.core.invoke;
+    const attempts = [];
+    ui.core.invoke = async (command, args) => {
+      if (command === 'start_share') {
+        attempts.push(args);
+        if (!args.confirmed) throw server ? Error('BLOCK_CONVERSION_REQUIRED') : 'BLOCK_CONVERSION_REQUIRED';
+      }
+      return invoke(command, args);
+    };
+    el('newRepoPathInput').value = 'data';
+    el('createStorage').value = 'blocks';
+    el('createStorage').listeners.change();
+    const submit = () => el('share-setup-form').listeners.submit({ preventDefault() {} });
+    await submit();
+    assert.equal(el('createBlockNotice').hidden, false);
+    await submit();
+    assert.equal(attempts.length, 1);
+    el('createBlockConsent').checked = true;
+    el('newRepoPathInput').value = 'other';
+    await submit();
+    assert.equal(attempts.at(-1).confirmed, undefined);
+    assert.equal(el('createBlockConsent').checked, false);
+    el('createBlockConsent').checked = true;
+    await submit();
+    const create = ui.calls.find(c => c.command === 'start_share');
+    assert.equal(create.storage, 'blocks');
+    assert.equal(create.confirmed, true);
+    assert.equal(create.mount, undefined);
+    assert.ok(!ui.calls.some(c => c.command === 'choose_folder'));
+  }
 });
 
 test('Windows 和 Debian 共享默认只读，切换仓库时清除密码', async () => {
@@ -2055,30 +2074,29 @@ test('Windows 和 Debian 共享默认只读，切换仓库时清除密码', asyn
   }
 });
 
-test('Windows 分块创建需要确认和独立挂载路径，取消选择不会提交', async () => {
+test('Windows 空目录创建及加入分块仓库不要求确认或选择挂载', async () => {
   const ui = desktop([], 'Win32');
   const el = ui.byId;
-  const invoke = ui.core.invoke;
-  let mount;
-  ui.core.invoke = async (cmd,args) => cmd === 'choose_folder' ? mount : invoke(cmd,args);
   el('newRepoPathInput').value = 'D:/data';
   el('createStorage').value = 'blocks';
   el('createStorage').listeners.change();
-  assert.equal(el('createBlockNotice').hidden,false);
-  const submit = () => el('share-setup-form').listeners.submit({preventDefault() {}});
-  await submit();
-  el('createBlockConsent').checked = true;
-  await submit();
-  assert.ok(!ui.calls.some(c => c.command === 'start_share'));
-  mount = 'D:/view';
-  await submit();
-  const create = ui.calls.find(c => c.command === 'start_share');
-  assert.equal(create.storage,'blocks');
-  assert.equal(create.mount,mount);
-  assert.equal(create.directory,'D:/data');
+  assert.equal(el('createBlockNotice').hidden, true);
+  await el('share-setup-form').listeners.submit({preventDefault() {}});
+  el('ipAddressInput').value = 'RS4-test';
+  el('receivePath').value = 'D:/receive';
+  el('receiveStorage').value = 'blocks';
+  el('receiveStorage').listeners.change();
+  await ui.submitIpConnect();
+  for (const command of ['start_share','join_share']) {
+    const request = ui.calls.find(c => c.command === command);
+    assert.equal(request.storage,'blocks');
+    assert.equal(request.mount, undefined);
+    assert.equal(request.confirmed, undefined);
+  }
+  assert.ok(!ui.calls.some(c => c.command === 'choose_folder'));
 });
 
-test('Windows 重建中断后只允许继续同一目标，保留挂载路径', async () => {
+test('Windows 重建无需挂载，中断后只允许继续同一目标', async () => {
   const ui = desktop([share('A',[])], 'Win32');
   const el = ui.byId;
   let pending, kind = 'files', picks = 0;
@@ -2087,7 +2105,7 @@ test('Windows 重建中断后只允许继续同一目标，保留挂载路径', 
   ui.core.invoke = async (cmd,args) => {
     if (cmd === 'choose_folder') { picks++; return 'D:/view'; }
     if (cmd === 'index_sizes') return [0,0];
-    if (cmd === 'explorer_view') return {automatic: !pending && kind === 'files', path: pending || kind === 'blocks' ? 'D:/view' : 'D:/work'};
+    if (cmd === 'explorer_view') return {automatic: !pending && kind === 'files', path: pending || kind === 'blocks' ? null : 'D:/work'};
     if (cmd === 'storage_options') return {kind, rebuilding:pending, supports_blocks:true, block_store:kind==='blocks'};
     if (cmd === 'rebuild_storage') {
       requests.push(args);
@@ -2105,8 +2123,9 @@ test('Windows 重建中断后只允许继续同一目标，保留挂载路径', 
   await el('layoutApply').listeners.click();
   assert.equal(requests.length,2);
   assert.ok(requests.every(r => r.target === 'blocks' && r.confirmed && r.id===requests[0].id));
-  assert.equal(picks,1);
+  assert.equal(picks,0);
   assert.equal(el('repoStorageKind').value, 'blocks');
+  assert.equal(el('explorerEnable').hidden,false);
   assert.equal(el('explorerDisable').hidden,true);
   assert.match(el('historyMethod').textContent,/有变化的分块/);
 });
@@ -2470,4 +2489,61 @@ test('SFTP 服务仅向所选仓库提交公钥和共享目录，关闭后允许
   await el('sftpToggle').listeners.click();
   assert.equal(request.change.writable,true);
   assert.equal(el('sftpWritable').checked,true);
+});
+
+test('删除仓库需要明确确认，并绑定显示的仓库和路径', async () => {
+  const ui = desktop([share('A', []),share('B', [])], 'Win32');
+  const el = ui.byId;
+  const repo = ui.state.repos[1];
+  ui.askDeleteRepository(repo.id);
+  assert.equal(el('removalPaths').textContent,repo.localPath);
+  assert.match(el('removalWarning').textContent,/历史版本.*回收站/);
+  el('removalCancel').onclick();
+  await el('removalConfirm').onclick();
+  assert.ok(!ui.calls.some(c => c.command === 'delete_repository'));
+  ui.askDeleteRepository(repo.id);
+  repo.directory = 'moved';
+  await el('removalConfirm').onclick();
+  assert.ok(!ui.calls.some(c => c.command === 'delete_repository'));
+  el('deleteRepository').listeners.click();
+  await el('removalConfirm').onclick();
+  assert.deepEqual(ui.calls.filter(c=>c.command === 'delete_repository'),
+    [{command:'delete_repository',id:'A',directory:'A',confirmed:true}]);
+});
+
+test('同步根注销列出路径，批量清理跳过活动、有效和无法核实的入口', async () => {
+  const rows = [
+    {id:'active',path:'D:/managed',visible:true},
+    {id:'hidden',path:'D:/hidden',visible:false,unmanaged:true,removable:true,missing:false},
+    {id:'busy',path:'D:/busy',visible:true,unmanaged:true,error:'正在使用'},
+    {id:'unverified',path:'D:/uncertain',unmanaged:true,error:'身份不明',missing:true},
+    ...['old1','old2'].map(id=>({id,path:'D:/'+id,unmanaged:true,removable:true,missing:true})),
+  ];
+  const ui = desktop([], 'Win32');
+  const el = ui.byId;
+  const calls = [], errors = [];
+  const ctx = {state:{repos:[],settingsScope:'app'}, byId:el,document:ui.document,
+    notices:{error:(...args)=>errors.push(args)},
+    async invoke(command, args) {
+      if (command === 'navigation_entries') return structuredClone(rows);
+      assert.equal(command,'unregister_navigation');
+      calls.push({...args});
+      if (args.id==='old1') throw Error('目录状态已变化');
+    }};
+  runInNewContext(appSource.slice(appSource.indexOf('let navigationRequest'), appSource.indexOf('function openAppSettings()')),ctx);
+  await ctx.loadNavigation();
+  const other = el('otherRootList').children;
+  assert.equal(other[1].children.length,1);
+  assert.equal(other[2].children.length,1);
+  other[0].children.at(-1).onclick();
+  assert.equal(el('removalPaths').textContent,'D:/hidden');
+  assert.match(el('removalWarning').textContent,/占位文件/);
+  assert.equal(calls.length,0);
+  await el('removalConfirm').onclick();
+  assert.deepEqual(calls,[{id:'hidden',path:'D:/hidden',missing:false}]);
+  el('cleanMissingRoots').onclick();
+  assert.equal(el('removalPaths').textContent,'D:/old1\nD:/old2');
+  await el('removalConfirm').onclick();
+  assert.deepEqual(calls.map(c=>c.id),['hidden','old1','old2']);
+  assert.match(errors[0][1],/old1.*目录状态已变化/);
 });

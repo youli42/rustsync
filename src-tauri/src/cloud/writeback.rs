@@ -115,7 +115,7 @@ impl Connection {
         Ok(())
     }
 
-    pub(super) fn flush_edits(&self, repo: &Repository) -> Result<()> {
+    pub(super) fn flush_edits(&self, repo: &Repository, dehydrate: bool) -> Result<()> {
         if repo.folder.pending_storage().map_err(message)?.is_some() {
             return Err("重建尚未完成，请先继续重建".into());
         }
@@ -169,7 +169,9 @@ impl Connection {
         // Read it once for this scan, before repairing individual identities.
         let moves = repo.folder.view_moves().map_err(message)?;
         for (relative, path, meta) in files {
-            if let Err(error) = self.save_view_file(repo, &path, &relative, &meta, &moves) {
+            if let Err(error) =
+                self.save_view_file(repo, &path, &relative, &meta, &moves, dehydrate)
+            {
                 issue.get_or_insert_with(|| format!("{relative} · {error}"));
             }
         }
@@ -265,6 +267,7 @@ impl Connection {
         relative: &str,
         meta: &fs::Metadata,
         moves: &BTreeMap<String, (String, String)>,
+        dehydrate: bool,
     ) -> Result<()> {
         let placeholder = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
         let mut pinned = false;
@@ -356,7 +359,7 @@ impl Connection {
                 )
                 .map_err(message)?;
             }
-            if !pinned && file.metadata().map_err(message)?.len() > 0 {
+            if dehydrate && !pinned && file.metadata().map_err(message)?.len() > 0 {
                 CfDehydratePlaceholder(handle, 0, -1, CF_DEHYDRATE_FLAG_NONE, None)
                     .map_err(message)?;
             }

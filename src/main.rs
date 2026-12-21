@@ -40,7 +40,7 @@ enum Command {
         #[arg(long)]
         permanent: bool,
     },
-    /// Synchronize once, optionally joining with an RS3 invitation on stdin.
+    /// Synchronize once, optionally joining with an RS4 invitation on stdin.
     Sync {
         directory: PathBuf,
         #[arg(long)]
@@ -75,7 +75,7 @@ fn existing(device: &Receiver, directory: &std::path::Path) -> Result<(FolderRep
 }
 
 async fn join(folder: &FolderReplica) -> Result<String> {
-    eprintln!("Enter an RS3 repository invitation:");
+    eprintln!("Enter an RS4 repository invitation:");
     let mut invitation = String::new();
     std::io::stdin().read_line(&mut invitation)?;
     folder.join_repository(&invitation).await

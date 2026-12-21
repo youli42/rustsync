@@ -60,7 +60,7 @@ pub(crate) enum Operation {
         #[arg(long)]
         selective: bool,
     },
-    /// Read the RS3 invitation from stdin.
+    /// Read the RS4 invitation from stdin.
     Join {
         directory: String,
         #[arg(long)]

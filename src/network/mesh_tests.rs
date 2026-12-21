@@ -18,6 +18,42 @@ async fn wait_route(node: &Receiver, share: ShareId, other: &Receiver) {
     .unwrap();
 }
 
+// A route can still point through the departing publisher. Each relay also
+// validates its path to the sender, so a one-way route cannot establish QUIC.
+// A restarted node can learn routes before its mesh endpoint has been bound.
+async fn wait_chain(share: ShareId, nodes: [&Receiver; 4]) {
+    let endpoints = nodes.map(id);
+    let ids = endpoints.map(|id| id.to_string());
+    let scope = presence::share_label(share);
+    until(|| {
+        nodes.iter().enumerate().all(|(i, node)| {
+            let status = node.network_status();
+            if (i == 0 || i == 3)
+                && node
+                    .direct_peers
+                    .presence
+                    .target(share, endpoints[3 - i])
+                    .is_none()
+            {
+                return false;
+            }
+            let matches = |dest: usize| {
+                status.routes.iter().any(|route| {
+                    route.share == scope
+                        && route.peer == ids[dest]
+                        && if dest < i {
+                            route.path.iter().eq(ids[dest..i].iter().rev())
+                        } else {
+                            route.path == ids[i + 1..=dest]
+                        }
+                })
+            };
+            (i == 0 || matches(0)) && (i == 3 || matches(3))
+        })
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn offline_creator_chain() {
     let temp = tempdir().unwrap();
@@ -43,13 +79,13 @@ async fn offline_creator_chain() {
     }
     assert_eq!(fs::read(d.get("body").await.unwrap()).unwrap(), bytes);
     fs::write(folder.join("latest"), b"new revision").unwrap();
-    d.sync(&pairing).await.unwrap();
+    assert_eq!(d.sync(&pairing).await.unwrap(), 2);
     origin.stop().await.unwrap();
     restrict(&a, &[&b]);
     restrict(&b, &[&a, &c]);
     restrict(&c, &[&b, &d]);
     restrict(&d, &[&c]);
-    wait_route(&a, share, &d).await;
+    wait_chain(share, [&a, &b, &c, &d]).await;
     assert!(a.direct_peers.presence.target([77; 32], id(&d)).is_none());
     assert_eq!(a.sync(&pairing).await.unwrap(), 2);
     let (peer, replica) = Catalog::open(&a.state)
@@ -100,7 +136,7 @@ async fn offline_creator_chain() {
     let cli = Receiver::open(&a.state).unwrap();
     restrict(&cli, &[&b]);
     let session = cli.join_saved_network().await.unwrap().unwrap();
-    wait_route(&cli, share, &d).await;
+    wait_chain(share, [&cli, &b, &c, &d]).await;
     assert_eq!(fs::read(cli.get("body").await.unwrap()).unwrap(), bytes);
     session.stop().await.unwrap();
     assert_eq!(fs::read(b.get("body").await.unwrap()).unwrap(), bytes);

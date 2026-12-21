@@ -5,7 +5,90 @@ use crate::{StorageKind, blocks};
 use rusqlite::OptionalExtension;
 use std::io::{Seek, Write};
 
+fn restore_resident(root: &Dir, directory: &Path, entry: &FileEntry, source: File) -> Result<()> {
+    crate::network::prepare_target(root, Path::new(&entry.path))?;
+    let (mut tmp, _) = temporary_slot(root, directory, "staging")?;
+    blocks::copy_checked(source, tmp.as_file_mut(), &entry.hash, entry.size)?;
+    apply_times(tmp.as_file(), entry)?;
+    tmp.as_file_mut().sync_all()?;
+    tmp.persist_noclobber(directory.join(&entry.path))?;
+    Ok(())
+}
+
 impl FolderReplica {
+    /// Only the registered folder can authorize removing its own private state.
+    pub fn check_removal(&self, pairing: &str) -> Result<()> {
+        let state = self.directory.join(METADATA);
+        ensure!(
+            state == self.receiver.state
+                && self.directory.canonicalize()? == self.directory
+                && state.symlink_metadata()?.is_dir()
+                && state.canonicalize()? == state
+                && state.join("index.sqlite3").symlink_metadata()?.is_file(),
+            "仓库目录已变化"
+        );
+        ensure!(
+            self.repository_pairing()?.as_deref() == Some(pairing),
+            "仓库身份已变化"
+        );
+        ensure!(self.pending_storage()?.is_none(), "请先完成存储重建");
+        for entry in fs::read_dir(state)? {
+            ensure!(
+                !entry?
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("pending-delete-"),
+                "请先保全回收站暂存文件"
+            );
+        }
+        Ok(())
+    }
+
+    /// The caller has stopped serving and holds the repository management locks.
+    /// Restore only resident heads, without rewriting the history being discarded.
+    pub fn stage_removal(&self, pairing: &str) -> Result<PathBuf> {
+        self.check_removal(pairing)?;
+        let state = &self.receiver.state;
+        let _replication =
+            Catalog::try_lock_replication(state).context("仓库仍在传输，请稍后重试")?;
+        let _sync = Catalog::lock_sync(state)?;
+        self.check_removal(pairing)?;
+        if self.storage_kind()? == Some(StorageKind::Blocks) {
+            let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+            let cat = Catalog::open(state)?;
+            for path in cat.member_view()?.trees().keys() {
+                directories_sync::ensure_directory(&root, path)?;
+            }
+            for (path, hash) in cat.resident_files()? {
+                let (_, entry) = cat.lookup(&path)?;
+                ensure!(hash == entry.hash, "「{path}」本机版本与索引不一致");
+                if hash_file(&root, &path)?.is_none() {
+                    let source =
+                        crate::catalog::local_body(state, &entry, Some(StorageKind::Blocks))?
+                            .with_context(|| format!("无法还原「{path}」"))?;
+                    restore_resident(&root, &self.directory, &entry, source)?;
+                }
+                ensure!(
+                    hash_file(&root, &path)?.as_ref() == Some(&hash),
+                    "「{path}」与本机分块版本冲突，已保留双方"
+                );
+            }
+        }
+        self.check_removal(pairing)?;
+        // A failed preference write can restore the whole directory by rename.
+        let slot = tempfile::Builder::new()
+            .prefix(".RustSync-removing-")
+            .tempdir_in(&self.directory)?;
+        let staged = slot.path().join(METADATA);
+        // Windows prohibits renaming a parent of open lock files. The app
+        // still holds its sync and policy locks, with serving already stopped.
+        #[cfg(windows)]
+        drop((_sync, _replication));
+        fs::rename(state, &staged).context("无法移出仓库元数据，请关闭占用文件的程序")?;
+        let _ = slot.keep();
+        Ok(staged)
+    }
+
     pub fn storage_kind(&self) -> Result<Option<StorageKind>> {
         Ok(Storage::load(&self.receiver.state)?.kind)
     }
@@ -190,12 +273,7 @@ impl FolderReplica {
                 }
                 StorageKind::Files => {
                     if file.is_none() {
-                        crate::network::prepare_target(&root, Path::new(&entry.path))?;
-                        let (mut tmp, _) = temporary_slot(&root, &self.directory, "staging")?;
-                        blocks::copy_checked(source, tmp.as_file_mut(), &entry.hash, entry.size)?;
-                        apply_times(tmp.as_file(), entry)?;
-                        tmp.as_file_mut().sync_all()?;
-                        tmp.persist_noclobber(self.directory.join(&entry.path))?;
+                        restore_resident(&root, &self.directory, entry, source)?;
                     }
                     ensure!(
                         hash_file(&root, &entry.path)?.as_ref() == Some(&entry.hash),

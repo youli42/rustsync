@@ -117,10 +117,10 @@ fn manifest(db: &Connection, id: i64) -> Result<Manifest> {
 
 fn read_object(db: &Connection, hash: &str, size: i64, out: impl Write) -> Result<()> {
     let mut stmt = db.prepare_cached(
-        "SELECT chunk,data,seq FROM object_parts
+        "SELECT chunk,blocks.size,seq FROM object_parts
         LEFT JOIN blocks ON chunk=blocks.hash WHERE object=?1 ORDER BY seq",
     )?;
-    blocks::read_parts(stmt.query([hash])?, hash, size, out)
+    blocks::read_parts(db, stmt.query([hash])?, hash, size, out)
 }
 
 pub(crate) fn verify(db: &Connection, report: &mut blocks::IntegrityReport) -> Result<()> {
@@ -561,7 +561,7 @@ pub fn rescue(directory: &Path, id: i64) -> Result<i64> {
     let hash = folder::hash_file(&slot, "original")?.context("暂存文件不可用")?;
     if hash == old_hash {
         // Never release the last verified copy until the rebuilt manifest
-        // has committed. A failed rebuild rolls back all chunk replacements.
+        // has committed. A failed rebuild leaves the original manifest intact.
         if read_object(&db, &hash, size, io::sink()).is_err() {
             let mut db = blocks::open(&state)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -572,6 +572,7 @@ pub fn rescue(directory: &Path, id: i64) -> Result<i64> {
             read_object(&tx, &hash, size, io::sink())?;
             blocks::gc(&tx)?;
             tx.commit()?;
+            blocks::files::cleanup(&db)?;
         }
         drop(slot);
         finish_pending(&state, id)?;
@@ -648,7 +649,7 @@ pub fn remove(directory: &Path, id: i64) -> Result<()> {
     );
     remove_record(&tx, id)?;
     tx.commit()?;
-    Ok(())
+    blocks::files::cleanup(&db)
 }
 
 fn remove_record(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
@@ -880,7 +881,10 @@ mod tests {
         let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
         db.pragma_update(None, "max_page_count", pages)?;
         fs::write(dir.join("a"), b"new edit")?;
-        fs::write(dir.join("b"), vec![7; 300_000])?;
+        // Fill metadata pages with distinct chunk references, independent of body storage.
+        let mut bytes = vec![0; 6 * 1024 * 1024];
+        blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+        fs::write(dir.join("b"), &bytes)?;
         let mut files = Manifest::new();
         scan(&root, "", &mut files)?;
         let err = commit_manifest(&mut db, &root, files, false, None).unwrap_err();
@@ -893,6 +897,14 @@ mod tests {
         assert!(storage_error(err).to_string().contains("空间不足"));
         drop(db);
         assert_eq!(list(dir, false, None)?.items.len(), 1);
+        let hash = blake3::hash(b"new edit").to_string();
+        assert!(
+            !state
+                .join("blocks")
+                .join(&hash[..2])
+                .join(&hash[2..])
+                .exists()
+        );
         let report = blocks::verify(dir)?;
         assert_eq!(
             (
@@ -904,7 +916,7 @@ mod tests {
             (1, 1, 0, 0)
         );
         assert_eq!(fs::read(dir.join("a"))?, b"new edit");
-        assert_eq!(fs::metadata(dir.join("b"))?.len(), 300_000);
+        assert_eq!(fs::metadata(dir.join("b"))?.len(), bytes.len() as u64);
         create(dir)?;
         let recovered = dir.join(recover(dir, original)?);
         assert_eq!(fs::read(recovered.join("a"))?, b"stable");
@@ -1014,7 +1026,9 @@ mod tests {
     fn corrupt_backup_never_discards_the_only_intact_copy() -> Result<()> {
         let (dir, state, root, id, hash) = setup()?;
         detach(&state, &root, "file", &hash, id)?;
-        blocks::open(&state)?.execute("UPDATE blocks SET data=x'ff'", [])?;
+        let chunk = state.join("blocks").join(&hash[..2]).join(&hash[2..]);
+        fs::write(&chunk, [255])?;
+        assert_eq!(blocks::verify(dir.path())?.damaged, 1);
         assert!(finish_pending(&state, id).is_err());
         assert!(remove(dir.path(), id).is_err());
         let staged = state.join(pending_name(id)).join("original");
@@ -1023,8 +1037,12 @@ mod tests {
         db.execute_batch("CREATE TRIGGER fail_repair BEFORE INSERT ON object_parts BEGIN SELECT RAISE(ABORT,'write failed'); END;")?;
         assert!(rescue(dir.path(), id).is_err());
         assert_eq!(fs::read(&staged)?, b"first");
-        assert_eq!(blocks::verify(dir.path())?.damaged, 1);
+        // The manifest rolled back, but its original hash now has a verified body.
+        assert_eq!(fs::read(&chunk)?, b"first");
+        assert_eq!(blocks::verify(dir.path())?.damaged, 0);
         db.execute_batch("DROP TRIGGER fail_repair")?;
+        fs::remove_file(&chunk)?;
+        assert_eq!(blocks::verify(dir.path())?.damaged, 1);
         assert_eq!(rescue(dir.path(), id)?, id);
         assert!(!staged.exists());
         assert_eq!(blocks::verify(dir.path())?.damaged, 0);

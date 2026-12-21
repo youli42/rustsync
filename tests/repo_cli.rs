@@ -47,7 +47,7 @@ fn start(root: &Path, name: &str, invitation: Option<&str>) -> (PeerProcess, Str
         .unwrap()
         .expect("no invitation")
         .unwrap();
-    assert!(code.starts_with("RS3-"));
+    assert!(code.starts_with("RS4-"));
     (peer, code)
 }
 

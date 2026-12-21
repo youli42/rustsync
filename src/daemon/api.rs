@@ -308,7 +308,7 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
                 arg!("directory"),
                 arg!("mode"),
                 arg!("storage"),
-                arg!("mount")
+                arg!("confirmed")
             ))
             .await?
         ),
@@ -489,7 +489,6 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
                 State(d),
                 arg!("id"),
                 arg!("target"),
-                arg!("mount"),
                 arg!("confirmed")
             ))
             .await?
@@ -523,13 +522,22 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
                 arg!("directory"),
                 arg!("mode"),
                 arg!("storage"),
-                arg!("mount")
+                arg!("confirmed")
             ))
             .await?
         ),
         "get_share_code" => {
             json!(Box::pin(get_share_code(State(d), arg!("id"), arg!("kind"))).await?)
         }
+        "delete_repository" => json!(
+            Box::pin(delete_repository(
+                State(d),
+                arg!("id"),
+                arg!("directory"),
+                arg!("confirmed")
+            ))
+            .await?
+        ),
         "stop_share" => {
             json!(Box::pin(stop_share(State(d), arg!("id"), arg!("pendingOnly"))).await?)
         }

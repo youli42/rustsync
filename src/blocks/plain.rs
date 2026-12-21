@@ -5,21 +5,21 @@ use chrono::Local;
 use std::{fs, io, path::PathBuf};
 use tempfile::NamedTempFile;
 
-fn state(db: &Connection) -> Result<PathBuf> {
+pub(super) fn state(db: &Connection) -> Result<PathBuf> {
     Ok(Path::new(db.path().context("缺少版本库路径")?)
         .parent()
         .context("版本库路径无效")?
         .canonicalize()?)
 }
 
-fn checked_dir(root: &Path, part: &str) -> Result<PathBuf> {
+pub(super) fn checked_dir(root: &Path, part: &str) -> Result<PathBuf> {
     let dir = root.join(part);
     if !dir.try_exists()? {
         fs::create_dir(&dir)?;
     }
     ensure!(
         dir.symlink_metadata()?.is_dir() && dir.canonicalize()? == dir,
-        "历史目录已重定向"
+        "存储目录已重定向"
     );
     Ok(dir)
 }
@@ -344,6 +344,7 @@ pub(crate) fn convert_history(db: &mut Connection, packed: bool) -> Result<()> {
 // Filesystem deletion happens only after the database commits. A crash leaves
 // a retryable queue, never a live version whose payload has been unlinked.
 pub(super) fn cleanup(db: &Connection) -> Result<()> {
+    files::cleanup(db)?;
     let pending = db
         .prepare("SELECT name,hash FROM expired_plain")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?

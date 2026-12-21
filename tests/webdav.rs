@@ -121,6 +121,8 @@ impl Fixture {
             body.len()
         );
         stream.write_all(request.as_bytes()).await?;
+        // TLS may buffer the tail of a large PUT even after write_all succeeds.
+        stream.flush().await?;
         let mut out = Vec::new();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -265,6 +267,7 @@ async fn scoped_access_revocation_and_disk_conflicts() -> Result<()> {
     f.send("GET /team/added", "", "", 200).await?;
     let mut stream = f.connect().await?;
     stream.write_all(format!("PUT /doc.txt HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {write}\r\nContent-Length: 8\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",f.addr).as_bytes()).await?;
+    stream.flush().await?;
     let mut buf = [0; 25];
     stream.read_exact(&mut buf).await?;
     assert_eq!(&buf, b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -272,6 +275,7 @@ async fn scoped_access_revocation_and_disk_conflicts() -> Result<()> {
         name: "editor".into(),
     })?;
     stream.write_all(b"revoked!").await?;
+    stream.flush().await?;
     stream.read_exact(&mut buf).await?;
     assert!(buf.starts_with(b"HTTP/1.1 403"));
     f.request(&write, "GET /doc.txt", "", "", 401).await?;
@@ -354,12 +358,14 @@ async fn failed_save_restart_and_stale_upload() -> Result<()> {
     f.send("GET /team/doc.txt", "", "", 200).await?;
     let mut stream = f.connect().await?;
     stream.write_all(format!("PUT /team/doc.txt HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {}\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",f.addr,f.admin).as_bytes()).await?;
+    stream.flush().await?;
     let mut buf = [0; 25];
     stream.read_exact(&mut buf).await?;
     assert_eq!(&buf, b"HTTP/1.1 100 Continue\r\n\r\n");
     f.send("DELETE /team/doc.txt", "", "", 204).await?;
     f.send("PUT /team/doc.txt", "", "first", 201).await?;
     stream.write_all(b"stale").await?;
+    stream.flush().await?;
     stream.read_exact(&mut buf).await?;
     assert!(buf.starts_with(b"HTTP/1.1 409"));
     assert_eq!(fs::read(f.repo.0.directory.join("team/doc.txt"))?, b"first");
@@ -384,6 +390,7 @@ async fn packed_ranges_and_interrupted_upload() -> Result<()> {
         .await?;
     let mut stream = f.connect().await?;
     stream.write_all(format!("PUT /big.bin HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {}\r\nContent-Length: 20\r\nConnection: close\r\n\r\nshort",f.addr,f.admin).as_bytes()).await?;
+    stream.flush().await?;
     stream.shutdown().await?;
     let mut ignored = Vec::new();
     let _ = stream.read_to_end(&mut ignored).await;

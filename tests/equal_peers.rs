@@ -122,66 +122,19 @@ async fn permanent_code_joins_through_either_surviving_member() -> anyhow::Resul
     let sb = fb.serve();
     let sc = fc.serve();
     let permanent = fa.share_code(ShareCodeKind::Permanent).await?;
-    let decode = |code: &str| -> anyhow::Result<serde_json::Value> {
-        let compressed = URL_SAFE_NO_PAD.decode(&code[4..])?;
-        Ok(serde_json::from_reader(flate2::read::ZlibDecoder::new(
-            compressed.as_slice(),
-        ))?)
-    };
-    let payload = decode(&permanent)?;
-    assert_eq!(payload["members"].as_array().unwrap().len(), 2);
-    let from_b = decode(&fb.share_code(ShareCodeKind::Permanent).await?)?;
-    assert_eq!(payload["token"], from_b["token"]);
-    let temporary = decode(&fa.share_code(ShareCodeKind::Temporary).await?)?;
-    assert_eq!(temporary["members"].as_array().unwrap().len(), 2);
-    assert!(temporary.get("temporary").is_some() && temporary.get("permanent").is_none());
-    assert_ne!(
-        temporary["token"],
-        decode(&fa.share_code(ShareCodeKind::Temporary).await?)?["token"]
-    );
-    for field in [
-        "issued_at",
-        "nonce",
-        "token",
-        "members",
-        "mode",
-        "permanent",
-    ] {
-        let mut forged = temporary.clone();
-        match field {
-            "issued_at" => forged["temporary"]["window"][field] = serde_json::json!(1),
-            "nonce" => {
-                forged["temporary"]["window"][field][0] = serde_json::json!(
-                    temporary["temporary"]["window"][field][0].as_u64().unwrap() ^ 1
-                )
-            }
-            "members" => forged[field] = serde_json::json!([]),
-            "mode" => forged[field] = serde_json::json!("selective"),
-            _ => forged[field] = payload[field].clone(),
+    let temporary = fa.share_code(ShareCodeKind::Temporary).await?;
+    assert_ne!(temporary, fa.share_code(ShareCodeKind::Temporary).await?);
+    for code in [&permanent, &temporary] {
+        assert!(code.len() <= 512);
+        let bytes = URL_SAFE_NO_PAD.decode(&code[4..])?;
+        for index in [0, 32, 64, bytes.len() - 65, bytes.len() - 1] {
+            let mut forged = bytes.clone();
+            forged[index] ^= 1;
+            let bad = format!("RS4-{}", URL_SAFE_NO_PAD.encode(forged));
+            assert!(Receiver::repository_invitation_id(&bad).is_err());
+            assert!(fd.join_repository(&bad).await.is_err());
+            assert!(fd.repository_pairing()?.is_none());
         }
-        let code = format!(
-            "RS3-{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged)?)
-        );
-        assert!(Receiver::repository_invitation_id(&code).is_err());
-        assert!(fd.join_repository(&code).await.is_err());
-        assert!(fd.repository_pairing()?.is_none());
-    }
-    assert_ne!(temporary["token"], payload["token"]);
-    for field in ["token", "members", "mode"] {
-        let mut forged = payload.clone();
-        forged[field] = match field {
-            "token" => temporary["token"].clone(),
-            "members" => serde_json::json!([]),
-            _ => serde_json::json!("selective"),
-        };
-        let code = format!(
-            "RS3-{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged)?)
-        );
-        assert!(Receiver::repository_invitation_id(&code).is_err());
-        assert!(fd.join_repository(&code).await.is_err());
-        assert!(fd.repository_pairing()?.is_none());
     }
     // A is offline and B is reachable but has paused this share. C alone
     // must be enough for both the initial index and the file body.
@@ -244,11 +197,9 @@ async fn resume_on_a_different_peer_after_receiver_restart() -> anyhow::Result<(
     drop((sb, c));
     let _again = fa.serve();
     let db = rusqlite::Connection::open(&file)?;
-    let saved: i64 = db.query_row(
-        "SELECT coalesce(sum(length(data)),0) FROM incoming",
-        [],
-        |row| row.get(0),
-    )?;
+    let saved: i64 = db.query_row("SELECT coalesce(sum(size),0) FROM incoming", [], |row| {
+        row.get(0)
+    })?;
     assert!(saved > 0 && saved < bytes.len() as i64);
     let (restarted, folder) = device(root, "c");
     let received = folder.download("movie").await?;
@@ -278,11 +229,11 @@ async fn repository_entry_points_reject_old_codes_and_unrelated_device_keys() ->
     let pairing = folder.create_repository().await?;
     let _reg = folder.serve();
     let code = folder.share_code(ShareCodeKind::Temporary).await?;
-    assert!(code.starts_with("RS3-"));
+    assert!(code.starts_with("RS4-"));
     let target = FolderReplica::open(&b, &dst)?;
     assert!(
         target
-            .join_repository(&code.replacen("RS3-", "RS1-", 1))
+            .join_repository(&code.replacen("RS4-", "RS1-", 1))
             .await
             .is_err()
     );

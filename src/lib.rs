@@ -1329,8 +1329,12 @@ impl Receiver {
     ) -> Result<(network::Peer, Vec<catalog::FileEntry>, PeerSync)> {
         let connection = connection.trim();
         let (peer, mut hosts, token) = if let Some(code) = share_code::decode(connection)? {
-            if let Some(route) = code.inviter {
-                self.enroll_via_member(code.peer, route, code.credential, code.members)
+            if code.peer.is_repository() {
+                self.join_with_hints(code.peer, code.hints, code.credential)
+                    .await?;
+                (code.peer, code.hosts, None)
+            } else if let Some(route) = code.inviter {
+                self.enroll_via_member(code.peer, route, code.credential)
                     .await?;
                 (code.peer, code.hosts, None)
             } else {

@@ -455,19 +455,16 @@ impl Window {
             [version],
             |row| row.get::<_, bool>(0),
         )? {
-            // Upgrade pre-existing block stores once, with no temporary file.
+            // Rebuild a missing index directly from verified chunks.
             let mut index = BlockIndex::default();
             let mut stmt = tx.prepare(
-                "SELECT data FROM parts JOIN blocks USING(hash) WHERE version=?1 ORDER BY seq",
+                "SELECT hash,blocks.size FROM parts JOIN blocks USING(hash) WHERE version=?1 ORDER BY seq",
             )?;
             let mut rows = stmt.query([version])?;
             while let Some(row) = rows.next()? {
-                let bytes = row.get_ref(0)?.as_blob().context("missing source block")?;
-                ensure!(
-                    !bytes.is_empty() && bytes.len() <= 262144,
-                    "invalid source block"
-                );
-                index.push(bytes);
+                let bytes =
+                    crate::blocks::files::read(&tx, &row.get::<_, String>(0)?, row.get(1)?)?;
+                index.push(&bytes);
             }
             index.store(&tx, version, entry)?;
         }
@@ -489,7 +486,7 @@ impl Window {
             .context("missing range start")?;
         let mut data = Vec::with_capacity((end - begin) as usize);
         {
-            let mut stmt=tx.prepare("SELECT hash,data,seq FROM parts JOIN blocks USING(hash) WHERE version=?1 AND seq>=?2 ORDER BY seq")?;
+            let mut stmt=tx.prepare("SELECT hash,blocks.size,seq FROM parts JOIN blocks USING(hash) WHERE version=?1 AND seq>=?2 ORDER BY seq")?;
             let mut rows = stmt.query(params![version, seq as i64])?;
             for (i, start) in starts.iter().enumerate().skip(seq) {
                 let start = u64::from_le_bytes(*start);
@@ -497,13 +494,9 @@ impl Window {
                     break;
                 }
                 let row = rows.next()?.context("missing source block")?;
-                let bytes = row.get_ref(1)?.as_blob().context("invalid source block")?;
-                ensure!(
-                    row.get::<_, i64>(2)? == i as i64
-                        && bytes.len() <= 262144
-                        && blake3::hash(bytes).to_hex().as_str() == row.get::<_, String>(0)?,
-                    "corrupt source block"
-                );
+                let bytes =
+                    crate::blocks::files::read(&tx, &row.get::<_, String>(0)?, row.get(1)?)?;
+                ensure!(row.get::<_, i64>(2)? == i as i64, "corrupt source block");
                 let skip = begin.saturating_sub(start) as usize;
                 let limit = bytes.len().min((end - start) as usize);
                 ensure!(skip < limit, "bad block offset");

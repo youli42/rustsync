@@ -149,6 +149,8 @@ pub struct Row {
     preferred_visible: Option<bool>,
     error: Option<String>,
     unmanaged: bool,
+    removable: bool,
+    missing: bool,
 }
 
 #[tauri::command]
@@ -180,29 +182,104 @@ pub async fn navigation_entries(desktop: tauri::State<'_, Desktop>) -> Result<Ve
             preferred_visible: Some(!prefs.hidden_roots.contains(id)),
             error,
             unmanaged: false,
+            removable: false,
+            missing: false,
         });
     }
-    rows.extend(other.into_iter().map(|(id, entry)| {
-        Row {
-            path: entry
-                .as_ref()
-                .map(|e| e.path.clone())
-                .unwrap_or_else(|_| id.clone().into()),
-            id,
-            visible: entry.as_ref().ok().map(|e| e.visible),
-            preferred_visible: None,
-            error: entry.err(),
-            unmanaged: true,
-        }
-    }));
+    let managed = managed_paths(&prefs);
+    drop(prefs);
+    drop(repos);
+    rows.extend(other_rows(other, &managed)?);
     Ok(rows)
+}
+
+fn managed_paths(prefs: &crate::Preferences) -> Vec<PathBuf> {
+    prefs
+        .repositories
+        .values()
+        .map(|c| &c.directory)
+        .chain(prefs.pending.values().map(|j| &j.directory))
+        .chain(prefs.cloud_roots.values())
+        .cloned()
+        .collect()
+}
+
+// The shell namespace can outlive a missing folder. WinRT also knows about
+// registrations for which Explorer has no usable navigation entry.
+fn registrations() -> Result<BTreeMap<String, Result<PathBuf>>> {
+    let prefix = format!("RustSync!{}!", user_sid().map_err(message)?);
+    let mut result = BTreeMap::new();
+    let roots = StorageProviderSyncRootManager::GetCurrentSyncRoots().map_err(message)?;
+    for index in 0..roots.Size().map_err(message)? {
+        let Ok(info) = roots.GetAt(index) else {
+            continue;
+        };
+        let Ok(id) = info.Id() else { continue };
+        let id = id.to_string_lossy();
+        if id.starts_with(&prefix) {
+            result.insert(
+                id,
+                info.Path()
+                    .and_then(|p| p.Path())
+                    .map(|p| PathBuf::from(p.to_os_string()))
+                    .map_err(message),
+            );
+        }
+    }
+    Ok(result)
+}
+
+fn other_rows(mut other: Entries, managed: &[PathBuf]) -> Result<Vec<Row>> {
+    let _apt = Apartment::enter()?;
+    let mut roots = registrations()?;
+    for path in managed {
+        roots.remove(&root_id(path)?.to_string_lossy());
+    }
+    for (id, entry) in &other {
+        roots
+            .entry(id.clone())
+            .or_insert_with(|| entry.as_ref().map(|e| e.path.clone()).map_err(Clone::clone));
+    }
+    Ok(roots
+        .into_iter()
+        .map(|(id, registered)| {
+            let entry = other.remove(&id).transpose();
+            let visible = entry
+                .as_ref()
+                .ok()
+                .and_then(|e| e.as_ref().map(|e| e.visible));
+            let path = registered
+                .as_ref()
+                .ok()
+                .cloned()
+                .or_else(|| entry.as_ref().ok()?.as_ref().map(|e| e.path.clone()))
+                .unwrap_or_default();
+            let status = entry.and_then(|e| {
+                if let Some(e) = e {
+                    checked(Ok(e), &path)?;
+                }
+                let root = other_root(&id, &path, managed)?;
+                inspect_disconnected(&root)
+            });
+            Row {
+                id,
+                path,
+                visible,
+                preferred_visible: None,
+                unmanaged: true,
+                removable: status.is_ok(),
+                missing: matches!(status, Ok(true)),
+                error: status.err(),
+            }
+        })
+        .collect())
 }
 
 // Explorer stores a display path, while older registrations may have used
 // the canonical extended path to derive their ID. Neither needs to exist.
 fn other_root(id: &str, path: &Path, managed: &[PathBuf]) -> Result<PathBuf> {
     let display = shell_path(path)?.to_string_lossy();
-    if !path.is_absolute() || managed.iter().any(|p| same_path(p, path)) {
+    if !path.is_absolute() || managed.iter().any(|p| overlap(p, path)) {
         return Err("请在当前仓库设置中调整导航栏入口".into());
     }
     for root in [
@@ -249,6 +326,86 @@ fn require_disconnected(root: &Path) -> Result<()> {
     }
 }
 
+// Only a genuinely missing folder qualifies for batch cleanup. An offline
+// volume, inaccessible directory or redirected path cannot establish this.
+fn inspect_disconnected(root: &Path) -> Result<bool> {
+    let missing = match root.symlink_metadata() {
+        Ok(meta) => {
+            if !meta.is_dir()
+                || meta.is_symlink()
+                || !same_path(&root.canonicalize().map_err(message)?, root)
+            {
+                return Err("目录已重定向或类型已改变".into());
+            }
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let volume = root.ancestors().last().ok_or("无法确认存储盘")?;
+            if !volume.is_dir() {
+                return Err("存储盘离线，无法核实目录".into());
+            }
+            true
+        }
+        Err(e) => return Err(message(e)),
+    };
+    require_disconnected(root)?;
+    if !missing {
+        let marker = blake3::hash(root_id(root)?.to_string_lossy().as_bytes());
+        if root_policy(&shell_path(root)?, &marker)?.is_none() {
+            return Err("无法核实 RustSync 同步根身份".into());
+        }
+    }
+    Ok(missing)
+}
+
+#[tauri::command]
+pub async fn unregister_navigation(
+    desktop: tauri::State<'_, Desktop>,
+    id: String,
+    path: PathBuf,
+    missing: bool,
+) -> Result<()> {
+    let _change = desktop.folder_changes.lock().await;
+    let managed = managed_paths(&desktop.preferences.lock().unwrap());
+    tauri::async_runtime::spawn_blocking(move || {
+        let _apt = Apartment::enter()?;
+        let root = other_root(&id, &path, &managed)?;
+        unregister_saved(&root, Some(missing))
+    })
+    .await
+    .map_err(message)?
+}
+
+// Re-read ownership and state while holding the same cross-process lock
+// used by registration. A stale UI result cannot authorize a different root.
+pub(super) fn unregister_saved(root: &Path, expected_missing: Option<bool>) -> Result<()> {
+    let key = root_id(root)?;
+    let _guard = RootChange::acquire(&key)?;
+    let id = key.to_string_lossy();
+    let entry = entries()?
+        .remove(&id)
+        .map(|e| checked(e, root))
+        .transpose()?;
+    let registered = registrations()?.remove(&id);
+    match registered {
+        Some(Ok(path)) if !same_path(root, &path) => return Err("注册路径已变化，请刷新".into()),
+        Some(Ok(_)) => (),
+        _ if entry.is_some() => (),
+        None if expected_missing.is_none() => return Ok(()),
+        _ => return Err("未找到可核实的同步根，请刷新".into()),
+    }
+    let missing = inspect_disconnected(root)?;
+    if expected_missing.is_some_and(|expected| expected != missing) {
+        return Err("目录状态已变化，请刷新后重试".into());
+    }
+    unregister_locked(&key, root)
+}
+
+pub(super) fn unregister_locked(key: &HSTRING, root: &Path) -> Result<()> {
+    require_disconnected(root)?;
+    StorageProviderSyncRootManager::Unregister(key).map_err(message)
+}
+
 #[tauri::command]
 pub async fn set_other_navigation(
     desktop: tauri::State<'_, Desktop>,
@@ -257,16 +414,7 @@ pub async fn set_other_navigation(
     visible: bool,
 ) -> Result<()> {
     let _change = desktop.folder_changes.lock().await;
-    let managed: Vec<_> = {
-        let prefs = desktop.preferences.lock().unwrap();
-        prefs
-            .repositories
-            .values()
-            .map(|c| &c.directory)
-            .chain(prefs.cloud_roots.values())
-            .cloned()
-            .collect()
-    };
+    let managed = managed_paths(&desktop.preferences.lock().unwrap());
     tauri::async_runtime::spawn_blocking(move || update_other(&id, &path, &managed, visible))
         .await
         .map_err(message)?
@@ -639,4 +787,67 @@ fn cleanup_retries_only_unfinished_steps() {
     )
     .unwrap();
     assert!(roots.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "registers an isolated Windows sync root"]
+fn unregister_hidden_root_preserves_local_files() -> Result<()> {
+    let _apt = Apartment::enter()?;
+    let tmp = tempfile::tempdir().map_err(message)?;
+    let dir = tmp.path().canonicalize().map_err(message)?;
+    let roots = TestRoots::default();
+    assert!(register_policy(
+        &dir,
+        "cleanup",
+        true,
+        StorageProviderHydrationPolicy::Partial,
+        false
+    )?);
+    roots.track(&dir)?;
+    let id = root_id(&dir)?.to_string_lossy();
+    let path = target(&dir)?.path;
+    fs::write(dir.join("local"), b"keep").map_err(message)?;
+    update_other(&id, &path, &[], false)?;
+    let rows = other_rows(entries()?, &[])?;
+    let row = rows.iter().find(|r| r.id == id).unwrap();
+    assert!(row.removable && !row.missing, "{:?}", row.error);
+    assert_eq!(row.visible, Some(false));
+    assert!(unregister_saved(&dir, Some(true)).is_err());
+    unregister_saved(&dir, Some(false))?;
+    roots.released(&dir)?;
+    assert_eq!(fs::read(dir.join("local")).unwrap(), b"keep");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "registers an isolated Windows sync root"]
+fn unregister_missing_directory() -> Result<()> {
+    let _apt = Apartment::enter()?;
+    let tmp = tempfile::tempdir().map_err(message)?;
+    let dir = tmp.path().canonicalize().map_err(message)?.join("missing");
+    fs::create_dir(&dir).map_err(message)?;
+    let roots = TestRoots::default();
+    assert!(register_policy(
+        &dir,
+        "portable",
+        true,
+        StorageProviderHydrationPolicy::Partial,
+        false
+    )?);
+    roots.track(&dir)?;
+    let id = root_id(&dir)?.to_string_lossy();
+    fs::remove_dir(&dir).map_err(message)?;
+    let result = (|| {
+        let rows = other_rows(entries()?, &[])?;
+        let row = rows.iter().find(|r| r.id == id).ok_or("丢失注册记录")?;
+        if !row.removable || !row.missing {
+            return Err(format!("未识别失效目录 {:?}", row.error));
+        }
+        unregister_saved(&dir, Some(true))
+    })();
+    fs::create_dir(&dir).map_err(message)?;
+    result?;
+    roots.released(&dir)
 }

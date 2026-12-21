@@ -357,6 +357,8 @@ pub fn run() {
             #[cfg(windows)]
             cloud::navigation::set_other_navigation,
             #[cfg(windows)]
+            cloud::navigation::unregister_navigation,
+            #[cfg(windows)]
             cloud::resolve_explorer_deletes,
             device_id,
             watch_direct_peers,
@@ -422,6 +424,7 @@ pub fn run() {
             imports::incoming_files,
             get_share_code,
             start_share,
+            delete_repository,
             stop_share
         ])
         .run(tauri::generate_context!())
@@ -477,7 +480,7 @@ mod tests {
                     None,
                 )
             };
-            assert!(add("RS3-invalid".into(), directory.clone()).await.is_err());
+            assert!(add("RS4-invalid".into(), directory.clone()).await.is_err());
             assert!(!settings_path.exists());
             let id =
                 tokio::time::timeout(Duration::from_secs(2), add(code.clone(), directory.clone()))

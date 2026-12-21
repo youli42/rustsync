@@ -186,7 +186,7 @@ fn working_tree_roundtrip() {
             .register_folder(id.clone(), peer, pairing)
             .await
             .unwrap();
-        super::super::finish_creation(&desktop, &id, Some(StorageKind::Files), None)
+        super::super::finish_creation(&desktop, &id, Some(StorageKind::Files))
             .await
             .unwrap();
         let repo = desktop.repository(&id).await.unwrap();
@@ -415,7 +415,7 @@ fn working_tree_roundtrip() {
         assert!(repo.cloud.status.lock().unwrap().1.is_some());
         assert_ne!(inspect(&local).PinState, CF_PIN_STATE_UNPINNED);
         assert_eq!(fs::read(&local).unwrap(), b"paused edit");
-        stop(&desktop, &id).await.unwrap();
+        stop(&desktop, &id, &repo, false).await.unwrap();
         assert_eq!(fs::read(&local).unwrap(), b"paused edit");
         assert_eq!(fs::read(work.join("moved.txt")).unwrap(), b"atomic save");
     });
@@ -646,6 +646,7 @@ fn explorer_settings() {
         fs::remove_file(view.join("foreign.txt")).unwrap();
         let status = action("enable", Some(view.clone())).await.unwrap();
         assert!(status.connected);
+        assert!(navigation::unregister_saved(&view, Some(false)).is_err());
         drop(repo.cloud.gate.lock().await);
         let status = action("status", None).await.unwrap();
         assert_eq!(status.error, None);
@@ -851,19 +852,16 @@ fn explorer_settings() {
         let view = root.join("packed");
         fs::create_dir(&view).unwrap();
         let offline = view.join("offline.txt");
-        switch(&desktop, &id, StorageKind::Blocks, Some(view.clone()))
-            .await
-            .unwrap();
+        switch(&desktop, &id, StorageKind::Blocks).await.unwrap();
+        assert!(action("status", None).await.unwrap().path.is_none());
+        action("enable", Some(view.clone())).await.unwrap();
         drop(repo.cloud.gate.lock().await);
-        assert!(action("disable", None).await.is_err());
         assert!(!work.join("offline.txt").exists());
         fs::write(&offline, "new data").unwrap();
         // Interrupt extraction after the core records the pending layout.
         let obstruction = work.join("offline.txt");
         fs::create_dir(&obstruction).unwrap();
-        let interrupted = switch(&desktop, &id, StorageKind::Files, None)
-            .await
-            .unwrap_err();
+        let interrupted = switch(&desktop, &id, StorageKind::Files).await.unwrap_err();
         assert_eq!(
             repo.folder.pending_storage().unwrap(),
             Some(StorageKind::Files),
@@ -872,9 +870,7 @@ fn explorer_settings() {
         fs::remove_dir(&obstruction).unwrap();
         drop(repo.cloud.connection.lock().unwrap().take());
         assert!(action("forget", None).await.is_err());
-        let blocked = switch(&desktop, &id, StorageKind::Files, None)
-            .await
-            .unwrap_err();
+        let blocked = switch(&desktop, &id, StorageKind::Files).await.unwrap_err();
         assert!(blocked.contains("重连原挂载"), "{blocked}");
         assert_eq!(
             repo.folder.storage_kind().unwrap(),
@@ -889,9 +885,7 @@ fn explorer_settings() {
         drop(repo.cloud.gate.lock().await);
         let held = repo.cloud.connection.lock().unwrap().clone().unwrap();
         // A busy mount prevents cleanup after conversion, not the conversion itself.
-        let error = switch(&desktop, &id, StorageKind::Files, None)
-            .await
-            .unwrap_err();
+        let error = switch(&desktop, &id, StorageKind::Files).await.unwrap_err();
         assert!(error.contains("存储已转换"), "{error}");
         assert_eq!(
             repo.folder.storage_kind().unwrap(),
@@ -902,7 +896,7 @@ fn explorer_settings() {
         drop(held);
         let saved = settings();
         assert!(
-            switch(&desktop, &id, StorageKind::Files, None)
+            switch(&desktop, &id, StorageKind::Files)
                 .await
                 .unwrap_err()
                 .contains("存储已转换")
@@ -925,7 +919,7 @@ fn explorer_settings() {
         assert_eq!(fs::read(work.join("offline.txt")).unwrap(), b"new data");
         drop(repo.cloud.gate.lock().await);
         assert!(action("status", None).await.unwrap().automatic);
-        stop(&desktop, &id).await.unwrap();
+        stop(&desktop, &id, &repo, false).await.unwrap();
         assert!(settings().cloud_roots.is_empty());
         repo.cloud.test_roots.finish().unwrap();
         desktop.repositories.lock().await.remove(&id);
@@ -946,7 +940,7 @@ fn explorer_settings() {
         assert!(!navigation::pinned(
             &root_id(&work).unwrap().to_string_lossy()
         ));
-        stop(&desktop, &id).await.unwrap();
+        stop(&desktop, &id, &restored, false).await.unwrap();
         restored.cloud.test_roots.finish().unwrap();
     });
 }
@@ -1359,4 +1353,237 @@ fn root_changes_are_exclusive_across_processes() {
     assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
     drop(guard);
     RootChange::acquire_for(&id, 0).unwrap();
+}
+
+#[test]
+fn only_existing_content_requires_conversion_consent() {
+    use crate::validate_creation;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let packed = Some(StorageKind::Blocks);
+    validate_creation(dir, packed, None).unwrap();
+    fs::create_dir(dir.join(".RustSync")).unwrap();
+    validate_creation(dir, packed, None).unwrap();
+    fs::write(dir.join("doc"), b"keep").unwrap();
+    assert_eq!(
+        validate_creation(dir, packed, None).unwrap_err(),
+        "BLOCK_CONVERSION_REQUIRED"
+    );
+    validate_creation(dir, packed, Some(true)).unwrap();
+    validate_creation(dir, Some(StorageKind::Files), None).unwrap();
+    assert_eq!(fs::read(dir.join("doc")).unwrap(), b"keep");
+}
+
+#[test]
+fn stop_unmounted_blocks_preserves_storage() {
+    stop_blocks(false, false);
+}
+
+#[test]
+#[ignore = "registers a temporary Windows Cloud Files sync root"]
+fn stop_mounted_blocks_imports_last_edit() {
+    stop_blocks(true, false);
+}
+
+#[test]
+#[ignore = "registers a temporary Windows Cloud Files sync root"]
+fn delete_mounted_blocks_keeps_files_and_unregisters() {
+    stop_blocks(true, true);
+}
+
+fn stop_blocks(mount: bool, delete: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let work = base.join("work");
+    let state = base.join("state");
+    let view = base.join("view");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("doc.txt"), b"original").unwrap();
+    let _apt = Apartment::enter().unwrap();
+    tauri::async_runtime::block_on(async {
+        let device = Receiver::open_device(&state).unwrap();
+        let folder = FolderReplica::open(&device, &work).unwrap();
+        folder.initialize_files().unwrap();
+        let pairing = folder.create_repository().await.unwrap();
+        let id = Receiver::repository_id(&pairing).unwrap();
+        let desktop = Desktop {
+            settings_path: state.join("desktop.json"),
+            preferences: Default::default(),
+            listener: Default::default(),
+            repositories: Default::default(),
+            folder_changes: Default::default(),
+            startup: tokio::sync::watch::channel(None).0,
+        };
+        desktop
+            .register_folder(id.clone(), folder, pairing)
+            .await
+            .unwrap();
+        crate::finish_creation(&desktop, &id, Some(StorageKind::Blocks))
+            .await
+            .unwrap();
+        let repo = desktop.repository(&id).await.unwrap();
+        assert!(repo.cloud.connection.lock().unwrap().is_none());
+        assert!(!work.join("doc.txt").exists());
+        if mount {
+            fs::create_dir(&view).unwrap();
+            handle_action(&desktop, id.clone(), "enable".into(), Some(view.clone()))
+                .await
+                .unwrap();
+            drop(repo.cloud.gate.lock().await);
+            assert_eq!(fs::read(view.join("doc.txt")).unwrap(), b"original");
+            fs::write(view.join("doc.txt"), b"intermediate").unwrap();
+            let detached = handle_action(&desktop, id.clone(), "disable".into(), None)
+                .await
+                .unwrap();
+            assert!(detached.path.is_none() && !detached.connected);
+            assert!(!repo.paused());
+            assert_eq!(fs::read(view.join("doc.txt")).unwrap(), b"intermediate");
+            let second = base.join("another-view");
+            fs::create_dir(&second).unwrap();
+            handle_action(&desktop, id.clone(), "enable".into(), Some(second.clone()))
+                .await
+                .unwrap();
+            drop(repo.cloud.gate.lock().await);
+            assert_eq!(fs::read(second.join("doc.txt")).unwrap(), b"intermediate");
+            fs::write(second.join("doc.txt"), b"last edit").unwrap();
+        }
+        crate::remove_local(&desktop, id.clone(), false, delete.then(|| work.clone()))
+            .await
+            .unwrap();
+        assert!(desktop.repository(&id).await.is_err());
+        assert!(repo.paused());
+        assert!(repo.cloud.connection.lock().unwrap().is_none());
+        assert!(desktop.preferences.lock().unwrap().cloud_roots.is_empty());
+        if delete {
+            assert!(!work.join(".RustSync").exists());
+            assert_eq!(fs::read(work.join("doc.txt")).unwrap(), b"last edit");
+            assert_eq!(
+                fs::read(base.join("another-view/doc.txt")).unwrap(),
+                b"last edit"
+            );
+            repo.cloud.test_roots.finish().unwrap();
+            return;
+        }
+        assert_eq!(
+            repo.folder.storage_kind().unwrap(),
+            Some(StorageKind::Blocks)
+        );
+        assert!(!work.join("doc.txt").exists());
+        assert_eq!(rustsync::blocks::verify(&work).unwrap().damaged, 0);
+        let expected = if mount {
+            b"last edit" as &[u8]
+        } else {
+            b"original"
+        };
+        let index = repo.folder.cloud_index().unwrap().unwrap();
+        assert_eq!(
+            index.files[0].content_hash,
+            blake3::hash(expected).to_string()
+        );
+        if mount {
+            assert_eq!(
+                fs::read(base.join("another-view/doc.txt")).unwrap(),
+                expected
+            );
+            repo.cloud.test_roots.finish().unwrap();
+        }
+        repo.folder.rebuild_storage(StorageKind::Files).unwrap();
+        assert_eq!(fs::read(work.join("doc.txt")).unwrap(), expected);
+    });
+}
+
+#[test]
+fn remove_local_packed_repository_preserves_files_and_rejects_stale_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let work = base.join("work");
+    let state = base.join("state");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("doc.txt"), b"original").unwrap();
+    tauri::async_runtime::block_on(async {
+        let device = Receiver::open_device(&state).unwrap();
+        let folder = FolderReplica::open(&device, &work).unwrap();
+        folder.initialize_files().unwrap();
+        let pairing = folder.create_repository().await.unwrap();
+        let id = Receiver::repository_id(&pairing).unwrap();
+        let desktop = Desktop {
+            settings_path: state.join("desktop.json"),
+            preferences: Default::default(),
+            listener: Default::default(),
+            repositories: Default::default(),
+            folder_changes: Default::default(),
+            startup: tokio::sync::watch::channel(None).0,
+        };
+        desktop
+            .register_folder(id.clone(), folder, pairing)
+            .await
+            .unwrap();
+        crate::finish_creation(&desktop, &id, Some(StorageKind::Blocks))
+            .await
+            .unwrap();
+        let delete = |path| crate::remove_local(&desktop, id.clone(), false, Some(path));
+        assert!(delete(base.clone()).await.is_err());
+        assert!(!desktop.repository(&id).await.unwrap().paused());
+        fs::write(work.join("doc.txt"), b"conflict").unwrap();
+        assert!(delete(work.clone()).await.is_err());
+        assert!(work.join(".RustSync").is_dir());
+        assert_eq!(fs::read(work.join("doc.txt")).unwrap(), b"conflict");
+        assert!(desktop.repository(&id).await.unwrap().paused());
+        fs::rename(work.join("doc.txt"), work.join("extra.txt")).unwrap();
+        delete(work.clone()).await.unwrap();
+        assert!(!work.join(".RustSync").exists());
+        assert_eq!(fs::read(work.join("doc.txt")).unwrap(), b"original");
+        assert_eq!(fs::read(work.join("extra.txt")).unwrap(), b"conflict");
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 2);
+        assert!(desktop.repository(&id).await.is_err());
+        assert!(desktop.preferences.lock().unwrap().repositories.is_empty());
+    });
+}
+
+#[test]
+#[ignore = "registers a temporary Windows Cloud Files sync root"]
+fn delete_plain_repository_preserves_working_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let work = base.join("work");
+    let state = base.join("state");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("doc.txt"), b"keep").unwrap();
+    let _apt = Apartment::enter().unwrap();
+    tauri::async_runtime::block_on(async {
+        let device = Receiver::open_device(&state).unwrap();
+        let folder = FolderReplica::open(&device, &work).unwrap();
+        folder.initialize_files().unwrap();
+        let pairing = folder.create_repository().await.unwrap();
+        let id = Receiver::repository_id(&pairing).unwrap();
+        let desktop = Desktop {
+            settings_path: state.join("desktop.json"),
+            preferences: Default::default(),
+            listener: Default::default(),
+            repositories: Default::default(),
+            folder_changes: Default::default(),
+            startup: tokio::sync::watch::channel(None).0,
+        };
+        desktop
+            .register_folder(id.clone(), folder, pairing)
+            .await
+            .unwrap();
+        crate::finish_creation(&desktop, &id, Some(StorageKind::Files))
+            .await
+            .unwrap();
+        let repo = desktop.repository(&id).await.unwrap();
+        drop(repo.cloud.gate.lock().await);
+        assert!(repo.cloud.connection.lock().unwrap().is_some());
+        navigation::update(&desktop, id.clone(), false)
+            .await
+            .unwrap();
+        crate::remove_local(&desktop, id.clone(), false, Some(work.clone()))
+            .await
+            .unwrap();
+        assert!(desktop.preferences.lock().unwrap().hidden_roots.is_empty());
+        assert_eq!(fs::read(work.join("doc.txt")).unwrap(), b"keep");
+        assert!(!work.join(".RustSync").exists());
+        assert!(desktop.repository(&id).await.is_err());
+        repo.cloud.test_roots.finish().unwrap();
+    });
 }

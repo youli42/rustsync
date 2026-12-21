@@ -408,6 +408,9 @@
                   </button>
                   <button type="button" data-on-click="openRepoSettings('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="settings" class="w-3.5 h-3.5"></i>仓库设置
+                  </button>
+                  <button type="button" data-on-click="askDeleteRepository('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-rose-700 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-slate-800">
+                    <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>删除本机仓库
                   </button>`}
                 </div>
               </details>

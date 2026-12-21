@@ -95,6 +95,10 @@ pub(super) async fn start_listener(
     {
         discovery::listen(&mut discovery, router, &identity, bound);
     }
+    *direct_peers.advertised.write().unwrap() = Some(Addresses {
+        address: addr,
+        alternatives: local_hosts.iter().take(16).cloned().collect(),
+    });
     let worker = tokio::spawn(async move {
         accept_requests(endpoint, service, direct_peers, identity, stop).await;
         discovery.shutdown().await;

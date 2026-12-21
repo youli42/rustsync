@@ -187,14 +187,13 @@ async fn corrupt_last_file_rolls_back_whole_trash_batch_before_publish() -> Resu
     repo.rebuild_storage(StorageKind::Blocks)?;
     let reports = BTreeMap::from([("a".into(), hash("first")), ("z".into(), hash("last"))]);
     let tickets = repo.observe_view_deletes(&view, &reports)?;
-    let db = rusqlite::Connection::open(work.join(".RustSync/blocks.sqlite3"))?;
-    assert_eq!(
-        db.execute(
-            "UPDATE blocks SET data=?1 WHERE hash=?2",
-            rusqlite::params![b"lost", hash("last")]
-        )?,
-        1
-    );
+    let digest = hash("last");
+    let chunk = work
+        .join(".RustSync/blocks")
+        .join(&digest[..2])
+        .join(&digest[2..]);
+    assert_eq!(fs::read(&chunk)?, b"last");
+    fs::write(&chunk, b"lost")?;
     assert!(
         repo.resolve_view_deletes(&view, &tickets, true)
             .await
@@ -203,10 +202,7 @@ async fn corrupt_last_file_rolls_back_whole_trash_batch_before_publish() -> Resu
     assert_eq!(repo.view_deletes()?, tickets);
     assert_eq!(repo.index()?.unwrap().files.len(), 2);
     assert!(snapshots::list(&work, true, None)?.items.is_empty());
-    db.execute(
-        "UPDATE blocks SET data=?1 WHERE hash=?2",
-        rusqlite::params![b"last", hash("last")],
-    )?;
+    fs::write(&chunk, b"last")?;
     repo.resolve_view_deletes(&view, &tickets, true).await?;
     assert!(repo.index()?.unwrap().files.is_empty());
     assert_eq!(snapshots::list(&work, true, None)?.items.len(), 2);

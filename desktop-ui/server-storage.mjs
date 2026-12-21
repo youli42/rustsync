@@ -47,7 +47,8 @@ export function serverStorage(initial, invoke, reload) {
       preview.textContent = join(base, input.value.trim());
     };
     input.addEventListener('input', update);
-    select.onchange = update;
+    // A different disk changes the destination even when the relative path is identical.
+    select.onchange = () => input.dispatchEvent(new Event('input'));
     input.form?.addEventListener('reset', () => queueMicrotask(update));
     pickers.set(command, {
       select,

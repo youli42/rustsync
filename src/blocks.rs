@@ -1,5 +1,5 @@
-//! Device-local version store. An ordered manifest and its chunks are
-//! committed together. Version IDs never get reused after retention cleanup.
+//! File bodies are published before committing their manifests.
+pub(crate) mod files;
 mod plain;
 mod review;
 use crate::{
@@ -41,6 +41,18 @@ pub struct BlockStats {
     pub versions: Vec<Version>,
 }
 
+fn check_format(db: &Connection) -> Result<()> {
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('blocks') WHERE name='data')",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "不支持旧版分块库，请使用原版本导出数据后新建仓库"
+    );
+    Ok(())
+}
+
 pub(crate) fn open(state: &Path) -> Result<Connection> {
     let file = state.join("blocks.sqlite3");
     if let Ok(m) = file.symlink_metadata() {
@@ -48,9 +60,18 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
     }
     let db = Connection::open(file)?;
     db.busy_timeout(Duration::from_secs(10))?;
+    check_format(&db)?;
     db.execute_batch("PRAGMA foreign_keys=ON;
-        CREATE TABLE IF NOT EXISTS blocks(hash TEXT PRIMARY KEY, data BLOB NOT NULL);
-        CREATE TABLE IF NOT EXISTS incoming(target TEXT,hash TEXT,data BLOB NOT NULL,updated INTEGER DEFAULT(unixepoch()),PRIMARY KEY(target,hash));
+        CREATE TABLE IF NOT EXISTS blocks(hash TEXT PRIMARY KEY, size INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS incoming(target TEXT,hash TEXT,size INTEGER NOT NULL,updated INTEGER DEFAULT(unixepoch()),PRIMARY KEY(target,hash));
+        CREATE INDEX IF NOT EXISTS incoming_hash ON incoming(hash);
+        CREATE TABLE IF NOT EXISTS expired_blocks(hash TEXT PRIMARY KEY);
+        CREATE TRIGGER IF NOT EXISTS retire_block AFTER DELETE ON blocks BEGIN
+            INSERT OR IGNORE INTO expired_blocks VALUES(OLD.hash);
+        END;
+        CREATE TRIGGER IF NOT EXISTS retire_incoming AFTER DELETE ON incoming BEGIN
+            INSERT OR IGNORE INTO expired_blocks VALUES(OLD.hash);
+        END;
         CREATE TABLE IF NOT EXISTS versions(
             id INTEGER PRIMARY KEY AUTOINCREMENT,path TEXT NOT NULL, hash TEXT NOT NULL,
             size INTEGER NOT NULL, recorded INTEGER NOT NULL, current INTEGER NOT NULL);
@@ -86,6 +107,7 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
             starts BLOB NOT NULL, plan BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS by_hash ON parts(hash);")?;
     db.execute_batch(include_str!("snapshots.sql"))?;
+    files::cleanup(&db)?;
     Ok(db)
 }
 
@@ -273,6 +295,7 @@ pub(crate) fn import(
 ) -> Result<()> {
     let mut hasher = blake3::Hasher::new();
     let mut size = 0u64;
+    let mut batch = files::Batch::default();
     for (seq, part) in StreamCDC::new(
         source.take(expected_size.saturating_add(1)),
         16384,
@@ -285,9 +308,10 @@ pub(crate) fn import(
         size += part.data.len() as u64;
         hasher.update(&part.data);
         let hash = blake3::hash(&part.data).to_hex().to_string();
+        batch.publish(tx, &hash, &part.data)?;
         tx.execute(
-            "INSERT INTO blocks VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET data=excluded.data WHERE blocks.data<>excluded.data",
-            params![hash, part.data],
+            "INSERT INTO blocks VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET size=excluded.size WHERE blocks.size<>excluded.size",
+            params![hash, part.data.len() as i64],
         )?;
         link(i64::try_from(seq)?, &hash, &part.data)?;
     }
@@ -531,12 +555,13 @@ pub(crate) fn read_version(db: &Connection, id: i64, out: impl Write) -> Result<
         return Ok(());
     }
     let mut stmt = db.prepare(
-        "SELECT hash,data,seq FROM parts LEFT JOIN blocks USING(hash) WHERE version=?1 ORDER BY seq",
+        "SELECT hash,blocks.size,seq FROM parts LEFT JOIN blocks USING(hash) WHERE version=?1 ORDER BY seq",
     )?;
-    read_parts(stmt.query([id])?, &hash, size, out)
+    read_parts(db, stmt.query([id])?, &hash, size, out)
 }
 
 pub(crate) fn read_parts(
+    db: &Connection,
     mut parts: rusqlite::Rows<'_>,
     hash: &str,
     size: i64,
@@ -548,13 +573,7 @@ pub(crate) fn read_parts(
     while let Some(row) = parts.next()? {
         ensure!(row.get::<_, i64>(2)? == seq, "分块清单序号不连续");
         seq += 1;
-        let data = row.get_ref(1)?.as_blob().context("数据块缺失")?;
-        ensure!(!data.is_empty() && data.len() <= 262144, "数据块长度异常");
-        let expected: String = row.get(0)?;
-        ensure!(
-            blake3::hash(data).to_hex().as_str() == expected,
-            "数据块校验失败"
-        );
+        let data = &files::read(db, &row.get::<_, String>(0)?, row.get(1)?)?;
         hasher.update(data);
         written += data.len() as u64;
         out.write_all(data)?;
@@ -591,6 +610,7 @@ pub fn verify(directory: &Path) -> Result<IntegrityReport> {
     let mut db = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(10))?;
     let tx = db.transaction()?;
+    check_format(&tx)?;
     let check: String = tx.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     ensure!(check == "ok", "分块库结构异常，{check}");
     let dangling: bool = tx.query_row(
@@ -663,7 +683,7 @@ fn stats(directory: &Path, history_only: bool, before: Option<i64>) -> Result<Bl
     let mut db = open(&state)?;
     let tx = db.transaction()?;
     let (blocks, stored_bytes) = tx.query_row(
-        "SELECT count(*),coalesce(sum(length(data)),0) +
+        "SELECT count(*),coalesce(sum(size),0) +
          (SELECT coalesce(sum(size),0) FROM versions JOIN plain_versions ON version=id WHERE name IS NOT NULL) FROM blocks",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),

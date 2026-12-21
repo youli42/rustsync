@@ -134,7 +134,17 @@ async fn verify_and_restore_shared_blocks_after_the_other_reference_is_deleted()
         "UPDATE parts SET seq=seq-10000 WHERE version=?1",
         [original.id],
     )?;
-    db.execute("UPDATE blocks SET data=zeroblob(length(data)) WHERE hash IN (SELECT hash FROM parts WHERE version=?1 LIMIT 1)",[original.id])?;
+    let hash: String = db.query_row(
+        "SELECT hash FROM parts WHERE version=?1 LIMIT 1",
+        [original.id],
+        |r| r.get(0),
+    )?;
+    fs::write(
+        dir.join(".RustSync/blocks")
+            .join(&hash[..2])
+            .join(&hash[2..]),
+        [0],
+    )?;
     let report = blocks::verify(dir)?;
     assert_eq!(report.damaged, 2);
     assert!(report.issues[0].contains("历史版本"));

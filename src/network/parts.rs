@@ -164,17 +164,16 @@ fn lookup(
     upload: bool,
 ) -> Result<Option<Vec<u8>>> {
     // Incoming uploads may reuse only blocks of live files, never private history.
-    let sql = "SELECT data FROM incoming WHERE target=?1 AND hash=?2
-        UNION ALL SELECT data FROM blocks WHERE hash=?2 AND (?3=0 OR EXISTS(
+    let sql = "SELECT size FROM incoming WHERE target=?1 AND hash=?2
+        UNION ALL SELECT size FROM blocks WHERE hash=?2 AND (?3=0 OR EXISTS(
         SELECT 1 FROM parts JOIN versions ON version=id WHERE parts.hash=?2 AND current=1)) LIMIT 1";
-    let data: Option<Vec<u8>> = db
+    let size: Option<u32> = db
         .query_row(sql, params![target, p.hash, upload], |r| r.get(0))
         .optional()?;
-    Ok(
-        data.filter(|bytes| {
-            bytes.len() == p.len && blake3::hash(bytes).to_hex().as_str() == p.hash
-        }),
-    )
+    if size != Some(p.len as u32) {
+        return Ok(None);
+    }
+    Ok(crate::blocks::files::read(db, &p.hash, p.len as u32).ok())
 }
 
 fn masks(
@@ -189,6 +188,7 @@ fn masks(
         "DELETE FROM incoming WHERE updated < unixepoch()-604800",
         [],
     )?;
+    crate::blocks::files::cleanup(&db)?;
     let mut masks = vec![vec![0; plan.len()]; count];
     let mut seen = BTreeSet::new();
     let mut next = 0;
@@ -229,11 +229,13 @@ async fn receive(
         batch.push((&p.hash, data));
         remaining -= 1;
         if batch.len() == 8 || remaining == 0 {
-            let tx = db.transaction()?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut publisher = crate::blocks::files::Batch::default();
             for (hash, data) in batch.drain(..) {
+                publisher.publish(&tx, hash, &data)?;
                 tx.execute(
-                    "INSERT OR REPLACE INTO incoming(target,hash,data) VALUES(?1,?2,?3)",
-                    params![target, hash, data],
+                    "INSERT OR REPLACE INTO incoming(target,hash,size) VALUES(?1,?2,?3)",
+                    params![target, hash, data.len() as i64],
                 )?;
             }
             tx.commit()?;
@@ -264,6 +266,7 @@ fn assemble(state: &Path, entry: &FileEntry, plan: &Plan, upload: bool) -> Resul
     );
     out.as_file().sync_all()?;
     db.execute("DELETE FROM incoming WHERE target=?1", [&entry.hash])?;
+    crate::blocks::files::cleanup(&db)?;
     Ok(out)
 }
 

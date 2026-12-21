@@ -11,6 +11,21 @@ fn pinned_manifests_dedup_restore_and_release_only_the_last_reference() -> Resul
     fs::write(dir.join("two"), "original")?;
     fs::write(dir.join("empty"), "")?;
     let first = snapshots::create(dir)?;
+    let hash = blake3::hash(b"original").to_string();
+    let chunk = dir
+        .join(".RustSync/blocks")
+        .join(&hash[..2])
+        .join(&hash[2..]);
+    assert_eq!(fs::read(&chunk)?, b"original");
+    let db = rusqlite::Connection::open(dir.join(".RustSync/blocks.sqlite3"))?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM pragma_table_info('blocks') WHERE name='data'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
     let second = snapshots::create(dir)?;
     let page = snapshots::list(dir, false, None)?;
     assert_eq!(page.items.len(), 2);
@@ -33,6 +48,7 @@ fn pinned_manifests_dedup_restore_and_release_only_the_last_reference() -> Resul
     assert_eq!(fs::read(dir.join("two"))?, b"new edits");
     snapshots::remove(dir, second)?;
     assert_eq!(blocks::inspect(dir)?.blocks, 0);
+    assert!(!chunk.exists());
     Ok(())
 }
 
@@ -44,7 +60,13 @@ fn corruption_does_not_publish_partial_tree_or_accept_bad_snapshots() -> Result<
     fs::write(dir.join("z"), "last")?;
     let id = snapshots::create(dir)?;
     let db = rusqlite::Connection::open(dir.join(".RustSync/blocks.sqlite3"))?;
-    db.execute("UPDATE blocks SET data=x'01' WHERE data=x'6c617374'", [])?;
+    let hash = blake3::hash(b"last").to_string();
+    fs::write(
+        dir.join(".RustSync/blocks")
+            .join(&hash[..2])
+            .join(&hash[2..]),
+        [1],
+    )?;
     assert!(snapshots::recover(dir, id).is_err());
     assert!(snapshots::create(dir).is_err());
     assert_eq!(snapshots::list(dir, false, None)?.items.len(), 1);
@@ -309,7 +331,13 @@ fn older_manifest_database_remains_readable_and_upgrade_never_reuses_corrupt_dat
     let second = snapshots::create(dir)?;
     assert_ne!(first, second);
     assert_eq!(snapshots::entries(dir, second, None)?[0].path, "doc");
-    db.execute("UPDATE blocks SET data=X'00'", [])?;
+    let hash = blake3::hash(b"document").to_string();
+    fs::write(
+        dir.join(".RustSync/blocks")
+            .join(&hash[..2])
+            .join(&hash[2..]),
+        [1],
+    )?;
     assert!(snapshots::create(dir).is_err());
     assert!(snapshots::recover(dir, second).is_err());
     assert_eq!(snapshots::list(dir, false, None)?.items.len(), 2);
