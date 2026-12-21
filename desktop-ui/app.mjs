@@ -1829,6 +1829,7 @@ async function openRepoSettings(repoId, historyPath = null) {
     if (storageView !== view) return;
     view.options = { ...view.options, ...options };
     displayStorageOptions(options);
+    renderRepoSettings();
     setStorageBusy(false);
     byId('storageSaveStatus').textContent = '';
   } catch (error) {
@@ -1941,10 +1942,19 @@ function renderRepoSettings() {
     : '暂停后保留仓库和本机文件。已开始的传输可能会先完成。';
   byId('forceSyncNow').disabled = repo.paused;
   byId('explorerRefresh').hidden = repo.paused;
-  const images = collectAllFiles(repo.files).filter(item => ['jpg', 'jpeg', 'png'].includes(item.ext));
+  const images = collectAllFiles(repo.files).filter(item => /^(jpe?g|jfif|png|gif|webp|bmp|ico|tiff?|qoi|pnm|ppm|pgm|pbm|pam)$/.test(item.ext));
   const previews = images.filter(item => item.hasPreview).length;
   const sizes = images.filter(item => item.meta['图片分辨率']).length;
-  const coverageText = `共 ${images.length} 张 JPEG / PNG 图片，已缓存 ${previews} 张缩略图、${sizes} 条尺寸记录。`;
+  const coverageText = `共 ${images.length} 张图片，已缓存 ${previews} 张缩略图、${sizes} 条尺寸记录。`;
+  const remote = images.filter(item => item.availability === 'cloud');
+  const ready = remote.filter(item => item.hasPreview).length;
+  byId('thumbCoverage').hidden = !remote.length || storageView?.id !== repo.backendId || !storageView.options?.thumbnails;
+  if (!byId('thumbCoverage').hidden) {
+    byId('thumbBar').max = remote.length;
+    byId('thumbBar').value = ready;
+    byId('thumbStatus').textContent = `未下载图片的缩略图已缓存 ${ready} / ${remote.length}（${Math.floor(100 * ready / remote.length)}%）` +
+      (ready === remote.length ? '' : `，还缺 ${remote.length - ready} 张`);
+  }
   if (byId('indexCoverage').textContent !== coverageText) {
     byId('indexCoverage').textContent = coverageText;
     if (storageView?.id === repo.backendId && storageView.options && !storageView.saving) {
@@ -2446,6 +2456,7 @@ async function saveStorage(view, options) {
   if (storageView !== view) return;
   view.options = { ...view.options, ...options };
   displayHistoryMethod(view.options);
+  renderRepoSettings();
   byId('storageSaveStatus').textContent = '已保存设置。';
   if (!byId('historyPanel').hidden) await showHistory(view);
   if (enabledIndex) return refreshIndex(view);

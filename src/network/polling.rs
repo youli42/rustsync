@@ -72,9 +72,8 @@ impl ReplicaClient<'_> {
         peer: Peer,
         hosts: &[String],
         view: &crate::changes::View,
-        images: bool,
         persistent: bool,
-    ) -> Result<(Vec<crate::changes::Change>, bool)> {
+    ) -> Result<(Vec<crate::changes::Change>, bool, Connection)> {
         let key = (self.replica.ticket.share, peer.id);
         let pool = &self.direct_peers.polls;
         let mut cached = persistent.then(|| pool.take(key)).flatten();
@@ -112,10 +111,7 @@ impl ReplicaClient<'_> {
                 }
             };
             let latency = started.elapsed();
-            if images {
-                let entries = Catalog::open(self.state)?.replica_index(key.0)?.1;
-                image_index::sync(&session.conn, self.state, &entries).await;
-            }
+            let conn = session.conn.clone();
             if persistent && let Some(health) = pool.0.lock().unwrap().get_mut(&key) {
                 health.failures = 0;
                 if !reused {
@@ -126,7 +122,7 @@ impl ReplicaClient<'_> {
                     ..session
                 });
             }
-            return Ok((edits, reused));
+            return Ok((edits, reused, conn));
         }
     }
 
@@ -134,7 +130,8 @@ impl ReplicaClient<'_> {
         &self,
         hosts: &[String],
         directory_only: bool,
-    ) -> Result<(Vec<crate::changes::Change>, crate::PeerSync)> {
+        merge: impl FnOnce(Vec<crate::changes::Change>) -> Result<Vec<FileEntry>>,
+    ) -> Result<(Vec<FileEntry>, crate::PeerSync)> {
         let active = self.group()?.connected();
         let mut targets = self.presence_targets(hosts.to_vec())?;
         let share = self.replica.ticket.share;
@@ -157,7 +154,7 @@ impl ReplicaClient<'_> {
             ..Default::default()
         };
         if targets.is_empty() {
-            return Ok((Vec::new(), report));
+            return Ok((merge(Vec::new())?, report));
         }
         let offset = (crate::storage::now() / 3000) as usize % targets.len();
         targets.rotate_left(offset);
@@ -166,37 +163,27 @@ impl ReplicaClient<'_> {
             Some(ep) => ep,
             None => endpoint(self.identity.clone(), None).await?,
         };
-        let poll = |target: Option<(Peer, Vec<String>)>, images: bool| {
+        let poll = |target: Option<(Peer, Vec<String>)>| {
             let ep = &ep;
             let view = &view;
             async move {
                 let (peer, hosts) = target?;
-                let result = self
-                    .poll_index(
-                        ep,
-                        peer,
-                        &hosts,
-                        view,
-                        images && !directory_only,
-                        persistent,
-                    )
-                    .await;
+                let result = self.poll_index(ep, peer, &hosts, view, persistent).await;
                 Some((peer.id, result))
             }
         };
         let mut targets = targets.into_iter();
         let (a, b, c) = tokio::join!(
-            poll(targets.next(), true),
-            poll(targets.next(), false),
-            poll(targets.next(), false)
+            poll(targets.next()),
+            poll(targets.next()),
+            poll(targets.next())
         );
-        if !persistent {
-            ep.close().await;
-        }
+        let mut sources = Vec::new();
         let mut changes = Vec::new();
         for (id, result) in [a, b, c].into_iter().flatten() {
             match result {
-                Ok((batch, reused)) => {
+                Ok((batch, reused, conn)) => {
+                    sources.push(conn);
                     report.succeeded += 1;
                     report.reused += usize::from(reused);
                     changes.extend(batch);
@@ -216,7 +203,18 @@ impl ReplicaClient<'_> {
                 }
             }
         }
-        Ok((changes, report))
+        // Use the merged, verified index, including paths first seen this poll.
+        // Each subsequent source is asked only for details still missing.
+        let entries = merge(changes);
+        if !directory_only && let Ok(entries) = &entries {
+            for conn in sources {
+                image_index::sync(&conn, self.state, entries).await;
+            }
+        }
+        if !persistent {
+            ep.close().await;
+        }
+        Ok((entries?, report))
     }
 }
 

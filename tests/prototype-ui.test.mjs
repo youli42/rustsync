@@ -1100,6 +1100,20 @@ test('历史按游标翻页，缩短保留期先确认，取消不写设置', as
   assert.equal(el('historyDays').disabled, false);
 });
 
+test('缩略图进度只统计未下载的图片，缺项和本机已有原图区分显示', async () => {
+  const ui = desktop([share('A', [
+    {path:'a.png', has_preview:true}, {path:'b.webp'}, {path:'c.jpg',local:true}, {path:'d.txt'}
+  ])]);
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd, args) => cmd === 'storage_options' ? {thumbnails:true}
+    : cmd === 'index_sizes' ? [0,0] : invoke(cmd, args);
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  assert.equal(ui.byId('thumbCoverage').hidden, false);
+  assert.equal(ui.byId('thumbBar').max, 2);
+  assert.equal(ui.byId('thumbBar').value, 1);
+  assert.match(ui.byId('thumbStatus').textContent, /50%.*还缺 1 张/);
+});
+
 test('索引开关保存完整配置，仅刷新索引，失败后恢复开关', async () => {
   const ui = desktop([share('A', [{path:'远端.png', dimensions:[2,3], has_preview:true}])]);
   const el = ui.byId;

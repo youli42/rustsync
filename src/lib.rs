@@ -1402,13 +1402,18 @@ impl Receiver {
                 peer.share.context("missing repository ID")?,
                 client.identity.public(),
             )?;
-            let (changes, peers) =
-                Box::pin(client.repository_changes(&predefined_hosts, directory_only)).await?;
-            let entries = if changes.is_empty() && host_override.is_none() {
-                catalog.replica_index(replica.ticket.share)?.1
-            } else {
-                catalog.save_index(peer, &[], host_override, Some(&replica), changes, false)?
-            };
+            let (entries, peers) = Box::pin(client.repository_changes(
+                &predefined_hosts,
+                directory_only,
+                |changes| {
+                    if changes.is_empty() && host_override.is_none() {
+                        Ok(catalog.replica_index(replica.ticket.share)?.1)
+                    } else {
+                        catalog.save_index(peer, &[], host_override, Some(&replica), changes, false)
+                    }
+                },
+            ))
+            .await?;
             if let Err(error) = catalog.collect_garbage(&self.state) {
                 eprintln!("Cache cleanup skipped: {error:#}");
             }

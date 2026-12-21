@@ -204,9 +204,24 @@ async fn fetch(conn: &Connection, state: &Path, entries: &[FileEntry]) -> Result
         }
     }
     // Keep both the request and response bounded even for long UTF-8 paths.
-    let progress = crate::index_task::Task::new(state, "同步图片索引", pending.len());
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let phase = if pending.iter().any(|(_, _, preview)| *preview) {
+        "向其他设备请求缩略图和图片索引"
+    } else {
+        "同步图片尺寸"
+    };
+    let progress = crate::index_task::Task::new(state, phase, pending.len());
     let mut offset = 0;
     while offset < pending.len() {
+        let current = catalog.load_storage()?.options;
+        if current.quality != options.quality
+            || current.thumbnails != options.thumbnails
+            || current.metadata != options.metadata
+        {
+            break;
+        }
         let mut count = PREVIEW_BATCH.min(pending.len() - offset);
         let query = loop {
             let query = Request::ImageIndex(

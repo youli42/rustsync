@@ -671,6 +671,10 @@
                   <div class="index-summary">
                     索引共占用 <strong id="indexTotalSizeLabel">—</strong>，其中数据库占用 <span id="indexMetaSizeText">—</span>。
                     <p id="indexCoverage"></p>
+                    <div id="thumbCoverage" hidden>
+                      <progress id="thumbBar" class="block mt-1 h-1.5 w-full accent-orange-500" aria-label="未下载图片的缩略图缓存进度"></progress>
+                      <p id="thumbStatus" role="status"></p>
+                    </div>
                   </div>
                   <div id="indexProgress" class="index-summary" hidden></div>
                   <label class="setting-toggle">
@@ -694,7 +698,7 @@
                     <input id="generateForPeers" class="switch" type="checkbox" role="switch" />
                   </label>
                 </div>
-                <p class="settings-help">文件名、大小和版本信息始终保留。JPEG、PNG 的额外索引优先从对端获取，缺失时由允许生成的设备提供。</p>
+                <p class="settings-help">图片索引优先从在线设备获取，无需下载原图。若仍有缺项，请在有原图的设备上开启“为其他设备按需生成索引”，再点“更新索引”。过大或损坏的图片可能无法生成缩略图。</p>
                 <p id="storageSaveStatus" role="status" class="settings-help"></p>
               </section>
 
