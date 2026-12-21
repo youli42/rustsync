@@ -249,6 +249,12 @@ pub(super) struct Mesh {
     endpoint: Option<Endpoint>,
 }
 
+impl Mesh {
+    fn has_route(&self, id: EndpointId) -> bool {
+        self.data.lock().unwrap().routes.contains_key(id.as_bytes())
+    }
+}
+
 pub(super) type Policy = Arc<Mutex<Budget>>;
 pub(super) struct Budget {
     enabled: bool,
@@ -502,6 +508,14 @@ impl Hub {
         }
     }
 
+    pub(crate) fn has_route(&self, share: ShareId, id: EndpointId) -> bool {
+        self.groups
+            .lock()
+            .unwrap()
+            .get(&share)
+            .is_some_and(|group| group.mesh.has_route(id))
+    }
+
     pub(crate) fn target(
         &self,
         share: ShareId,
@@ -510,14 +524,7 @@ impl Hub {
         let groups = self.groups.lock().unwrap();
         let group = groups.get(&share)?;
         let ep = group.mesh.endpoint.clone()?;
-        if !group
-            .mesh
-            .data
-            .lock()
-            .unwrap()
-            .routes
-            .contains_key(id.as_bytes())
-        {
+        if !group.mesh.has_route(id) {
             return None;
         }
         Some((

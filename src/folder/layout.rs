@@ -15,6 +15,36 @@ fn restore_resident(root: &Dir, directory: &Path, entry: &FileEntry, source: Fil
     Ok(())
 }
 
+fn check_slot(directory: &Path, slot: &Path) -> Result<()> {
+    ensure!(
+        slot.parent() == Some(directory)
+            && slot
+                .file_name()
+                .and_then(|v| v.to_str())
+                .and_then(|v| v.strip_prefix(".RustSync-removing-"))
+                .is_some_and(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+            && slot.symlink_metadata()?.is_dir()
+            && slot.canonicalize()? == slot,
+        "删除暂存路径异常"
+    );
+    Ok(())
+}
+
+fn check_identity(state: &Path, pairing: &str) -> Result<()> {
+    let index = state.join("index.sqlite3");
+    ensure!(
+        state.symlink_metadata()?.is_dir()
+            && state.canonicalize()? == state
+            && index.symlink_metadata()?.is_file(),
+        "仓库元数据路径异常"
+    );
+    let db =
+        rusqlite::Connection::open_with_flags(index, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let saved: String = db.query_row("SELECT peer FROM source", [], |row| row.get(0))?;
+    ensure!(saved == pairing, "仓库身份已变化");
+    Ok(())
+}
+
 impl FolderReplica {
     /// Only the registered folder can authorize removing its own private state.
     pub fn check_removal(&self, pairing: &str) -> Result<()> {
@@ -33,20 +63,27 @@ impl FolderReplica {
         );
         ensure!(self.pending_storage()?.is_none(), "请先完成存储重建");
         for entry in fs::read_dir(state)? {
-            ensure!(
-                !entry?
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("pending-delete-"),
-                "请先保全回收站暂存文件"
-            );
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("pending-release-") || name.starts_with("pending-delete-") {
+                // A failed rollback may have left the only copy of a late edit here.
+                // Empty release slots can survive a failed directory cleanup.
+                if name.starts_with("pending-release-")
+                    && entry.file_type()?.is_dir()
+                    && fs::read_dir(entry.path())?.next().is_none()
+                {
+                    continue;
+                }
+                anyhow::bail!("请先保全暂存文件：{}", entry.path().display());
+            }
         }
         Ok(())
     }
 
     /// The caller has stopped serving and holds the repository management locks.
     /// Restore only resident heads, without rewriting the history being discarded.
-    pub fn stage_removal(&self, pairing: &str) -> Result<PathBuf> {
+    pub fn stage_removal(&self, pairing: &str, slot: &Path) -> Result<()> {
         self.check_removal(pairing)?;
         let state = &self.receiver.state;
         let _replication =
@@ -75,18 +112,46 @@ impl FolderReplica {
             }
         }
         self.check_removal(pairing)?;
-        // A failed preference write can restore the whole directory by rename.
-        let slot = tempfile::Builder::new()
-            .prefix(".RustSync-removing-")
-            .tempdir_in(&self.directory)?;
-        let staged = slot.path().join(METADATA);
+        check_slot(&self.directory, slot)?;
+        ensure!(fs::read_dir(slot)?.next().is_none(), "暂存目录非空");
+        let staged = slot.join(METADATA);
         // Windows prohibits renaming a parent of open lock files. The app
         // still holds its sync and policy locks, with serving already stopped.
         #[cfg(windows)]
         drop((_sync, _replication));
         fs::rename(state, &staged).context("无法移出仓库元数据，请关闭占用文件的程序")?;
-        let _ = slot.keep();
-        Ok(staged)
+        Ok(())
+    }
+
+    /// The caller loads the exact staging directory and commit decision from
+    /// the same preferences file as the repository list. Never scan by prefix.
+    pub fn finish_removal(
+        directory: &Path,
+        slot: &Path,
+        pairing: &str,
+        committed: bool,
+    ) -> Result<()> {
+        ensure!(directory.canonicalize()? == directory, "仓库路径已改变");
+        let original = directory.join(METADATA);
+        let staged = slot.join(METADATA);
+        if slot.try_exists()? {
+            check_slot(directory, slot)?;
+            if staged.try_exists()? {
+                check_identity(&staged, pairing)?;
+                if committed {
+                    fs::remove_dir_all(&staged)?;
+                } else {
+                    ensure!(!original.try_exists()?, "原位置已有元数据，已保留暂存副本");
+                    fs::rename(&staged, &original)?;
+                }
+            }
+            // Only remove an empty slot. Never delete unrelated siblings.
+            fs::remove_dir(slot)?;
+        }
+        if !committed {
+            check_identity(&original, pairing)?;
+        }
+        Ok(())
     }
 
     pub fn storage_kind(&self) -> Result<Option<StorageKind>> {

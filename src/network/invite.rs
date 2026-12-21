@@ -36,21 +36,48 @@ pub(super) fn redeem(
     Ok(Response::Delegated(replica))
 }
 
+// Only on-wire repository hints are size constrained. A signed full route
+// from discovery or a publisher can contain DNS names and all 16 addresses.
+struct Destination {
+    peer: Peer,
+    hosts: Vec<String>,
+}
+
+impl Destination {
+    fn from_route(route: &Route) -> Self {
+        let addresses = &route.announcement.addresses;
+        Self {
+            peer: Peer {
+                id: route.ticket.member,
+                addr: addresses.address,
+                share: None,
+            },
+            hosts: addresses.alternatives.clone(),
+        }
+    }
+
+    fn from_hint(hint: Hint) -> Result<Self> {
+        Ok(Self {
+            peer: Peer {
+                id: EndpointId::from_bytes(&hint.id)?,
+                addr: hint.address,
+                share: None,
+            },
+            hosts: hint.alternatives.iter().map(ToString::to_string).collect(),
+        })
+    }
+}
+
 impl Receiver {
     async fn redeem_at(
         &self,
         ep: &Endpoint,
-        hint: &Hint,
+        destination: Destination,
         share: ShareId,
         credential: Credential,
     ) -> Result<(Peer, Response, Vec<String>)> {
-        let inviter = Peer {
-            id: EndpointId::from_bytes(&hint.id)?,
-            addr: hint.address,
-            share: None,
-        };
-        let hosts =
-            self.with_direct_hosts(hint.alternatives.iter().map(ToString::to_string).collect());
+        let inviter = destination.peer;
+        let hosts = self.with_direct_hosts(destination.hosts);
         let conn = transport::dial(ep, inviter, &hosts, &self.direct_peers).await?;
         credential.check()?;
         let response = request(&conn, Request::Redeem { share, credential })
@@ -90,12 +117,21 @@ impl Receiver {
         let share = origin.share.context("missing repository ID")?;
         let discovered = self.discover_members(origin, credential).await;
         credential.check()?;
-        let mut seen = BTreeSet::from([*ep.id().as_bytes()]);
-        let mut candidates = discovered
-            .iter()
-            .map(Hint::from_route)
-            .chain(hints)
-            .filter(|h| seen.insert(h.id))
+        let mut targets: Vec<_> = discovered.iter().map(Destination::from_route).collect();
+        for hint in hints {
+            let target = Destination::from_hint(hint)?;
+            if let Some(found) = targets.iter_mut().find(|t| t.peer.id == target.peer.id) {
+                if found.peer.addr != target.peer.addr {
+                    found.hosts.push(target.peer.addr.to_string());
+                }
+                found.hosts.extend(target.hosts);
+            } else {
+                targets.push(target);
+            }
+        }
+        let mut candidates = targets
+            .into_iter()
+            .filter(|t| t.peer.id != ep.id())
             .take(peer::MAX_ROUTES);
         let mut attempts = JoinSet::new();
         let mut failure = None;
@@ -107,7 +143,7 @@ impl Receiver {
                 let receiver = self.clone();
                 let ep = ep.clone();
                 attempts
-                    .spawn(async move { receiver.redeem_at(&ep, &route, share, credential).await });
+                    .spawn(async move { receiver.redeem_at(&ep, route, share, credential).await });
             }
             let Some(attempt) = attempts.join_next().await else {
                 break;
@@ -196,7 +232,7 @@ impl Receiver {
         ensure!(!origin.is_repository(), "仓库需要签名邀请");
         let ep = endpoint(identity.clone(), None).await?;
         let (inviter, response, _) = self
-            .redeem_at(&ep, &Hint::from_route(&route), share, credential)
+            .redeem_at(&ep, Destination::from_route(&route), share, credential)
             .await?;
         let replica = match response {
             Response::Delegated(replica) if !origin.is_repository() => replica,
@@ -274,6 +310,79 @@ async fn member_checks_temporary_mac_and_time_independently() -> Result<()> {
         assert_eq!(error.is::<crate::InvitationExpired>(), timestamp == 0);
     }
     assert!(matches!(admit(code.credential)?, Response::Admitted(_)));
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn offline_primary_uses_backup_ip_and_full_publisher_route() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let receiver = Receiver::open(tmp.path())?;
+    let key = SecretKey::generate();
+    let share = *key.public().as_bytes();
+    let member = SecretKey::generate();
+    let server = endpoint(member.clone(), Some("127.0.0.1:0".parse()?)).await?;
+    let client = endpoint(SecretKey::generate(), None).await?;
+    let port = server.bound_sockets()[0].port();
+    let route = |device: &SecretKey, alternatives: Vec<String>| -> Result<Route> {
+        Ok(Route {
+            ticket: Ticket::issue(&key, share, device.public())?,
+            announcement: Announcement::new(
+                device,
+                key.public(),
+                Addresses {
+                    address: SocketAddr::from(([127, 0, 0, 2], port)),
+                    alternatives,
+                },
+                None,
+            )?,
+        })
+    };
+    // Only the second member's alternate interface has a listener.
+    let code = crate::share_code::encode_repository(
+        &key,
+        ShareCodeKind::Temporary,
+        SyncMode::Full,
+        route(&SecretKey::generate(), vec![])?,
+        vec![route(&member, vec!["127.0.0.1".into()])?],
+    )?;
+    let invitation = crate::share_code::repository(&code)?;
+    let backup = Destination::from_hint(invitation.hints[1].clone())?;
+    assert_eq!(backup.hosts, ["127.0.0.1"]);
+    let hosts = vec![
+        "127.0.0.3",
+        "127.0.0.4",
+        "127.0.0.5",
+        "127.0.0.1",
+        "localhost",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    let full = Destination::from_route(&route(&member, hosts.clone())?);
+    assert_eq!(full.hosts, hosts);
+    for dest in [backup, full] {
+        let serve = async {
+            let conn = server.accept().await.context("listener closed")?.await?;
+            let (mut send, mut recv) = conn.accept_bi().await?;
+            assert!(matches!(
+                read_frame::<Request>(&mut recv, REQUEST_LIMIT).await?,
+                Request::Redeem { .. }
+            ));
+            write_frame(
+                &mut send,
+                &encode(&Response::Admitted(key.to_bytes()), RESPONSE_LIMIT)?,
+            )
+            .await?;
+            send.finish()?;
+            let _ = send.stopped().await;
+            anyhow::Ok(())
+        };
+        let dial = receiver.redeem_at(&client, dest, share, invitation.credential);
+        let (served, received) = timeout(IO_TIMEOUT, async { tokio::join!(serve, dial) }).await?;
+        served?;
+        assert!(matches!(received?.1, Response::Admitted(_)));
+    }
     Ok(())
 }
 

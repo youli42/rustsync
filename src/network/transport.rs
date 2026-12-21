@@ -227,6 +227,10 @@ async fn accept_requests(
             _ = &mut shutdown => break,
             _ = cleanup.tick() => {
                 direct_peers.presence.maintain();
+                #[cfg(test)]
+                if direct_peers.defer_mesh.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
                 match direct_peers.presence.bind_mesh().await {
                     Ok(ready) => for (share, ep) in ready {
                         mesh.spawn(mesh_service(
@@ -390,7 +394,9 @@ pub(super) async fn routed_dial(
             Err(_) => physical.await,
         },
         result = &mut physical => match result {
-            Err(_) if peers.presence.target(share, peer.id).is_some() => timeout(IO_TIMEOUT, mesh).await?,
+            // The route can arrive before the listener's next bind_mesh tick.
+            // Keep the pending dial alive until that endpoint is published.
+            Err(_) if peers.presence.has_route(share, peer.id) => timeout(IO_TIMEOUT, mesh).await?,
             other => other,
         }
     }

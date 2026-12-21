@@ -128,14 +128,18 @@ fn space(dir: &Path, additional: u64) -> Result<(), String> {
 }
 
 impl Volume {
-    pub fn verify(&self, dir: &Path, write: bool) -> Result<(), String> {
+    pub fn verify_directory(&self, dir: &Path) -> Result<(), String> {
         let rel = dir.strip_prefix(&self.root).map_err(message)?;
         relative(rel)?;
         if marker(&self.root, false).as_ref() != Ok(&self.marker) {
             return Err("存储盘离线或标识发生变化".into());
         }
         Mounts::read()?.check(&self.root, dir)?;
-        real_dir(dir)?;
+        real_dir(dir)
+    }
+
+    pub fn verify(&self, dir: &Path, write: bool) -> Result<(), String> {
+        self.verify_directory(dir)?;
         real_dir(&dir.join(".RustSync"))?;
         if write {
             space(dir, 0)?;

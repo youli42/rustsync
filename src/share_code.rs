@@ -11,7 +11,7 @@ const REPOSITORY_PREFIX: &str = "RS4-";
 const MAX_CODE_LEN: usize = 16 * 1024;
 const MAX_REPOSITORY_CODE_LEN: usize = 512;
 const MAX_HINTS: usize = 3;
-const MAX_ALTERNATIVES: usize = 3;
+const MAX_ALTERNATIVES: usize = 16;
 const DOMAIN: &[u8] = b"rustsync/repository-code/4";
 const TEMPORARY_SECONDS: u64 = 900;
 
@@ -179,7 +179,7 @@ impl Hint {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Invitation {
     repository: [u8; 32],
     token: [u8; 32],
@@ -190,7 +190,30 @@ struct Invitation {
 
 impl Invitation {
     fn encode(&self, key: &SecretKey) -> Result<String> {
-        let mut bytes = postcard::to_allocvec(self)?;
+        // Keep every primary address. Allocate spare bytes round-robin so a
+        // multi-homed issuer cannot crowd out the only reachable backup.
+        let mut compact = self.clone();
+        let alternatives: Vec<_> = compact
+            .hints
+            .iter_mut()
+            .map(|h| std::mem::take(&mut h.alternatives))
+            .collect();
+        let mut bytes = postcard::to_allocvec(&compact)?;
+        let budget = (MAX_REPOSITORY_CODE_LEN - REPOSITORY_PREFIX.len()) * 3 / 4;
+        for index in 0..MAX_ALTERNATIVES {
+            for (i, addresses) in alternatives.iter().enumerate() {
+                let Some(&ip) = addresses.get(index) else {
+                    continue;
+                };
+                compact.hints[i].alternatives.push(ip);
+                let candidate = postcard::to_allocvec(&compact)?;
+                if candidate.len() + 64 <= budget {
+                    bytes = candidate;
+                } else {
+                    compact.hints[i].alternatives.pop();
+                }
+            }
+        }
         let signature = key.sign(&[DOMAIN, &bytes].concat());
         bytes.extend_from_slice(&signature.to_bytes());
         let code = format!("{REPOSITORY_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
@@ -220,14 +243,6 @@ pub(crate) fn encode_repository(
                 .map(Hint::from_route),
         )
         .take(MAX_HINTS)
-        .enumerate()
-        .map(|(index, mut hint)| {
-            // Reserve room for three IPv6 endpoints, even at maximal port and timestamp.
-            if index > 0 {
-                hint.alternatives.clear();
-            }
-            hint
-        })
         .collect();
     let window = match kind {
         ShareCodeKind::Temporary => Some(Temporary::new()?),
@@ -417,8 +432,20 @@ mod tests {
                 alternatives: vec![],
             })
             .collect();
-        data.hints[0].alternatives = vec!["2001:db8::2".parse()?; MAX_ALTERNATIVES];
-        assert_eq!(repository(&data.encode(&key)?)?.hints.len(), MAX_HINTS);
+        for hint in &mut data.hints {
+            hint.alternatives = (2..=17)
+                .map(|i| format!("2001:db8::{i}").parse().unwrap())
+                .collect();
+        }
+        let code = data.encode(&key)?;
+        assert!(code.len() <= MAX_REPOSITORY_CODE_LEN);
+        let decoded = repository(&code)?;
+        assert_eq!(decoded.hints.len(), MAX_HINTS);
+        for (actual, original) in decoded.hints.iter().zip(&data.hints) {
+            assert_eq!(actual.address, original.address);
+            assert_eq!(actual.alternatives.first(), original.alternatives.first());
+            assert!(actual.alternatives.len() < MAX_ALTERNATIVES);
+        }
         Ok(())
     }
 

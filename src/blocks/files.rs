@@ -27,13 +27,35 @@ impl Batch {
     }
 }
 
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn path(db: &Connection, hash: &str, create: bool) -> Result<PathBuf> {
+    block_path(db, hash, create, sync_dir)
+}
+
+fn block_path(
+    db: &Connection,
+    hash: &str,
+    create: bool,
+    sync_parent: impl Fn(&Path) -> io::Result<()>,
+) -> Result<PathBuf> {
     catalog::validate_hash(hash)?;
     let mut dir = plain::state(db)?;
     for name in ["blocks", &hash[..2]] {
         dir.push(name);
         if create && !dir.try_exists()? {
             fs::create_dir(&dir)?;
+            // Persist each new link before publishing anything beneath it.
+            if let Err(error) = sync_parent(dir.parent().unwrap()) {
+                let _ = fs::remove_dir(&dir);
+                return Err(error.into());
+            }
         }
         ensure!(
             dir.symlink_metadata()?.is_dir() && dir.canonicalize()? == dir,
@@ -85,8 +107,7 @@ impl Batch {
         temp.rewind()?;
         verified(temp.as_file_mut(), hash, bytes.len())?;
         temp.persist(&file)?;
-        #[cfg(unix)]
-        File::open(file.parent().unwrap())?.sync_all()?;
+        sync_dir(file.parent().unwrap())?;
         Ok(())
     }
 }
@@ -94,6 +115,22 @@ impl Batch {
 // The queue survives a crash between metadata commit and unlink. Recheck
 // ownership under a write lock in case another writer reclaimed a chunk.
 pub(crate) fn cleanup(db: &Connection) -> Result<()> {
+    cleanup_with(db, unlink)
+}
+
+fn cleanup_with(db: &Connection, remove: impl Fn(&Connection, &str) -> Result<()>) -> Result<()> {
+    // A locked file must not make a committed snapshot deletion look like a
+    // failure. Keep the durable work item for another open and continue GC.
+    let try_remove = |tx: &Connection, hash: &str| -> Result<bool> {
+        match remove(tx, hash) {
+            Ok(()) => Ok(true),
+            Err(e) if e.is::<io::Error>() => {
+                eprintln!("分块清理延后 {hash} · {e}");
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    };
     let root = plain::state(db)?.join("block-staging");
     let pending = if root.try_exists()? {
         ensure!(
@@ -125,6 +162,7 @@ pub(crate) fn cleanup(db: &Connection) -> Result<()> {
             Err(e) => return Err(e.into()),
         };
         ensure!(meta.is_file(), "分块暂存路径异常");
+        let mut complete = true;
         if item
             .file_name()
             .unwrap()
@@ -142,22 +180,31 @@ pub(crate) fn cleanup(db: &Connection) -> Result<()> {
                 }
                 let hash = std::str::from_utf8(&buf)?;
                 if !exists.query_row([hash], |r| r.get::<_, bool>(0))? {
-                    unlink(&tx, hash)?;
+                    complete &= try_remove(&tx, hash)?;
                 }
             }
         }
-        fs::remove_file(item)?;
+        if complete && let Err(error) = fs::remove_file(item) {
+            eprintln!("分块暂存清理延后 · {error}");
+        }
     }
+    let mut deferred = Vec::new();
     {
         let mut stmt = tx.prepare(
             "SELECT hash FROM expired_blocks e WHERE NOT EXISTS (SELECT 1 FROM blocks WHERE hash=e.hash)
             AND NOT EXISTS (SELECT 1 FROM incoming WHERE hash=e.hash)",
         )?;
         for hash in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            unlink(&tx, &hash?)?;
+            let hash = hash?;
+            if !try_remove(&tx, &hash)? {
+                deferred.push(hash);
+            }
         }
     }
     tx.execute("DELETE FROM expired_blocks", [])?;
+    for hash in deferred {
+        tx.execute("INSERT INTO expired_blocks(hash) VALUES(?1)", [hash])?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -214,6 +261,71 @@ mod tests {
         db.execute("DELETE FROM incoming", [])?;
         cleanup(&db)?;
         assert!(!chunk.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn locked_chunk_is_retried_without_blocking_other_versions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = open(dir.path())?;
+        let [locked, expired, live] = [b"a", b"b", b"c"].map(|data| blake3::hash(data).to_string());
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (hash, data) in [(&locked, b"a"), (&expired, b"b"), (&live, b"c")] {
+            Batch::default().publish(&tx, hash, data)?;
+            tx.execute("INSERT INTO blocks VALUES(?1,1)", [hash])?;
+        }
+        tx.commit()?;
+        cleanup(&db)?;
+        db.execute("DELETE FROM blocks WHERE hash<>?1", [&live])?;
+        cleanup_with(&db, |tx, hash| {
+            if hash == locked {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+            }
+            unlink(tx, hash)
+        })?;
+        let file = path(&db, &locked, false)?;
+        assert!(file.exists() && !path(&db, &expired, false)?.exists());
+        assert_eq!(
+            db.query_row("SELECT hash FROM expired_blocks", [], |row| row
+                .get::<_, String>(0))?,
+            locked
+        );
+        assert_eq!(read(&db, &live, 1)?, b"c");
+        drop(db);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _guard = File::options().read(true).share_mode(0).open(&file)?;
+            let busy = open(dir.path())?;
+            assert_eq!(read(&busy, &live, 1)?, b"c");
+            assert!(file.exists());
+        }
+        let db = open(dir.path())?;
+        assert!(!file.exists());
+        assert_eq!(read(&db, &live, 1)?, b"c");
+        Ok(())
+    }
+
+    #[test]
+    fn new_shards_require_durable_parent_entries() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = open(tmp.path())?;
+        let state = plain::state(&db)?;
+        let hash = blake3::hash(b"payload").to_string();
+        for parent in [&state, &state.join("blocks")] {
+            let error = block_path(&db, &hash, true, |dir| {
+                if dir == parent {
+                    Err(io::Error::other("injected directory sync failure"))
+                } else {
+                    sync_dir(dir)
+                }
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("injected"));
+            assert!(!state.join("blocks").join(&hash[..2]).exists());
+        }
+        let file = path(&db, &hash, true)?;
+        assert!(file.parent().unwrap().is_dir());
         Ok(())
     }
 

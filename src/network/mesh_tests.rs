@@ -145,14 +145,18 @@ async fn offline_creator_chain() {
     }
 }
 
-async fn until(mut condition: impl FnMut() -> bool) {
-    timeout(Duration::from_secs(24), async {
-        while !condition() {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-    })
-    .await
-    .unwrap();
+#[track_caller]
+fn until(mut condition: impl FnMut() -> bool) -> impl Future<Output = ()> {
+    let caller = std::panic::Location::caller();
+    async move {
+        timeout(Duration::from_secs(24), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("condition timed out at {caller}"));
+    }
 }
 fn path(src: &Receiver, dest: &Receiver) -> Vec<String> {
     src.network_status()
@@ -186,15 +190,57 @@ async fn failover_partition_resume_and_upgrade() {
     a.sync(&code).await.unwrap();
     restrict(&a, &[&b, &c]);
     restrict(&d, &[&b, &c]);
+    let share = *blake3::Hash::from_hex(&origin.info().share_id)
+        .unwrap()
+        .as_bytes();
+    // Hold A's endpoint back while the control plane learns both paths.
+    let peers = &a.direct_peers;
+    peers
+        .defer_mesh
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let an = a.start_peer(bind).await.unwrap();
-    until(|| path(&a, &d).len() == 2 && path(&a, &c).len() == 1 && path(&d, &a).len() == 2).await;
-    assert_eq!(path(&a, &d)[0], b.device_id().unwrap());
+    let [aid, bid, cid, did] = [&a, &b, &c, &d].map(|n| n.device_id().unwrap());
+    until(|| {
+        path(&a, &d) == [&bid, &did].map(String::as_str)
+            && path(&d, &a) == [&bid, &aid].map(String::as_str)
+            && path(&a, &c) == [cid.as_str()]
+            && path(&d, &c) == [cid.as_str()]
+            && [&b, &c]
+                .iter()
+                .all(|relay| path(relay, &a) == [aid.as_str()] && path(relay, &d) == [did.as_str()])
+    })
+    .await;
+    wait_route(&d, share, &a).await;
+    {
+        let endpoint = peers.listener.read().unwrap().clone().unwrap();
+        let mut dial = std::pin::pin!(routed_dial(
+            &endpoint,
+            origin.running.peer,
+            &[],
+            peers,
+            Some(share)
+        ));
+        // Poll once with direct access blocked. An immediate error used to
+        // discard the viable route before the mesh endpoint was bound.
+        tokio::select! {
+            biased;
+            result = &mut dial => panic!("dial ended before binding: {:?}", result.err()),
+            _ = std::future::ready(()) => {}
+        }
+        peers
+            .defer_mesh
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(dial.await.unwrap().alpn(), presence::mesh::ALPN);
+    }
     let download = |a: &Receiver| {
         let client = a.clone();
         tokio::spawn(async move { client.get_with_stats("payload").await })
     };
-    let job = download(&a);
-    until(|| a.transfer_status().received_bytes > 65536).await;
+    let mut job = download(&a);
+    tokio::select! {
+        result = &mut job => panic!("initial transfer exited: {result:?}"),
+        _ = until(|| a.transfer_status().received_bytes > 65536) => {}
+    }
     c.configure_relay(true, 256);
     bn.stop().await.unwrap();
     until(|| {
@@ -216,8 +262,11 @@ async fn failover_partition_resume_and_upgrade() {
     assert!(partial > 0 && partial < bytes.len() as u64);
     c.configure_relay(true, 128);
     until(|| path(&a, &d).len() == 2 && path(&d, &a).len() == 2).await;
-    let job = download(&a);
-    until(|| a.transfer_status().received_bytes > partial + 16384).await;
+    let mut job = download(&a);
+    tokio::select! {
+        result = &mut job => panic!("resumed transfer exited: {result:?}"),
+        _ = until(|| a.transfer_status().received_bytes > partial + 16384) => {}
+    }
     restrict(&a, &[&c, &d]);
     restrict(&d, &[&a, &c]);
     until(|| path(&a, &d).len() == 1 && path(&d, &a).len() == 1).await;

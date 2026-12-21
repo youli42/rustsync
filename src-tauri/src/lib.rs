@@ -232,7 +232,7 @@ async fn storage_permission(
                 !running.contains_key(id) && repo.directory.parent() != Some(private.as_path())
             });
             drop(running);
-            if !prefs.repositories.is_empty() {
+            if !prefs.repositories.is_empty() || !prefs.removals.is_empty() {
                 restore(&desktop, &receiver, prefs).await;
             }
         }
@@ -434,6 +434,109 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[test]
+    fn recover_interrupted_repository_deletion() {
+        async_runtime::block_on(async {
+            for phase in ["intent", "renamed", "committed", "cleaned", "conflict"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let state = tmp.path().join("device");
+                let device = Receiver::open_device(&state).unwrap();
+                let work = tmp.path().join("work");
+                fs::create_dir(&work).unwrap();
+                fs::write(work.join("file"), b"keep").unwrap();
+                let folder = FolderReplica::open(&device, &work).unwrap();
+                let pairing = folder.create_repository().await.unwrap();
+                let id = Receiver::repository_id(&pairing).unwrap();
+                let config = RepositoryConfig {
+                    directory: folder.directory.clone(),
+                    pairing: pairing.clone(),
+                };
+                let slot = tempfile::Builder::new()
+                    .prefix(".RustSync-removing-")
+                    .rand_bytes(16)
+                    .tempdir_in(&config.directory)
+                    .unwrap()
+                    .keep();
+                let open = |prefs| Desktop {
+                    settings_path: state.join("desktop.json"),
+                    preferences: Mutex::new(prefs),
+                    listener: Default::default(),
+                    repositories: Default::default(),
+                    folder_changes: Default::default(),
+                    startup: tokio::sync::watch::channel(None).0,
+                };
+                let original = open(Preferences::default());
+                original
+                    .save(|prefs| {
+                        prefs.repositories.insert(id.clone(), config.clone());
+                        prefs.paused.insert(id.clone());
+                        prefs.removals.insert(
+                            id.clone(),
+                            PendingRemoval {
+                                config,
+                                slot: slot.clone(),
+                                committed: false,
+                            },
+                        );
+                    })
+                    .unwrap();
+                if phase != "intent" {
+                    folder.stage_removal(&pairing, &slot).unwrap();
+                }
+                let committed = matches!(phase, "committed" | "cleaned");
+                if committed {
+                    original
+                        .save(|prefs| {
+                            prefs.repositories.remove(&id);
+                            prefs.paused.remove(&id);
+                            prefs.removals.get_mut(&id).unwrap().committed = true;
+                        })
+                        .unwrap();
+                }
+                if phase == "cleaned" {
+                    original.preferences.lock().unwrap().removals[&id]
+                        .resolve()
+                        .unwrap();
+                }
+                if phase == "conflict" {
+                    fs::create_dir(work.join(".RustSync")).unwrap();
+                    fs::write(work.join(".RustSync/new"), b"new").unwrap();
+                }
+                // Crash boundary: drop all in-memory state, then use the real startup path.
+                drop((original, folder, device));
+                let device = Receiver::open_device(&state).unwrap();
+                let mut prefs: Preferences =
+                    serde_json::from_slice(&fs::read(state.join("desktop.json")).unwrap()).unwrap();
+                prefs.retain_repositories();
+                let restarted = open(prefs.clone());
+                restore(&restarted, &device, prefs).await;
+                let saved: Preferences =
+                    serde_json::from_slice(&fs::read(state.join("desktop.json")).unwrap()).unwrap();
+                assert_eq!(fs::read(work.join("file")).unwrap(), b"keep");
+                if phase == "conflict" {
+                    assert!(slot.join(".RustSync/index.sqlite3").is_file());
+                    assert!(saved.removals.contains_key(&id));
+                    assert_eq!(fs::read(work.join(".RustSync/new")).unwrap(), b"new");
+                    assert!(restarted.repositories.lock().await.is_empty());
+                } else {
+                    assert!(!slot.exists(), "{phase}");
+                    assert!(saved.removals.is_empty(), "{phase}");
+                    assert_eq!(
+                        restarted.repositories.lock().await.contains_key(&id),
+                        !committed,
+                        "{phase}"
+                    );
+                    assert_eq!(
+                        work.join(".RustSync/index.sqlite3").exists(),
+                        !committed,
+                        "{phase}"
+                    );
+                }
+            }
+        });
+    }
 
     #[cfg(desktop)]
     #[test]

@@ -42,6 +42,8 @@ struct Preferences {
     repositories: BTreeMap<String, RepositoryConfig>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pending: BTreeMap<String, PendingJoin>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    removals: BTreeMap<String, PendingRemoval>,
 }
 
 impl Default for Preferences {
@@ -70,6 +72,7 @@ impl Default for Preferences {
             relay_kib: 0,
             repositories: BTreeMap::new(),
             pending: BTreeMap::new(),
+            removals: BTreeMap::new(),
         }
     }
 }
@@ -127,6 +130,29 @@ struct RepositoryConfig {
     volume: storage::Volume,
     directory: PathBuf,
     pairing: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PendingRemoval {
+    config: RepositoryConfig,
+    slot: PathBuf,
+    committed: bool,
+}
+
+impl PendingRemoval {
+    fn resolve(&self) -> Result<(), String> {
+        #[cfg(not(any(desktop, mobile)))]
+        self.config
+            .volume
+            .verify_directory(&self.config.directory)?;
+        FolderReplica::finish_removal(
+            &self.config.directory,
+            &self.slot,
+            &self.config.pairing,
+            self.committed,
+        )
+        .map_err(|e| format!("删除恢复未完成，请保留 {} · {e:#}", self.slot.display()))
+    }
 }
 
 // A signed invitation identifies a repository, but is not a membership.
@@ -663,6 +689,7 @@ impl Desktop {
             .values()
             .map(|entry| entry.directory.as_path())
             .chain(config.pending.values().map(|join| join.directory.as_path()))
+            .chain(config.removals.values().map(|job| job.config.directory.as_path()))
             .any(|other| directory.starts_with(other) || other.starts_with(directory))
         {
             return Err("同步目录不能重叠，请选择其他目录。".into());
@@ -699,6 +726,9 @@ impl Desktop {
             pairing,
         };
         let mut repositories = self.repositories.lock().await;
+        if self.preferences.lock().unwrap().removals.contains_key(&id) {
+            return Err("上次删除未完成，请重启后检查恢复提示".into());
+        }
         self.save(|prefs| {
             prefs.pending.remove(&id);
             prefs.repositories.insert(id.clone(), config.clone());
@@ -1031,7 +1061,7 @@ async fn queue_join(
     let id = Receiver::repository_invitation_id(&pairing).map_err(message)?;
     {
         let prefs = desktop.preferences.lock().unwrap();
-        if prefs.repositories.contains_key(&id) || prefs.pending.contains_key(&id) {
+        if prefs.repositories.contains_key(&id) || prefs.pending.contains_key(&id) || prefs.removals.contains_key(&id) {
             return Err("此共享文件夹已添加。".into());
         }
     }
@@ -1956,6 +1986,15 @@ async fn remove_local(
     if pending_only {
         return Err("文件夹已结束等待，请刷新列表后重试。".into());
     }
+    if desktop
+        .preferences
+        .lock()
+        .unwrap()
+        .removals
+        .contains_key(&id)
+    {
+        return Err("上次删除未完成，请重启后检查恢复提示".into());
+    }
     let repository = desktop.repositories.lock().await.get(&id).cloned();
     let _running = match &repository {
         Some(repo) => Some(repo.sync.lock().await),
@@ -1985,9 +2024,20 @@ async fn remove_local(
     }
     let staged = if let Some(directory) = delete {
         let repo = repository.as_ref().ok_or("仓库已停止")?.clone();
+        let slot = tempfile::Builder::new()
+            .prefix(".RustSync-removing-")
+            .rand_bytes(16)
+            .tempdir_in(&directory)
+            .map_err(message)?;
+        let job = PendingRemoval {
+            config: repo.config.clone(),
+            slot: slot.path().to_owned(),
+            committed: false,
+        };
         // Keep a failed export visible and paused, so restored files cannot be
         // published to peers and the user can resolve conflicts and retry.
         desktop.save(|prefs| {
+            prefs.removals.insert(id.clone(), job.clone());
             prefs.paused.insert(id.clone());
             #[cfg(windows)]
             {
@@ -2002,19 +2052,31 @@ async fn remove_local(
         {
             *repo.changes.lock().unwrap() = Default::default();
         }
-        let path = async_runtime::spawn_blocking(move || {
+        // The journal now owns the slot. Dropping this task must not remove
+        // a TempDir that may already contain the only copy of the database.
+        let slot = slot.keep();
+        let result = async_runtime::spawn_blocking(move || {
             repo.folder
-                .stage_removal(&repo.config.pairing)
+                .stage_removal(&repo.config.pairing, &slot)
                 .map_err(message)
         })
         .await
-        .map_err(message)?
-        .map_err(|e| format!("仓库已暂停，元数据仍保留。{e}"))?;
-        Some((directory, path))
+        .map_err(message)?;
+        if let Err(error) = result {
+            job.resolve()?;
+            desktop.save(|prefs| {
+                prefs.removals.remove(&id);
+            })?;
+            return Err(format!("仓库已暂停，元数据仍保留。{error}"));
+        }
+        Some(job)
     } else {
         None
     };
     if let Err(error) = desktop.save(|prefs| {
+        if let Some(job) = prefs.removals.get_mut(&id) {
+            job.committed = true;
+        }
         prefs.repositories.remove(&id);
         #[cfg(windows)]
         {
@@ -2026,11 +2088,11 @@ async fn remove_local(
         prefs.plugins.overrides.remove(&id);
         prefs.paused.remove(&id);
     }) {
-        if let Some((directory, path)) = &staged {
-            fs::rename(path, directory.join(".RustSync")).map_err(|e| {
-                format!("{error}，请保留暂存目录 {}，恢复失败 · {e}", path.display())
+        if let Some(job) = &staged {
+            job.resolve()?;
+            desktop.save(|prefs| {
+                prefs.removals.remove(&id);
             })?;
-            let _ = fs::remove_dir(path.parent().unwrap());
         }
         return Err(error);
     }
@@ -2039,22 +2101,14 @@ async fn remove_local(
         repo.services.lock().unwrap().stop();
         repo.registration.lock().unwrap().take();
     }
-    if let Some((_, path)) = staged {
-        async_runtime::spawn_blocking(move || {
-            if !path.symlink_metadata().is_ok_and(|m| m.is_dir())
-                || !path.canonicalize().is_ok_and(|p| p == path)
-            {
-                return Err(format!(
-                    "已移除仓库，但暂存目录路径异常，已跳过清理 · {}",
-                    path.display()
-                ));
-            }
-            fs::remove_dir_all(&path)
-                .and_then(|_| fs::remove_dir(path.parent().unwrap()))
-                .map_err(|e| format!("已移除仓库，但暂存目录清理失败 · {} · {e}", path.display()))
-        })
-        .await
-        .map_err(message)??;
+    if let Some(mut job) = staged {
+        job.committed = true;
+        async_runtime::spawn_blocking(move || job.resolve())
+            .await
+            .map_err(message)??;
+        desktop.save(|prefs| {
+            prefs.removals.remove(&id);
+        })?;
     }
     Ok(())
 }
@@ -2075,6 +2129,52 @@ async fn startup_issues(desktop: State<'_, Desktop>) -> Result<Vec<String>, Stri
 
 async fn restore(desktop: &Desktop, receiver: &Receiver, mut prefs: Preferences) {
     let mut issues = Vec::new();
+    // Recover before FolderReplica::open can create a fresh .RustSync.
+    for (id, job) in std::mem::take(&mut prefs.removals) {
+        #[cfg(target_os = "android")]
+        if !desktop
+            .storage
+            .can_restore(
+                desktop.settings_path.parent().unwrap(),
+                &job.config.directory,
+            )
+            .await
+        {
+            issues.push(format!(
+                "无法恢复删除，请检查存储权限和目录 {}",
+                job.config.directory.display()
+            ));
+            prefs.repositories.remove(&id);
+            continue;
+        }
+        let registered = prefs.repositories.get(&id);
+        let consistent = Receiver::repository_id(&job.config.pairing)
+            .is_ok_and(|actual| actual == id)
+            && match registered {
+                Some(config) => {
+                    !job.committed
+                        && config.directory == job.config.directory
+                        && config.pairing == job.config.pairing
+                }
+                None => job.committed,
+            };
+        let result = if consistent {
+            job.resolve().and_then(|()| {
+                desktop.save(|p| {
+                    p.removals.remove(&id);
+                })
+            })
+        } else {
+            Err(format!(
+                "删除记录与仓库不匹配，请检查 {}",
+                job.slot.display()
+            ))
+        };
+        if let Err(error) = result {
+            issues.push(error);
+            prefs.repositories.remove(&id);
+        }
+    }
     for (id, config) in std::mem::take(&mut prefs.repositories) {
         #[cfg(target_os = "android")]
         if !desktop

@@ -296,3 +296,28 @@ async fn corrupt_history_stops_conversion_before_removal_and_retry_verifies_agai
     assert_eq!(fs::read(&doc)?, b"version one");
     Ok(())
 }
+
+#[tokio::test]
+async fn removal_blocks_on_unrecovered_late_edit() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let work = tmp.path().join("repo");
+    fs::create_dir(&work)?;
+    let dev = Receiver::open_device(&tmp.path().join("dev"))?;
+    let folder = FolderReplica::open(&dev, &work)?;
+    let key = folder.create_repository().await?;
+    let slot = work.join(".RustSync/pending-release-interrupted");
+    fs::create_dir(&slot)?;
+    folder.check_removal(&key)?;
+    fs::write(slot.join("doc"), b"only edit")?;
+    fs::write(work.join("doc"), b"replacement")?;
+    let error = folder.check_removal(&key).unwrap_err();
+    assert!(error.to_string().contains("pending-release-interrupted"));
+    let removal = work
+        .canonicalize()?
+        .join(".RustSync-removing-abcdefghijklmnop");
+    fs::create_dir(&removal)?;
+    assert!(folder.stage_removal(&key, &removal).is_err());
+    assert_eq!(fs::read(slot.join("doc"))?, b"only edit");
+    assert_eq!(fs::read(work.join("doc"))?, b"replacement");
+    Ok(())
+}
