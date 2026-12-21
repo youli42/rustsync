@@ -2295,7 +2295,20 @@ test('导航栏批量操作仅覆盖当前仓库，单仓库可独立恢复显�
   await context.loadNavigation();
   assert.equal(byId('navigationList').childElementCount, 2);
   assert.equal(byId('otherRootList').childElementCount, 1);
-  assert.equal(byId('otherRootList').children[0].children[1].disabled, true);
+  const oldButton = () => byId('otherRootList').children[0].children[1];
+  assert.equal(oldButton().textContent, '移出导航栏');
+  const managedInvoke = context.invoke;
+  context.invoke = async (command, args) => {
+    if (command === 'navigation_entries') return structuredClone(rows);
+    assert.equal(command, 'set_other_navigation');
+    assert.deepEqual({...args}, {id:'old',path:rows[2].path,visible:!rows[2].visible});
+    rows[2].visible = args.visible;
+  };
+  await oldButton().onclick();
+  assert.equal(oldButton().textContent, '恢复显示');
+  await oldButton().onclick();
+  assert.equal(rows[2].visible, true);
+  context.invoke = managedInvoke;
   const writing = byId('hideRoots').onclick();
   await Promise.resolve();
   assert.equal(byId('hideRoots').disabled, true);

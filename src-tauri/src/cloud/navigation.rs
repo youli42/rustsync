@@ -198,6 +198,89 @@ pub async fn navigation_entries(desktop: tauri::State<'_, Desktop>) -> Result<Ve
     Ok(rows)
 }
 
+// Explorer stores a display path, while older registrations may have used
+// the canonical extended path to derive their ID. Neither needs to exist.
+fn other_root(id: &str, path: &Path, managed: &[PathBuf]) -> Result<PathBuf> {
+    let display = shell_path(path)?.to_string_lossy();
+    if !path.is_absolute() || managed.iter().any(|p| same_path(p, path)) {
+        return Err("请在当前仓库设置中调整导航栏入口".into());
+    }
+    for root in [
+        PathBuf::from(&display),
+        PathBuf::from(format!(r"\\?\{display}")),
+    ] {
+        if root_id(&root)?.to_string_lossy() == id {
+            return Ok(root);
+        }
+    }
+    Err("入口标识与目录不匹配，请刷新后重试".into())
+}
+
+fn require_disconnected(root: &Path) -> Result<()> {
+    let path = shell_path(root)?;
+    let mut info = CF_SYNC_ROOT_PROVIDER_INFO::default();
+    // SAFETY: the output buffer is a complete provider info structure.
+    let result = unsafe {
+        CfGetSyncRootInfoByPath(
+            &path,
+            CF_SYNC_ROOT_INFO_PROVIDER,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of_val(&info) as u32,
+            None,
+        )
+    };
+    match result {
+        Ok(()) if info.ProviderStatus == CF_PROVIDER_STATUS_DISCONNECTED => Ok(()),
+        Ok(()) => Err("该入口仍在使用，请在连接它的 RustSync 实例中修改".into()),
+        Err(e)
+            if [
+                ERROR_FILE_NOT_FOUND,
+                ERROR_PATH_NOT_FOUND,
+                ERROR_NOT_A_CLOUD_SYNC_ROOT,
+                ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT,
+                ERROR_NOT_A_CLOUD_FILE,
+            ]
+            .iter()
+            .any(|code| code.to_hresult() == e.code()) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(format!("无法确认入口是否已断开：{e}")),
+    }
+}
+
+#[tauri::command]
+pub async fn set_other_navigation(
+    desktop: tauri::State<'_, Desktop>,
+    id: String,
+    path: PathBuf,
+    visible: bool,
+) -> Result<()> {
+    let _change = desktop.folder_changes.lock().await;
+    let managed: Vec<_> = {
+        let prefs = desktop.preferences.lock().unwrap();
+        prefs
+            .repositories
+            .values()
+            .map(|c| &c.directory)
+            .chain(prefs.cloud_roots.values())
+            .cloned()
+            .collect()
+    };
+    tauri::async_runtime::spawn_blocking(move || update_other(&id, &path, &managed, visible))
+        .await
+        .map_err(message)?
+}
+
+fn update_other(id: &str, path: &Path, managed: &[PathBuf], visible: bool) -> Result<()> {
+    let root = other_root(id, path, managed)?;
+    let _guard = RootChange::acquire(&HSTRING::from(id))?;
+    let entry = target(&root)?;
+    require_disconnected(&root)?;
+    // Only change the Explorer pin. Never unregister or touch placeholders.
+    entry.set(&root, visible)
+}
+
 #[tauri::command]
 pub async fn set_navigation(
     desktop: tauri::State<'_, Desktop>,
@@ -402,6 +485,61 @@ impl Drop for TestRoots {
                 panic!("{e}")
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "registers a temporary Windows Cloud Files sync root"]
+fn disconnected_portable_pin_roundtrip() -> Result<()> {
+    let _apt = Apartment::enter()?;
+    let tmp = tempfile::tempdir().map_err(message)?;
+    let dir = tmp.path().canonicalize().map_err(message)?;
+    let roots = TestRoots::default();
+    assert!(register_policy(
+        &dir,
+        "Portable test",
+        true,
+        StorageProviderHydrationPolicy::Partial,
+        false
+    )?);
+    roots.track(&dir)?;
+    let id = root_id(&dir)?.to_string_lossy();
+    let path = target(&dir)?.path;
+    // Query the filesystem directly: the WinRT registration list can lag.
+    let root_file_id = || -> Result<i64> {
+        let mut info = CF_SYNC_ROOT_BASIC_INFO::default();
+        unsafe {
+            CfGetSyncRootInfoByPath(
+                &shell_path(&dir)?,
+                CF_SYNC_ROOT_INFO_BASIC,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of_val(&info) as u32,
+                None,
+            )
+        }
+        .map_err(message)?;
+        Ok(info.SyncRootFileId)
+    };
+    let original = root_file_id()?;
+    for visible in [false, true] {
+        update_other(&id, &path, &[], visible)?;
+        assert_eq!(target(&dir)?.visible, visible);
+        assert_eq!(root_file_id()?, original);
+    }
+    roots.finish()
+}
+
+#[cfg(test)]
+#[test]
+fn stale_entry_requires_matching_identity_and_an_unmanaged_path() {
+    let path = Path::new(r"C:\Temp\Portable");
+    let extended = Path::new(r"\\?\C:\Temp\Portable");
+    for root in [path, extended] {
+        let id = root_id(root).unwrap().to_string_lossy();
+        assert_eq!(other_root(&id, path, &[]).unwrap(), root);
+        assert!(other_root(&id, Path::new(r"C:\Temp\Other"), &[]).is_err());
+        assert!(other_root(&id, path, &[PathBuf::from(r"\\?\c:\temp\portable")]).is_err());
     }
 }
 

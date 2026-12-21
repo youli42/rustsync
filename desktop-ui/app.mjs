@@ -1441,11 +1441,13 @@ async function loadNavigation(view = null) {
     const rows = await invoke('navigation_entries');
     if (!current()) return;
     const controls = new Map();
+    const otherButtons = [];
     const managed = rows.filter(row => !row.unmanaged);
     const buttons = [byId('showRoots'), byId('hideRoots')];
     const matches = (row, value) => (row.preferred_visible ?? row.visible) === value &&
       (row.visible == null || row.visible === value) && !row.error;
     function refresh(busy) {
+      for (const button of otherButtons) button.disabled = busy;
       for (const [row, input] of controls) {
         input.checked = row.preferred_visible ?? row.visible ?? false;
         input.disabled = busy || !!row.unmanaged;
@@ -1492,7 +1494,7 @@ async function loadNavigation(view = null) {
       list.replaceChildren();
       other.replaceChildren();
       for (const row of rows) {
-        const label = document.createElement('label');
+        const label = document.createElement(row.unmanaged ? 'div' : 'label');
         label.className = 'setting-toggle';
         const title = document.createElement('span');
         title.className = 'min-w-0 break-all';
@@ -1500,13 +1502,39 @@ async function loadNavigation(view = null) {
         const path = document.createElement('small');
         path.textContent = [row.path, detail(row)].filter(Boolean).join(' · ');
         title.append(path);
+        if (row.unmanaged) {
+          label.append(title);
+          if (row.visible != null && !row.error) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'settings-button shrink-0';
+            button.textContent = row.visible ? '移出导航栏' : '恢复显示';
+            otherButtons.push(button);
+            button.onclick = async () => {
+              if (!current() || button.disabled) return;
+              refresh(true);
+              navigationWrites = navigationWrites.then(async () => {
+                try {
+                  await invoke('set_other_navigation', {id: row.id, path: row.path, visible: !row.visible});
+                } catch (error) {
+                  notices.error('无法修改旧入口', row.path + ' · ' + error);
+                }
+              });
+              await navigationWrites;
+              if (current()) await loadNavigation();
+            };
+            label.append(button);
+          }
+          other.append(label);
+          continue;
+        }
         const input = document.createElement('input');
         input.type = 'checkbox';
         input.className = 'switch';
         input.setAttribute('role', 'switch');
         bind(row, input);
         label.append(title, input);
-        (row.unmanaged ? other : list).append(label);
+        list.append(label);
       }
       if (!managed.length) list.textContent = '暂无仓库';
       byId('otherRoots').hidden = !other.childElementCount;
