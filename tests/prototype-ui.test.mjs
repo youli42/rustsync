@@ -1,5 +1,6 @@
 import { pluginManager, matchFiles } from '../desktop-ui/plugins.mjs';
 import { webdavPanel } from '../desktop-ui/webdav.mjs';
+import { sftpPanel } from '../desktop-ui/sftp.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -170,6 +171,7 @@ function desktop(folders, platform = '', server = false) {
   };
   window.pluginManager = pluginManager;
   window.webdavPanel = webdavPanel;
+  window.sftpPanel = sftpPanel;
   window.window = window;
   const state = runInNewContext(prototypeSource + '\nstate', window);
   const moduleBody = appSource.replace(/^import .*$/gm, '').replace('void initialize();', '');
@@ -2357,4 +2359,36 @@ test('导航栏批量操作仅覆盖当前仓库，单仓库可独立恢复显�
   assert.match(byId('repoNavigationDetail').textContent, /实际已隐藏/);
   assert.match(errors[0][1], /save · rollback/);
   assert.equal(rows[2].visible, true);
+});
+
+test('SFTP 服务仅向所选仓库提交公钥和共享目录，关闭后允许重新配置', async () => {
+  const ui = desktop([share('A', [])]);
+  const el = ui.byId;
+  let request;
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd === 'service_plugins') return [{id:'org.rustsync.sftp',api_version:1}];
+    if (cmd === 'storage_options') return {kind:'files'};
+    if (cmd === 'index_sizes') return [0,0];
+    if (cmd === 'service_command') {
+      request = args;
+      const enabled = args.change.action === 'enable';
+      return {enabled,running:enabled,bind:'127.0.0.1:2222',fingerprint:'SHA256:example',root:'team',client:'ssh-ed25519 example'};
+    }
+  };
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  await el('sftpOpen').listeners.click();
+  assert.equal(el('sftpRow').hidden,false);
+  el('sftpClient').value = 'invalid';
+  await el('sftpToggle').listeners.click();
+  assert.equal(request.change.action,'status');
+  el('sftpClient').value = 'ssh-ed25519 example';
+  await el('sftpToggle').listeners.click();
+  assert.equal(request.id,'A');
+  assert.equal(request.plugin,'org.rustsync.sftp');
+  assert.equal(request.change.root,'team');
+  assert.equal(el('sftpClient').disabled,true);
+  assert.match(el('sftpStatus').textContent,/rustsync@127.0.0.1/);
+  await el('sftpToggle').listeners.click();
+  assert.equal(request.change.action,'disable');
+  assert.equal(el('sftpClient').disabled,false);
 });

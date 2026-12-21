@@ -13,6 +13,8 @@ pub mod plugins;
 mod presence;
 mod rename;
 pub mod services;
+#[cfg(any(windows, target_os = "linux"))]
+mod sftp;
 mod share_code;
 pub mod snapshots;
 mod storage;

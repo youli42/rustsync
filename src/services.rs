@@ -48,6 +48,8 @@ impl<H: Host> Default for Services<H> {
         Self(vec![
             #[cfg(any(windows, target_os = "linux"))]
             Box::new(crate::webdav::Plugin::default()),
+            #[cfg(any(windows, target_os = "linux"))]
+            Box::new(crate::sftp::Plugin::default()),
         ])
     }
 }

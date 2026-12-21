@@ -1,5 +1,6 @@
 import { pluginManager } from './plugins.mjs';
 import { webdavPanel } from './webdav.mjs';
+import { sftpPanel } from './sftp.mjs';
 import { webBridge } from './web.mjs';
 import { openReview } from './review.mjs';
 import { createNotices } from './notices.mjs';
@@ -1779,7 +1780,7 @@ function openFileHistory(id, compare = false) {
   if (found?.item.type === 'file') return reviewFile(found.repo.backendId, found.item.path, null, compare);
 }
 
-const servicePanels = [webdavPanel({ byId, document, navigator, notices, toasts, copySetting })];
+const servicePanels = [webdavPanel({ byId, document, navigator, notices, toasts, copySetting }), sftpPanel({byId, notices})];
 const plugins = pluginManager({
   cardBlob,
   byId, document, invoke, state, panels: servicePanels, closeDrawers, files: collectAllFiles, formatBytes,

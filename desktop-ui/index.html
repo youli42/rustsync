@@ -566,6 +566,31 @@
                 <h2 class="settings-heading">插件</h2>
                 <div id="repoPluginList" class="settings-card"></div>
                 <div id="repoPluginNotice" role="status"></div>
+                <div class="settings-card" id="sftpRow" hidden>
+                  <div class="setting-row">
+                    <span>SFTP 共享<small>通过 SSH 公钥登录，只读浏览和下载。暂停同步时停止服务。</small></span>
+                    <button type="button" class="settings-button" id="sftpOpen">管理共享</button>
+                  </div>
+                  <div id="sftpPanel" hidden>
+                    <div class="setting-row setting-field">
+                      <label for="sftpBind">监听地址<small>默认仅限本机。局域网访问请填写本机局域网 IP 和端口。</small></label>
+                      <input id="sftpBind" class="field-input" placeholder="127.0.0.1:2222" />
+                    </div>
+                    <div class="setting-row setting-field">
+                      <label for="sftpRoot">共享目录<small>相对于本仓库，留空共享整个仓库。</small></label>
+                      <input id="sftpRoot" class="field-input" placeholder="例如 Photos/2026" />
+                    </div>
+                    <div class="setting-row setting-field">
+                      <label for="sftpClient">客户端公钥<small>只粘贴 .pub 文件中的一行公钥。用户名为 rustsync。</small></label>
+                      <textarea id="sftpClient" rows="3" class="field-input" spellcheck="false" placeholder="ssh-ed25519 …"></textarea>
+                    </div>
+                    <div class="setting-row">
+                      <span id="sftpStatus" role="status" class="break-all select-all"></span>
+                      <button type="button" id="sftpToggle" class="settings-button">开启共享</button>
+                    </div>
+                    <p class="settings-help break-all select-all" id="sftpFingerprint"></p>
+                  </div>
+                </div>
                 <div class="settings-card">
                   <div id="davRow" class="setting-row" hidden>
                     <span>WebDAV 共享<small>内置服务插件 · 通过 HTTPS 访问本仓库。默认关闭，暂停同步时停止服务。</small></span>
