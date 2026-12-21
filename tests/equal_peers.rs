@@ -123,9 +123,10 @@ async fn permanent_code_joins_through_either_surviving_member() -> anyhow::Resul
     let sc = fc.serve();
     let permanent = fa.share_code(ShareCodeKind::Permanent).await?;
     let decode = |code: &str| -> anyhow::Result<serde_json::Value> {
-        Ok(serde_json::from_slice(
-            &URL_SAFE_NO_PAD.decode(&code[4..])?,
-        )?)
+        let compressed = URL_SAFE_NO_PAD.decode(&code[4..])?;
+        Ok(serde_json::from_reader(flate2::read::ZlibDecoder::new(
+            compressed.as_slice(),
+        ))?)
     };
     let payload = decode(&permanent)?;
     assert_eq!(payload["members"].as_array().unwrap().len(), 2);

@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
 use iroh::{SecretKey, Signature};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 
 use crate::{
     SyncMode,
@@ -278,15 +280,55 @@ pub(crate) fn encode_invitation(
 }
 
 fn encode_payload(payload: &Payload, prefix: &str, limit: usize) -> Result<String> {
-    let code = format!(
-        "{prefix}{}",
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload)?)
-    );
+    let mut bytes = serde_json::to_vec(payload)?;
+    if prefix == REPOSITORY_PREFIX {
+        ensure!(
+            bytes.len() <= MAX_REPOSITORY_CODE_LEN,
+            "共享码内容过多，请减少成员地址后重试"
+        );
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&bytes)?;
+        bytes = encoder.finish()?;
+    }
+    let code = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes));
     ensure!(
         code.len() <= limit,
-        "shared code is too long; remove some predefined hosts"
+        "共享码过长，请减少预定义主机或成员地址后重试"
     );
     Ok(code)
+}
+
+const INCOMPLETE: &str = "共享码不完整或已损坏，请重新复制完整共享码";
+
+fn decode_payload(encoded: &str, repo: bool) -> Result<Payload> {
+    let mut bytes = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| anyhow::anyhow!("共享码格式错误，请检查是否漏复制了字符或包含空格、换行"))?;
+    // Zlib with a 32 KiB window starts with 0x78. Legacy codes contain plain JSON.
+    if repo && bytes.first() == Some(&0x78) {
+        let mut decoder = Decompress::new(true);
+        let mut json = vec![0; MAX_REPOSITORY_CODE_LEN + 1];
+        let status = decoder
+            .decompress(&bytes, &mut json, FlushDecompress::Finish)
+            .map_err(|_| anyhow::anyhow!(INCOMPLETE))?;
+        ensure!(
+            decoder.total_out() <= MAX_REPOSITORY_CODE_LEN as u64,
+            "共享码解压后过长，请重新生成"
+        );
+        ensure!(
+            status == Status::StreamEnd && decoder.total_in() == bytes.len() as u64,
+            INCOMPLETE
+        );
+        json.truncate(decoder.total_out() as usize);
+        bytes = json;
+    }
+    serde_json::from_slice(&bytes).map_err(|e| {
+        if e.is_eof() {
+            anyhow::anyhow!(INCOMPLETE)
+        } else {
+            anyhow::anyhow!("共享码格式无效，请确认双方版本兼容并重新生成共享码")
+        }
+    })
 }
 
 pub(crate) fn repository(invitation: &str) -> Result<DecodedCode> {
@@ -296,9 +338,12 @@ pub(crate) fn repository(invitation: &str) -> Result<DecodedCode> {
         "请使用新版对等仓库共享码（RS3-）"
     );
     let code = decode(input)?.context("无效共享码")?;
-    crate::hosts::normalize(&code.hosts)?;
+    crate::hosts::normalize(&code.hosts)
+        .map_err(|_| anyhow::anyhow!("共享码中的主机地址无效，请检查地址后重新生成"))?;
     let route = code.inviter.as_ref().context("缺少邀请设备")?;
-    route.verify(code.peer.id, code.peer.share.context("缺少仓库 ID")?)?;
+    route
+        .verify(code.peer.id, code.peer.share.context("缺少仓库 ID")?)
+        .map_err(|_| anyhow::anyhow!("邀请设备信息校验失败，请向对方索取新共享码"))?;
     Ok(code)
 }
 
@@ -312,23 +357,21 @@ pub(crate) fn decode(code: &str) -> Result<Option<DecodedCode>> {
     } else {
         MAX_CODE_LEN
     };
-    ensure!(code.len() <= limit, "invalid share code length");
-    let payload: Payload = serde_json::from_slice(
-        &URL_SAFE_NO_PAD
-            .decode(encoded)
-            .context("invalid share code")?,
-    )
-    .context("invalid share code")?;
+    ensure!(code.len() <= limit, "共享码过长，请检查是否重复粘贴");
+    let payload = decode_payload(encoded, repo)?;
     let mut token = [0; 32];
     let decoded = URL_SAFE_NO_PAD
         .decode(&payload.token)
-        .context("invalid share code credential")?;
+        .map_err(|_| anyhow::anyhow!("共享码凭据无效，请重新生成共享码"))?;
     ensure!(
         decoded.len() == token.len(),
-        "invalid share code credential length"
+        "共享码凭据长度异常，请重新生成共享码"
     );
     token.copy_from_slice(&decoded);
-    let peer: Peer = payload.pairing.parse()?;
+    let peer: Peer = payload
+        .pairing
+        .parse()
+        .map_err(|_| anyhow::anyhow!("共享码中的设备信息无效，请重新生成共享码"))?;
     ensure!(peer.is_repository() == repo, "共享码版本与仓库类型不匹配");
     let temporary = payload.temporary.as_ref().map(|t| t.window);
     let members = if payload.permanent.is_some() || temporary.is_some() {
@@ -340,15 +383,17 @@ pub(crate) fn decode(code: &str) -> Result<Option<DecodedCode>> {
             ensure!(payload.permanent.is_none(), "共享码类型冲突");
             peer.id
                 .verify(&payload.temporary_fields(t.window)?, &t.signature)
-                .context("临时共享码签名无效")?;
+                .map_err(|_| anyhow::anyhow!("临时共享码签名无效，请向对方索取新共享码"))?;
         } else if let Some(signature) = &payload.permanent {
             peer.id
                 .verify(&payload.signed_fields()?, signature)
-                .context("永久共享码签名无效")?;
+                .map_err(|_| anyhow::anyhow!("永久共享码签名无效，请向对方索取新共享码"))?;
         }
         let share = peer.share.context("缺少仓库 ID")?;
         for route in &payload.members {
-            route.verify(peer.id, share)?;
+            route
+                .verify(peer.id, share)
+                .map_err(|_| anyhow::anyhow!("仓库成员信息校验失败，请向对方索取新共享码"))?;
         }
         Some(payload.members)
     } else {
@@ -372,6 +417,33 @@ pub(crate) fn decode(code: &str) -> Result<Option<DecodedCode>> {
 mod tests {
     use super::*;
     use crate::{FolderReplica, Receiver};
+
+    #[test]
+    fn malformed_codes_explain_how_to_retry() {
+        let error = |body: &str| format!("{:#}", repository(&format!("RS3-{body}")).err().unwrap());
+        assert_eq!(
+            error(&URL_SAFE_NO_PAD.encode(br#"{"pairing":"abc"#)),
+            INCOMPLETE
+        );
+        assert!(error("abc!").contains("格式错误"));
+        assert!(error(&"A".repeat(MAX_REPOSITORY_CODE_LEN)).contains("过长"));
+        assert!(
+            error(&URL_SAFE_NO_PAD.encode(br#"{"pairing":"","hosts":[],"token":"AA"}"#))
+                .contains("凭据长度")
+        );
+    }
+
+    #[test]
+    fn bounded_compressed_codes_require_a_complete_stream() -> Result<()> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&vec![b' '; MAX_REPOSITORY_CODE_LEN + 2])?;
+        let bytes = encoder.finish()?;
+        let error = decode_payload(&URL_SAFE_NO_PAD.encode(bytes), true)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("过长"));
+        Ok(())
+    }
 
     #[test]
     fn temporary_window_is_exactly_fifteen_minutes() {
@@ -419,8 +491,26 @@ mod tests {
         let key =
             crate::Catalog::open(&device.identity_state)?.repository_key(pairing.parse()?, None)?;
         let original = folder.share_code(ShareCodeKind::Temporary).await?;
-        let mut payload: Payload =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&original[4..])?)?;
+        let mut payload = decode_payload(&original[4..], true)?;
+        let legacy = format!(
+            "RS3-{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload)?)
+        );
+        eprintln!(
+            "RS3 temporary: {} -> {} characters",
+            legacy.len(),
+            original.len()
+        );
+        assert!(original.len() < legacy.len());
+        assert_eq!(
+            Receiver::repository_invitation_id(&legacy)?,
+            Receiver::repository_invitation_id(&original)?
+        );
+        let mut bytes = URL_SAFE_NO_PAD.decode(&original[4..])?;
+        bytes.push(0);
+        assert!(decode_payload(&URL_SAFE_NO_PAD.encode(&bytes), true).is_err());
+        bytes.truncate(bytes.len() - 2);
+        assert!(decode_payload(&URL_SAFE_NO_PAD.encode(&bytes), true).is_err());
         let mut window = payload.temporary.take().unwrap().window;
         window.issued_at -= TEMPORARY_SECONDS;
         payload.token = URL_SAFE_NO_PAD.encode(window.token(&temporary_root(&key)).as_bytes());

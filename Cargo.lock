@@ -5035,6 +5035,7 @@ dependencies = [
  "clap",
  "dav-server",
  "fastcdc",
+ "flate2",
  "http",
  "image",
  "include_dir",
