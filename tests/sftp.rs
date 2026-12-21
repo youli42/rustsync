@@ -23,7 +23,7 @@ impl Host for Repo {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn openssh_reads_only_the_selected_tree_and_stops_on_disable() -> Result<()> {
+async fn openssh_enforces_directory_access_and_opt_in_writes() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let device = Receiver::open_device(&root.join("device"))?;
@@ -125,5 +125,29 @@ async fn openssh_reads_only_the_selected_tree_and_stops_on_disable() -> Result<(
         |_| Ok(()),
     )?;
     assert!(!services.running(id));
+    assert_eq!(config["writable"], false);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let change = json!({"action":"enable","bind":addr,"root":"team",
+        "writable":true,"client":key.public_key().to_openssh()?});
+    services.command(&repo, id, Some(&config), change, |_| Ok(()))?;
+    fs::write(root.join("short"), b"new")?;
+    fs::write(root.join("empty"), b"")?;
+    let upload = run(
+        "mkdir uploads\nput copy uploads/new\nget uploads/new verify\nput short uploads/new\nput empty uploads/empty\n",
+    )?;
+    assert!(
+        upload.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&upload.stdout),
+        String::from_utf8_lossy(&upload.stderr)
+    );
+    assert_eq!(fs::read(root.join("verify"))?, bytes);
+    assert_eq!(fs::read(dir.join("team/uploads/new"))?, b"new");
+    assert_eq!(fs::metadata(dir.join("team/uploads/empty"))?.len(), 0);
+    assert!(!run("put short ../private\n")?.status.success());
+    assert_eq!(fs::read(dir.join("private"))?, b"outside");
+    fs::write(dir.join("team/uploads/new"), b"local change")?;
+    assert!(!run("put copy uploads/new\n")?.status.success());
+    assert_eq!(fs::read(dir.join("team/uploads/new"))?, b"local change");
     Ok(())
 }

@@ -2372,7 +2372,7 @@ test('SFTP 服务仅向所选仓库提交公钥和共享目录，关闭后允许
     if (cmd === 'service_command') {
       request = args;
       const enabled = args.change.action === 'enable';
-      return {enabled,running:enabled,bind:'127.0.0.1:2222',fingerprint:'SHA256:example',root:'team',client:'ssh-ed25519 example'};
+      return {enabled,running:enabled,writable:args.change.writable,bind:'127.0.0.1:2222',fingerprint:'SHA256:example',root:'team',client:'ssh-ed25519 example'};
     }
   };
   await ui.openRepoSettings(ui.state.activeRepoId);
@@ -2386,9 +2386,16 @@ test('SFTP 服务仅向所选仓库提交公钥和共享目录，关闭后允许
   assert.equal(request.id,'A');
   assert.equal(request.plugin,'org.rustsync.sftp');
   assert.equal(request.change.root,'team');
+  assert.equal(request.change.writable,false);
+  assert.equal(el('sftpWritable').disabled,true);
   assert.equal(el('sftpClient').disabled,true);
   assert.match(el('sftpStatus').textContent,/rustsync@127.0.0.1/);
   await el('sftpToggle').listeners.click();
   assert.equal(request.change.action,'disable');
   assert.equal(el('sftpClient').disabled,false);
+  assert.equal(el('sftpWritable').disabled,false);
+  el('sftpWritable').checked = true;
+  await el('sftpToggle').listeners.click();
+  assert.equal(request.change.writable,true);
+  assert.equal(el('sftpWritable').checked,true);
 });

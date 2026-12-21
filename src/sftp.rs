@@ -1,7 +1,7 @@
 //! SFTP-only SSH sessions. Expose an RS3 snapshot, never an OS path or shell.
 use crate::{
     catalog,
-    folder::resources::Entry,
+    folder::resources::{Entry, Mutation},
     services::{self, Host},
 };
 use anyhow::{Result, ensure};
@@ -23,7 +23,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     task::JoinSet,
 };
 
@@ -35,6 +35,8 @@ struct Config {
     bind: SocketAddr,
     root: String,
     client: String,
+    #[serde(default)]
+    writable: bool,
     host_key: String,
 }
 
@@ -47,16 +49,21 @@ enum Change {
         bind: SocketAddr,
         root: String,
         client: String,
+        #[serde(default)]
+        writable: bool,
     },
 }
 
 #[derive(Default)]
 pub(crate) struct Plugin(Option<Listener>);
 
-struct Listener(tokio::task::JoinHandle<()>);
+struct Listener {
+    task: tokio::task::JoinHandle<()>,
+    _lease: Arc<()>,
+}
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -72,7 +79,7 @@ impl<H: Host> services::Service<H> for Plugin {
         self.0.take();
     }
     fn running(&self) -> bool {
-        self.0.as_ref().is_some_and(|l| !l.0.is_finished())
+        self.0.as_ref().is_some_and(|l| !l.task.is_finished())
     }
     fn configured(&self, c: &Value) -> bool {
         c["enabled"] == true
@@ -102,7 +109,12 @@ impl<H: Host> services::Service<H> for Plugin {
                 }
                 self.0.take();
             }
-            Change::Enable { bind, root, client } => {
+            Change::Enable {
+                bind,
+                root,
+                client,
+                writable,
+            } => {
                 ensure!(self.0.is_none(), "请先关闭现有共享");
                 ensure!(host.available(), "请先恢复仓库同步");
                 let host_key = match current {
@@ -116,6 +128,7 @@ impl<H: Host> services::Service<H> for Plugin {
                     bind,
                     root,
                     client,
+                    writable,
                     host_key,
                 };
                 self.0 = Some(listen(host, &c, Some(save))?);
@@ -127,8 +140,8 @@ impl<H: Host> services::Service<H> for Plugin {
         };
         let key = PrivateKey::from_openssh(&c.host_key)?;
         Ok(
-            json!({"enabled":c.enabled,"running":self.0.as_ref().is_some_and(|l|!l.0.is_finished()),
-            "bind":c.bind,"root":c.root,"client":c.client,
+            json!({"enabled":c.enabled,"running":self.0.as_ref().is_some_and(|l|!l.task.is_finished()),
+            "bind":c.bind,"root":c.root,"client":c.client,"writable":c.writable,
             "fingerprint":key.public_key().fingerprint(HashAlg::Sha256).to_string()}),
         )
     }
@@ -174,27 +187,33 @@ fn listen<H: Host>(
         save(serde_json::to_value(c)?).map_err(anyhow::Error::msg)?;
     }
     let host = Arc::downgrade(host);
-    Ok(Listener(tokio::spawn(async move {
-        let mut sessions = JoinSet::new();
-        loop {
-            tokio::select! {
-                _=sessions.join_next(), if !sessions.is_empty()=>{},
-                accepted=listener.accept(), if sessions.len()<16=>{
-                    let Ok((stream,_))=accepted else {break};
-                    let handler=Ssh{host:host.clone(),root:root.clone(),client:client.clone(),channel:None,started:false};
-                    let cfg=config.clone();
-                    sessions.spawn(async move {
-                        if let Ok(Ok((_,session)))=tokio::time::timeout(Duration::from_secs(15),server::start_stream(cfg,stream,handler)).await{
-                            let _=session.await;
-                        }
-                    });
+    let lease = Arc::new(());
+    let write = c.writable.then(|| Arc::downgrade(&lease));
+    Ok(Listener {
+        _lease: lease,
+        task: tokio::spawn(async move {
+            let mut sessions = JoinSet::new();
+            loop {
+                tokio::select! {
+                    _=sessions.join_next(), if !sessions.is_empty()=>{},
+                    accepted=listener.accept(), if sessions.len()<16=>{
+                        let Ok((stream,_))=accepted else {break};
+                        let handler=Ssh{write:write.clone(),host:host.clone(),root:root.clone(),client:client.clone(),channel:None,started:false};
+                        let cfg=config.clone();
+                        sessions.spawn(async move {
+                            if let Ok(Ok((_,session)))=tokio::time::timeout(Duration::from_secs(15),server::start_stream(cfg,stream,handler)).await{
+                                let _=session.await;
+                            }
+                        });
+                    }
                 }
             }
-        }
-    })))
+        }),
+    })
 }
 
 struct Ssh<H> {
+    write: Option<Weak<()>>,
     host: Weak<H>,
     root: String,
     client: PublicKey,
@@ -282,6 +301,7 @@ impl<H: Host> server::Handler for Ssh<H> {
         russh_sftp::server::run(
             self.channel.take().unwrap().into_stream(),
             Files {
+                write: self.write.clone(),
                 host: self.host.clone(),
                 prefix,
                 files,
@@ -295,6 +315,7 @@ impl<H: Host> server::Handler for Ssh<H> {
 }
 
 struct Files<H> {
+    write: Option<Weak<()>>,
     host: Weak<H>,
     prefix: String,
     files: BTreeMap<String, Entry>,
@@ -304,6 +325,13 @@ struct Files<H> {
 enum Opened {
     Directory(std::vec::IntoIter<String>),
     File(tokio::fs::File),
+    Upload {
+        file: tokio::fs::File,
+        expected: Option<String>,
+        append: bool,
+        size: u64,
+        failed: bool,
+    },
 }
 type Reply<T> = std::result::Result<T, Code>;
 fn path(raw: SftpString) -> Reply<String> {
@@ -312,7 +340,7 @@ fn path(raw: SftpString) -> Reply<String> {
         match part {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                parts.pop().ok_or(Code::PermissionDenied)?;
             }
             name => {
                 catalog::validate_path(name).map_err(|_| Code::PermissionDenied)?;
@@ -322,20 +350,46 @@ fn path(raw: SftpString) -> Reply<String> {
     }
     Ok(parts.join("/"))
 }
-fn attrs(e: &Entry) -> FileAttributes {
+fn attrs(e: &Entry, writable: bool) -> FileAttributes {
     let time = e
         .modified
         .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
         .and_then(|t| t.as_secs().try_into().ok());
     FileAttributes {
         size: Some(e.size),
-        permissions: Some(if e.hash.is_none() { 0o40555 } else { 0o100444 }),
+        permissions: Some(
+            if e.hash.is_none() { 0o40555 } else { 0o100444 } | if writable { 0o200 } else { 0 },
+        ),
         atime: time,
         mtime: time,
         ..Default::default()
     }
 }
 impl<H: Host> Files<H> {
+    async fn commit(&mut self, p: String, expected: Option<String>, action: Mutation) -> Reply<()> {
+        let lease = self.write.clone().ok_or(Code::PermissionDenied)?;
+        let host = self.host.upgrade().ok_or(Code::ConnectionLost)?;
+        let full = format!("{}{p}", self.prefix);
+        let entry = tokio::task::spawn_blocking(move || -> anyhow::Result<Entry> {
+            let _sync = host.sync_lock().blocking_lock();
+            let _gate = host.projection().map(tokio::sync::Mutex::blocking_lock);
+            ensure!(
+                lease.upgrade().is_some() && host.available(),
+                "share closed"
+            );
+            let folder = host.folder();
+            folder.resource_commit(&full, expected.as_deref(), action)?;
+            folder
+                .resource_index()?
+                .remove(&full)
+                .ok_or_else(|| anyhow::anyhow!("missing entry"))
+        })
+        .await
+        .map_err(|_| Code::Failure)?
+        .map_err(|_| Code::Failure)?;
+        self.files.insert(p, entry);
+        Ok(())
+    }
     fn entry(&self, name: &str) -> Reply<&Entry> {
         self.files.get(name).ok_or(Code::NoSuchFile)
     }
@@ -358,23 +412,36 @@ impl<H: Host> russh_sftp::server::Handler for Files<H> {
         let p = path(raw)?;
         Ok(Name {
             id,
-            files: vec![File::new(format!("/{p}"), attrs(self.entry(&p)?))],
+            files: vec![File::new(
+                format!("/{p}"),
+                attrs(self.entry(&p)?, self.write.is_some()),
+            )],
         })
     }
     async fn stat(&mut self, id: u32, raw: SftpString) -> Reply<Attrs> {
         Ok(Attrs {
             id,
-            attrs: attrs(self.entry(&path(raw)?)?),
+            attrs: attrs(self.entry(&path(raw)?)?, self.write.is_some()),
         })
     }
     async fn lstat(&mut self, id: u32, p: SftpString) -> Reply<Attrs> {
         self.stat(id, p).await
     }
     async fn fstat(&mut self, id: u32, h: SftpHandle) -> Reply<Attrs> {
-        let (p, _) = self.handles.get(&h).ok_or(Code::Failure)?;
+        let (p, opened) = self.handles.get(&h).ok_or(Code::Failure)?;
+        if let Opened::Upload { size, .. } = opened {
+            return Ok(Attrs {
+                id,
+                attrs: FileAttributes {
+                    size: Some(*size),
+                    permissions: Some(0o100644),
+                    ..Default::default()
+                },
+            });
+        }
         Ok(Attrs {
             id,
-            attrs: attrs(self.entry(p)?),
+            attrs: attrs(self.entry(p)?, self.write.is_some()),
         })
     }
     async fn opendir(&mut self, id: u32, raw: SftpString) -> Reply<Handle> {
@@ -396,7 +463,12 @@ impl<H: Host> russh_sftp::server::Handler for Files<H> {
         };
         let files: Vec<_> = children
             .take(64)
-            .map(|k| File::new(k.rsplit('/').next().unwrap(), attrs(&self.files[&k])))
+            .map(|k| {
+                File::new(
+                    k.rsplit('/').next().unwrap(),
+                    attrs(&self.files[&k], self.write.is_some()),
+                )
+            })
             .collect();
         if files.is_empty() {
             return Err(Code::Eof);
@@ -410,10 +482,61 @@ impl<H: Host> russh_sftp::server::Handler for Files<H> {
         flags: OpenFlags,
         _: FileAttributes,
     ) -> Reply<Handle> {
-        if flags.bits() != OpenFlags::READ.bits() || self.handles.len() >= 32 {
-            return Err(Code::PermissionDenied);
+        if self.handles.len() >= 32 {
+            return Err(Code::Failure);
         }
         let p = path(raw)?;
+        if flags.contains(OpenFlags::WRITE) {
+            if self.write.is_none() || flags.contains(OpenFlags::READ) || p.is_empty() {
+                return Err(Code::PermissionDenied);
+            }
+            let current = self.files.get(&p);
+            let parent = p.rsplit_once('/').map_or("", |(dir, _)| dir);
+            if self.entry(parent)?.hash.is_some()
+                || current.is_some_and(|e| e.hash.is_none())
+                || (current.is_some() && flags.contains(OpenFlags::EXCLUDE))
+            {
+                return Err(Code::Failure);
+            }
+            if current.is_none() && !flags.contains(OpenFlags::CREATE) {
+                return Err(Code::NoSuchFile);
+            }
+            let (file, size) =
+                if let Some(entry) = current.filter(|_| !flags.contains(OpenFlags::TRUNCATE)) {
+                    let host = self
+                        .host
+                        .upgrade()
+                        .filter(|h| h.available())
+                        .ok_or(Code::ConnectionLost)?;
+                    (
+                        host.folder()
+                            .stage_edit(
+                                &format!("{}{p}", self.prefix),
+                                entry.hash.as_deref().ok_or(Code::Failure)?,
+                            )
+                            .await
+                            .map_err(|_| Code::Failure)?,
+                        entry.size,
+                    )
+                } else {
+                    (tempfile::tempfile().map_err(|_| Code::Failure)?, 0)
+                };
+            let expected = current.map(|e| e.tag.clone());
+            return self.register(
+                id,
+                p,
+                Opened::Upload {
+                    file: tokio::fs::File::from_std(file),
+                    expected,
+                    append: flags.contains(OpenFlags::APPEND),
+                    size,
+                    failed: false,
+                },
+            );
+        }
+        if flags.bits() != OpenFlags::READ.bits() {
+            return Err(Code::PermissionDenied);
+        }
         let hash = self.entry(&p)?.hash.as_deref().ok_or(Code::NoSuchFile)?;
         let host = self
             .host
@@ -446,12 +569,150 @@ impl<H: Host> russh_sftp::server::Handler for Files<H> {
         Ok(Data { id, data })
     }
     async fn close(&mut self, id: u32, h: SftpHandle) -> Reply<Status> {
-        self.handles.remove(&h).ok_or(Code::Failure)?;
-        Ok(Status {
-            id,
-            status_code: Code::Ok,
-            error_message: String::new(),
-            language_tag: String::new(),
-        })
+        let (p, opened) = self.handles.remove(&h).ok_or(Code::Failure)?;
+        if let Opened::Upload {
+            mut file,
+            expected,
+            failed,
+            ..
+        } = opened
+        {
+            if failed {
+                return Err(Code::Failure);
+            }
+            file.flush().await.map_err(|_| Code::Failure)?;
+            self.commit(p, expected, Mutation::Put(file.into_std().await))
+                .await?;
+        }
+        Ok(success(id))
+    }
+    async fn mkdir(&mut self, id: u32, raw: SftpString, _: FileAttributes) -> Reply<Status> {
+        let p = path(raw)?;
+        if p.is_empty() || self.files.contains_key(&p) {
+            return Err(Code::Failure);
+        }
+        self.commit(p, None, Mutation::Mkdir).await?;
+        Ok(success(id))
+    }
+    async fn write(&mut self, id: u32, h: SftpHandle, offset: u64, data: Vec<u8>) -> Reply<Status> {
+        let Some((
+            _,
+            Opened::Upload {
+                file,
+                size,
+                failed,
+                append,
+                ..
+            },
+        )) = self.handles.get_mut(&h)
+        else {
+            return Err(Code::PermissionDenied);
+        };
+        let start = if *append { *size } else { offset };
+        // Never commit a partial upload after a failed write.
+        if *failed
+            || start > *size
+            || file.seek(std::io::SeekFrom::Start(start)).await.is_err()
+            || file.write_all(&data).await.is_err()
+        {
+            *failed = true;
+            return Err(Code::Failure);
+        }
+        *size = (*size).max(start + data.len() as u64);
+        Ok(success(id))
+    }
+}
+fn success(id: u32) -> Status {
+    Status {
+        id,
+        status_code: Code::Ok,
+        error_message: String::new(),
+        language_tag: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FolderReplica, Receiver};
+    use russh_sftp::server::Handler;
+    use tokio::sync::Mutex;
+
+    struct Repo(FolderReplica, Mutex<()>);
+    impl Host for Repo {
+        fn folder(&self) -> &FolderReplica {
+            &self.0
+        }
+        fn sync_lock(&self) -> &Mutex<()> {
+            &self.1
+        }
+        fn available(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_failed_stale_and_revoked_uploads_do_not_publish() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let device = Receiver::open_device(&tmp.path().join("device"))?;
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir(&dir)?;
+        let folder = FolderReplica::open(&device, &dir)?;
+        folder.initialize_files()?;
+        folder.create_repository().await?;
+        let repo = Arc::new(Repo(folder, Mutex::new(())));
+        let lease = Arc::new(());
+        let mut session = Files {
+            host: Arc::downgrade(&repo),
+            write: Some(Arc::downgrade(&lease)),
+            prefix: String::new(),
+            handles: BTreeMap::new(),
+            next: 0,
+            files: BTreeMap::from([(
+                String::new(),
+                Entry {
+                    tag: String::new(),
+                    hash: None,
+                    size: 0,
+                    modified: None,
+                },
+            )]),
+        };
+        let mut handles = Vec::new();
+        for name in ["dropped", "failed", "race", "race", "revoked"] {
+            let h = session
+                .open(
+                    1,
+                    name.into(),
+                    OpenFlags::WRITE | OpenFlags::CREATE,
+                    FileAttributes::default(),
+                )
+                .await
+                .unwrap()
+                .handle;
+            session
+                .write(2, h.clone(), 0, vec![handles.len() as u8])
+                .await
+                .unwrap();
+            assert!(!dir.join(name).exists());
+            handles.push(h);
+        }
+        assert!(
+            session
+                .write(3, handles[1].clone(), 5, vec![9])
+                .await
+                .is_err()
+        );
+        assert!(session.close(4, handles[1].clone()).await.is_err());
+        session.close(5, handles[2].clone()).await.unwrap();
+        assert!(session.close(6, handles[3].clone()).await.is_err());
+        drop(lease);
+        assert!(session.close(7, handles[4].clone()).await.is_err());
+        drop(session);
+        for name in ["dropped", "failed", "revoked"] {
+            assert!(!dir.join(name).exists());
+        }
+        assert_eq!(std::fs::read(dir.join("race"))?, [2]);
+        Ok(())
     }
 }

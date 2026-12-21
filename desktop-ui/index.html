@@ -568,7 +568,7 @@
                 <div id="repoPluginNotice" role="status"></div>
                 <div class="settings-card" id="sftpRow" hidden>
                   <div class="setting-row">
-                    <span>SFTP 共享<small>通过 SSH 公钥登录，只读浏览和下载。暂停同步时停止服务。</small></span>
+                    <span>SFTP 共享<small>通过 SSH 公钥登录，默认只读。暂停同步时停止服务。</small></span>
                     <button type="button" class="settings-button" id="sftpOpen">管理共享</button>
                   </div>
                   <div id="sftpPanel" hidden>
@@ -583,6 +583,10 @@
                     <div class="setting-row setting-field">
                       <label for="sftpClient">客户端公钥<small>只粘贴 .pub 文件中的一行公钥。用户名为 rustsync。</small></label>
                       <textarea id="sftpClient" rows="3" class="field-input" spellcheck="false" placeholder="ssh-ed25519 …"></textarea>
+                    </div>
+                    <div class="setting-row">
+                      <label for="sftpWritable">允许写入<small>允许客户端新建目录、上传和覆盖文件。更改权限前请先关闭共享。</small></label>
+                      <input type="checkbox" id="sftpWritable" />
                     </div>
                     <div class="setting-row">
                       <span id="sftpStatus" role="status" class="break-all select-all"></span>

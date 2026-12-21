@@ -1,9 +1,11 @@
 export function sftpPanel({byId, notices}) {
   let view;
   const fields = ['sftpBind', 'sftpRoot', 'sftpClient'].map(byId);
+  const writable = byId('sftpWritable');
   const toggle = byId('sftpToggle');
   function clear() {
     view = null;
+    writable.checked = false;
     byId('sftpRow').hidden = byId('sftpPanel').hidden = true;
     byId('sftpStatus').textContent = byId('sftpFingerprint').textContent = '';
     for (const field of fields) field.value = '';
@@ -17,6 +19,8 @@ export function sftpPanel({byId, notices}) {
       if (view !== current) return;
       current.enabled = status.enabled;
       const [bind, root, client] = fields;
+      writable.checked = status.writable === true;
+      writable.disabled = status.enabled;
       bind.value = status.bind;
       root.value = status.root ?? '';
       client.value = status.client ?? '';
@@ -38,11 +42,11 @@ export function sftpPanel({byId, notices}) {
     const [bind, root, client] = fields.map(field => field.value.trim());
     if (!client.startsWith('ssh-ed25519 ') || /[\r\n]/.test(client))
       return notices.error('请提供一行 Ed25519 公钥', '请复制客户端 .pub 文件中的内容。');
-    return change({action:'enable', bind, root, client});
+    return change({action:'enable', bind, root, client, writable:writable.checked});
   });
   return {
     id:'org.rustsync.sftp', apiVersion:1, clear,
-    description:'允许一个 Ed25519 公钥以只读方式访问指定的仓库目录。',
+    description:'允许一个 Ed25519 公钥访问指定的仓库目录，默认只读，可授权写入。',
     show(command) { view = {command}; byId('sftpRow').hidden = false; },
     async configure() {
       const current = view;
