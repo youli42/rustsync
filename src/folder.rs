@@ -410,6 +410,20 @@ impl FolderReplica {
         storage::set_policy(&self.receiver.state, path, policy)
     }
 
+    pub fn keep_released_online(&self, paths: &[String]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        for path in paths {
+            crate::catalog::validate_path(path)?;
+        }
+        Storage::update(&self.receiver.state, |saved| {
+            for path in paths {
+                saved.policies.insert(path.clone(), Availability::Online);
+            }
+        })
+    }
+
     /// Persist one selection per transaction. A folder supersedes previous child overrides.
     pub fn pin_paths(&self, paths: Vec<String>) -> Result<()> {
         let paths: BTreeSet<_> = paths.into_iter().collect();

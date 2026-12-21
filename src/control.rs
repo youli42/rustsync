@@ -1299,6 +1299,22 @@ async fn set_availability(
     defer_downloads: Option<bool>,
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
+    apply_availability(&repo, path, availability, defer_downloads).await
+}
+
+async fn apply_availability(
+    repo: &Repository,
+    path: String,
+    availability: Availability,
+    defer_downloads: Option<bool>,
+) -> Result<(), String> {
+    // Keep the snapshot, releases and policy change together so sync cannot
+    // re-fetch earlier files using the old pin policy. Match rebuild lock order.
+    let _sync = if availability == Availability::Online {
+        Some(repo.mutation_guard().await?)
+    } else {
+        None
+    };
     let _policy = repo.policy_changes.lock().await;
     repo.require_running()?;
     let prefix = format!("{path}/");
@@ -1313,12 +1329,17 @@ async fn set_availability(
         .map_err(message)?
         .map_or_else(Vec::new, |index| index.files);
     let mut error = None;
+    let mut released = Vec::new();
     for file in files
         .into_iter()
         .filter(|file| path.is_empty() || file.path == path || file.path.starts_with(&prefix))
     {
         if file.local == (availability != Availability::Online) {
-            if file.local {
+            if !file.local {
+                // Already online-only, but it may still inherit a pending pin.
+                // Keep it online even if releasing a sibling fails.
+                released.push(file.path);
+            } else {
                 let result = repo.folder.touch(&file.path);
                 if let Err(failure) = result {
                     error = Some(message(failure));
@@ -1338,9 +1359,16 @@ async fn set_availability(
         };
         if let Err(failure) = result {
             error = Some(message(failure));
+        } else if availability == Availability::Online {
+            released.push(file.path);
         }
     }
-    error.map_or(Ok(()), Err)?;
+    if let Some(error) = error {
+        // Keep inherited pins for failed files, but do not fetch successful
+        // releases again when the sync lock is dropped.
+        repo.folder.keep_released_online(&released).map_err(message)?;
+        return Err(error);
+    }
     // A failed release must not schedule a delayed removal on the next reconnect.
     if availability == Availability::Online {
         repo.folder
@@ -2184,4 +2212,87 @@ async fn schedule_sync(desktop: &Desktop) {
             }
         }
     }
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn releasing_a_pinned_folder_waits_for_sync_and_stays_online() {
+    check_folder_release(false);
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn partial_release_keeps_successes_online_and_failed_files_pinned() {
+    check_folder_release(true);
+}
+
+#[cfg(all(test, desktop))]
+fn check_folder_release(partial: bool) {
+    async_runtime::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let a = Receiver::open_device(&root.join("a")).unwrap();
+        let b = Receiver::open_device(&root.join("b")).unwrap();
+        let _an = a.start_peer("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let _bn = b.start_peer("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let source = root.join("source");
+        let directory = root.join("target");
+        std::fs::create_dir_all(source.join("docs")).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        let fa = FolderReplica::open(&a, &source).unwrap();
+        let fb = FolderReplica::open(&b, &directory).unwrap();
+        fa.initialize_files().unwrap();
+        fb.initialize_files().unwrap();
+        for name in ["docs/a", "docs/b", "docs/c"] {
+            std::fs::write(source.join(name), name).unwrap();
+        }
+        fa.create_repository().await.unwrap();
+        let _serve = fa.serve();
+        let invitation = fa.share_code(ShareCodeKind::Temporary).await.unwrap();
+        Box::pin(fb.sync(&invitation, true, false)).await.unwrap();
+        // The inherited pin has not downloaded c yet when the user releases docs.
+        fb.release("docs/c").await.unwrap();
+        fb.set_policy("docs", Availability::Pinned).unwrap();
+        let pairing = fb.repository_pairing().unwrap().unwrap();
+        let repo = Repository::new(fb, RepositoryConfig { directory, pairing });
+        if partial {
+            std::fs::write(source.join("docs/b"), "edited").unwrap();
+        }
+        let guard = repo.sync.lock().await;
+        let mut release = Box::pin(apply_availability(
+            &repo,
+            "docs".into(),
+            Availability::Online,
+            None,
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut release)
+                .await
+                .is_err()
+        );
+        assert!(repo.policy_changes.try_lock().is_ok());
+        for name in ["docs/a", "docs/b"] {
+            assert!(repo.folder.directory.join(name).exists());
+        }
+        drop(guard);
+        let result = release.await;
+        if partial {
+            assert!(result.is_err());
+            assert!(!repo.folder.directory.join("docs/a").exists());
+            assert!(repo.folder.directory.join("docs/b").exists());
+            let files = repo.folder.index().unwrap().unwrap().files;
+            assert!(files.iter().any(|f| f.path == "docs/a" && !f.pinned));
+            assert!(files.iter().any(|f| f.path == "docs/b" && f.pinned));
+            assert!(files.iter().any(|f| f.path == "docs/c" && !f.pinned));
+            std::fs::write(source.join("docs/b"), "docs/b").unwrap();
+        } else {
+            result.unwrap();
+        }
+        for force in [false, true] {
+            assert_eq!(repo.sync(force).await.unwrap().downloaded_bytes, 0);
+            assert!(!repo.folder.directory.join("docs/a").exists());
+            assert_eq!(repo.folder.directory.join("docs/b").exists(), partial);
+            assert!(!repo.folder.directory.join("docs/c").exists());
+        }
+    });
 }
