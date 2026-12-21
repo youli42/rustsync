@@ -9,6 +9,7 @@ use tauri::{
 mod android;
 #[cfg(windows)]
 mod cloud;
+mod imports;
 mod preview;
 #[cfg(windows)]
 mod working_tree;
@@ -409,6 +410,9 @@ pub fn run() {
             storage_permission,
             #[cfg(any(desktop, target_os = "android"))]
             choose_folder,
+            imports::import_files,
+            #[cfg(target_os = "android")]
+            imports::incoming_files,
             get_share_code,
             start_share,
             stop_share

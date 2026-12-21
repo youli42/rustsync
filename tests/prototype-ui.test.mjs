@@ -190,6 +190,24 @@ function share(id, entries, names = {}) {
     files: entries, inventory_times, peers: Object.keys(names), member_names: names } };
 }
 
+test('添加文件默认选中当前卡片目录，明确确认后才调用原生导入', async () => {
+  const ui = desktop([share('A', [{path:'docs/a.txt'}]), share('B', [])]);
+  ui.state.fileView = 'grid';
+  ui.state.cardDirectory = 'docs';
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd, args) => {
+    if (cmd !== 'import_files') return invoke(cmd, args);
+    ui.calls.push({command:cmd, ...args});
+    return [1, []];
+  };
+  ui.byId('addFiles').listeners.click();
+  assert.equal(ui.byId('importDir').value, 'docs');
+  assert.equal(ui.calls.some(c => c.command === 'import_files'), false);
+  await ui.byId('importConfirm').listeners.click();
+  assert.deepEqual(ui.calls.find(c => c.command === 'import_files'),
+    {command:'import_files',id:'A',directory:'docs',ticket:null});
+});
+
 test('仓库独立开关使用局部响应，切换仓库恢复侧栏继承',async()=>{
   const ui=desktop([share('A',[]),share('B',[])]);
   const bundled=JSON.parse(readFileSync(new URL('../src/bundled-views.json',import.meta.url)));

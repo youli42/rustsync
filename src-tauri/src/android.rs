@@ -94,6 +94,33 @@ pub(super) mod storage {
     }
 
     impl Storage {
+        pub async fn incoming(&self, dismiss: Option<String>) -> Result<serde_json::Value, String> {
+            self.plugin
+                .run_mobile_plugin_async("incomingFiles", serde_json::json!({"dismiss":dismiss}))
+                .await
+                .map_err(message)
+        }
+
+        pub async fn stage_files(
+            &self,
+            dir: &Path,
+            ticket: Option<String>,
+        ) -> Result<Vec<String>, String> {
+            #[derive(Deserialize)]
+            struct Staged {
+                names: Vec<String>,
+            }
+            let staged: Staged = self
+                .plugin
+                .run_mobile_plugin_async(
+                    "stageFiles",
+                    serde_json::json!({"directory":dir,"ticket":ticket}),
+                )
+                .await
+                .map_err(message)?;
+            Ok(staged.names)
+        }
+
         pub async fn permission(&self, manage: bool) -> Result<serde_json::Value, String> {
             let command = if manage {
                 "manageStorage"

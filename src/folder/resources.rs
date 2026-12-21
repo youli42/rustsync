@@ -1,4 +1,6 @@
 //! The shared resource namespace is a signed RS3 view. Never enumerate the working directory.
+// Android uses only the create-only file import path, without network services.
+#![cfg_attr(target_os = "android", allow(dead_code))]
 use super::*;
 use crate::{blocks, changes::View, rename};
 use std::time::SystemTime;
@@ -87,6 +89,21 @@ fn check_target(
 }
 
 impl FolderReplica {
+    /// Import only into an existing repository directory. A stale selection
+    /// or an existing local/remote file must never turn into an overwrite.
+    pub fn import_file(&self, directory: &str, name: &str, file: File) -> Result<()> {
+        ensure!(!name.contains(['/', '\\']), "文件名不能包含路径");
+        let path = if directory.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{directory}/{name}")
+        };
+        crate::catalog::validate_path(&path)?;
+        ensure!(file.metadata()?.is_file(), "请选择普通文件");
+        self.resource_commit(&path, None, Mutation::Put(file))?;
+        Ok(())
+    }
+
     pub(crate) fn resource_index(&self) -> Result<BTreeMap<String, Entry>> {
         let cat = Catalog::open(&self.receiver.state)?;
         ensure!(
@@ -125,6 +142,9 @@ impl FolderReplica {
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let entries = index(&cat.member_view()?);
         let current = entries.get(path);
+        if expected.is_none() {
+            ensure!(current.is_none(), "已存在同名文件或目录，请改名后重试");
+        }
         ensure!(current.map(|e| e.tag.as_str()) == expected, "版本已变化");
         check_target(&root, &entries, path, packed)?;
         let prefix = format!("{path}/");

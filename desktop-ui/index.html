@@ -64,6 +64,7 @@
           <i data-lucide="plus" class="w-4 h-4"></i>
         </summary>
         <div class="absolute right-0 top-full mt-1 w-44 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg p-1">
+          <button type="button" id="addFiles" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">添加文件</button>
           <button type="button" data-on-click="openAddRepoModal()" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">创建共享文件夹</button>
           <button type="button" data-on-click="openReceiveDialog()" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">打开其他人的共享</button>
         </div>
@@ -867,6 +868,18 @@
         <button id="share-start" type="submit" class="px-4 py-1.5 rounded-lg bg-rust-500 hover:bg-rust-600 text-white disabled:opacity-50">创建文件夹</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="importDialog" class="disk-dialog" aria-labelledby="importTitle">
+    <div class="space-y-4 text-xs">
+      <h2 id="importTitle" class="text-sm font-semibold">添加文件</h2>
+      <label class="block">同步文件夹<select class="field-input w-full" id="importRepo"></select></label>
+      <label class="block">保存到<select class="field-input w-full" id="importDir"></select></label>
+      <p class="settings-help" id="importHint" role="status"></p>
+      <div class="flex justify-end gap-2">
+        <button type="button" class="settings-button" id="importCancel">取消</button>
+        <button type="button" class="settings-button" id="importConfirm">选择文件</button>
+      </div>
+    </div>
   </dialog>
   <dialog id="share-options" class="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 p-5 shadow-xl backdrop:bg-slate-950/60" aria-labelledby="share-options-title">
     <form method="dialog" class="space-y-4 text-xs">

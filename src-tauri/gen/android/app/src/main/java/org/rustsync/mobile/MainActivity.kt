@@ -1,6 +1,8 @@
 package org.rustsync.mobile
 
 import android.os.Bundle
+import android.content.Intent
+import android.net.Uri
 import android.content.res.Configuration
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
@@ -14,6 +16,29 @@ class MainActivity : TauriActivity() {
   private var discoveryLock: WifiManager.MulticastLock? = null
 
   private var browser: WebView? = null
+
+  @Volatile internal var incoming: Pair<String,List<Uri>>? = null
+
+  @Suppress("DEPRECATION")
+  private fun receive(intent: Intent) {
+    if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
+    val items = runCatching {
+      val streams = if (intent.action == Intent.ACTION_SEND_MULTIPLE)
+        intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+      else listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
+      streams.ifEmpty { intent.clipData?.let { clip ->
+        (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+      }.orEmpty() }.distinct()
+    }.getOrDefault(emptyList())
+    if (items.isEmpty()) return
+    incoming = java.util.UUID.randomUUID().toString() to items
+    browser?.evaluateJavascript("window.dispatchEvent(new Event('rustsync-incoming'))", null)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    receive(intent)
+  }
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
@@ -62,6 +87,7 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    if (savedInstanceState == null) receive(intent)
     val content = findViewById<View>(android.R.id.content)
     ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
       val padding = insets.getInsets(

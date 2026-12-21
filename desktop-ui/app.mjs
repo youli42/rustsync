@@ -2716,6 +2716,77 @@ async function reportStartupIssues() {
   }
 }
 
+const importDialog = byId('importDialog');
+const importRepo = byId('importRepo'), importDir = byId('importDir');
+let incomingTicket = null, importing = false;
+byId('addFiles').hidden = state.server;
+function importOption(value, label) {
+  const option = document.createElement('option');
+  option.value = value;
+  option.textContent = label;
+  return option;
+}
+function importDirectories() {
+  const repo = state.repos.find(r => r.backendId === importRepo.value);
+  const dirs = [''];
+  function walk(items) {
+    for (const item of items) if (item.children) { dirs.push(item.path); walk(item.children); }
+  }
+  walk(repo?.files ?? []);
+  importDir.replaceChildren(...dirs.map(path => importOption(path, path || '根目录')));
+  importDir.value = repo?.id === state.activeRepoId && state.fileView !== 'list' && dirs.includes(state.cardDirectory)
+    ? state.cardDirectory : '';
+}
+function showImport(incoming) {
+  if (importing) return;
+  closeRepoMenus();
+  const repos = state.repos.filter(r => r.backendId && !r.pending && !r.paused);
+  incomingTicket = incoming?.ticket ?? null;
+  importRepo.replaceChildren(...repos.map(r => importOption(r.backendId, r.name)));
+  importRepo.value = (repos.find(r => r.id === state.activeRepoId) ?? repos[0])?.backendId ?? '';
+  importDirectories();
+  byId('importTitle').textContent = incomingTicket ? `接收分享的 ${incoming.count} 个文件` : '添加文件';
+  byId('importHint').textContent = repos.length ? '文件将复制到所选目录并同步到其他设备。同名文件会跳过。' : '请先创建或恢复一个同步文件夹。';
+  byId('importConfirm').textContent = incomingTicket ? '确认导入' : '选择文件';
+  byId('importConfirm').disabled = !repos.length;
+  if (!importDialog.open) importDialog.showModal();
+}
+async function checkIncoming(dismiss = null) {
+  if (!state.android) return;
+  try {
+    const pending = await invoke('incoming_files', {dismiss});
+    if (pending?.ticket && !importing) showImport(pending);
+  } catch (error) { notices.error('读取分享失败', error); }
+}
+byId('addFiles').addEventListener('click', () => showImport());
+importRepo.addEventListener('change', importDirectories);
+byId('importCancel').addEventListener('click', () => importDialog.close());
+importDialog.addEventListener('cancel', e => { if (importing) e.preventDefault(); });
+importDialog.addEventListener('close', () => {
+  const ticket = incomingTicket;
+  incomingTicket = null;
+  void checkIncoming(ticket);
+});
+byId('importConfirm').addEventListener('click', async () => {
+  if (importing || !importRepo.value) return;
+  const controls = [importRepo, importDir, byId('importConfirm'), byId('importCancel')];
+  importing = true;
+  controls.forEach(el => el.disabled = true);
+  byId('importHint').textContent = '正在等待选择或复制文件…';
+  try {
+    const [added, errors] = await invoke('import_files', {id:importRepo.value, directory:importDir.value, ticket:incomingTicket});
+    importDialog.close();
+    if (added) toasts.success(`已添加 ${added} 个文件`);
+    if (errors.length) notices.error(`${errors.length} 个文件未添加`, errors.join('\n'), {blocking:true});
+    if (added) await loadFolders();
+  } catch (error) {
+    byId('importHint').textContent = String(error);
+  } finally {
+    importing = false;
+    controls.forEach(el => el.disabled = false);
+  }
+});
+
 async function initialize() {
   if (bridge.server) await bridge.ready;
   initTheme();
@@ -2738,6 +2809,10 @@ async function initialize() {
     void reportStartupIssues();
     void plugins.refresh();
     await Promise.all([loadFolders(), sampleTransfers()]);
+    if (state.android) {
+      window.addEventListener('rustsync-incoming', () => void checkIncoming());
+      void checkIncoming();
+    }
     plugins.links();
     setInterval(async () => {
       if (readingTransfers) return;

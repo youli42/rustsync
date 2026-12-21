@@ -27,6 +27,7 @@ android {
     }
     buildTypes {
         getByName("debug") {
+            if (System.getenv("RUSTSYNC_ISOLATED_TEST") == "1") applicationIdSuffix = ".test"
             manifestPlaceholders["usesCleartextTraffic"] = "true"
             isDebuggable = true
             isJniDebuggable = true

@@ -27,6 +27,13 @@ import java.io.File
 import java.util.concurrent.Executors
 
 @InvokeArg
+internal class ImportArgs {
+    var dismiss: String? = null
+    var ticket: String? = null
+    var directory: String = ""
+}
+
+@InvokeArg
 internal class SyncScheduleArgs {
     var enabled: Boolean = false
 }
@@ -46,6 +53,80 @@ class StoragePlugin(private val host: Activity) : Plugin(host) {
     }
 
     private val covers = Executors.newSingleThreadExecutor()
+    private val imports = Executors.newSingleThreadExecutor()
+
+    @Command
+    fun incomingFiles(invoke: Invoke) {
+        val args = invoke.parseArgs(ImportArgs::class.java)
+        host.runOnUiThread {
+            val activity = host as MainActivity
+            if (args.dismiss == activity.incoming?.first) activity.incoming = null
+            val result = JSObject()
+            activity.incoming?.let { (ticket, items) ->
+                result.put("ticket", ticket)
+                result.put("count", items.size)
+            }
+            invoke.resolve(result)
+        }
+    }
+
+    @Command
+    fun stageFiles(invoke: Invoke) {
+        val ticket = invoke.parseArgs(ImportArgs::class.java).ticket
+        host.runOnUiThread {
+            if (ticket != null) {
+                val items = (host as MainActivity).incoming
+                if (items == null || ticket != items.first) invoke.reject("分享内容已变化，请重新确认")
+                else copyFiles(invoke, items.second)
+            } else try {
+                val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+                startActivityForResult(invoke, picker, "afterFiles")
+            } catch (_: ActivityNotFoundException) {
+                invoke.reject("无法打开系统文件选择器")
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun afterFiles(invoke: Invoke, result: ActivityResult) {
+        val data = result.data
+        val files = if (result.resultCode != Activity.RESULT_OK) emptyList() else
+            data?.clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } }
+                ?: listOfNotNull(data?.data)
+        copyFiles(invoke, files.distinct())
+    }
+
+    private fun copyFiles(invoke: Invoke, items: List<Uri>) {
+        val args = invoke.parseArgs(ImportArgs::class.java)
+        imports.execute {
+            try {
+                val resolver = host.contentResolver
+                val names = org.json.JSONArray()
+                items.forEachIndexed { index, uri ->
+                    require(uri.scheme == "content" && uri.authority != "${host.packageName}.fileprovider")
+                    val column = android.provider.OpenableColumns.DISPLAY_NAME
+                    val name = resolver.query(uri, arrayOf(column), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    } ?: error("缺少文件名")
+                    // Provider names never become staging paths.
+                    val output = File(args.directory, index.toString())
+                    resolver.openInputStream(uri)?.use { input ->
+                        output.outputStream().use { input.copyTo(it) }
+                    } ?: error("无法打开文件")
+                    names.put(name)
+                }
+                val result = JSObject()
+                result.put("names", names)
+                invoke.resolve(result)
+            } catch (_: Exception) {
+                invoke.reject("无法读取分享文件，请检查文件访问权限和剩余空间后重试")
+            }
+        }
+    }
 
     @Command
     fun videoCover(invoke: Invoke) {
