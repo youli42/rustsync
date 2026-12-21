@@ -324,7 +324,7 @@ struct Files<H> {
 }
 enum Opened {
     Directory(std::vec::IntoIter<String>),
-    File(tokio::fs::File),
+    File(tokio::fs::File, Entry),
     Upload {
         file: tokio::fs::File,
         expected: Option<String>,
@@ -441,7 +441,13 @@ impl<H: Host> russh_sftp::server::Handler for Files<H> {
         }
         Ok(Attrs {
             id,
-            attrs: attrs(self.entry(p)?, self.write.is_some()),
+            attrs: attrs(
+                match opened {
+                    Opened::File(_, entry) => entry,
+                    _ => self.entry(p)?,
+                },
+                self.write.is_some(),
+            ),
         })
     }
     async fn opendir(&mut self, id: u32, raw: SftpString) -> Reply<Handle> {
@@ -537,7 +543,8 @@ impl<H: Host> russh_sftp::server::Handler for Files<H> {
         if flags.bits() != OpenFlags::READ.bits() {
             return Err(Code::PermissionDenied);
         }
-        let hash = self.entry(&p)?.hash.as_deref().ok_or(Code::NoSuchFile)?;
+        let snapshot = self.entry(&p)?.clone();
+        let hash = snapshot.hash.as_deref().ok_or(Code::NoSuchFile)?;
         let host = self
             .host
             .upgrade()
@@ -548,13 +555,17 @@ impl<H: Host> russh_sftp::server::Handler for Files<H> {
             .stage_edit(&format!("{}{p}", self.prefix), hash)
             .await
             .map_err(|_| Code::Failure)?;
-        self.register(id, p, Opened::File(tokio::fs::File::from_std(file)))
+        self.register(
+            id,
+            p,
+            Opened::File(tokio::fs::File::from_std(file), snapshot),
+        )
     }
     async fn read(&mut self, id: u32, h: SftpHandle, offset: u64, len: u32) -> Reply<Data> {
-        let Some((p, Opened::File(file))) = self.handles.get_mut(&h) else {
+        let Some((_, Opened::File(file, snapshot))) = self.handles.get_mut(&h) else {
             return Err(Code::Failure);
         };
-        if offset >= self.files[p].size {
+        if offset >= snapshot.size {
             return Err(Code::Eof);
         }
         let mut data = vec![0; len.min(65536) as usize];
@@ -706,13 +717,35 @@ mod tests {
         assert!(session.close(4, handles[1].clone()).await.is_err());
         session.close(5, handles[2].clone()).await.unwrap();
         assert!(session.close(6, handles[3].clone()).await.is_err());
+        // An existing reader must finish its snapshot even after a shorter upload.
+        let reader = session
+            .open(8, "race".into(), OpenFlags::READ, FileAttributes::default())
+            .await
+            .unwrap()
+            .handle;
+        let truncate = session
+            .open(
+                9,
+                "race".into(),
+                OpenFlags::WRITE | OpenFlags::TRUNCATE,
+                FileAttributes::default(),
+            )
+            .await
+            .unwrap()
+            .handle;
+        session.close(10, truncate).await.unwrap();
+        assert_eq!(
+            session.fstat(11, reader.clone()).await.unwrap().attrs.size,
+            Some(1)
+        );
+        assert_eq!(session.read(12, reader, 0, 1).await.unwrap().data, [2]);
         drop(lease);
         assert!(session.close(7, handles[4].clone()).await.is_err());
         drop(session);
         for name in ["dropped", "failed", "revoked"] {
             assert!(!dir.join(name).exists());
         }
-        assert_eq!(std::fs::read(dir.join("race"))?, [2]);
+        assert!(std::fs::read(dir.join("race"))?.is_empty());
         Ok(())
     }
 }
