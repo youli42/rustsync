@@ -85,13 +85,25 @@ pub(crate) fn read(db: &Connection, hash: &str, size: u32) -> Result<Vec<u8>> {
 // All publishers hold the SQLite write lock until their manifest commits.
 impl Batch {
     pub(crate) fn publish(&mut self, db: &Connection, hash: &str, bytes: &[u8]) -> Result<()> {
+        self.publish_with(db, hash, bytes, sync_dir)
+    }
+
+    fn publish_with(
+        &mut self,
+        db: &Connection,
+        hash: &str,
+        bytes: &[u8],
+        sync_shard: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<()> {
         ensure!(!db.is_autocommit(), "写入分块需要事务");
         let file = path(db, hash, true)?;
         match file.symlink_metadata() {
             Ok(meta) => {
                 ensure!(meta.is_file(), "数据块路径异常");
                 if verified(&mut File::open(&file)?, hash, bytes.len()).is_ok() {
-                    return Ok(());
+                    // A previous publish may have renamed the file but failed
+                    // to persist the directory entry before rolling back.
+                    return Ok(sync_shard(file.parent().unwrap())?);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -107,7 +119,7 @@ impl Batch {
         temp.rewind()?;
         verified(temp.as_file_mut(), hash, bytes.len())?;
         temp.persist(&file)?;
-        sync_dir(file.parent().unwrap())?;
+        sync_shard(file.parent().unwrap())?;
         Ok(())
     }
 }
@@ -233,6 +245,33 @@ fn unlink(db: &Connection, hash: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_syncs_repaired_chunk_after_rename_failure_boundary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = open(dir.path())?;
+        let hash = blake3::hash(b"payload").to_string();
+        db.execute("INSERT INTO blocks VALUES(?1,7)", [&hash])?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let fail = |_: &Path| Err(io::Error::other("shard sync failed"));
+        assert!(
+            Batch::default()
+                .publish_with(&tx, &hash, b"payload", fail)
+                .is_err()
+        );
+        tx.rollback()?;
+        cleanup(&db)?;
+        assert_eq!(read(&db, &hash, 7)?, b"payload");
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        assert!(
+            Batch::default()
+                .publish_with(&tx, &hash, b"payload", fail)
+                .is_err()
+        );
+        Batch::default().publish(&tx, &hash, b"payload")?;
+        tx.commit()?;
+        Ok(())
+    }
 
     #[test]
     fn rollback_and_pending_transfer_respect_shared_chunks() -> Result<()> {
