@@ -79,6 +79,8 @@ pub(crate) struct DirectPeers {
     allowed: Arc<RwLock<Option<BTreeSet<EndpointId>>>>,
     #[cfg(test)]
     defer_mesh: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    discovery_override: Arc<RwLock<Option<Vec<Route>>>>,
 }
 
 type ReverseKey = (ShareId, EndpointId);

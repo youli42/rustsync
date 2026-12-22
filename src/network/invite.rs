@@ -359,6 +359,85 @@ async fn merged_hint_keeps_its_port_for_ipv4_and_ipv6() -> Result<()> {
 }
 
 #[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merged_hint_joins_and_reconnects_without_discovery() -> Result<()> {
+    use crate::FolderReplica;
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("source");
+    let dest = tmp.path().join("dest");
+    let state = tmp.path().join("receiver");
+    fs::create_dir(&source)?;
+    fs::create_dir(&dest)?;
+    fs::write(source.join("before"), b"first")?;
+    let device = Receiver::open_device(&tmp.path().join("sender"))?;
+    let bind = "127.0.0.1:0".parse()?;
+    let node = device.start_peer(bind).await?;
+    let folder = FolderReplica::open(&device, &source)?;
+    let pairing = folder.create_repository().await?;
+    let _served = folder.serve();
+    let origin =
+        crate::share_code::repository(&folder.share_code(ShareCodeKind::Permanent).await?)?.peer;
+    let share = origin.share.unwrap();
+    let catalog = Catalog::open(&device.identity_state)?;
+    let identity = catalog.identity()?;
+    let key = catalog.repository_key(origin, None)?;
+    let route = |address, alternatives| -> Result<Route> {
+        Ok(Route {
+            ticket: Ticket::issue(&key, share, identity.public())?,
+            announcement: Announcement::new(
+                &identity,
+                origin.id,
+                Addresses {
+                    address,
+                    alternatives,
+                },
+                None,
+            )?,
+        })
+    };
+    // Discovery reaches a silent UDP port. The signed code's primary IP
+    // has no server. Only its alternate IP with the code's port can work.
+    let silent = std::net::UdpSocket::bind(bind)?;
+    let stale = route(silent.local_addr()?, vec![])?;
+    let port = node.peer.addr.port();
+    assert_ne!(port, silent.local_addr()?.port());
+    let code = crate::share_code::encode_repository(
+        &key,
+        ShareCodeKind::Permanent,
+        SyncMode::Full,
+        route(([127, 0, 0, 2], port).into(), vec!["127.0.0.1".into()])?,
+        vec![],
+    )?;
+    {
+        let client = Receiver::open_device(&state)?;
+        *client.direct_peers.discovery_override.write().unwrap() = Some(vec![stale]);
+        let receiver = FolderReplica::open(&client, &dest)?;
+        assert_eq!(receiver.join_repository(&code).await?, pairing);
+        assert_eq!(receiver.index()?.unwrap().files[0].path, "before");
+    }
+    fs::write(source.join("after"), b"second")?;
+    folder.sync(&pairing, true, false).await?;
+    let client = Receiver::open_device(&state)?;
+    *client.direct_peers.discovery_override.write().unwrap() = Some(vec![]);
+    let receiver = FolderReplica::open(&client, &dest)?;
+    assert_eq!(
+        receiver.repository_pairing()?.as_deref(),
+        Some(pairing.as_str())
+    );
+    let routes = Catalog::open(&client.in_folder(&dest)?.state)?.routes(share)?;
+    assert!(
+        routes.iter().any(|r| r.ticket.member == identity.public()
+            && r.announcement.addresses.address.port() == port)
+    );
+    let _registration = receiver.serve();
+    receiver.sync(&pairing, true, false).await?;
+    assert_eq!(fs::read(dest.join("before"))?, b"first");
+    assert_eq!(fs::read(dest.join("after"))?, b"second");
+    node.stop().await?;
+    Ok(())
+}
+
+#[cfg(test)]
 #[tokio::test]
 async fn offline_primary_uses_backup_ip_and_full_publisher_route() -> Result<()> {
     let tmp = tempfile::tempdir()?;

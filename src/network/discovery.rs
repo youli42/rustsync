@@ -361,6 +361,10 @@ impl crate::Receiver {
         origin: Peer,
         credential: Credential,
     ) -> Vec<Route> {
+        #[cfg(test)]
+        if let Some(routes) = self.direct_peers.discovery_override.read().unwrap().clone() {
+            return routes;
+        }
         let bind = self
             .direct_peers
             .listener
