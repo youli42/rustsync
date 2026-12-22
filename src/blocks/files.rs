@@ -8,19 +8,22 @@ use std::{
 // A manifest rollback cannot undo a rename. Keep the hashes outside SQLite
 // until a subsequent writer has checked which files actually became live.
 #[derive(Default)]
-pub(crate) struct Batch(Option<(File, PathBuf)>);
+pub(crate) struct Batch {
+    journal: Option<(File, PathBuf)>,
+    synced: std::collections::BTreeSet<PathBuf>,
+}
 
 impl Batch {
     fn record(&mut self, db: &Connection, hash: &str) -> Result<&Path> {
-        if self.0.is_none() {
+        if self.journal.is_none() {
             let root = plain::checked_dir(&plain::state(db)?, "block-staging")?;
             let journal = tempfile::Builder::new()
                 .rand_bytes(12)
                 .prefix("publish-")
                 .tempfile_in(&root)?;
-            self.0 = Some((journal.keep()?.0, root));
+            self.journal = Some((journal.keep()?.0, root));
         }
-        let (log, root) = self.0.as_mut().unwrap();
+        let (log, root) = self.journal.as_mut().unwrap();
         log.write_all(hash.as_bytes())?;
         log.sync_data()?;
         Ok(root)
@@ -132,13 +135,18 @@ impl Batch {
     ) -> Result<()> {
         ensure!(!db.is_autocommit(), "写入分块需要事务");
         let file = path(db, hash, true)?;
+        let shard = file.parent().unwrap();
         match file.symlink_metadata() {
             Ok(meta) => {
                 ensure!(meta.is_file(), "数据块路径异常");
                 if verified(&mut File::open(&file)?, hash, bytes.len()).is_ok() {
                     // A previous publish may have renamed the file but failed
                     // to persist the directory entry before rolling back.
-                    return Ok(sync_shard(file.parent().unwrap())?);
+                    if !self.synced.contains(shard) {
+                        sync_shard(shard)?;
+                        self.synced.insert(shard.to_owned());
+                    }
+                    return Ok(());
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -154,7 +162,11 @@ impl Batch {
         temp.rewind()?;
         verified(temp.as_file_mut(), hash, bytes.len())?;
         temp.persist(&file)?;
-        sync_shard(file.parent().unwrap())?;
+        // A new directory entry invalidates the previous barrier, even
+        // when the caller retries this batch after a failed sync.
+        self.synced.remove(shard);
+        sync_shard(shard)?;
+        self.synced.insert(shard.to_owned());
         Ok(())
     }
 }
@@ -289,6 +301,43 @@ fn unlink(db: &Connection, hash: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dedup_sync_cost_scales_with_shards_not_chunk_count() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = open(dir.path())?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parts = [[1u8; 16384], [2u8; 16384]];
+        let hashes = parts.each_ref().map(|data| blake3::hash(data).to_string());
+        assert_ne!(&hashes[0][..2], &hashes[1][..2]);
+        for i in 0..2 {
+            Batch::default().publish(&tx, &hashes[i], &parts[i])?;
+        }
+        let calls = std::cell::Cell::new(0);
+        let count = |dir: &Path| {
+            calls.set(calls.get() + 1);
+            sync_dir(dir)
+        };
+        let mut batch = Batch::default();
+        for i in 0..512 {
+            batch.publish_with(&tx, &hashes[i % 2], &parts[i % 2], count)?;
+        }
+        assert_eq!(calls.get(), 2);
+        let file = path(&tx, &hashes[0], false)?;
+        fs::remove_file(file)?;
+        assert!(
+            batch
+                .publish_with(&tx, &hashes[0], &parts[0], |_| Err(io::Error::other(
+                    "failed sync"
+                )))
+                .is_err()
+        );
+        batch.publish_with(&tx, &hashes[0], &parts[0], count)?;
+        assert_eq!(calls.get(), 3);
+        Batch::default().publish_with(&tx, &hashes[0], &parts[0], count)?;
+        assert_eq!(calls.get(), 4);
+        Ok(())
+    }
 
     #[test]
     fn same_head_retries_shard_sync_after_repair() -> Result<()> {
