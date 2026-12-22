@@ -56,15 +56,30 @@ impl Destination {
         }
     }
 
-    fn from_hint(hint: Hint) -> Result<Self> {
-        Ok(Self {
-            peer: Peer {
-                id: EndpointId::from_bytes(&hint.id)?,
-                addr: hint.address,
-                share: None,
-            },
-            hosts: hint.alternatives.iter().map(ToString::to_string).collect(),
-        })
+    fn add_hint(targets: &mut Vec<Self>, hint: Hint) -> Result<()> {
+        let id = EndpointId::from_bytes(&hint.id)?;
+        if let Some(found) = targets.iter_mut().find(|t| t.peer.id == id) {
+            if found.peer.addr != hint.address {
+                found.hosts.push(hint.address.to_string());
+            }
+            // Bare IPs inherit the discovered port during resolution. Each
+            // alternate in a signed hint belongs to the hint's own port.
+            found.hosts.extend(
+                hint.alternatives
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, hint.address.port()).to_string()),
+            );
+        } else {
+            targets.push(Self {
+                peer: Peer {
+                    id,
+                    addr: hint.address,
+                    share: None,
+                },
+                hosts: hint.alternatives.iter().map(ToString::to_string).collect(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -119,15 +134,7 @@ impl Receiver {
         credential.check()?;
         let mut targets: Vec<_> = discovered.iter().map(Destination::from_route).collect();
         for hint in hints {
-            let target = Destination::from_hint(hint)?;
-            if let Some(found) = targets.iter_mut().find(|t| t.peer.id == target.peer.id) {
-                if found.peer.addr != target.peer.addr {
-                    found.hosts.push(target.peer.addr.to_string());
-                }
-                found.hosts.extend(target.hosts);
-            } else {
-                targets.push(target);
-            }
+            Destination::add_hint(&mut targets, hint)?;
         }
         let mut candidates = targets
             .into_iter()
@@ -315,6 +322,44 @@ async fn member_checks_temporary_mac_and_time_independently() -> Result<()> {
 
 #[cfg(test)]
 #[tokio::test]
+async fn merged_hint_keeps_its_port_for_ipv4_and_ipv6() -> Result<()> {
+    let member = SecretKey::generate().public();
+    let mut targets = vec![Destination {
+        peer: Peer {
+            id: member,
+            addr: "127.0.0.2:5001".parse()?,
+            share: None,
+        },
+        hosts: vec!["127.0.0.3".into()],
+    }];
+    Destination::add_hint(
+        &mut targets,
+        Hint {
+            id: *member.as_bytes(),
+            address: "127.0.0.4:5002".parse()?,
+            alternatives: vec!["127.0.0.5".parse()?, "::1".parse()?],
+        },
+    )?;
+    assert_eq!(targets.len(), 1);
+    let dest = &targets[0];
+    let resolved = crate::hosts::resolve(&dest.hosts, dest.peer.addr.port()).await;
+    assert_eq!(
+        resolved,
+        [
+            "127.0.0.3:5001",
+            "127.0.0.4:5002",
+            "127.0.0.5:5002",
+            "[::1]:5002"
+        ]
+        .map(|addr| addr.parse::<SocketAddr>().unwrap())
+        .into_iter()
+        .collect()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn offline_primary_uses_backup_ip_and_full_publisher_route() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let receiver = Receiver::open(tmp.path())?;
@@ -347,7 +392,9 @@ async fn offline_primary_uses_backup_ip_and_full_publisher_route() -> Result<()>
         vec![route(&member, vec!["127.0.0.1".into()])?],
     )?;
     let invitation = crate::share_code::repository(&code)?;
-    let backup = Destination::from_hint(invitation.hints[1].clone())?;
+    let mut targets = Vec::new();
+    Destination::add_hint(&mut targets, invitation.hints[1].clone())?;
+    let backup = targets.pop().unwrap();
     assert_eq!(backup.hosts, ["127.0.0.1"]);
     let hosts = vec![
         "127.0.0.3",
