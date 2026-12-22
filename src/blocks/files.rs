@@ -167,12 +167,8 @@ fn cleanup_with(db: &Connection, remove: impl Fn(&Connection, &str) -> Result<()
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    for item in pending {
-        let meta = match item.symlink_metadata() {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
+    let clean_item = |item: &Path| -> Result<()> {
+        let meta = item.symlink_metadata()?;
         ensure!(meta.is_file(), "分块暂存路径异常");
         let mut complete = true;
         if item
@@ -181,7 +177,7 @@ fn cleanup_with(db: &Connection, remove: impl Fn(&Connection, &str) -> Result<()
             .to_string_lossy()
             .starts_with("publish-")
         {
-            let mut reader = io::BufReader::new(File::open(&item)?);
+            let mut reader = io::BufReader::new(File::open(item)?);
             let mut buf = [0; 64];
             let mut exists = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM blocks WHERE hash=?1) OR EXISTS(SELECT 1 FROM incoming WHERE hash=?1)")?;
             loop {
@@ -196,8 +192,21 @@ fn cleanup_with(db: &Connection, remove: impl Fn(&Connection, &str) -> Result<()
                 }
             }
         }
-        if complete && let Err(error) = fs::remove_file(item) {
-            eprintln!("分块暂存清理延后 · {error}");
+        if complete {
+            fs::remove_file(item)?;
+        }
+        Ok(())
+    };
+    for item in pending {
+        // A busy journal remains intact. Replay rechecks live references
+        // even when some records were processed before a read error.
+        if let Err(error) = clean_item(&item) {
+            let Some(io) = error.downcast_ref::<io::Error>() else {
+                return Err(error);
+            };
+            if io.kind() != io::ErrorKind::NotFound {
+                eprintln!("分块暂存清理延后 · {} · {error}", item.display());
+            }
         }
     }
     let mut deferred = Vec::new();
@@ -300,6 +309,41 @@ mod tests {
         db.execute("DELETE FROM incoming", [])?;
         cleanup(&db)?;
         assert!(!chunk.exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_publish_journal_does_not_block_open_or_other_cleanup() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir()?;
+        let mut db = open(dir.path())?;
+        let [live, orphan, other] = [b"a", b"b", b"c"].map(|data| blake3::hash(data).to_string());
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut batch = Batch::default();
+        batch.publish(&tx, &live, b"a")?;
+        batch.publish(&tx, &orphan, b"b")?;
+        tx.execute("INSERT INTO blocks VALUES(?1,1)", [&live])?;
+        tx.commit()?;
+        drop(batch);
+        let journal = fs::read_dir(plain::state(&db)?.join("block-staging"))?
+            .next()
+            .unwrap()?
+            .path();
+        let guard = File::options().read(true).share_mode(0).open(&journal)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Batch::default().publish(&tx, &other, b"c")?;
+        tx.rollback()?;
+        drop(db);
+        let db = open(dir.path())?;
+        assert_eq!(read(&db, &live, 1)?, b"a");
+        assert!(path(&db, &orphan, false)?.exists());
+        assert!(!path(&db, &other, false)?.exists());
+        drop((guard, db));
+        let db = open(dir.path())?;
+        assert!(!journal.exists());
+        assert!(!path(&db, &orphan, false)?.exists());
+        assert_eq!(read(&db, &live, 1)?, b"a");
         Ok(())
     }
 
