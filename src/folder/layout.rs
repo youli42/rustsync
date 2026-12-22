@@ -45,6 +45,33 @@ fn check_identity(state: &Path, pairing: &str) -> Result<()> {
     Ok(())
 }
 
+// Keep the identity check usable across interrupted recursive cleanup.
+// After removing the index the only remaining operation is a non-recursive
+// rmdir, which also handles a restart at that exact boundary.
+fn clean_staged(state: &Path, pairing: &str) -> Result<()> {
+    ensure!(
+        state.symlink_metadata()?.is_dir() && state.canonicalize()? == state,
+        "仓库元数据路径异常"
+    );
+    if fs::read_dir(state)?.next().is_some() {
+        check_identity(state, pairing)?;
+        for entry in fs::read_dir(state)? {
+            let entry = entry?;
+            if entry.file_name() == "index.sqlite3" {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        fs::remove_file(state.join("index.sqlite3"))?;
+    }
+    fs::remove_dir(state)?;
+    Ok(())
+}
+
 impl FolderReplica {
     /// Only the registered folder can authorize removing its own private state.
     pub fn check_removal(&self, pairing: &str) -> Result<()> {
@@ -137,10 +164,10 @@ impl FolderReplica {
         if slot.try_exists()? {
             check_slot(directory, slot)?;
             if staged.try_exists()? {
-                check_identity(&staged, pairing)?;
                 if committed {
-                    fs::remove_dir_all(&staged)?;
+                    clean_staged(&staged, pairing)?;
                 } else {
+                    check_identity(&staged, pairing)?;
                     ensure!(!original.try_exists()?, "原位置已有元数据，已保留暂存副本");
                     fs::rename(&staged, &original)?;
                 }

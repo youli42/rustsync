@@ -439,7 +439,16 @@ mod tests {
     #[test]
     fn recover_interrupted_repository_deletion() {
         async_runtime::block_on(async {
-            for phase in ["intent", "renamed", "committed", "cleaned", "conflict"] {
+            for phase in [
+                "intent",
+                "renamed",
+                "committed",
+                "partial",
+                "empty",
+                "cleaned",
+                "conflict",
+                "unknown",
+            ] {
                 let tmp = tempfile::tempdir().unwrap();
                 let state = tmp.path().join("device");
                 let device = Receiver::open_device(&state).unwrap();
@@ -485,7 +494,10 @@ mod tests {
                 if phase != "intent" {
                     folder.stage_removal(&pairing, &slot).unwrap();
                 }
-                let committed = matches!(phase, "committed" | "cleaned");
+                let committed = matches!(
+                    phase,
+                    "committed" | "partial" | "empty" | "cleaned" | "unknown"
+                );
                 if committed {
                     original
                         .save(|prefs| {
@@ -494,6 +506,33 @@ mod tests {
                             prefs.removals.get_mut(&id).unwrap().committed = true;
                         })
                         .unwrap();
+                }
+                let staged = slot.join(".RustSync");
+                if phase == "partial" {
+                    fs::create_dir_all(staged.join("blocks/ab")).unwrap();
+                    fs::write(staged.join("blocks/ab/chunk"), b"remaining").unwrap();
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        let _locked = fs::File::options()
+                            .read(true)
+                            .share_mode(0)
+                            .open(staged.join("blocks/ab/chunk"))
+                            .unwrap();
+                        assert!(
+                            original.preferences.lock().unwrap().removals[&id]
+                                .resolve()
+                                .is_err()
+                        );
+                        assert!(staged.join("index.sqlite3").is_file());
+                    }
+                }
+                if matches!(phase, "empty" | "unknown") {
+                    fs::remove_dir_all(&staged).unwrap();
+                    fs::create_dir(&staged).unwrap();
+                    if phase == "unknown" {
+                        fs::write(staged.join("foreign"), b"keep").unwrap();
+                    }
                 }
                 if phase == "cleaned" {
                     original.preferences.lock().unwrap().removals[&id]
@@ -515,7 +554,10 @@ mod tests {
                 let saved: Preferences =
                     serde_json::from_slice(&fs::read(state.join("desktop.json")).unwrap()).unwrap();
                 assert_eq!(fs::read(work.join("file")).unwrap(), b"keep");
-                if phase == "conflict" {
+                if phase == "unknown" {
+                    assert!(saved.removals.contains_key(&id));
+                    assert_eq!(fs::read(staged.join("foreign")).unwrap(), b"keep");
+                } else if phase == "conflict" {
                     assert!(slot.join(".RustSync/index.sqlite3").is_file());
                     assert!(saved.removals.contains_key(&id));
                     assert_eq!(fs::read(work.join(".RustSync/new")).unwrap(), b"new");
