@@ -211,6 +211,8 @@ pub(crate) fn save_head(
                 store_parts(&tx, *id, source.context("缺少修复来源")?, entry)?;
                 read_version(&tx, *id, std::io::sink())?;
                 tx.commit()?;
+            } else if !plain {
+                sync_version(&tx, *id)?;
             }
             return Ok(());
         }
@@ -542,7 +544,12 @@ pub(crate) fn verify_packed_head(db: &Connection, entry: &FileEntry) -> Result<(
         )
         .optional()?
         .context("缺少分块版本")?;
-    read_version(db, head, std::io::sink())
+    read_version(db, head, std::io::sink())?;
+    sync_version(db, head)
+}
+
+fn sync_version(db: &Connection, id: i64) -> Result<()> {
+    files::sync_manifest(db, "SELECT hash FROM parts WHERE version=?1", id)
 }
 
 pub(crate) fn read_version(db: &Connection, id: i64, out: impl Write) -> Result<()> {

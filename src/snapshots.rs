@@ -545,6 +545,7 @@ fn finish_pending(state: &Path, id: i64) -> Result<()> {
         "文件在删除时发生变化，已保留在 {}。请在回收站保全暂存文件",
         state.join(pending_name(id)).display()
     );
+    blocks::files::sync_manifest(&tx, "SELECT chunk FROM object_parts WHERE object=?1", &hash)?;
     slot.remove_file("original")?;
     drop(slot);
     let _ = std::fs::remove_dir(state.join(pending_name(id)));
@@ -592,6 +593,7 @@ pub fn rescue(directory: &Path, id: i64) -> Result<i64> {
         folder::hash_file(&slot, "original")?.as_ref() == Some(&hash),
         "暂存文件已改变，请重新核验"
     );
+    blocks::files::sync_manifest(&tx, "SELECT chunk FROM object_parts WHERE object=?1", &hash)?;
     slot.remove_file("original")?;
     drop(slot);
     let _ = std::fs::remove_dir(state.join(pending_name(id)));
@@ -1019,6 +1021,31 @@ mod tests {
             assert_eq!(fs::read_to_string(copy.join("file"))?, expected);
         }
         assert_eq!(blocks::verify(dir.path())?.orphan_blocks, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rescue_retries_shard_sync_before_unlinking_original() -> Result<()> {
+        let (dir, state, root, id, hash) = setup()?;
+        detach(&state, &root, "file", &hash, id)?;
+        let shard = state.join("blocks").join(&hash[..2]);
+        let chunk = shard.join(&hash[2..]);
+        fs::remove_file(&chunk)?;
+        for _ in 0..2 {
+            blocks::files::fail_next_sync(&shard);
+            let error = rescue(dir.path(), id).unwrap_err();
+            assert!(format!("{error:#}").contains("injected shard sync failure"));
+            assert_eq!(fs::read(&chunk)?, b"first");
+            assert_eq!(
+                fs::read(state.join(pending_name(id)).join("original"))?,
+                b"first"
+            );
+        }
+        assert_eq!(rescue(dir.path(), id)?, id);
+        assert_eq!(
+            fs::read(dir.path().join(recover(dir.path(), id)?).join("file"))?,
+            b"first"
+        );
         Ok(())
     }
 

@@ -27,11 +27,46 @@ impl Batch {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_sync(dir: &Path) {
+    FAIL_SYNC.with(|slot| *slot.borrow_mut() = Some(dir.to_owned()));
+}
+
 fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_SYNC.with(|slot| slot.borrow_mut().take_if(|p| p == dir).is_some()) {
+        return Err(io::Error::other("injected shard sync failure"));
+    }
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = dir;
+    Ok(())
+}
+
+// A readable manifest may reference a repair whose rename succeeded but
+// whose directory sync failed. Re-establish durability before retiring a source.
+pub(crate) fn sync_manifest(db: &Connection, query: &str, key: impl rusqlite::ToSql) -> Result<()> {
+    #[cfg(any(unix, test))]
+    {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stmt = db.prepare_cached(query)?;
+        for hash in stmt.query_map([key], |r| r.get::<_, String>(0))? {
+            let hash = hash?;
+            catalog::validate_hash(&hash)?;
+            if seen.insert([hash.as_bytes()[0], hash.as_bytes()[1]]) {
+                let file = path(db, &hash, false)?;
+                sync_dir(file.parent().unwrap())?;
+            }
+        }
+    }
+    #[cfg(not(any(unix, test)))]
+    let _ = (db, query, key);
     Ok(())
 }
 
@@ -254,6 +289,33 @@ fn unlink(db: &Connection, hash: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_head_retries_shard_sync_after_repair() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = open(dir.path())?;
+        let source = dir.path().join("source");
+        fs::write(&source, b"payload")?;
+        let entry = FileEntry {
+            path: "file".into(),
+            size: 7,
+            hash: blake3::hash(b"payload").to_string(),
+            preview_hash: None,
+            times: None,
+            scan: None,
+        };
+        record(&mut db, &entry, File::open(&source)?, 1)?;
+        let file = path(&db, &entry.hash, false)?;
+        fs::remove_file(&file)?;
+        for _ in 0..2 {
+            fail_next_sync(file.parent().unwrap());
+            let err = record(&mut db, &entry, File::open(&source)?, 1).unwrap_err();
+            assert!(format!("{err:#}").contains("injected shard sync failure"));
+            assert_eq!(fs::read(&file)?, b"payload");
+        }
+        record(&mut db, &entry, File::open(&source)?, 1)?;
+        verify_packed_head(&db, &entry)
+    }
 
     #[test]
     fn retry_syncs_repaired_chunk_after_rename_failure_boundary() -> Result<()> {
