@@ -444,6 +444,8 @@ mod tests {
                 "renamed",
                 "committed",
                 "partial",
+                #[cfg(windows)]
+                "case_changed",
                 "empty",
                 "cleaned",
                 "conflict",
@@ -496,7 +498,7 @@ mod tests {
                 }
                 let committed = matches!(
                     phase,
-                    "committed" | "partial" | "empty" | "cleaned" | "unknown"
+                    "committed" | "partial" | "case_changed" | "empty" | "cleaned" | "unknown"
                 );
                 if committed {
                     original
@@ -508,7 +510,13 @@ mod tests {
                         .unwrap();
                 }
                 let staged = slot.join(".RustSync");
-                if phase == "partial" {
+                #[cfg(windows)]
+                if phase == "case_changed" {
+                    fs::rename(staged.join("index.sqlite3"), staged.join("renaming")).unwrap();
+                    fs::rename(staged.join("renaming"), staged.join("INDEX.SQLITE3")).unwrap();
+                    assert!(staged.join("index.sqlite3").is_file());
+                }
+                if matches!(phase, "partial" | "case_changed") {
                     fs::create_dir_all(staged.join("blocks/ab")).unwrap();
                     fs::write(staged.join("blocks/ab/chunk"), b"remaining").unwrap();
                     #[cfg(windows)]

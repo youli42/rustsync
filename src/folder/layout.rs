@@ -55,9 +55,13 @@ fn clean_staged(state: &Path, pairing: &str) -> Result<()> {
     );
     if fs::read_dir(state)?.next().is_some() {
         check_identity(state, pairing)?;
+        // NTFS can open index.sqlite3 even when the stored directory entry
+        // is INDEX.SQLITE3. Compare against the resolved on-disk name.
+        let index = state.join("index.sqlite3").canonicalize()?;
+        ensure!(index.parent() == Some(state), "仓库索引路径异常");
         for entry in fs::read_dir(state)? {
             let entry = entry?;
-            if entry.file_name() == "index.sqlite3" {
+            if entry.path() == index {
                 continue;
             }
             if entry.file_type()?.is_dir() {
@@ -66,7 +70,7 @@ fn clean_staged(state: &Path, pairing: &str) -> Result<()> {
                 fs::remove_file(entry.path())?;
             }
         }
-        fs::remove_file(state.join("index.sqlite3"))?;
+        fs::remove_file(index)?;
     }
     fs::remove_dir(state)?;
     Ok(())
