@@ -293,6 +293,27 @@ fn other_root(id: &str, path: &Path, managed: &[PathBuf]) -> Result<PathBuf> {
     Err("入口标识与目录不匹配，请刷新后重试".into())
 }
 
+fn provider_inactive(status: CF_SYNC_PROVIDER_STATUS) -> bool {
+    matches!(
+        status,
+        CF_PROVIDER_STATUS_DISCONNECTED | CF_PROVIDER_STATUS_TERMINATED
+    )
+}
+
+#[test]
+fn only_disconnected_or_terminated_providers_allow_cleanup() {
+    assert!(provider_inactive(CF_PROVIDER_STATUS_DISCONNECTED));
+    assert!(provider_inactive(CF_PROVIDER_STATUS_TERMINATED));
+    for status in [
+        CF_PROVIDER_STATUS_IDLE,
+        CF_PROVIDER_STATUS_POPULATE_METADATA,
+        CF_PROVIDER_STATUS_ERROR,
+        CF_SYNC_PROVIDER_STATUS(u32::MAX),
+    ] {
+        assert!(!provider_inactive(status));
+    }
+}
+
 fn require_disconnected(root: &Path) -> Result<()> {
     let path = shell_path(root)?;
     let mut info = CF_SYNC_ROOT_PROVIDER_INFO::default();
@@ -307,7 +328,7 @@ fn require_disconnected(root: &Path) -> Result<()> {
         )
     };
     match result {
-        Ok(()) if info.ProviderStatus == CF_PROVIDER_STATUS_DISCONNECTED => Ok(()),
+        Ok(()) if provider_inactive(info.ProviderStatus) => Ok(()),
         Ok(()) => Err("该入口仍在使用，请在连接它的 RustSync 实例中修改".into()),
         Err(e)
             if [
