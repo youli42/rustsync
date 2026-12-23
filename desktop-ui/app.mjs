@@ -165,6 +165,7 @@ function updateRepositories(preferred) {
     if (state.settingsScope === 'repo' && nextRepoId !== state.activeRepoId) closeSettings();
     selectRepo(nextRepoId);
   }
+  plugins.repositoriesChanged();
   if (state.settingsScope === 'repo') {renderRepoSettings();renderNodes();}
   if (!findItemAcrossRepos(state.inspectedId)) state.inspectedId = null;
   for (const id of state.selectedIds) if (!findItemAcrossRepos(id)) state.selectedIds.delete(id);

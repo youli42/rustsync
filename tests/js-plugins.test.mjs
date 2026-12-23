@@ -31,9 +31,18 @@ test('仓库阅读设置覆盖旧进度',async()=>{
   request.context.settings={spread:true,rtl:true,background:'#112233',remember:false};
   const {frame}=await worker()(request);
   assert.equal(frame.save,undefined);
+  assert.match(JSON.stringify(frame.ui),/本次不保存进度/);
   assert.equal(frame.ui.style.backgroundColor,'#112233');
   assert.equal(frame.ui.children[2].children.length,2);
   assert.equal(frame.ui.children[2].style.flexDirection,'row-reverse');
+});
+
+test('未单独配置的版式沿用上次阅读设置，明确关闭的双页优先',async()=>{
+  const request=start({name:'1.png',spread:true,rtl:true,wide:true});
+  request.context.settings={spread:false,rtl:false,wide:false};
+  request.context.configured=['spread'];
+  const {frame}=await worker()(request);
+  assert.deepEqual(frame.save,{name:'1.png',spread:false,rtl:true,wide:true});
 });
 
 test('JS 文件元数据兼容 CRLF 与 BOM',()=>{
@@ -128,6 +137,11 @@ test('脚本安装检查和读图桥使用真实引擎，切换页面只读取�
   selector.value='0';selector.events.change();
   await wait(4);
   assert.equal(calls[3].path,'A/2.png');
+  items.push({...items[0],name:'11.png',path:'A/11.png'});
+  stop.refresh();
+  await wait(5);
+  assert.match(selector.children[0].textContent,/4 张/);
+  assert.equal(calls[4].path,'A/2.png');
   stop();
   const archiveBody=doc.createElement(), archiveCalls=[];
   const files=[{type:'file',path:'Books/local.cbr',ext:'cbr',availability:'local'},
@@ -192,7 +206,7 @@ test('管理页导入 JS 包，验证后才提交脚本，停用时从侧栏移�
   await confirm();
   assert.equal(requests.at(-1).manifest.javascript,source);
   assert.equal(byId('pluginShortcuts').children[0].textContent,'墨页 · 漫画阅读器');
-  await byId('pluginBody').children[0].children[0].children[2].events.click();
+  await byId('pluginBody').children.find(n=>n.className==='plugin-card').children[0].children[2].events.click();
   assert.equal(byId('pluginShortcuts').hidden,true);
 });
 
@@ -232,4 +246,57 @@ test('SDK 3 自定义组件只输出受控节点',async()=>{
     assert.ok(JSON.stringify(result.frame.ui).includes('"tag":"'+tag+'"'));
   }
   assert.throws(()=>drawTree({}, {tag:'media'}),/未授权/);
+});
+
+test('画廊同步后更新子目录，超大原图保留缩略图，仓库移除退出阅读', async()=>{
+  const nodes=new Map();
+  const doc={createElement:()=>({
+    dataset:{},events:{},children:[],value:'',setAttribute(){},showModal(){this.open=true;},
+    append(...children){this.children.push(...children);},
+    replaceChildren(...children){this.children=children;},
+    addEventListener(name,fn){this.events[name]=fn;}
+  })};
+  const byId=id=>{
+    if(!nodes.has(id))nodes.set(id,doc.createElement());
+    return nodes.get(id);
+  };
+  const [gallery]=JSON.parse(readFileSync(new URL('../src/bundled-views.json',import.meta.url)));
+  const file=name=>({type:'file',path:'nested/'+name,name,ext:'jpg',size:70*1024*1024,
+    availability:'local',previewType:'image/jpeg'});
+  const repo=names=>({id:'a',backendId:'A',files:[{type:'folder',path:'nested',children:names.map(file)}]});
+  const state={activeRepoId:'a',repos:[repo(['a.jpg'])]};
+  const calls=[];
+  const manager=pluginManager({state,document:doc,byId,panels:[],closeDrawers(){},
+    files:items=>items[0].children,invoke:async cmd=>{
+      if(cmd==='plugin_manager')return {services:[],warnings:[],bundled:[gallery],
+        registry:{installed:{},disabled:[],enabled_builtins:[gallery.id]}};
+      calls.push(cmd);
+      return new Uint8Array([1]);
+    }});
+  await manager.open(gallery.id);
+  const body=byId('pluginBody');
+  const [picker,views]=body.children[0].children;
+  picker.value='a';
+  views.value='0';
+  views.events.change();
+  assert.equal(body.children[1].children.length,1);
+  const cloud=repo(['a.jpg']);
+  Object.assign(cloud.files[0].children[0],{availability:'cloud',previewType:null});
+  state.repos=[cloud];
+  manager.repositoriesChanged();
+  const before=calls.length;
+  state.repos=[structuredClone(cloud)];
+  state.repos[0].files[0].children[0].contentPreview='thumbnail';
+  manager.repositoriesChanged();
+  assert.deepEqual(calls.slice(before),['card_thumbnail']);
+  state.repos=[repo(['a.jpg','b.jpg'])];
+  manager.repositoriesChanged();
+  assert.equal(body.children[1].children.length,2);
+  body.children[1].children[0].events.click();
+  assert.match(body.children[1].children[1].textContent,/64 MiB/);
+  assert.equal(calls.at(-1),'card_thumbnail');
+  state.repos=[];
+  manager.repositoriesChanged();
+  assert.equal(byId('pluginDialog').dataset.page,'manager');
+  assert.match(byId('pluginNotice').textContent,/移除/);
 });

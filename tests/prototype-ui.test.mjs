@@ -241,6 +241,7 @@ test('仓库独立开关使用局部响应，切换仓库恢复侧栏继承',asy
   const bundled=JSON.parse(readFileSync(new URL('../src/bundled-views.json',import.meta.url)));
   const id=bundled[0].id;
   bundled[1].scope='global';
+  bundled[0].settings={spread:{kind:'switch',label:'双页',default:false}};
   const registry={installed:{},enabled_builtins:[],disabled:[],overrides:{}};
   ui.core.invoke=async(cmd,args)=>{
     if(cmd==='plugin_manager'){
@@ -259,12 +260,23 @@ test('仓库独立开关使用局部响应，切换仓库恢复侧栏继承',asy
   await ui.openRepoSettings(ui.state.repos[0].id);
   const rows=ui.byId('repoPluginList').children;
   assert.equal(rows.length,1);
+  const draft=rows[0].children[2];
+  const field=draft.children[1].children[1];
+  field.checked=true;
+  field.listeners.input();
   const select=rows[0].children[1];
   select.value='true';
   await select.listeners.change();
   assert.equal(ui.byId('pluginShortcuts').hidden,false);
+  assert.equal(ui.byId('repoPluginList').children[0].children[2],draft);
+  assert.equal(field.checked,true);
+  await ui.byId('pluginSettings').listeners.click();
+  assert.equal(ui.byId('pluginEnabled').textContent,'已启用 1');
+  assert.equal(ui.byId('pluginDisabled').textContent,'已停用 1');
+  ui.byId('pluginDialog').close();
   await ui.openRepoSettings(ui.state.repos[1].id);
   assert.equal(ui.byId('pluginShortcuts').hidden,true);
+  assert.notEqual(ui.byId('repoPluginList').children[0].children[2],draft);
 });
 
 test('节点管理仅允许移除离线远端并标出仅存副本',async()=>{
@@ -2335,7 +2347,7 @@ test('内置插件默认停用并可直接开关，外部视图从文件安装�
     return {services:[],registry,bundled,warnings:[]};
   };
   const click = async id => el(id).listeners.click();
-  const body = () => el('pluginBody').children[0];
+  const body = () => el('pluginBody').children.find(n=>n.className==='plugin-card') ?? el('pluginBody').children[0];
   await click('pluginSettings');
   assert.ok(el('pluginDialog').open);
   assert.ok(el('pluginShortcuts').hidden);

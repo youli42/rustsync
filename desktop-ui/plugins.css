@@ -11,7 +11,7 @@
 #pluginShortcuts button:before { content:'';width:6px;height:6px;border-radius:50%;background:#e56c39;flex:none }
 #pluginDialog {
   --surface:#fff;--paper:#f6f8fa;--ink:#172333;--muted:#58697d;--border:#dfe5ec;--accent:#bd4c1b;--tint:#ffefe5;
-  margin:auto;background:var(--surface);color:var(--ink);width:min(680px,95vw);max-height:90dvh;
+  margin:auto;background:var(--surface);color:var(--ink);width:min(920px,95vw);max-height:90dvh;
   border:1px solid var(--border);border-radius:18px;padding:0;font-size:13px;box-shadow:0 22px 100px #0f172a33;
 }
 .dark #pluginDialog {--surface:#111c2e;--paper:#0c1524;--ink:#f1f5f9;--muted:#adc0d6;--border:#2b394e;--accent:#ffae80;--tint:#44281c;color-scheme:dark}
@@ -23,7 +23,7 @@
 }
 #pluginDialog header {padding:18px 20px 14px;flex:none}
 #pluginTitle {font-size:18px;font-weight:650;flex:1;min-width:0;overflow-wrap:anywhere}
-#pluginDialog :is(button,select,input) {font-size:12px;font-weight:500;border:1px solid var(--border);border-radius:9px;padding:7px 12px;background:var(--surface);color:var(--ink);max-width:100%}
+#pluginDialog :is(button,select,input) {font-size:13px;font-weight:500;border:1px solid var(--border);border-radius:9px;padding:7px 12px;background:var(--surface);color:var(--ink);max-width:100%}
 #pluginDialog button:hover:not(:disabled) {border-color:var(--accent);color:var(--accent)}
 #pluginDialog button:disabled {opacity:.45}
 #pluginDialog button.plugin-primary {background:#bc4619;color:white;border-color:transparent}
@@ -37,11 +37,11 @@
 #pluginNotice {padding:10px 20px;overflow-wrap:anywhere;color:var(--muted);white-space:pre-line}
 #pluginBody {padding:18px 20px;overflow:auto;background:var(--paper);border-top:1px solid var(--border);min-height:min(330px,45dvh);overscroll-behavior:contain}
 #pluginBody[inert] {opacity:.65}
-.plugin-card {border:1px solid var(--border);border-radius:14px;background:var(--surface);padding:18px;margin-bottom:12px;overflow-wrap:anywhere}
+.plugin-card {border:1px solid var(--border);border-radius:14px;background:var(--surface);padding:18px;overflow-wrap:anywhere}
 .plugin-info {flex:1;min-width:60px}
 .plugin-info h3 {font-weight:650;font-size:15px}
 #pluginDialog small,.plugin-card p,.plugin-empty {color:var(--muted);font-size:12px;line-height:1.75}
-.plugin-card p {white-space:pre-line;margin-top:10px}
+.plugin-card p {white-space:pre-line;margin:12px 0;font-size:13px}
 .plugin-card p:first-child {margin-top:0}
 .plugin-icon {display:grid;place-items:center;background:var(--tint);color:var(--accent);border-radius:12px;width:40px;height:40px;font-weight:650;font-size:17px}
 #pluginDialog .plugin-switch {display:flex;align-items:center;gap:7px;border:0;padding:6px;color:var(--muted)}
@@ -51,34 +51,56 @@
 .plugin-actions small,.plugin-card .plugin-config small:first-child {margin-right:auto}
 .plugin-config select {min-width:0;width:min(180px,100%)}
 .plugin-empty {padding:40px 0;text-align:center}
-#pluginDialog[data-page=app] {width:min(940px,96vw);height:90dvh}
+#pluginDialog[data-page=app] {width:min(1200px,96vw);height:94dvh;max-height:94dvh}
 #pluginDialog[data-page=app] #pluginBody {flex:1}
-#pluginBody>.plugin-config {justify-content:center;margin-bottom:12px}
-.plugin-grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(124px,1fr));gap:10px}
-.plugin-list {display:grid;gap:6px}
-.plugin-list button {text-align:left;overflow-wrap:anywhere}
-.plugin-grid button {min-width:0}
-.plugin-grid button div {aspect-ratio:1;display:grid;place-items:center;overflow:hidden;background:var(--paper);border-radius:6px}
-.plugin-grid img {width:100%;height:100%;object-fit:contain}
-.plugin-grid span {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:7px}
-.plugin-reader {text-align:center;overflow-wrap:anywhere;user-select:text}
-.plugin-reader img {margin:12px auto;max-width:100%}
-.plugin-reader pre {white-space:pre-wrap;text-align:left;line-height:1.85;padding:16px;user-select:text}
-@media(max-width:520px) {
-  #pluginDialog header,#pluginBody {padding:12px}
-  #pluginTabs {padding:0 12px 12px}
-  #pluginSearch {width:100%;margin-top:4px}
-  .plugin-card {padding:12px}
-  .plugin-card .plugin-config small:first-child {width:100%}
-  .plugin-card .plugin-config select {flex:1}
-  #pluginDialog :is(button,select) {padding:7px 9px}
+#pluginDialog[data-page=manager] #pluginBody {
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(min(350px,100%),1fr));
+  gap:14px;align-items:stretch;align-content:start;
 }
-
+.plugin-group,.plugin-foot,.plugin-empty {grid-column:1/-1}
+.plugin-group {display:flex;align-items:baseline;gap:12px;font-size:16px;font-weight:650;margin:6px 0 0}
+.plugin-group small {font-weight:400;overflow-wrap:anywhere;min-width:0;flex:1}
+.plugin-icon svg {width:22px;height:22px}
+.plugin-icon[data-kind=Images] {background:#d9f3ed;color:#127663}
+.plugin-icon[data-kind=Server] {background:#dfeaff;color:#335cab}
+.plugin-icon[data-kind=Files],.plugin-icon[data-kind=BookText] {background:#eae5ff;color:#6442b5}
+@media(min-width:820px) {
+  #pluginDialog[data-page=manager] .plugin-card>p {min-height:3.5em}
+  #pluginDialog[data-page=manager] .plugin-actions {min-height:50px}
+}
+.plugin-info h3 {line-height:1.45}
+.plugin-state {display:flex;gap:6px;align-items:center}
+.plugin-state:before {content:'';width:6px;height:6px;border-radius:50%;background:var(--muted)}
+.plugin-state[data-on=true]:before {background:#19966d}
+.plugin-card details {margin-top:8px;color:var(--muted)}
+.plugin-card details[open] {color:var(--ink)}
+.plugin-card details:not([open]) {display:inline-block;margin-right:14px}
+.plugin-card summary:hover {color:var(--accent)}
+.plugin-actions small {flex:1;min-width:86px}
+.plugin-card .plugin-config select {flex:1}
+#pluginBody>.plugin-config {margin-bottom:16px}
+#pluginBody>.plugin-config>.plugin-config {margin-left:auto;justify-content:center}
+.plugin-grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(160px,100%),1fr));gap:18px 12px}
+#pluginDialog .plugin-grid button {min-width:0;border:0;background:transparent;padding:0;text-align:left}
+.plugin-grid button div {aspect-ratio:1;display:grid;place-items:center;overflow:hidden;background:var(--surface);border-radius:12px}
+.plugin-grid img {width:100%;height:100%;object-fit:cover;min-height:0;transition:transform .2s}
+@media(hover:hover){.plugin-grid button:hover img {transform:scale(1.04)}}
+.plugin-grid span {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:7px 3px 0}
+.plugin-list {display:grid;gap:1px;max-width:920px;margin:auto;background:var(--border);border-radius:14px;overflow:hidden}
+#pluginDialog .plugin-list button {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;text-align:left;padding:14px 18px;border:none;border-radius:0;overflow-wrap:anywhere}
+.plugin-list span {font-size:15px;font-weight:600}
+.plugin-list small:first-of-type {grid-column:1}
+.plugin-list small:last-child {grid-column:2;grid-row:1/3}
+.plugin-reader {text-align:center;overflow-wrap:anywhere;user-select:text}
+.plugin-path {color:var(--muted);margin:10px auto}
+.plugin-reader img {margin:12px auto;max-width:100%;max-height:70dvh;object-fit:contain}
+.plugin-reader pre {white-space:pre-wrap;text-align:left;line-height:1.9;padding:clamp(16px,4vw,48px);user-select:text;font-size:15px;max-width:780px;margin:auto;background:var(--surface);border-radius:14px}
 #pluginBody:has(.js-stage) {display:flex;flex-direction:column;gap:8px;padding:12px}
 #pluginBody>.js-tools {margin:0;flex:none}
-#pluginBody>.js-tools select {flex:1;max-width:48%;width:auto}
+#pluginBody>.js-tools select {flex:1;min-width:0;width:auto}
+#pluginBody>.js-tools select+select {flex:2}
 .js-stage {flex:1;min-height:0;overflow:auto;isolation:isolate;contain:layout paint;outline-offset:-2px;overflow-wrap:anywhere;touch-action:pan-y pinch-zoom}
-.js-stage:focus {outline:none}
+.js-stage:focus-visible {outline:2px solid var(--accent)}
 .js-stage img {color:#d1d5db}
 #pluginDialog .js-stage button {border-color:transparent;padding:6px 10px}
 #pluginDialog .js-stage input[type=range] {padding:0;accent-color:#7ed6a5}
@@ -97,3 +119,43 @@
 .plugin-options input, .plugin-options select { accent-color:#15803d; max-width:55%; color:inherit }
 .plugin-options input:not([type=checkbox]), .plugin-options select { border:1px solid #94a3b855; border-radius:8px; padding:4px }
 .plugin-options button { margin:8px 8px 0 0 }
+
+#pluginDialog button:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+#pluginDialog .js-tools button,
+#pluginDialog .js-tools button:hover:not(:disabled) {background:var(--accent);color:var(--surface)}
+#pluginDialog .js-stage {font-size:15px}
+#pluginDialog .js-stage button {min-height:36px}
+#pluginDialog .js-stage audio {margin-top:20px}
+#pluginDialog .js-stage:has(> :only-child:is(:empty)),.js-stage:not(:has(*)) {text-align:center;padding:12vh 16px;color:var(--muted)}
+@media(max-width:700px) {
+  #pluginDialog[open] {width:100vw;max-width:100vw;height:100dvh;max-height:100dvh;border:0;border-radius:0;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+  #pluginDialog header,#pluginBody {padding:12px}
+  #pluginDialog header {gap:6px}
+  #pluginTitle {font-size:16px}
+  #pluginDialog :is(button,select,input:not([type=checkbox])) {min-height:40px;padding:7px 9px}
+  #pluginDialog #pluginClose {min-width:40px}
+  #pluginTabs {padding:0 12px 12px;gap:4px}
+  #pluginTabs button {flex:1;white-space:nowrap}
+  #pluginSearch {width:100%;margin-top:4px}
+  .plugin-card {padding:14px}
+  .plugin-card .plugin-config small:first-child {width:100%}
+  #pluginBody>.plugin-config {gap:6px;margin-bottom:8px}
+  #pluginBody>.plugin-config select {flex:1;width:0}
+  #pluginBody>.plugin-config>.plugin-config {width:100%}
+  #pluginBody>.js-tools select+select {flex:1.6}
+  #pluginBody>.js-tools:has(button:not([hidden])) select+select {order:1;flex:1 0 100%}
+  .plugin-grid {grid-template-columns:repeat(auto-fill,minmax(135px,1fr));gap:12px 8px}
+  #pluginDialog .plugin-list button {display:block;padding:12px}
+  .plugin-list small {display:block}
+  #pluginDialog .js-stage button {min-height:40px}
+  .plugin-card summary {min-height:38px}
+  .plugin-card p {margin:7px 0}
+  .plugin-actions {margin-top:8px;padding-top:8px}
+  .plugin-card details {margin-top:4px}
+}
+@media(max-height:480px) and (orientation:landscape) {
+  #pluginDialog header {padding:4px 12px}
+  #pluginBody {min-height:0;padding:6px}
+  #pluginDialog[data-page=app] #pluginBody {overflow:auto}
+  #pluginDialog .js-stage {min-height:210px}
+}

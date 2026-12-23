@@ -160,7 +160,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
     if (grant) {void closeGrant(grant);grant=null;}
     clear();
   }
-  function error(reason) { stop(); message(String(reason),true); }
+  function error(reason) { stop(); openButton.hidden=!groups[Number(folder.value)]?.[2]; message(String(reason),true); }
   async function start(authorized=false) {
     stop();
     message();
@@ -191,6 +191,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
       try {
         const opened=await invoke('plugin_open',{id:repo.backendId,path:file.path,plugin:app.id});
         if (ticket!==revision) {void closeGrant(opened);return;}
+        openButton.hidden=true;
         grant=opened;
         items=grant.entries;
       } catch (e) {if (ticket===revision) error(e);return;}
@@ -199,7 +200,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
     const scope=JSON.stringify([repo.backendId,dir]);
     let records={};
     try { records=JSON.parse(localStorage.getItem(key)||'{}'); } catch {}
-    const context={settings:settings??app.resolveSettings?.(repo)??{},access,folder:dir.split('/').pop() || repo.name, saved:records[scope]??null,
+    const context={configured:app.configured?.(repo),settings:settings??app.resolveSettings?.(repo)??{},access,folder:dir.split('/').pop() || repo.name, saved:records[scope]??null,
       files:items.map((f,index)=>({index,name:f.name,size:f.size,modified:f.modifiedMs}))};
     if (JSON.stringify(context).length > 2000000) return error('目录过大，请选择较小的文件夹。');
     stage.textContent='正在启动插件…';
@@ -239,7 +240,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
             node.src=url;
           } catch (e) {
             if (ticket===revision) {
-              node.alt='暂时无法预览，请先下载原件。';
+              node.alt=item.availability==='local'||grant?'无法读取图片，请检查格式或文件大小。':'暂时无法预览，请先下载原件。';
               if (!thumb) message(String(e),true);
             }
           }
@@ -265,7 +266,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
     }
     try {worker=runWorker(app.javascript,context,paint,error);} catch(e) {error(e);}
   }
-  function choose() {
+  function choose(previous) {
     currentRepo=repos().find(r=>r.id===pick.value);
     const settings=currentRepo && app.resolveSettings?.(currentRepo);
     const formats=access==='comic' && Array.isArray(settings?.formats)?settings.formats:null;
@@ -289,10 +290,10 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
     folder.replaceChildren(...groups.map(([dir,items,file],i)=>{
       const opt=doc.createElement('option');
       opt.value=String(i);
-      opt.textContent=file?dir:(dir||'根目录')+' · '+items.length+' 张';
+      opt.textContent=file?dir:(dir||'根目录')+' · '+items.length+(access==='gallery'?' 项':' 张');
       return opt;
     }));
-    const initial=groups.findIndex(([dir])=>dir && dir===settings?.directory);
+    const initial=groups.findIndex(([dir])=>typeof previous==='string'?dir===previous:dir && dir===settings?.directory);
     if(initial>=0) folder.value=String(initial);
     folder.disabled=!groups.length;
     start();
@@ -300,6 +301,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
   pick.addEventListener('change',choose);
   folder.addEventListener('change',start);
   stage.addEventListener('keydown',e=>{
+    if(!['comic','images'].includes(access)) return;
     if (!['ArrowLeft','ArrowRight','Home','End','PageUp','PageDown'].includes(e.key) || ['INPUT','SELECT','VIDEO','AUDIO'].includes(e.target.tagName)) return;
     e.preventDefault();
     worker?.dispatch({type:'key',key:e.key});
@@ -312,5 +314,6 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
     touch=null;
   },{passive:true});
   choose();
+  stop.refresh=()=>choose(groups[Number(folder.value)]?.[0]);
   return stop;
 }
