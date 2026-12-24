@@ -43,7 +43,21 @@ Linux 便携 Web 默认在本机免密访问 `https://127.0.0.1:8484`，请勿�
 
 退出 RustSync 后完整备份仓库，包括隐藏的 `.RustSync` 目录。普通文件被外部程序覆盖后，如果所有设备都丢失了旧内容，仅凭历史记录无法恢复。
 
-当前开发版将数据块存放在 `.RustSync/blocks/`，无法直接打开或自动迁移把块内容存入 SQLite 的旧版仓库。**升级前请用旧版导出需要的文件、历史版本、快照和回收站内容，再用新版新建仓库。**
+开发版可以继续读取 v0.1.8 的独立块。首次以读写方式打开会迁移路径设置并登记块库格式。请一起保留 `.RustSync/blocks/`、`.RustSync/block-packs-v1/` 和索引数据库。**迁移后不要用旧程序打开同一个目录。** 如需回退，请恢复完整的升级前备份。更早将块正文存入 SQLite 的仓库仍需先用原程序导出文件、历史、快照和回收站内容。
+
+## 分块仓库巡检
+
+在测试副本中将下列路径换成实际仓库根目录，不要填隐藏的 `.RustSync` 目录。
+
+```sh
+rustsync audit ./repository
+rustsync audit ./repository --repair-from ./trusted-copy
+rustsync --state ./device audit ./repository --repair-peers
+```
+
+第一条只读，输出问题块、影响版本数和整库校验结果。修复选项互斥。第二条只读访问可信副本，按块校验并修复。第三条需要现有设备配置和已配对仓库，只请求当前共享文件，不从其他成员索取私有历史。缺少来源或尚有损坏时应保留报告和原件，检查 `repair.issues`、`repair.remaining` 与 `integrity`。修复不能重建不存在的历史清单。
+
+开发阶段的兼容范围和基准命令见[版本记录](docs/releases/v0.1.11.md)。
 
 ## 从源码构建
 
