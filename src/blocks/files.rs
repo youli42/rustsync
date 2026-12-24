@@ -115,6 +115,7 @@ fn verified(file: &mut File, hash: &str, size: usize) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn read(db: &Connection, hash: &str, size: u32) -> Result<Vec<u8>> {
+    let _read = crate::measure::start("block_read").bytes(size as u64);
     let file = path(db, hash, false)?;
     ensure!(file.symlink_metadata()?.is_file(), "数据块路径异常");
     verified(&mut File::open(file)?, hash, size as usize)
@@ -123,6 +124,7 @@ pub(crate) fn read(db: &Connection, hash: &str, size: u32) -> Result<Vec<u8>> {
 // All publishers hold the SQLite write lock until their manifest commits.
 impl Batch {
     pub(crate) fn publish(&mut self, db: &Connection, hash: &str, bytes: &[u8]) -> Result<()> {
+        let _write = crate::measure::start("block_publish").bytes(bytes.len() as u64);
         self.publish_with(db, hash, bytes, sync_dir)
     }
 

@@ -219,17 +219,25 @@ async fn receive(
         if wanted == 0 {
             continue;
         }
+        let network = crate::measure::start("receive");
         let data = read_payload(recv, p.len).await?;
+        drop(network.bytes(data.len() as u64));
+        let verify = crate::measure::start("verify").bytes(p.len as u64);
         ensure!(
             data.len() == p.len && blake3::hash(&data).to_hex().as_str() == p.hash,
             "corrupt content block"
         );
+        drop(verify);
         bytes += p.len as u64;
         transfer.progress(p.len, p.len);
         batch.push((&p.hash, data));
         remaining -= 1;
         if batch.len() == 8 || remaining == 0 {
+            let wait = crate::measure::start("db_wait");
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            drop(wait);
+            let _disk = crate::measure::start("publish")
+                .bytes(batch.iter().map(|(_, data)| data.len() as u64).sum());
             let mut publisher = crate::blocks::files::Batch::default();
             for (hash, data) in batch.drain(..) {
                 publisher.publish(&tx, hash, &data)?;
@@ -331,6 +339,7 @@ impl ReplicaClient<'_> {
             ),
             "no block service"
         );
+        let _manifest = crate::measure::start("manifest");
         let plan = read_plan(&mut recv, entry.size).await?;
         Ok(Source {
             conn,
@@ -346,6 +355,7 @@ impl ReplicaClient<'_> {
         hosts: &[String],
     ) -> Result<(NamedTempFile, u64)> {
         let ep = endpoint(self.identity.clone(), None).await?;
+        let selection = crate::measure::start("select");
         let mut peers = self.candidates()?.into_iter();
         let endpoint = &ep;
         let optional = |peer: Option<Peer>| async move {
@@ -358,11 +368,14 @@ impl ReplicaClient<'_> {
         let owner = (!self.origin.is_repository()
             && !Catalog::open(self.state)?.member_view()?.offline)
             .then_some(self.origin);
+        drop(selection);
+        let lanes_wait = crate::measure::start("lanes");
         let (a, b, c) = tokio::join!(
             optional(owner),
             optional(peers.next()),
             optional(peers.next())
         );
+        drop(lanes_wait);
         let mut sources: Vec<_> = [a, b, c].into_iter().flatten().collect();
         let plan = sources.first().context("no block sources")?.1.plan.clone();
         sources.retain(|(_, s)| s.plan == plan);

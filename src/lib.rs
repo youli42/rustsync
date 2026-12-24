@@ -6,6 +6,7 @@ mod changes;
 mod delta;
 mod folder;
 mod hosts;
+mod measure;
 mod network;
 mod peer;
 pub mod plugin_io;
@@ -1578,6 +1579,7 @@ impl Receiver {
             return Ok((path, 0));
         }
 
+        let _file = crate::measure::start("file").bytes(entry.size);
         let (body, received) = self.fetch_body(catalog, peer, entry).await?;
         let path = catalog
             .materialize(peer, entry, &self.state, Some(body))?
