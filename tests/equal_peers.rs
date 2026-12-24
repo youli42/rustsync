@@ -158,6 +158,15 @@ async fn permanent_code_joins_through_either_surviving_member() -> anyhow::Resul
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resume_on_a_different_peer_after_receiver_restart() -> anyhow::Result<()> {
+    restart_download(true).await
+}
+
+#[tokio::test]
+async fn resume_after_first_received_block() -> anyhow::Result<()> {
+    restart_download(false).await
+}
+
+async fn restart_download(wait_for_checkpoint: bool) -> anyhow::Result<()> {
     use std::time::Duration;
     let temp = tempfile::tempdir()?;
     let root = temp.path();
@@ -186,12 +195,31 @@ async fn resume_on_a_different_peer_after_receiver_restart() -> anyhow::Result<(
     let file = fc.directory.join(".RustSync/blocks.sqlite3");
     let job = tokio::spawn(async move { fc.download("movie").await });
     tokio::time::timeout(Duration::from_secs(40), async {
-        while c.transfer_status().received_bytes < 1024 * 1024 {
-            assert!(!job.is_finished(), "download ended before interruption");
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        if wait_for_checkpoint {
+            // 接收量包含尚未提交的一批块，等断点实际可见再切换来源。
+            while c.transfer_status().received_bytes < 1024 * 1024 {
+                assert!(!job.is_finished(), "download ended before interruption");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let db = rusqlite::Connection::open_with_flags(
+                &file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            while !db.query_row("SELECT EXISTS(SELECT 1 FROM incoming)", [], |row| {
+                row.get::<_, bool>(0)
+            })? {
+                assert!(!job.is_finished(), "download ended before checkpoint");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        } else {
+            while c.transfer_status().received_bytes == 0 {
+                assert!(!job.is_finished(), "download ended before first block");
+                tokio::task::yield_now().await;
+            }
         }
+        anyhow::Ok(())
     })
-    .await?;
+    .await??;
     job.abort();
     assert!(job.await.unwrap_err().is_cancelled());
     drop((sb, c));
@@ -200,7 +228,12 @@ async fn resume_on_a_different_peer_after_receiver_restart() -> anyhow::Result<(
     let saved: i64 = db.query_row("SELECT coalesce(sum(size),0) FROM incoming", [], |row| {
         row.get(0)
     })?;
-    assert!(saved > 0 && saved < bytes.len() as i64);
+    eprintln!("restart checkpoint bytes: {saved}");
+    if wait_for_checkpoint {
+        assert!(saved > 0 && saved < bytes.len() as i64);
+    } else {
+        assert!(saved >= 0 && saved < bytes.len() as i64);
+    }
     let (restarted, folder) = device(root, "c");
     let received = folder.download("movie").await?;
     assert_eq!(received, restarted.transfer_status().received_bytes);
