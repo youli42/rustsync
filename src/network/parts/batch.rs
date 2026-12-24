@@ -242,7 +242,7 @@ fn persist(
         .iter()
         .map(|(_, hash, data)| (hash.as_str(), data.as_slice()))
         .collect::<Vec<_>>();
-    crate::blocks::pack::publish(&tx, &items)?;
+    crate::blocks::BlockStore::publish_batch(&tx, &items)?;
     for (target, hash, data) in pending.drain(..) {
         tx.prepare_cached("INSERT OR REPLACE INTO adaptive_targets(target) VALUES(?1)")?
             .execute([target])?;

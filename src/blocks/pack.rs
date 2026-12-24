@@ -199,6 +199,33 @@ pub(crate) fn compact(db: &mut Connection) -> Result<bool> {
 mod tests {
     use super::*;
     #[test]
+    fn format_upgrade_is_atomic_and_rejects_unknown_versions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("blocks.sqlite3");
+        let db = Connection::open(&file)?;
+        db.execute_batch(
+            "CREATE TABLE blocks(hash TEXT PRIMARY KEY, size INTEGER NOT NULL);
+                          INSERT INTO blocks VALUES ('legacy', 3);
+                          CREATE TABLE pack_index(broken INTEGER);",
+        )?;
+        assert!(open(root.path()).is_err());
+        assert!(!db.table_exists(None, "pack_files")?);
+        assert_eq!(check_format(&db)?, 0);
+        db.execute_batch("DROP TABLE pack_index")?;
+        let upgraded = open(root.path())?;
+        assert_eq!(check_format(&upgraded)?, BLOCK_FORMAT);
+        assert_eq!(
+            upgraded.query_row("SELECT size FROM blocks WHERE hash='legacy'", [], |r| r
+                .get::<_, i64>(0))?,
+            3
+        );
+        drop(upgraded);
+        db.pragma_update(None, "user_version", BLOCK_FORMAT + 1)?;
+        assert!(open(root.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "容器物理文件数、批量持久化和随机读取对照"]
     fn compare_pack() -> Result<()> {
         let samples = (0..512u32)
@@ -226,7 +253,7 @@ mod tests {
                             .collect::<Vec<_>>(),
                     )?;
                 } else {
-                    let mut loose = files::Batch::default();
+                    let mut loose = BlockStore::default();
                     for (h, d) in batch {
                         loose.publish(&tx, h, d)?;
                     }
@@ -245,7 +272,7 @@ mod tests {
             for i in 0..1024 {
                 let (h, d) = &samples[(i * 151) % 512];
                 let read = std::time::Instant::now();
-                assert_eq!(files::read(&db, h, d.len() as u32)?, *d);
+                assert_eq!(BlockStore::read(&db, h, d.len() as u32)?, *d);
                 latencies.push(read.elapsed().as_micros());
             }
             latencies.sort_unstable();
@@ -294,12 +321,93 @@ mod tests {
         files::cleanup(&db)?;
         assert!(compact(&mut db)?);
         assert!(!root.path().join(DIR).join(before).exists());
-        assert_eq!(files::read(&db, &b, 3)?, b"def");
-        assert!(files::read(&db, &a, 3).is_err());
+        assert_eq!(BlockStore::read(&db, &b, 3)?, b"def");
+        assert!(BlockStore::read(&db, &a, 3).is_err());
         db.execute("DELETE FROM incoming", [])?;
         files::cleanup(&db)?;
         assert!(compact(&mut db)?);
         assert_eq!(fs::read_dir(root.path().join(DIR))?.count(), 0);
+        Ok(())
+    }
+    #[test]
+    fn compact_and_repair_preserve_history_snapshot_trash_and_current() -> Result<()> {
+        use crate::{network::parts::Part, snapshots};
+        let root = tempfile::tempdir()?;
+        let directory = root.path();
+        let state = folder::metadata_directory(directory)?;
+        let cat = catalog::Catalog::open(&state)?;
+        let mut db = open(&state)?;
+        let old = blake3::hash(b"old").to_string();
+        let current = blake3::hash(b"now").to_string();
+        let unused = blake3::hash(&[0; 32]).to_string();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        BlockStore::publish_batch(
+            &tx,
+            &[(&old, b"old"), (&current, b"now"), (&unused, &[0; 32])],
+        )?;
+        for (hash, size) in [(&old, 3), (&current, 3), (&unused, 32)] {
+            tx.execute(
+                "INSERT INTO incoming(target,hash,size) VALUES(?1,?1,?2)",
+                params![hash, size],
+            )?;
+        }
+        tx.commit()?;
+        let mut record = |hash: &str| -> Result<()> {
+            let file: FileEntry =
+                serde_json::from_value(serde_json::json!({"path":"doc","size":3,"hash":hash}))?;
+            record_manifest(
+                &mut db,
+                &file,
+                &vec![Part {
+                    hash: hash.to_string(),
+                    len: 3,
+                }],
+                3,
+            )?;
+            cat.mark_materialized(&file)?;
+            Ok(())
+        };
+        record(&old)?;
+        let snapshot = snapshots::packed_snapshot(&state, None)?;
+        let trash = snapshots::packed_snapshot(&state, Some(("doc", &old)))?;
+        record(&current)?;
+        db.execute("DELETE FROM incoming WHERE target=?1", [&unused])?;
+        files::cleanup(&db)?;
+        assert!(BlockStore::compact(&mut db)?);
+        assert!(audit(directory)?.is_empty());
+        let (name, offset): (String, u32) = db.query_row(
+            "SELECT name,offset FROM pack_index WHERE hash=?1",
+            [&old],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(state.join(DIR).join(name))?;
+            file.seek(SeekFrom::Start(u64::from(offset)))?;
+            file.write_all(b"bad")?;
+        }
+        let damage = audit(directory)?;
+        assert_eq!(damage.len(), 1);
+        let issue = &damage[0];
+        assert_eq!(
+            (issue.current, issue.history, issue.snapshots, issue.trash),
+            (0, 1, 1, 1)
+        );
+        let source = tempfile::tempdir()?;
+        fs::write(source.path().join("doc"), b"old")?;
+        snapshots::create(source.path())?;
+        assert_eq!(repair_from(directory, source.path())?.repaired, 1);
+        assert_eq!(BlockStore::read(&db, &current, 3)?, b"now");
+        let id = db.query_row("SELECT id FROM versions WHERE current=0", [], |r| r.get(0))?;
+        for target in [
+            recover_copy(directory, id)?,
+            snapshots::recover(directory, snapshot)?,
+            snapshots::recover(directory, trash)?,
+        ] {
+            assert_eq!(fs::read(directory.join(target).join("doc"))?, b"old");
+        }
+        assert_eq!(verify(directory)?.damaged, 0);
         Ok(())
     }
 }

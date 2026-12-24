@@ -8,12 +8,12 @@ use std::{
 // A manifest rollback cannot undo a rename. Keep the hashes outside SQLite
 // until a subsequent writer has checked which files actually became live.
 #[derive(Default)]
-pub(crate) struct Batch {
+pub(crate) struct BlockStore {
     journal: Option<(File, PathBuf)>,
     synced: std::collections::BTreeSet<PathBuf>,
 }
 
-impl Batch {
+impl BlockStore {
     fn record(&mut self, db: &Connection, hash: &str) -> Result<&Path> {
         if self.journal.is_none() {
             let root = plain::checked_dir(&plain::state(db)?, "block-staging")?;
@@ -117,19 +117,28 @@ fn verified(file: &mut File, hash: &str, size: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn read(db: &Connection, hash: &str, size: u32) -> Result<Vec<u8>> {
-    let _read = crate::measure::start("block_read").bytes(size as u64);
-    catalog::validate_hash(hash)?;
-    if let Some(data) = pack::read(db, hash, size)? {
-        return Ok(data);
+impl BlockStore {
+    pub(crate) fn read(db: &Connection, hash: &str, size: u32) -> Result<Vec<u8>> {
+        let _read = crate::measure::start("block_read").bytes(size as u64);
+        catalog::validate_hash(hash)?;
+        if let Some(data) = pack::read(db, hash, size)? {
+            return Ok(data);
+        }
+        let file = path(db, hash, false)?;
+        ensure!(file.symlink_metadata()?.is_file(), "数据块路径异常");
+        verified(&mut File::open(file)?, hash, size as usize)
     }
-    let file = path(db, hash, false)?;
-    ensure!(file.symlink_metadata()?.is_file(), "数据块路径异常");
-    verified(&mut File::open(file)?, hash, size as usize)
-}
 
-// All publishers hold the SQLite write lock until their manifest commits.
-impl Batch {
+    /// 批量下载按事务发布，调用者提交引用之前不会跨网络等待。
+    pub(crate) fn publish_batch(db: &Connection, items: &[(&str, &[u8])]) -> Result<()> {
+        pack::publish(db, items)
+    }
+
+    pub(crate) fn compact(db: &mut Connection) -> Result<bool> {
+        pack::compact(db)
+    }
+
+    // 单块发布兼容旧仓库，并保留已打包块的索引路径。
     pub(crate) fn publish(&mut self, db: &Connection, hash: &str, bytes: &[u8]) -> Result<()> {
         let _write = crate::measure::start("block_publish").bytes(bytes.len() as u64);
         if pack::present(db, hash)? {
@@ -333,14 +342,14 @@ mod tests {
         let hashes = parts.each_ref().map(|data| blake3::hash(data).to_string());
         assert_ne!(&hashes[0][..2], &hashes[1][..2]);
         for i in 0..2 {
-            Batch::default().publish(&tx, &hashes[i], &parts[i])?;
+            BlockStore::default().publish(&tx, &hashes[i], &parts[i])?;
         }
         let calls = std::cell::Cell::new(0);
         let count = |dir: &Path| {
             calls.set(calls.get() + 1);
             sync_dir(dir)
         };
-        let mut batch = Batch::default();
+        let mut batch = BlockStore::default();
         for i in 0..512 {
             batch.publish_with(&tx, &hashes[i % 2], &parts[i % 2], count)?;
         }
@@ -356,7 +365,7 @@ mod tests {
         );
         batch.publish_with(&tx, &hashes[0], &parts[0], count)?;
         assert_eq!(calls.get(), 3);
-        Batch::default().publish_with(&tx, &hashes[0], &parts[0], count)?;
+        BlockStore::default().publish_with(&tx, &hashes[0], &parts[0], count)?;
         assert_eq!(calls.get(), 4);
         Ok(())
     }
@@ -397,20 +406,20 @@ mod tests {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let fail = |_: &Path| Err(io::Error::other("shard sync failed"));
         assert!(
-            Batch::default()
+            BlockStore::default()
                 .publish_with(&tx, &hash, b"payload", fail)
                 .is_err()
         );
         tx.rollback()?;
         cleanup(&db)?;
-        assert_eq!(read(&db, &hash, 7)?, b"payload");
+        assert_eq!(BlockStore::read(&db, &hash, 7)?, b"payload");
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         assert!(
-            Batch::default()
+            BlockStore::default()
                 .publish_with(&tx, &hash, b"payload", fail)
                 .is_err()
         );
-        Batch::default().publish(&tx, &hash, b"payload")?;
+        BlockStore::default().publish(&tx, &hash, b"payload")?;
         tx.commit()?;
         Ok(())
     }
@@ -421,7 +430,7 @@ mod tests {
         let mut db = open(dir.path())?;
         let hash = blake3::hash(b"payload").to_string();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Batch::default().publish(&tx, &hash, b"payload")?;
+        BlockStore::default().publish(&tx, &hash, b"payload")?;
         let chunk = path(&tx, &hash, false)?;
         tx.rollback()?;
         assert!(chunk.exists());
@@ -429,7 +438,7 @@ mod tests {
         let mut db = open(dir.path())?;
         assert!(!chunk.exists());
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Batch::default().publish(&tx, &hash, b"payload")?;
+        BlockStore::default().publish(&tx, &hash, b"payload")?;
         tx.execute("INSERT INTO blocks VALUES(?1,7)", [&hash])?;
         tx.execute(
             "INSERT INTO incoming(target,hash,size) VALUES('target',?1,7)",
@@ -438,7 +447,7 @@ mod tests {
         gc(&tx)?;
         tx.commit()?;
         cleanup(&db)?;
-        assert_eq!(read(&db, &hash, 7)?, b"payload");
+        assert_eq!(BlockStore::read(&db, &hash, 7)?, b"payload");
         db.execute("DELETE FROM incoming", [])?;
         cleanup(&db)?;
         assert!(!chunk.exists());
@@ -453,7 +462,7 @@ mod tests {
         let mut db = open(dir.path())?;
         let [live, orphan, other] = [b"a", b"b", b"c"].map(|data| blake3::hash(data).to_string());
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut batch = Batch::default();
+        let mut batch = BlockStore::default();
         batch.publish(&tx, &live, b"a")?;
         batch.publish(&tx, &orphan, b"b")?;
         tx.execute("INSERT INTO blocks VALUES(?1,1)", [&live])?;
@@ -465,18 +474,18 @@ mod tests {
             .path();
         let guard = File::options().read(true).share_mode(0).open(&journal)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Batch::default().publish(&tx, &other, b"c")?;
+        BlockStore::default().publish(&tx, &other, b"c")?;
         tx.rollback()?;
         drop(db);
         let db = open(dir.path())?;
-        assert_eq!(read(&db, &live, 1)?, b"a");
+        assert_eq!(BlockStore::read(&db, &live, 1)?, b"a");
         assert!(path(&db, &orphan, false)?.exists());
         assert!(!path(&db, &other, false)?.exists());
         drop((guard, db));
         let db = open(dir.path())?;
         assert!(!journal.exists());
         assert!(!path(&db, &orphan, false)?.exists());
-        assert_eq!(read(&db, &live, 1)?, b"a");
+        assert_eq!(BlockStore::read(&db, &live, 1)?, b"a");
         Ok(())
     }
 
@@ -487,7 +496,7 @@ mod tests {
         let [locked, expired, live] = [b"a", b"b", b"c"].map(|data| blake3::hash(data).to_string());
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (hash, data) in [(&locked, b"a"), (&expired, b"b"), (&live, b"c")] {
-            Batch::default().publish(&tx, hash, data)?;
+            BlockStore::default().publish(&tx, hash, data)?;
             tx.execute("INSERT INTO blocks VALUES(?1,1)", [hash])?;
         }
         tx.commit()?;
@@ -506,19 +515,19 @@ mod tests {
                 .get::<_, String>(0))?,
             locked
         );
-        assert_eq!(read(&db, &live, 1)?, b"c");
+        assert_eq!(BlockStore::read(&db, &live, 1)?, b"c");
         drop(db);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
             let _guard = File::options().read(true).share_mode(0).open(&file)?;
             let busy = open(dir.path())?;
-            assert_eq!(read(&busy, &live, 1)?, b"c");
+            assert_eq!(BlockStore::read(&busy, &live, 1)?, b"c");
             assert!(file.exists());
         }
         let db = open(dir.path())?;
         assert!(!file.exists());
-        assert_eq!(read(&db, &live, 1)?, b"c");
+        assert_eq!(BlockStore::read(&db, &live, 1)?, b"c");
         Ok(())
     }
 
@@ -551,13 +560,13 @@ mod tests {
         let mut db = open(dir.path())?;
         let hash = blake3::hash(b"payload").to_string();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut batch = Batch::default();
+        let mut batch = BlockStore::default();
         assert!(batch.publish(&tx, &hash, b"bad").is_err());
         assert!(!path(&tx, &hash, false)?.exists());
         batch.publish(&tx, &hash, b"payload")?;
         assert!(batch.publish(&tx, &hash, b"bad").is_err());
-        assert_eq!(read(&tx, &hash, 7)?, b"payload");
-        assert!(read(&tx, "../outside", 7).is_err());
+        assert_eq!(BlockStore::read(&tx, &hash, 7)?, b"payload");
+        assert!(BlockStore::read(&tx, "../outside", 7).is_err());
         Ok(())
     }
 

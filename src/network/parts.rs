@@ -175,7 +175,7 @@ fn lookup(
     if size != Some(p.len as u32) {
         return Ok(None);
     }
-    Ok(crate::blocks::files::read(db, &p.hash, p.len as u32).ok())
+    Ok(crate::blocks::BlockStore::read(db, &p.hash, p.len as u32).ok())
 }
 
 fn masks(
@@ -240,7 +240,7 @@ async fn receive(
             drop(wait);
             let _disk = crate::measure::start("publish")
                 .bytes(batch.iter().map(|(_, data)| data.len() as u64).sum());
-            let mut publisher = crate::blocks::files::Batch::default();
+            let mut publisher = crate::blocks::BlockStore::default();
             for (hash, data) in batch.drain(..) {
                 publisher.publish(&tx, hash, &data)?;
                 tx.execute(

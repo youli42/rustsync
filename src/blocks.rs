@@ -1,6 +1,7 @@
 //! File bodies are published before committing their manifests.
 pub(crate) mod files;
-pub(crate) mod pack;
+mod pack;
+pub(crate) use files::BlockStore;
 mod plain;
 mod repair;
 mod review;
@@ -45,7 +46,14 @@ pub struct BlockStats {
     pub versions: Vec<Version>,
 }
 
-fn check_format(db: &Connection) -> Result<()> {
+const BLOCK_FORMAT: i64 = 1;
+
+fn check_format(db: &Connection) -> Result<i64> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        matches!(version, 0 | BLOCK_FORMAT),
+        "不支持的分块库版本 {version}"
+    );
     ensure!(
         !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('blocks') WHERE name='data')",
@@ -54,7 +62,7 @@ fn check_format(db: &Connection) -> Result<()> {
         )?,
         "不支持旧版分块库，请使用原版本导出数据后新建仓库"
     );
-    Ok(())
+    Ok(version)
 }
 
 pub(crate) fn open(state: &Path) -> Result<Connection> {
@@ -64,9 +72,17 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
     }
     let db = Connection::open(file)?;
     db.busy_timeout(Duration::from_secs(10))?;
-    check_format(&db)?;
-    db.execute_batch("PRAGMA foreign_keys=ON;
-        CREATE TABLE IF NOT EXISTS blocks(hash TEXT PRIMARY KEY, size INTEGER NOT NULL);
+    db.execute_batch("PRAGMA foreign_keys=ON;")?;
+    // 旧库未标注版本。建表和版本号一起提交，失败时保留原始结构。
+    {
+        let migration = if check_format(&db)? == 0 {
+            let tx = rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+            check_format(&tx)?;
+            Some(tx)
+        } else {
+            None
+        };
+        db.execute_batch("CREATE TABLE IF NOT EXISTS blocks(hash TEXT PRIMARY KEY, size INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS pack_files(name TEXT PRIMARY KEY,bytes INTEGER NOT NULL CHECK(bytes BETWEEN 1 AND 8388608),live INTEGER NOT NULL DEFAULT 0 CHECK(live>=0));
         CREATE TABLE IF NOT EXISTS pack_index(hash TEXT PRIMARY KEY,name TEXT NOT NULL REFERENCES pack_files,offset INTEGER NOT NULL CHECK(offset>=8),size INTEGER NOT NULL CHECK(size BETWEEN 1 AND 262144));
         CREATE INDEX IF NOT EXISTS by_pack ON pack_index(name,offset);
@@ -128,7 +144,12 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
             version INTEGER PRIMARY KEY REFERENCES versions ON DELETE CASCADE,
             starts BLOB NOT NULL, plan BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS by_hash ON parts(hash);")?;
-    db.execute_batch(include_str!("snapshots.sql"))?;
+        db.execute_batch(include_str!("snapshots.sql"))?;
+        if let Some(tx) = migration {
+            tx.pragma_update(None, "user_version", BLOCK_FORMAT)?;
+            tx.commit()?;
+        }
+    }
     files::cleanup(&db)?;
     Ok(db)
 }
@@ -334,7 +355,7 @@ fn store_parts(tx: &Connection, id: i64, source: HeadSource<'_>, entry: &FileEnt
             let mut hash = blake3::Hasher::new();
             let mut size = 0;
             for (seq, part) in plan.iter().enumerate() {
-                let data = files::read(tx, &part.hash, part.len.try_into()?)?;
+                let data = BlockStore::read(tx, &part.hash, part.len.try_into()?)?;
                 size += data.len() as u64;
                 hash.update(&data);
                 tx.prepare_cached("INSERT INTO blocks VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET size=excluded.size WHERE blocks.size<>excluded.size")?.execute(params![part.hash,data.len() as i64])?;
@@ -363,7 +384,7 @@ pub(crate) fn import(
 ) -> Result<()> {
     let mut hasher = blake3::Hasher::new();
     let mut size = 0u64;
-    let mut batch = files::Batch::default();
+    let mut batch = BlockStore::default();
     for (seq, part) in crate::chunking::stream(
         source.take(expected_size.saturating_add(1)),
         expected_size,
@@ -674,7 +695,7 @@ pub(crate) fn read_parts(
     while let Some(row) = parts.next()? {
         ensure!(row.get::<_, i64>(2)? == seq, "分块清单序号不连续");
         seq += 1;
-        let data = &files::read(db, &row.get::<_, String>(0)?, row.get(1)?)?;
+        let data = &BlockStore::read(db, &row.get::<_, String>(0)?, row.get(1)?)?;
         hasher.update(data);
         written += data.len() as u64;
         out.write_all(data)?;

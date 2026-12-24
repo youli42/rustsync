@@ -48,7 +48,7 @@ pub fn audit(directory: &Path) -> Result<Vec<Damage>> {
             .and_then(|n| u32::try_from(n).ok());
         let Err(error) = size
             .context("块索引缺失或长度异常")
-            .and_then(|n| files::read(&tx, &hash, n))
+            .and_then(|n| BlockStore::read(&tx, &hash, n))
         else {
             continue;
         };
@@ -75,12 +75,12 @@ fn put(db: &mut Connection, hash: &str, data: &[u8]) -> Result<()> {
     );
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM parts WHERE hash=?1) OR EXISTS(SELECT 1 FROM object_parts WHERE chunk=?1)",[hash],|r|r.get::<_,bool>(0))?,"引用已改变");
-    files::Batch::default().publish(&tx, hash, data)?;
+    BlockStore::default().publish(&tx, hash, data)?;
     tx.execute(
         "INSERT INTO blocks VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET size=excluded.size",
         params![hash, data.len() as u32],
     )?;
-    files::read(&tx, hash, data.len() as u32)?;
+    BlockStore::read(&tx, hash, data.len() as u32)?;
     tx.commit()?;
     Ok(())
 }
@@ -114,7 +114,7 @@ pub fn repair_from(directory: &Path, trusted: &Path) -> Result<RepairReport> {
                 source.query_row("SELECT size FROM blocks WHERE hash=?1", [&item.hash], |r| {
                     r.get(0)
                 })?;
-            files::read(&source, &item.hash, n)
+            BlockStore::read(&source, &item.hash, n)
         };
         if let Err(error) = copy().and_then(|data| put(&mut db, &item.hash, &data)) {
             issues.push(format!("{}：{error}", item.hash));
@@ -150,7 +150,7 @@ pub(crate) async fn repair_remote(
             let parts=db.prepare("SELECT hash,size FROM parts JOIN blocks USING(hash) WHERE version=(SELECT id FROM versions WHERE current=1 AND path=?1 AND hash=?2) ORDER BY seq")?.query_map(params![path,expected],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for (hash,len) in parts{
                 ensure!((1..=262144).contains(&len),"块长度异常");
-                if initial.iter().any(|d|d.hash==hash) && files::read(&db,&hash,len).is_err(){
+                if initial.iter().any(|d|d.hash==hash) && BlockStore::read(&db,&hash,len).is_err(){
                     let mut data=vec![0;len as usize];
                     body.seek(SeekFrom::Start(offset))?;
                     body.read_exact(&mut data)?;

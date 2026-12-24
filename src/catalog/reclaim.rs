@@ -19,7 +19,7 @@ impl Catalog {
             let freed = Self::open(&state)?.collect_garbage(&state)?;
             if state.join("blocks.sqlite3").is_file() {
                 let mut db = crate::blocks::open(&state)?;
-                if let Err(error) = crate::blocks::pack::compact(&mut db) {
+                if let Err(error) = crate::blocks::BlockStore::compact(&mut db) {
                     eprintln!("容器整理延后：{error:#}");
                 }
             }

@@ -464,7 +464,7 @@ impl Window {
             let mut rows = stmt.query([version])?;
             while let Some(row) = rows.next()? {
                 let bytes =
-                    crate::blocks::files::read(&tx, &row.get::<_, String>(0)?, row.get(1)?)?;
+                    crate::blocks::BlockStore::read(&tx, &row.get::<_, String>(0)?, row.get(1)?)?;
                 index.push(&bytes);
             }
             index.store(&tx, version, entry)?;
@@ -496,7 +496,7 @@ impl Window {
                 }
                 let row = rows.next()?.context("missing source block")?;
                 let bytes =
-                    crate::blocks::files::read(&tx, &row.get::<_, String>(0)?, row.get(1)?)?;
+                    crate::blocks::BlockStore::read(&tx, &row.get::<_, String>(0)?, row.get(1)?)?;
                 ensure!(row.get::<_, i64>(2)? == i as i64, "corrupt source block");
                 let skip = begin.saturating_sub(start) as usize;
                 let limit = bytes.len().min((end - start) as usize);
