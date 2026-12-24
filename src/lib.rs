@@ -3,6 +3,7 @@ pub use audio::audio_clip;
 pub mod blocks;
 mod catalog;
 mod changes;
+mod chunking;
 mod delta;
 mod folder;
 mod hosts;

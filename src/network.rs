@@ -334,6 +334,8 @@ enum Request {
         path: String,
         hash: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        adaptive: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         blocks: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window: Option<ranges::Window>,
@@ -1748,6 +1750,7 @@ async fn handle_content(
         Request::File {
             path,
             hash,
+            adaptive,
             blocks,
             window,
             delta,
@@ -1803,7 +1806,8 @@ async fn handle_content(
                     if blocks && parts::supported(&entry) {
                         write_frame(&mut send, &encode(&Response::BlockPlan, RESPONSE_LIMIT)?)
                             .await?;
-                        parts::send_parts(file, &entry, &mut send, recv, &transfer).await?;
+                        parts::send_parts(file, &entry, &mut send, recv, &transfer, adaptive)
+                            .await?;
                         send.finish()?;
                         transfer.complete_sent_part();
                         return Ok(());
@@ -2495,7 +2499,7 @@ impl ReplicaClient<'_> {
             };
             write_frame(&mut send, &encode(&upload, REQUEST_LIMIT)?).await?;
             if blocks {
-                parts::send_parts(file, entry, &mut send, &mut recv, &transfer).await?;
+                parts::send_parts(file, entry, &mut send, &mut recv, &transfer, true).await?;
             } else {
                 let copied = copy_file(
                     tokio::fs::File::from_std(file).take(entry.size),
@@ -2895,6 +2899,7 @@ async fn transfer_file(
         basis = None;
     }
     let request_file = Request::File {
+        adaptive: false,
         window: None,
         blocks: false,
         offset: (offset > 0).then_some(offset),
@@ -3303,6 +3308,7 @@ mod tests {
         let (mut recv, response) = request(
             &conn,
             Request::File {
+                adaptive: false,
                 window: None,
                 path: entry.path.clone(),
                 hash: entry.hash.clone(),

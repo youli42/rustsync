@@ -100,6 +100,7 @@ pub(super) async fn send_parts(
     send: &mut SendStream,
     recv: &mut RecvStream,
     transfer: &Transfer,
+    adaptive: bool,
 ) -> Result<()> {
     let size = entry.size;
     let (pages, mut reader) = tokio::sync::mpsc::channel(1);
@@ -110,7 +111,7 @@ pub(super) async fn send_parts(
         let mut plan = Vec::new();
         let mut lengths = Vec::new();
         let mut digest = blake3::Hasher::new();
-        for part in fastcdc::v2020::StreamCDC::new((&mut source).take(size), MIN, 65536, MAX) {
+        for part in crate::chunking::stream((&mut source).take(size), size, !adaptive) {
             let part = part?;
             if size > SINGLE_FRAME_MAX && plan.len() == PAGE {
                 pages
@@ -369,6 +370,7 @@ impl ReplicaClient<'_> {
         peer: Peer,
         hosts: &[String],
         entry: &FileEntry,
+        adaptive: bool,
     ) -> Result<Source> {
         let conn = if peer.id == self.origin.id {
             routed_dial(endpoint, peer, hosts, self.direct_peers, peer.share).await?
@@ -377,6 +379,7 @@ impl ReplicaClient<'_> {
         };
         let (mut send, mut recv) = conn.open_bi().await?;
         let req = Request::File {
+            adaptive,
             window: None,
             path: entry.path.clone(),
             hash: entry.hash.clone(),
@@ -409,11 +412,24 @@ impl ReplicaClient<'_> {
     ) -> Result<(NamedTempFile, u64)> {
         let ep = endpoint(self.identity.clone(), None).await?;
         let selection = crate::measure::start("select");
+        // v0.1.8 的中断下载没有布局标记。恢复时必须沿用旧边界才能复用已校验块。
+        let adaptive = {
+            let db = crate::blocks::open(self.state)?;
+            db.execute("DELETE FROM adaptive_targets WHERE started < unixepoch()-604800 AND NOT EXISTS(SELECT 1 FROM incoming WHERE target=adaptive_targets.target)",[])?;
+            let adaptive:bool=db.query_row("SELECT NOT EXISTS(SELECT 1 FROM incoming WHERE target=?1) OR EXISTS(SELECT 1 FROM adaptive_targets WHERE target=?1)",[&entry.hash],|row|row.get(0))?;
+            if adaptive {
+                db.execute(
+                    "INSERT OR REPLACE INTO adaptive_targets(target) VALUES(?1)",
+                    [&entry.hash],
+                )?;
+            }
+            adaptive
+        };
         let mut peers = self.candidates()?.into_iter();
         let endpoint = &ep;
         let optional = |peer: Option<Peer>| async move {
             let peer = peer?;
-            self.part_source(endpoint, peer, hosts, entry)
+            self.part_source(endpoint, peer, hosts, entry, adaptive)
                 .await
                 .ok()
                 .map(|source| (peer, source))
@@ -484,7 +500,7 @@ impl ReplicaClient<'_> {
                 break;
             }
             for peer in survivors {
-                if let Ok(source) = self.part_source(&ep, peer, hosts, entry).await
+                if let Ok(source) = self.part_source(&ep, peer, hosts, entry, adaptive).await
                     && source.plan == plan
                 {
                     sources.push((peer, source));

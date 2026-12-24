@@ -17,7 +17,7 @@ fn prepare((entry, file): OpenFile) -> Result<Prepared> {
     let mut chunks = Vec::new();
     let mut plan = Plan::new();
     let mut size = 0;
-    for part in fastcdc::v2020::StreamCDC::new(file.take(entry.size + 1), MIN, 65536, MAX) {
+    for part in crate::chunking::stream(file.take(entry.size + 1), entry.size, false) {
         let data = part?.data;
         hash.update(&data);
         size += data.len() as u64;
@@ -241,6 +241,8 @@ fn persist(
     let mut batch = crate::blocks::files::Batch::default();
     for (target, hash, data) in pending.drain(..) {
         batch.publish(&tx, hash, &data)?;
+        tx.prepare_cached("INSERT OR REPLACE INTO adaptive_targets(target) VALUES(?1)")?
+            .execute([target])?;
         tx.prepare_cached("INSERT OR REPLACE INTO incoming(target,hash,size) VALUES(?1,?2,?3)")?
             .execute(params![target, hash, data.len() as i64])?;
     }

@@ -235,6 +235,7 @@ impl ReadWindow {
         // Older peers ignore window and respond BlockPlan. Never treat a
         // legacy list of individual chunk hashes as proof of the RS3 root.
         let req = Request::File {
+            adaptive: false,
             path: entry.path.clone(),
             hash: entry.hash.clone(),
             blocks: true,

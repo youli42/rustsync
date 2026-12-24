@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
-use fastcdc::v2020::StreamCDC;
+
 pub(crate) use plain::{convert_history, copy_checked, recover_plain};
 pub use review::{Document, document, export_version, timeline};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -64,6 +64,7 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
     db.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS blocks(hash TEXT PRIMARY KEY, size INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS incoming(target TEXT,hash TEXT,size INTEGER NOT NULL,updated INTEGER DEFAULT(unixepoch()),PRIMARY KEY(target,hash));
+        CREATE TABLE IF NOT EXISTS adaptive_targets(target TEXT PRIMARY KEY,started INTEGER DEFAULT(unixepoch()));
         CREATE INDEX IF NOT EXISTS incoming_hash ON incoming(hash);
         CREATE TABLE IF NOT EXISTS expired_blocks(hash TEXT PRIMARY KEY);
         CREATE TRIGGER IF NOT EXISTS retire_block AFTER DELETE ON blocks BEGIN
@@ -342,11 +343,10 @@ pub(crate) fn import(
     let mut hasher = blake3::Hasher::new();
     let mut size = 0u64;
     let mut batch = files::Batch::default();
-    for (seq, part) in StreamCDC::new(
+    for (seq, part) in crate::chunking::stream(
         source.take(expected_size.saturating_add(1)),
-        16384,
-        65536,
-        262144,
+        expected_size,
+        false,
     )
     .enumerate()
     {
