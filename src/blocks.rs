@@ -1,5 +1,6 @@
 //! File bodies are published before committing their manifests.
 pub(crate) mod files;
+pub(crate) mod pack;
 mod plain;
 mod review;
 use crate::{
@@ -63,6 +64,16 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
     check_format(&db)?;
     db.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS blocks(hash TEXT PRIMARY KEY, size INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS pack_files(name TEXT PRIMARY KEY,bytes INTEGER NOT NULL CHECK(bytes BETWEEN 1 AND 8388608),live INTEGER NOT NULL DEFAULT 0 CHECK(live>=0));
+        CREATE TABLE IF NOT EXISTS pack_index(hash TEXT PRIMARY KEY,name TEXT NOT NULL REFERENCES pack_files,offset INTEGER NOT NULL CHECK(offset>=8),size INTEGER NOT NULL CHECK(size BETWEEN 1 AND 262144));
+        CREATE INDEX IF NOT EXISTS by_pack ON pack_index(name,offset);
+        CREATE TRIGGER IF NOT EXISTS pack_add AFTER INSERT ON pack_index BEGIN
+            UPDATE pack_files SET live=live+NEW.size WHERE name=NEW.name; END;
+        CREATE TRIGGER IF NOT EXISTS pack_move AFTER UPDATE ON pack_index BEGIN
+            UPDATE pack_files SET live=live-OLD.size WHERE name=OLD.name;
+            UPDATE pack_files SET live=live+NEW.size WHERE name=NEW.name; END;
+        CREATE TRIGGER IF NOT EXISTS pack_drop AFTER DELETE ON pack_index BEGIN
+            UPDATE pack_files SET live=live-OLD.size WHERE name=OLD.name; END;
         CREATE TABLE IF NOT EXISTS incoming(target TEXT,hash TEXT,size INTEGER NOT NULL,updated INTEGER DEFAULT(unixepoch()),PRIMARY KEY(target,hash));
         CREATE TABLE IF NOT EXISTS adaptive_targets(target TEXT PRIMARY KEY,started INTEGER DEFAULT(unixepoch()));
         CREATE INDEX IF NOT EXISTS incoming_hash ON incoming(hash);

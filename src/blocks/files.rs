@@ -40,7 +40,7 @@ pub(crate) fn fail_next_sync(dir: &Path) {
     FAIL_SYNC.with(|slot| *slot.borrow_mut() = Some(dir.to_owned()));
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_SYNC.with(|slot| slot.borrow_mut().take_if(|p| p == dir).is_some()) {
         return Err(io::Error::other("injected shard sync failure"));
@@ -62,6 +62,9 @@ pub(crate) fn sync_manifest(db: &Connection, query: &str, key: impl rusqlite::To
         for hash in stmt.query_map([key], |r| r.get::<_, String>(0))? {
             let hash = hash?;
             catalog::validate_hash(&hash)?;
+            if pack::present(db, &hash)? {
+                continue;
+            }
             if seen.insert([hash.as_bytes()[0], hash.as_bytes()[1]]) {
                 let file = path(db, &hash, false)?;
                 sync_dir(file.parent().unwrap())?;
@@ -116,6 +119,10 @@ fn verified(file: &mut File, hash: &str, size: usize) -> Result<Vec<u8>> {
 
 pub(crate) fn read(db: &Connection, hash: &str, size: u32) -> Result<Vec<u8>> {
     let _read = crate::measure::start("block_read").bytes(size as u64);
+    catalog::validate_hash(hash)?;
+    if let Some(data) = pack::read(db, hash, size)? {
+        return Ok(data);
+    }
     let file = path(db, hash, false)?;
     ensure!(file.symlink_metadata()?.is_file(), "数据块路径异常");
     verified(&mut File::open(file)?, hash, size as usize)
@@ -125,6 +132,12 @@ pub(crate) fn read(db: &Connection, hash: &str, size: u32) -> Result<Vec<u8>> {
 impl Batch {
     pub(crate) fn publish(&mut self, db: &Connection, hash: &str, bytes: &[u8]) -> Result<()> {
         let _write = crate::measure::start("block_publish").bytes(bytes.len() as u64);
+        if pack::present(db, hash)? {
+            if pack::read(db, hash, bytes.len() as u32).is_ok() {
+                return Ok(());
+            }
+            return pack::publish(db, &[(hash, bytes)]);
+        }
         self.publish_with(db, hash, bytes, sync_dir)
     }
 
@@ -220,6 +233,10 @@ fn cleanup_with(db: &Connection, remove: impl Fn(&Connection, &str) -> Result<()
         let meta = item.symlink_metadata()?;
         ensure!(meta.is_file(), "分块暂存路径异常");
         let mut complete = true;
+        let name = item.file_name().unwrap().to_string_lossy();
+        if pack::valid_name(&name) {
+            pack::recover(&tx, &name)?;
+        }
         if item
             .file_name()
             .unwrap()
@@ -280,14 +297,17 @@ fn cleanup_with(db: &Connection, remove: impl Fn(&Connection, &str) -> Result<()
 }
 
 fn is_pending(name: &str) -> bool {
-    name.strip_prefix("publish-")
-        .or_else(|| name.strip_prefix("writing-"))
-        .is_some_and(|suffix| {
-            suffix.len() == 12 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-        })
+    pack::valid_name(name)
+        || name
+            .strip_prefix("publish-")
+            .or_else(|| name.strip_prefix("writing-"))
+            .is_some_and(|suffix| {
+                suffix.len() == 12 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
 }
 
 fn unlink(db: &Connection, hash: &str) -> Result<()> {
+    db.execute("DELETE FROM pack_index WHERE hash=?1", [hash])?;
     let result = path(db, hash, false).and_then(|p| Ok(fs::remove_file(p)?));
     match result {
         Err(e)

@@ -215,7 +215,7 @@ impl Session {
                 bytes += data.len() as u64;
                 transfer.progress(part.len, part.len);
                 pending.push((&entry.hash, &part.hash, data));
-                if pending.len() == 8 {
+                if pending.len() == 32 {
                     persist(&mut db, &mut pending)?;
                 }
             }
@@ -238,9 +238,12 @@ fn persist(
     drop(wait);
     let _disk = crate::measure::start("publish")
         .bytes(pending.iter().map(|(_, _, b)| b.len() as u64).sum());
-    let mut batch = crate::blocks::files::Batch::default();
+    let items = pending
+        .iter()
+        .map(|(_, hash, data)| (hash.as_str(), data.as_slice()))
+        .collect::<Vec<_>>();
+    crate::blocks::pack::publish(&tx, &items)?;
     for (target, hash, data) in pending.drain(..) {
-        batch.publish(&tx, hash, &data)?;
         tx.prepare_cached("INSERT OR REPLACE INTO adaptive_targets(target) VALUES(?1)")?
             .execute([target])?;
         tx.prepare_cached("INSERT OR REPLACE INTO incoming(target,hash,size) VALUES(?1,?2,?3)")?

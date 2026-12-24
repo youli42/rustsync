@@ -15,7 +15,17 @@ impl Catalog {
     // 等待后台任务完成，避免同步 API 返回后仍有清理线程持有临时目录或数据库。
     pub async fn collect_in_background(state: &Path) -> Result<u64> {
         let state = state.to_owned();
-        tokio::task::spawn_blocking(move || Self::open(&state)?.collect_garbage(&state)).await?
+        tokio::task::spawn_blocking(move || {
+            let freed = Self::open(&state)?.collect_garbage(&state)?;
+            if state.join("blocks.sqlite3").is_file() {
+                let mut db = crate::blocks::open(&state)?;
+                if let Err(error) = crate::blocks::pack::compact(&mut db) {
+                    eprintln!("容器整理延后：{error:#}");
+                }
+            }
+            Ok(freed)
+        })
+        .await?
     }
 
     pub fn collect_garbage(&mut self, state: &Path) -> Result<u64> {
