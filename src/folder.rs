@@ -761,7 +761,7 @@ impl FolderReplica {
         }
         catalog.mark_materialized(&entry)?;
         if self.storage_kind()? == Some(StorageKind::Blocks) {
-            Catalog::open(&self.receiver.state)?.collect_garbage(&self.receiver.state)?;
+            Catalog::collect_in_background(&self.receiver.state).await?;
         } else {
             self.index_local(std::slice::from_ref(&entry)).await?;
         }
@@ -1471,7 +1471,7 @@ impl FolderReplica {
             external::remember(&catalog, &root, &entries, discover)?;
         }
         if packed {
-            catalog.collect_garbage(&self.receiver.state)?;
+            Catalog::collect_in_background(&self.receiver.state).await?;
         } else {
             self.index_local(&entries).await?;
         }

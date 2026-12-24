@@ -1,4 +1,5 @@
 mod batch;
+mod reclaim;
 mod settings;
 use settings::read_storage;
 use std::{
@@ -863,6 +864,9 @@ impl Catalog {
                 used_by TEXT,
                 PRIMARY KEY (folder, token)
             );
+            CREATE INDEX IF NOT EXISTS by_body ON files(hash);
+            CREATE INDEX IF NOT EXISTS by_preview ON file_previews(hash);
+            CREATE INDEX IF NOT EXISTS by_delta ON delta_bases(hash);
             CREATE UNIQUE INDEX IF NOT EXISTS permanent_share_code ON share_codes(folder)
                 WHERE expires_at IS NULL;
             CREATE TABLE IF NOT EXISTS share_members (
@@ -2287,49 +2291,6 @@ impl Catalog {
         tx.commit()?;
         Ok(freed)
     }
-
-    /// 删除索引不再引用的正文缓存与缩略图，返回释放的字节数。
-    pub fn collect_garbage(&mut self, state: &Path) -> Result<u64> {
-        // 和物化正文、更新索引使用同一把 SQLite 写锁，直到磁盘清理完成。
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut bodies = query_hashes(
-            &tx,
-            "SELECT DISTINCT files.hash FROM files WHERE NOT EXISTS (
-                SELECT 1 FROM released_files
-                WHERE released_files.path = files.path AND released_files.hash = files.hash
-            ) UNION SELECT hash FROM delta_bases UNION SELECT hash FROM replica_holds",
-        )?;
-        let storage = read_storage(&tx)?;
-        if storage.kind == Some(crate::StorageKind::Files) && state.join("blocks.sqlite3").is_file()
-        {
-            let versions = crate::blocks::open(state)?;
-            bodies.extend(query_hashes(
-                &versions,
-                "SELECT hash FROM versions JOIN plain_versions ON version=id WHERE name IS NULL",
-            )?);
-        }
-        if storage.options.block_store {
-            let stored = crate::blocks::cached_hashes(state)?;
-            let protected = query_hashes(
-                &tx,
-                "SELECT hash FROM replica_holds UNION SELECT hash FROM delta_bases",
-            )?;
-            let pending = Self::read_view(&tx)?
-                .pending
-                .into_values()
-                .filter(|c| c.needs_upload())
-                .filter_map(|c| c.file.map(|e| e.hash))
-                .collect::<BTreeSet<_>>();
-            bodies.retain(|h| !stored.contains(h) || protected.contains(h) || pending.contains(h));
-        }
-        let previews = query_hashes(&tx, "SELECT DISTINCT hash FROM file_previews")?;
-        let mut freed = sweep_hashed(&state.join("cache"), &bodies, None);
-        freed += sweep_hashed(&state.join("previews"), &previews, Some(".jpg"));
-        tx.commit()?;
-        Ok(freed)
-    }
 }
 
 fn read_predefined_hosts(db: &Connection, scope: &str, folder: &[u8]) -> Result<Vec<String>> {
@@ -2364,16 +2325,6 @@ fn write_predefined_hosts(
         )?;
     }
     Ok(())
-}
-
-fn query_hashes(db: &Connection, sql: &str) -> Result<BTreeSet<String>> {
-    let mut query = db.prepare(sql)?;
-    let rows = query.query_map([], |row| row.get::<_, String>(0))?;
-    let mut hashes = BTreeSet::new();
-    for row in rows {
-        hashes.insert(row?);
-    }
-    Ok(hashes)
 }
 
 /// 删除目录里不在存活集合中的内容哈希文件；best-effort，单个文件失败不影响同步。

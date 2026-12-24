@@ -1425,7 +1425,7 @@ impl Receiver {
                 },
             ))
             .await?;
-            if let Err(error) = catalog.collect_garbage(&self.state) {
+            if let Err(error) = Catalog::collect_in_background(&self.state).await {
                 eprintln!("Cache cleanup skipped: {error:#}");
             }
             return Ok((entries, peers));
@@ -1546,7 +1546,7 @@ impl Receiver {
             offline,
         )?;
         fetched.finish_images(&self.state, directory_only).await;
-        if let Err(error) = catalog.collect_garbage(&self.state) {
+        if let Err(error) = Catalog::collect_in_background(&self.state).await {
             eprintln!("Cache cleanup skipped: {error:#}");
         }
         Ok((fetched.entries, peers))

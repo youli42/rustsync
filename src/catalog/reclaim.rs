@@ -1,0 +1,151 @@
+use super::*;
+
+const BATCH: usize = 32;
+
+fn aged(path: &Path) -> Option<u64> {
+    let meta = path.symlink_metadata().ok()?;
+    (meta.is_file() && meta.modified().ok()?.elapsed().ok()? >= GARBAGE_GRACE).then_some(meta.len())
+}
+
+fn data_version(db: &Connection) -> Result<i64> {
+    Ok(db.pragma_query_value(None, "data_version", |row| row.get(0))?)
+}
+
+impl Catalog {
+    // 等待后台任务完成，避免同步 API 返回后仍有清理线程持有临时目录或数据库。
+    pub async fn collect_in_background(state: &Path) -> Result<u64> {
+        let state = state.to_owned();
+        tokio::task::spawn_blocking(move || Self::open(&state)?.collect_garbage(&state)).await?
+    }
+
+    pub fn collect_garbage(&mut self, state: &Path) -> Result<u64> {
+        let mut freed = 0;
+        for (name, suffix) in [("cache", ""), ("previews", ".jpg")] {
+            let directory = state.join(name);
+            if !directory.try_exists()? || !directory.symlink_metadata()?.is_dir() {
+                continue;
+            }
+            let mut batch = Vec::new();
+            for entry in fs::read_dir(&directory)?.flatten() {
+                let name = entry.file_name();
+                let Some(hash) = name.to_str().and_then(|s| s.strip_suffix(suffix)) else {
+                    continue;
+                };
+                if validate_hash(hash).is_err() || aged(&entry.path()).is_none() {
+                    continue;
+                }
+                batch.push(hash.to_owned());
+                if batch.len() == BATCH {
+                    freed += self.reclaim(state, &directory, suffix, &batch)?;
+                    batch.clear();
+                }
+            }
+            if !batch.is_empty() {
+                freed += self.reclaim(state, &directory, suffix, &batch)?;
+            }
+        }
+        Ok(freed)
+    }
+
+    fn reclaim(&mut self, state: &Path, dir: &Path, suffix: &str, batch: &[String]) -> Result<u64> {
+        let version = data_version(&self.0)?;
+        let config = self.storage_config()?;
+        if config.rebuilding.is_some() {
+            return Ok(0);
+        }
+        let bodies = suffix.is_empty();
+        let mut blocks = if bodies && state.join("blocks.sqlite3").is_file() {
+            let db = crate::blocks::open(state)?;
+            db.busy_timeout(Duration::ZERO)?;
+            Some(db)
+        } else {
+            None
+        };
+        let pending = if bodies && config.options.block_store {
+            Self::read_view(&self.0)?
+                .pending
+                .into_values()
+                .filter(|change| change.needs_upload())
+                .filter_map(|change| change.file.map(|entry| entry.hash))
+                .collect::<BTreeSet<_>>()
+        } else {
+            Default::default()
+        };
+        // 数据版本在扫描和获取写锁间变化时，留到下一批次重新评估。避免双库锁顺序等待。
+        let wait = crate::measure::start("gc_wait");
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        drop(wait);
+        let _lock = crate::measure::start("gc_locked");
+        if data_version(&tx)? != version || !dir.symlink_metadata()?.is_dir() {
+            return Ok(0);
+        }
+        let block_tx = match blocks.as_mut() {
+            Some(db) => match db.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(guard) => Some(guard),
+                Err(err) if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                    return Ok(0);
+                }
+                Err(err) => return Err(err.into()),
+            },
+            None if bodies && state.join("blocks.sqlite3").is_file() => return Ok(0),
+            None => None,
+        };
+        let mut freed = 0;
+        for hash in batch {
+            if bodies {
+                if pending.contains(hash) || tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM replica_holds WHERE hash=?1) OR EXISTS(SELECT 1 FROM delta_bases WHERE hash=?1)")?.query_row([hash],|row|row.get::<_,bool>(0))?{continue}
+                let live=tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM files f WHERE f.hash=?1 AND NOT EXISTS(SELECT 1 FROM released_files r WHERE r.path=f.path AND r.hash=f.hash))")?.query_row([hash],|row|row.get::<_,bool>(0))?;
+                if let Some(db) = &block_tx {
+                    if db.prepare_cached("SELECT EXISTS(SELECT 1 FROM versions JOIN plain_versions ON version=id WHERE name IS NULL AND hash=?1)")?.query_row([hash],|row|row.get::<_,bool>(0))?{continue}
+                    if live && (!config.options.block_store || !db.prepare_cached("SELECT EXISTS(SELECT 1 FROM versions WHERE current=1 AND hash=?1 AND NOT EXISTS(SELECT 1 FROM plain_versions WHERE version=id))")?.query_row([hash],|row|row.get::<_,bool>(0))?){continue}
+                } else if live {
+                    continue;
+                }
+            } else if tx
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM file_previews WHERE hash=?1)")?
+                .query_row([hash], |row| row.get::<_, bool>(0))?
+            {
+                continue;
+            }
+            let path = dir.join(format!("{hash}{suffix}"));
+            if let Some(size) = aged(&path)
+                && fs::remove_file(&path).is_ok()
+            {
+                freed += size;
+            }
+        }
+        drop(block_tx);
+        tx.commit()?;
+        Ok(freed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recheck_references_after_scan() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut cat = Catalog::open(root.path())?;
+        let cache = root.path().join("cache");
+        fs::create_dir_all(&cache)?;
+        let hash = blake3::hash(b"important").to_string();
+        let path = cache.join(&hash);
+        let f = File::create(&path)?;
+        f.set_modified(SystemTime::now() - 2 * GARBAGE_GRACE)?;
+        drop(f);
+        let candidates = [hash.clone()];
+        let other = Catalog::open(root.path())?;
+        other
+            .0
+            .execute("INSERT INTO files VALUES('doc',9,?1)", [hash])?;
+        cat.reclaim(root.path(), &cache, "", &candidates)?;
+        assert!(path.exists());
+        other.0.execute("DELETE FROM files", [])?;
+        cat.collect_garbage(root.path())?;
+        assert!(!path.exists());
+        Ok(())
+    }
+}
