@@ -303,6 +303,58 @@ async fn finish(
     tokio::task::spawn_blocking(move || assemble(&state, &entry, &plan, upload)).await?
 }
 
+// 只在首个完整清单到达后给其余来源短暂的并行机会。慢源不能阻挡健康源，
+// 唯一可用的慢源仍享有完整连接和清单超时。取消时不留下后台写入任务。
+async fn ready_sources<T>(attempts: [impl Future<Output = Option<T>>; 3]) -> Vec<T> {
+    let mut pending = attempts.map(|attempt| Some(Box::pin(attempt)));
+    let mut ready = Vec::new();
+    let mut deadline = None;
+    for _ in 0..3 {
+        let next = std::future::poll_fn(|cx| {
+            for slot in &mut pending {
+                if let Some(attempt) = slot
+                    && let std::task::Poll::Ready(result) = attempt.as_mut().poll(cx)
+                {
+                    *slot = None;
+                    return std::task::Poll::Ready(result);
+                }
+            }
+            std::task::Poll::Pending
+        });
+        let result = match deadline {
+            Some(limit) => match tokio::time::timeout_at(limit, next).await {
+                Ok(value) => value,
+                Err(_) => break,
+            },
+            None => next.await,
+        };
+        if let Some(source) = result {
+            ready.push(source);
+            deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(80));
+        }
+    }
+    ready
+}
+
+#[tokio::test]
+async fn source_grace_starts_only_after_success() {
+    let mock = |delay, value| async move {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        value
+    };
+    let sources = timeout(
+        Duration::from_secs(2),
+        ready_sources([mock(8000, Some(3)), mock(1, Some(1)), mock(2, Some(2))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sources, [1, 2]);
+    assert_eq!(
+        ready_sources([mock(1, None), mock(1, None), mock(100, Some(4))]).await,
+        [4]
+    );
+}
+
 struct Source {
     conn: Connection,
     send: SendStream,
@@ -370,13 +422,13 @@ impl ReplicaClient<'_> {
             .then_some(self.origin);
         drop(selection);
         let lanes_wait = crate::measure::start("lanes");
-        let (a, b, c) = tokio::join!(
+        let mut sources = ready_sources([
             optional(owner),
             optional(peers.next()),
-            optional(peers.next())
-        );
+            optional(peers.next()),
+        ])
+        .await;
         drop(lanes_wait);
-        let mut sources: Vec<_> = [a, b, c].into_iter().flatten().collect();
         let plan = sources.first().context("no block sources")?.1.plan.clone();
         sources.retain(|(_, s)| s.plan == plan);
         let mut bytes = 0;
