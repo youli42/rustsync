@@ -18,6 +18,7 @@ struct Health {
     session: Option<Session>,
     failures: u32,
     latency: Duration,
+    slow_manifest: Option<Instant>,
 }
 
 struct Session {
@@ -40,6 +41,21 @@ impl Health {
 }
 
 impl Pool {
+    pub(super) fn slow_manifest(&self, share: ShareId) -> bool {
+        self.0.lock().unwrap().iter().any(|((s, _), h)| {
+            *s == share
+                && h.slow_manifest
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        })
+    }
+    pub(super) fn mark_slow_manifest(&self, share: ShareId, id: EndpointId) {
+        self.0
+            .lock()
+            .unwrap()
+            .entry((share, id))
+            .or_default()
+            .slow_manifest = Some(Instant::now());
+    }
     pub(crate) fn clear(&self) {
         self.0.lock().unwrap().clear();
     }

@@ -308,6 +308,12 @@ async fn finish(
 // 只在首个完整清单到达后给其余来源短暂的并行机会。慢源不能阻挡健康源，
 // 唯一可用的慢源仍享有完整连接和清单超时。取消时不留下后台写入任务。
 async fn ready_sources<T>(attempts: [impl Future<Output = Option<T>>; 3]) -> Vec<T> {
+    ready_with_grace(attempts, Duration::from_millis(80)).await
+}
+async fn ready_with_grace<T>(
+    attempts: [impl Future<Output = Option<T>>; 3],
+    grace: Duration,
+) -> Vec<T> {
     let mut pending = attempts.map(|attempt| Some(Box::pin(attempt)));
     let mut ready = Vec::new();
     let mut deadline = None;
@@ -332,7 +338,7 @@ async fn ready_sources<T>(attempts: [impl Future<Output = Option<T>>; 3]) -> Vec
         };
         if let Some(source) = result {
             ready.push(source);
-            deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(80));
+            deadline.get_or_insert_with(|| tokio::time::Instant::now() + grace);
         }
     }
     ready
@@ -439,12 +445,32 @@ impl ReplicaClient<'_> {
             .then_some(self.origin);
         drop(selection);
         let lanes_wait = crate::measure::start("lanes");
-        let mut sources = ready_sources([
-            optional(owner),
-            optional(peers.next()),
-            optional(peers.next()),
-        ])
+        // 大文件的第二来源可能还需从分块仓库组装清单。只在首轮给它额外时间。
+        let grace = if entry.size > batch::FILE_LIMIT
+            && !self
+                .direct_peers
+                .polls
+                .slow_manifest(self.replica.ticket.share)
+        {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(80)
+        };
+        let peers = [owner, peers.next(), peers.next()];
+        let started = std::time::Instant::now();
+        let mut sources = ready_with_grace(
+            [optional(owner), optional(peers[1]), optional(peers[2])],
+            grace,
+        )
         .await;
+        if !sources.is_empty()
+            && sources.len() < peers.iter().flatten().count()
+            && started.elapsed() >= grace
+        {
+            self.direct_peers
+                .polls
+                .mark_slow_manifest(self.replica.ticket.share, self.origin.id);
+        }
         drop(lanes_wait);
         let plan = sources.first().context("no block sources")?.1.plan.clone();
         sources.retain(|(_, s)| s.plan == plan);
