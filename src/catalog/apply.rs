@@ -172,4 +172,98 @@ mod tests {
             assert_eq!(all, delta.iter().map(|f| &f.hash).collect::<Vec<_>>());
         }
     }
+    // 每个模式单独启动测试程序，便于测进程峰值。索引中只存元数据，不制造十万份重复文件。
+    #[test]
+    #[ignore = "十万文件 SQLite 应用对照"]
+    fn large_apply_index() -> Result<()> {
+        let mode = std::env::var("RS_APPLY_CASE").unwrap_or_else(|_| "incremental-edit".into());
+        let incremental = mode.starts_with("incremental-");
+        let edit = mode.ends_with("-edit");
+        let temp = tempfile::tempdir()?;
+        let mut cat = Catalog::open(temp.path())?;
+        let mut blocks = crate::blocks::open(temp.path())?;
+        let index = cat.0.transaction()?;
+        let versions = blocks.transaction()?;
+        let mut entries = Vec::new();
+        for n in 0..100_000u64 {
+            let path = format!("docs/{n:06}");
+            let hash = blake3::hash(&n.to_le_bytes()).to_string();
+            index
+                .prepare_cached("INSERT INTO files VALUES(?1,8,?2)")?
+                .execute(params![path, hash])?;
+            versions
+                .prepare_cached(
+                    "INSERT INTO versions(path,hash,size,recorded,current) VALUES(?1,?2,8,0,1)",
+                )?
+                .execute(params![path, hash])?;
+            entries.push(FileEntry {
+                path,
+                hash,
+                size: 8,
+                preview_hash: None,
+                times: None,
+                scan: None,
+            });
+        }
+        index.execute(
+            "INSERT INTO materialized_files SELECT path,hash FROM files",
+            [],
+        )?;
+        index.commit()?;
+        versions.commit()?;
+        drop(blocks);
+        let initial = cat.begin_apply(true)?;
+        cat.acknowledge(initial.serial)?;
+        if edit {
+            let file = &mut entries[52314];
+            file.hash = blake3::hash(b"new edit").to_string();
+            let tx = cat.0.transaction()?;
+            tx.execute(
+                "UPDATE files SET hash=?1 WHERE path=?2",
+                params![file.hash, file.path],
+            )?;
+            tx.execute("UPDATE apply_state SET serial=serial+1", [])?;
+            tx.execute("INSERT INTO apply_queue VALUES(?1)", [&file.path])?;
+            tx.commit()?;
+        }
+        let start = Instant::now();
+        let apply = cat.begin_apply(incremental)?;
+        assert_eq!(apply.subset.is_some(), incremental);
+        let (manifest, stored) = if let Some(paths) = apply.subset {
+            entries = select(&entries, &paths);
+            (
+                cat.materialized_subset(&paths)?,
+                crate::blocks::stored_subset(temp.path(), &entries)?,
+            )
+        } else {
+            (
+                cat.materialized_files()?,
+                crate::blocks::cached_hashes(temp.path())?,
+            )
+        };
+        let needed = entries
+            .iter()
+            .filter(|e| manifest.get(&e.path) != Some(&e.hash) && !stored.contains(&e.hash))
+            .map(|e| e.path.as_str())
+            .collect::<Vec<_>>();
+        eprintln!(
+            "APPLY {mode} visited={} us={} needed={needed:?}",
+            entries.len(),
+            start.elapsed().as_micros()
+        );
+        assert_eq!(
+            entries.len(),
+            if incremental {
+                usize::from(edit)
+            } else {
+                100_000
+            }
+        );
+        if edit {
+            assert_eq!(needed, ["docs/052314"])
+        } else {
+            assert!(needed.is_empty())
+        }
+        Ok(())
+    }
 }
