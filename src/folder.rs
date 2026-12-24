@@ -1,3 +1,4 @@
+mod batch;
 #[cfg(windows)]
 mod cloud_install;
 mod directories_sync;
@@ -1328,10 +1329,35 @@ impl FolderReplica {
         };
         let mut downloaded_bytes = 0_u64;
         let mut unavailable = 0usize;
+        let mut session = crate::network::parts::batch::Session::default();
         for chunk in entries.chunks(128) {
             let released = catalog.released_batch(chunk)?;
             let mut completed = Vec::new();
+            let mut handled = BTreeSet::new();
+            if packed && mode == SyncMode::Full && !session.disabled {
+                let candidates = chunk
+                    .iter()
+                    .filter(|entry| {
+                        !manifest.contains_key(&entry.path)
+                            && !stored.contains(&entry.hash)
+                            && !released.contains(&entry.path)
+                            && !policy.should_release(&entry.path)
+                            && root
+                                .symlink_metadata(&entry.path)
+                                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    })
+                    .cloned()
+                    .collect();
+                let (done, bytes) = self
+                    .fetch_new_blocks(&mut catalog, peer, &mut session, candidates)
+                    .await?;
+                handled = done;
+                downloaded_bytes = downloaded_bytes.saturating_add(bytes);
+            }
             for entry in chunk {
+                if handled.contains(entry.path.as_str()) {
+                    continue;
+                }
                 let was_released = released.contains(&entry.path);
                 let availability = policy.policy(&entry.path);
                 if policy.should_release(&entry.path) {
@@ -1440,6 +1466,7 @@ impl FolderReplica {
             }
             catalog.complete_batch(&completed)?;
         }
+        session.close().await;
         if !packed && peer.is_repository() && mode == SyncMode::Full {
             external::remember(&catalog, &root, &entries, discover)?;
         }

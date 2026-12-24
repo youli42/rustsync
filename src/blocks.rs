@@ -179,6 +179,29 @@ pub(crate) fn save_head(
     source: Option<File>,
     limit: u32,
 ) -> Result<()> {
+    save_source(db, entry, source.map(HeadSource::File), limit)
+}
+
+enum HeadSource<'a> {
+    File(File),
+    Manifest(&'a crate::network::parts::Plan),
+}
+
+pub(crate) fn record_manifest(
+    db: &mut Connection,
+    entry: &FileEntry,
+    plan: &crate::network::parts::Plan,
+    limit: u32,
+) -> Result<()> {
+    save_source(db, entry, Some(HeadSource::Manifest(plan)), limit)
+}
+
+fn save_source(
+    db: &mut Connection,
+    entry: &FileEntry,
+    source: Option<HeadSource<'_>>,
+    limit: u32,
+) -> Result<()> {
     entry.validate()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let previous = tx
@@ -272,16 +295,37 @@ pub(crate) fn save_head(
     plain::cleanup(db)
 }
 
-fn store_parts(tx: &Connection, id: i64, source: File, entry: &FileEntry) -> Result<()> {
+fn store_parts(tx: &Connection, id: i64, source: HeadSource<'_>, entry: &FileEntry) -> Result<()> {
     let mut index =
         crate::network::parts::supported(entry).then(crate::network::ranges::BlockIndex::default);
-    import(tx, source, entry.size, &entry.hash, |seq, hash, data| {
+    let mut link = |seq: i64, hash: &str, data: &[u8]| -> Result<()> {
         if let Some(index) = index.as_mut() {
-            index.push(data)
+            index.push(data);
         }
-        tx.execute("INSERT INTO parts VALUES(?1,?2,?3)", params![id, seq, hash])?;
+        tx.prepare_cached("INSERT INTO parts VALUES(?1,?2,?3)")?
+            .execute(params![id, seq, hash])?;
         Ok(())
-    })?;
+    };
+    match source {
+        HeadSource::File(file) => import(tx, file, entry.size, &entry.hash, link)?,
+        HeadSource::Manifest(plan) => {
+            let mut hash = blake3::Hasher::new();
+            let mut size = 0;
+            for (seq, part) in plan.iter().enumerate() {
+                let data = files::read(tx, &part.hash, part.len.try_into()?)?;
+                size += data.len() as u64;
+                hash.update(&data);
+                tx.prepare_cached("INSERT INTO blocks VALUES(?1,?2) ON CONFLICT(hash) DO UPDATE SET size=excluded.size WHERE blocks.size<>excluded.size")?.execute(params![part.hash,data.len() as i64])?;
+                link(seq.try_into()?, &part.hash, &data)?;
+            }
+            ensure!(
+                size == entry.size && hash.finalize().to_hex().as_str() == entry.hash,
+                "分块清单与文件摘要不匹配"
+            );
+            sync_version(tx, id)?;
+            tx.execute("DELETE FROM incoming WHERE target=?1", [&entry.hash])?;
+        }
+    }
     if let Some(index) = index {
         index.store(tx, id, entry)?;
     }

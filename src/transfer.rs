@@ -342,12 +342,20 @@ impl Download<'_> {
             _ = &mut self.stop => return Ok(None),
             result = work => result,
         };
+        if self.finish_if_current() {
+            result.map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn finish_if_current(mut self) -> bool {
         let mut state = self.owner.0.lock().unwrap();
         if self.stop.try_recv().is_ok() {
-            return Ok(None);
+            return false;
         }
         state.active.remove(self.path);
-        result.map(Some)
+        true
     }
 }
 
