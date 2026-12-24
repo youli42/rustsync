@@ -1,5 +1,6 @@
 """先 cargo test --test sync_bench --no-run，传入测试程序路径与场景名。输出 JSON。"""
 import json, os, subprocess, sys
+sys.stdout.reconfigure(encoding="utf-8")
 from collections import defaultdict
 import psutil
 
@@ -22,6 +23,8 @@ def run(exe, scenario):
         if reading and line.startswith("RS_PHASE "):
             _, stage, us, size = line.split()
             stages[stage].append((int(us), int(size)))
+        if line.startswith("RS_BYTES "):
+            _, owner, peer, physical, logical = line.split()
         if line.startswith("RS_END "):
             reading = False
             end = line.split()
@@ -33,7 +36,7 @@ def run(exe, scenario):
     assert proc.wait() == 0 and end, "基准失败或未实际执行"
     _, us, count, size = end
     result = dict(scenario=scenario, us=int(us), files=int(count), bytes=int(size),
-                  mib_s=round(int(size)*1e6/int(us)/(1<<20),3), connections=len(stages["connect"]),
+                  mib_s=round(int(size)*1e6/int(us)/(1<<20),3), connections=len(stages["established"]), attempts=len(stages["connect"]), owner=int(owner), peer=int(peer), physical=int(physical), logical=int(logical),
                   read_bytes=after.read_bytes-before.read_bytes, write_bytes=after.write_bytes-before.write_bytes,
                   peak_wset=peak if os.name=="nt" else None, rss=peak if os.name!="nt" else None)
     for name, samples in stages.items():
@@ -43,5 +46,5 @@ def run(exe, scenario):
     print(json.dumps(result),flush=True)
 
 if __name__ == "__main__":
-    for scenario in sys.argv[2:] or ["single","dual","slow","small","large"]:
+    for scenario in sys.argv[2:] or ["single","dual","slow","small","large","edit","resume"]:
         run(sys.argv[1],scenario)

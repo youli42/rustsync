@@ -14,12 +14,23 @@ async fn first_sync() -> Result<()> {
     }
     let size = |i: usize| match scenario.as_str() {
         "small" => 1024 + ((i * 3253) % 126) * 1024,
-        "large" => 16 * 1024 * 1024,
-        _ => (220 + (i * 137) % 769) * 1024,
+        "large" | "edit" | "resume" => 16 * 1024 * 1024,
+        _ if i == 0 => 220 * 1024,
+        _ if i == 1 => 988 * 1024,
+        _ => {
+            let spread = (i / 2 * 137) % 291;
+            (if i % 2 == 0 {
+                511 - spread
+            } else {
+                511 + spread
+            }) * 1024
+                + if i == 57 { 15729 } else { 0 }
+        }
     };
     let count = match scenario.as_str() {
         "small" => 1000,
-        "large" => 2,
+        "large" | "edit" => 2,
+        "resume" => 1,
         "smoke" => 3,
         _ => 58,
     };
@@ -50,14 +61,55 @@ async fn first_sync() -> Result<()> {
     let second = FolderReplica::open(&c, &dst)?;
     second.rebuild_storage(StorageKind::Blocks)?;
     let mut registration = None;
+    let mut sink = None;
     if matches!(scenario.as_str(), "dual" | "slow") {
         first.set_storage_options(options)?;
         first.sync(&code, true, true).await?;
         registration = Some(first.serve());
         if scenario == "slow" {
+            let addr = bn.bound();
             bn.stop().await?;
+            sink = Some(std::net::UdpSocket::bind(addr)?);
         }
     }
+    if scenario == "edit" {
+        second.sync(&code, true, true).await?;
+        let path = src.join("00000.bin");
+        let mut changed = fs::read(&path)?;
+        changed[740_000] ^= 1;
+        hashes[0] = blake3::hash(&changed);
+        fs::write(path, changed)?;
+        origin.scan_directory(true).await?;
+    }
+    if scenario == "resume" {
+        let attempt = second.sync(&code, true, true);
+        tokio::pin!(attempt);
+        let state = dst.join(".RustSync/blocks.sqlite3");
+        let wait = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                if state.exists()
+                    && let Ok(db) = rusqlite::Connection::open_with_flags(
+                        &state,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    && let Ok(count) = db.query_row("SELECT count(*) FROM incoming", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    && count > 0
+                {
+                    eprintln!("RS_RESUME {count}");
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            _=&mut attempt=>anyhow::bail!("中断前已退出"),
+            _=wait=>{}
+        }
+    }
+    let sent_before = a.transfer_status().sent_bytes;
+    let peer_before = b.transfer_status().sent_bytes;
     eprintln!("RS_BEGIN");
     let start = Instant::now();
     let report = second.sync(&code, true, true).await?;
@@ -77,6 +129,26 @@ async fn first_sync() -> Result<()> {
         )?;
         ensure!(actual == hash.to_hex().as_str());
     }
+    let mut physical = 0;
+    for folder in ["blocks", "block-packs-v1"] {
+        if let Ok(list) = fs::read_dir(dst.join(".RustSync").join(folder)) {
+            for item in list {
+                let entry = item?;
+                physical += if entry.file_type()?.is_dir() {
+                    fs::read_dir(entry.path())?.count()
+                } else {
+                    1
+                };
+            }
+        }
+    }
+    eprintln!(
+        "RS_BYTES {} {} {physical} {}",
+        a.transfer_status().sent_bytes - sent_before,
+        b.transfer_status().sent_bytes - peer_before,
+        db.query_row("SELECT count(*) FROM blocks", [], |r| r.get::<_, i64>(0))?
+    );
+    drop(sink);
     drop(registration);
     Ok(())
 }

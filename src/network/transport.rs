@@ -372,6 +372,18 @@ pub(super) async fn routed_dial(
     scope: Option<ShareId>,
 ) -> Result<Connection> {
     let _connection = crate::measure::start("connect");
+    let conn = establish(endpoint, peer, hosts, peers, scope).await?;
+    drop(crate::measure::start("established"));
+    Ok(conn)
+}
+
+async fn establish(
+    endpoint: &Endpoint,
+    peer: Peer,
+    hosts: &[String],
+    peers: &DirectPeers,
+    scope: Option<ShareId>,
+) -> Result<Connection> {
     let Some(share) = scope.or(peer.share) else {
         return dial(endpoint, peer, hosts, peers).await;
     };
