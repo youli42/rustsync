@@ -1,5 +1,6 @@
 //! Exchange a bounded manifest, then one byte per chunk specifying which
 //! chunks to send. No peer can request bytes outside the selected file.
+pub(crate) mod batch;
 use super::*;
 use rusqlite::{OptionalExtension, params};
 use tokio::io::{AsyncSeekExt, SeekFrom};
@@ -15,11 +16,11 @@ pub(crate) fn supported(entry: &FileEntry) -> bool {
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Clone)]
-struct Part {
-    hash: String,
-    len: usize,
+pub(crate) struct Part {
+    pub(crate) hash: String,
+    pub(crate) len: usize,
 }
-type Plan = Vec<Part>;
+pub(crate) type Plan = Vec<Part>;
 
 #[cfg(test)]
 #[test]

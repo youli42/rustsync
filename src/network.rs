@@ -261,6 +261,10 @@ impl std::error::Error for StaleFile {}
 
 #[derive(Serialize, Deserialize)]
 enum Request {
+    BlockBatch {
+        version: u8,
+        files: Vec<(String, String, u64)>,
+    },
     Changes,
     RepositoryChanges([u8; 32]),
     VerifyCopy {
@@ -344,6 +348,9 @@ enum Request {
 
 #[derive(Serialize, Deserialize)]
 enum Response {
+    BlockBatch {
+        version: u8,
+    },
     CompareChanges {
         grouped: bool,
     },
@@ -1150,7 +1157,10 @@ async fn handle_origin(
                     .await?;
                 continue;
             }
-            request @ (Request::File { .. } | Request::Previews(_)) if authorized => {
+            request
+            @ (Request::File { .. } | Request::Previews(_) | Request::BlockBatch { .. })
+                if authorized =>
+            {
                 if conn.alpn() != presence::mesh::ALPN {
                     tracked.get_or_insert_with(|| {
                         (direct_peers.track(device), origin.presence.track(device))
@@ -1495,7 +1505,8 @@ async fn handle_replica(
                 )
                 .await?;
             }
-            request @ (Request::File { .. } | Request::Previews(_)) => {
+            request
+            @ (Request::File { .. } | Request::Previews(_) | Request::BlockBatch { .. }) => {
                 if conn.alpn() != presence::mesh::ALPN {
                     tracked
                         .get_or_insert_with(|| (direct_peers.track(device), group.track(device)));
@@ -1694,6 +1705,9 @@ async fn handle_content(
     device: EndpointId,
 ) -> Result<()> {
     match request {
+        Request::BlockBatch { version: 1, files } => {
+            parts::batch::serve(files, content, transfers, device, &mut send, recv).await?;
+        }
         Request::Previews(hashes) => {
             ensure!(
                 (1..=PREVIEW_BATCH).contains(&hashes.len()),
