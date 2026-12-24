@@ -558,6 +558,17 @@ impl FolderReplica {
         let Some(replica) = catalog.replica(peer)? else {
             return Ok(());
         };
+        // 对等仓库只查询各节点自行签发的清单，无需构造发布者专用的本地完整报告。
+        if peer.is_repository() {
+            let hosts = self.receiver.received_hosts(&catalog, peer)?;
+            let share = crate::presence::share_label(replica.ticket.share);
+            let reports = self
+                .receiver
+                .replica_client(peer, replica)?
+                .inventory(&hosts, &[])
+                .await?;
+            return catalog.save_reports(&share, &reports);
+        }
         let materialized = catalog.resident_files()?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let stored = if self.storage_kind()? == Some(StorageKind::Blocks) {
@@ -1283,12 +1294,32 @@ impl FolderReplica {
                 .sync_connection(&peer.to_string(), None, false)
                 .await?;
         }
+        let total_files = entries.len();
+        let config = catalog.storage_config()?;
+        let mut checkpoint = if scan_first
+            && mode == SyncMode::Full
+            && config.kind == Some(StorageKind::Blocks)
+            && config.options.idle_days == 0
+        {
+            Some(catalog.begin_apply(!discover)?)
+        } else {
+            None
+        };
+        let subset = checkpoint.as_ref().and_then(|c| c.subset.as_ref());
+        let incremental = subset.is_some();
+        if let Some(paths) = subset {
+            entries = crate::catalog::apply::select(&entries, paths);
+        }
         let relative_paths: BTreeSet<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
         if !scan_first {
             catalog.accept_local_copies(&contributions)?;
             self.track_local(&contributions)?;
         }
-        let manifest = catalog.materialized_files()?;
+        let manifest = if let Some(paths) = subset {
+            catalog.materialized_subset(paths)?
+        } else {
+            catalog.materialized_files()?
+        };
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let guard = self.lock().await?;
         if peer.is_repository()
@@ -1322,7 +1353,9 @@ impl FolderReplica {
             })?;
         }
         let packed = policy.kind == Some(StorageKind::Blocks);
-        let stored = if packed {
+        let stored = if incremental {
+            crate::blocks::stored_subset(&self.receiver.state, &entries)?
+        } else if packed {
             crate::blocks::cached_hashes(&self.receiver.state)?
         } else {
             Default::default()
@@ -1428,6 +1461,7 @@ impl FolderReplica {
                         continue;
                     }
                     let Some(job) = self.downloads.begin(&entry.path, false) else {
+                        checkpoint = None;
                         continue;
                     };
                     let result = job
@@ -1438,7 +1472,10 @@ impl FolderReplica {
                         .await;
                     let ((cached, received), _guard) = match result {
                         Ok(Some(download)) => download,
-                        Ok(None) => continue,
+                        Ok(None) => {
+                            checkpoint = None;
+                            continue;
+                        }
                         Err(error) if error.is::<MissingBody>() => {
                             unavailable += 1;
                             continue;
@@ -1485,9 +1522,12 @@ impl FolderReplica {
             return Err(anyhow::Error::new(MissingBody)
                 .context(format!("已同步可用内容，另有 {unavailable} 个文件等待重试")));
         }
+        if let Some(checkpoint) = checkpoint {
+            catalog.acknowledge(checkpoint.serial)?;
+        }
         Ok(FolderSyncReport {
             peers,
-            files: entries.len(),
+            files: total_files,
             downloaded_bytes,
         })
     }

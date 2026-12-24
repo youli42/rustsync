@@ -61,6 +61,7 @@ impl FolderReplica {
                 for ((entry, job), plan) in entries.into_iter().zip(jobs).zip(plans) {
                     handled.insert(entry.path.clone());
                     if !job.finish_if_current() {
+                        handled.remove(entry.path.as_str());
                         continue;
                     };
                     let settings = catalog.storage_config()?;

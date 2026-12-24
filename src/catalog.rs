@@ -1,3 +1,4 @@
+pub(crate) mod apply;
 mod batch;
 mod reclaim;
 mod settings;
@@ -876,6 +877,7 @@ impl Catalog {
             );",
         )?;
         settings::migrate(&mut db)?;
+        apply::init(&db)?;
         Ok(Self(db, state.to_owned()))
     }
 
@@ -1039,6 +1041,11 @@ impl Catalog {
             Default::default()
         };
         view.offline = !repository && offline;
+        apply::record(
+            &tx,
+            repository && same_scope && matches!(operation, IndexWrite::Update(_)),
+            &changes,
+        )?;
         let (merged, conflicts) =
             view.merge(entries, replica.map_or(0, Replica::revision), changes);
         check_namespace(

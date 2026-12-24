@@ -115,7 +115,12 @@ pub(crate) fn publish(db: &Connection, blocks: &[(&str, &[u8])]) -> Result<()> {
     let mut offset = 8u64;
     let mut stmt=db.prepare_cached("INSERT INTO pack_index(hash,name,offset,size) VALUES(?1,?2,?3,?4) ON CONFLICT(hash) DO UPDATE SET name=excluded.name,offset=excluded.offset,size=excluded.size")?;
     for &(hash, data) in blocks {
-        stmt.execute(params![hash, name, i64::try_from(offset)?, data.len() as u32])?;
+        stmt.execute(params![
+            hash,
+            name,
+            i64::try_from(offset)?,
+            data.len() as u32
+        ])?;
         offset += data.len() as u64;
     }
     // 与独立块发布一致，提交之前从磁盘重读确认，避免索引指向损坏数据。

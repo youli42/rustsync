@@ -87,6 +87,13 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS versions(
             id INTEGER PRIMARY KEY AUTOINCREMENT,path TEXT NOT NULL, hash TEXT NOT NULL,
             size INTEGER NOT NULL, recorded INTEGER NOT NULL, current INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS head_token(id INTEGER PRIMARY KEY, serial BLOB NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS head_add AFTER INSERT ON versions WHEN NEW.current=1 BEGIN
+            INSERT OR REPLACE INTO head_token VALUES(1,randomblob(16)); END;
+        CREATE TRIGGER IF NOT EXISTS head_change AFTER UPDATE ON versions WHEN OLD.current=1 OR NEW.current=1 BEGIN
+            INSERT OR REPLACE INTO head_token VALUES(1,randomblob(16)); END;
+        CREATE TRIGGER IF NOT EXISTS head_remove AFTER DELETE ON versions WHEN OLD.current=1 BEGIN
+            INSERT OR REPLACE INTO head_token VALUES(1,randomblob(16)); END;
         CREATE UNIQUE INDEX IF NOT EXISTS head ON versions(path) WHERE current=1;
         CREATE INDEX IF NOT EXISTS by_path ON versions(path,id);
         CREATE INDEX IF NOT EXISTS retired_hash ON versions(hash) WHERE current=0;
@@ -553,6 +560,35 @@ pub(crate) fn forget(state: &Path, path: &str, retain: Option<u32>) -> Result<()
     }
     tx.commit()?;
     plain::cleanup(&db)
+}
+
+pub(crate) fn head_token(state: &Path) -> Result<Option<Vec<u8>>> {
+    let path = state.join("blocks.sqlite3");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    ensure!(path.symlink_metadata()?.is_file(), "分块库路径异常");
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if !db.table_exists(None, "head_token")? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row("SELECT serial FROM head_token WHERE id=1", [], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+pub(crate) fn stored_subset(
+    state: &Path,
+    entries: &[FileEntry],
+) -> Result<std::collections::BTreeSet<String>> {
+    if entries.is_empty() {
+        return Ok(Default::default());
+    }
+    let hashes: Vec<_> = entries.iter().map(|e| &e.hash).collect();
+    let db = open(state)?;
+    Ok(db.prepare("SELECT DISTINCT hash FROM versions WHERE current=1 AND hash IN(SELECT value FROM json_each(?1)) AND NOT EXISTS(SELECT 1 FROM plain_versions WHERE version=id)")?.query_map([serde_json::to_string(&hashes)?],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) fn cached_hashes(state: &Path) -> Result<std::collections::BTreeSet<String>> {
