@@ -2,6 +2,7 @@
 pub(crate) mod files;
 pub(crate) mod pack;
 mod plain;
+mod repair;
 mod review;
 use crate::{
     StorageOptions,
@@ -10,6 +11,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
+pub(crate) use repair::repair_remote;
+pub use repair::{Damage, RepairReport, audit, repair_from};
 
 pub(crate) use plain::{convert_history, copy_checked, recover_plain};
 pub use review::{Document, document, export_version, timeline};

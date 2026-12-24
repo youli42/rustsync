@@ -391,6 +391,12 @@ impl FolderReplica {
         Ok(Some(index))
     }
 
+    /// 通过已认证成员修复当前版本，可同时恢复共享相同块的历史和快照。
+    pub async fn repair_blocks(&self) -> Result<crate::blocks::RepairReport> {
+        let _sync = self.lock_sync().await?;
+        crate::blocks::repair_remote(&self.receiver, &self.directory).await
+    }
+
     pub fn storage_options(&self) -> Result<StorageOptions> {
         Ok(Catalog::open(&self.receiver.state)?
             .storage_config()?
