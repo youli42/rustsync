@@ -49,6 +49,16 @@ enum Command {
         #[arg(long)]
         index_only: bool,
     },
+    /// 只读巡检分块与所有版本，修复需要显式指定一个来源。
+    Audit {
+        directory: PathBuf,
+        /// 从指定的可信仓库副本读取匹配的块。
+        #[arg(long, conflicts_with = "repair_peers")]
+        repair_from: Option<PathBuf>,
+        /// 只通过现有成员身份请求当前共享文件。
+        #[arg(long)]
+        repair_peers: bool,
+    },
     /// List this repository's saved index, even while offline.
     List { directory: PathBuf },
     /// Download one file into its repository directory.
@@ -91,11 +101,46 @@ async fn run() -> Result<()> {
     if let Command::Service(service) = command {
         return daemon::run(service).await;
     }
+    if let Command::Audit {
+        directory,
+        repair_from,
+        repair_peers,
+    } = command
+    {
+        let repair = if let Some(trusted) = repair_from {
+            Some(rustsync::blocks::repair_from(&directory, &trusted)?)
+        } else if repair_peers {
+            anyhow::ensure!(
+                state.is_dir() && directory.join(".RustSync/index.sqlite3").is_file(),
+                "需要已有的设备身份与仓库索引"
+            );
+            let receiver = Receiver::open_device(&state)?;
+            receiver.set_direct_hosts(&hosts)?;
+            let folder = FolderReplica::open(&receiver, &directory)?;
+            Some(folder.repair_blocks().await?)
+        } else {
+            None
+        };
+        let bad = rustsync::blocks::audit(&directory)?;
+        let report = rustsync::blocks::verify(&directory)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"blocks":bad,"integrity":report,"repair":repair})
+            )?
+        );
+        anyhow::ensure!(
+            bad.is_empty() && report.damaged == 0,
+            "仍有损坏记录，请保留原始数据并检查来源"
+        );
+        return Ok(());
+    }
     let receiver = Receiver::open_device(&state)?;
     receiver.set_direct_hosts(&hosts)?;
     match command {
         #[cfg(target_os = "linux")]
         Command::Service(_) => unreachable!(),
+        Command::Audit { .. } => unreachable!(),
         Command::Repo {
             directory,
             join: joining,

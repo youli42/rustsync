@@ -13,6 +13,18 @@ fn missing_and_corrupt_snapshot_blocks_require_a_verified_source() -> Result<()>
         snapshots::create(root)?;
     }
     let snap = snapshots::create(&target)?;
+    let state = temp.path().join("unused-device");
+    let audit = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rustsync"))
+            .arg("--state")
+            .arg(&state)
+            .arg("audit")
+            .arg(&target)
+            .output()
+    };
+    let healthy = audit()?;
+    assert!(healthy.status.success());
+    assert!(!state.exists());
     let addr = |root: &std::path::Path, bytes: &[u8]| {
         let hash = blake3::hash(bytes).to_string();
         root.join(".RustSync/blocks")
@@ -26,6 +38,11 @@ fn missing_and_corrupt_snapshot_blocks_require_a_verified_source() -> Result<()>
     fs::write(addr(&bad, b"second"), b"spoof!")?;
     let missing = blocks::audit(&target)?;
     assert_eq!(missing.len(), 2);
+    let broken = audit()?;
+    assert!(!broken.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&broken.stdout)?;
+    assert_eq!(report["blocks"].as_array().unwrap().len(), 2);
+    assert!(!state.exists());
     assert!(missing.iter().all(|d| d.snapshots == 2));
     assert_eq!(
         blocks::repair_from(&target, &temp.path().join("offline"))?
