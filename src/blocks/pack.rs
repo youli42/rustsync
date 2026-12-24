@@ -199,6 +199,73 @@ pub(crate) fn compact(db: &mut Connection) -> Result<bool> {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "容器物理文件数、批量持久化和随机读取对照"]
+    fn compare_pack() -> Result<()> {
+        let samples = (0..512u32)
+            .map(|i| {
+                let mut data = vec![0; 16 * 1024];
+                blake3::Hasher::new()
+                    .update(&i.to_le_bytes())
+                    .finalize_xof()
+                    .fill(&mut data);
+                (blake3::hash(&data).to_string(), data)
+            })
+            .collect::<Vec<_>>();
+        for packs in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let mut db = open(temp.path())?;
+            let start = std::time::Instant::now();
+            for batch in samples.chunks(32) {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if packs {
+                    publish(
+                        &tx,
+                        &batch
+                            .iter()
+                            .map(|(h, d)| (h.as_str(), d.as_slice()))
+                            .collect::<Vec<_>>(),
+                    )?;
+                } else {
+                    let mut loose = files::Batch::default();
+                    for (h, d) in batch {
+                        loose.publish(&tx, h, d)?;
+                    }
+                }
+                for (h, d) in batch {
+                    tx.execute(
+                        "INSERT INTO blocks VALUES(?1,?2)",
+                        params![h, d.len() as u32],
+                    )?;
+                }
+                tx.commit()?;
+            }
+            files::cleanup(&db)?;
+            let write = start.elapsed();
+            let mut latencies = Vec::new();
+            for i in 0..1024 {
+                let (h, d) = &samples[(i * 151) % 512];
+                let read = std::time::Instant::now();
+                assert_eq!(files::read(&db, h, d.len() as u32)?, *d);
+                latencies.push(read.elapsed().as_micros());
+            }
+            latencies.sort_unstable();
+            let count = if packs {
+                fs::read_dir(temp.path().join(DIR))?.count()
+            } else {
+                fs::read_dir(temp.path().join("blocks"))?
+                    .map(|dir| fs::read_dir(dir.unwrap().path()).unwrap().count())
+                    .sum()
+            };
+            assert_eq!(count, if packs { 16 } else { 512 });
+            eprintln!(
+                "packs={packs} files={count} write={write:?} random_p50_us={} random_p95_us={}",
+                latencies[512], latencies[972]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn recovery_and_compaction_preserve_shared_blocks() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut db = open(root.path())?;

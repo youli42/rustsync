@@ -136,6 +136,66 @@ impl Catalog {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "比较全程写锁与批量复核期间并发写入等待"]
+    fn compare_gc_lock() -> Result<()> {
+        for batches in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let mut cat = Catalog::open(temp.path())?;
+            let cache = temp.path().join("cache");
+            fs::create_dir(&cache)?;
+            for i in 0..512u32 {
+                let path = cache.join(blake3::hash(&i.to_le_bytes()).to_string());
+                let mut f = File::create(path)?;
+                f.write_all(&[1; 64])?;
+                f.set_modified(SystemTime::now() - 2 * GARBAGE_GRACE)?;
+            }
+            let other = Catalog::open(temp.path())?;
+            let (stop, rx) = std::sync::mpsc::channel();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let ready = barrier.clone();
+            let worker = std::thread::spawn(move || -> Result<Vec<u128>> {
+                let mut waits = Vec::new();
+                ready.wait();
+                loop {
+                    let now = Instant::now();
+                    other.touch("other")?;
+                    waits.push(now.elapsed().as_micros());
+                    if rx.try_recv().is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(waits)
+            });
+            barrier.wait();
+            let start = Instant::now();
+            if batches {
+                cat.collect_garbage(temp.path())?;
+            } else {
+                let tx = cat
+                    .0
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                sweep_hashed(&cache, &Default::default(), None);
+                tx.commit()?;
+            }
+            let elapsed = start.elapsed();
+            stop.send(())?;
+            let mut waits = worker.join().unwrap()?;
+            waits.sort_unstable();
+            let remaining = fs::read_dir(&cache)?.count();
+            eprintln!(
+                "batches={batches} elapsed={elapsed:?} writes={} p95_us={} max_us={} remaining={remaining}",
+                waits.len(),
+                waits[waits.len() * 95 / 100],
+                waits.last().unwrap()
+            );
+            cat.collect_garbage(temp.path())?;
+            assert_eq!(fs::read_dir(&cache)?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn recheck_references_after_scan() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut cat = Catalog::open(root.path())?;

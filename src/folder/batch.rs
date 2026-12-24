@@ -39,7 +39,7 @@ impl FolderReplica {
                 {
                     files.next();
                     if let Some(job) = self.downloads.begin(&entry.path, false) {
-                        jobs.push(job);
+                        jobs.push((job, crate::measure::start("file").bytes(entry.size)));
                         entries.push(entry);
                         bytes += entry.size;
                     }
@@ -58,7 +58,7 @@ impl FolderReplica {
                 received += count;
                 let _guard = self.lock().await?;
                 let mut completed = Vec::new();
-                for ((entry, job), plan) in entries.into_iter().zip(jobs).zip(plans) {
+                for ((entry, (job, _file)), plan) in entries.into_iter().zip(jobs).zip(plans) {
                     handled.insert(entry.path.clone());
                     if !job.finish_if_current() {
                         handled.remove(entry.path.as_str());
