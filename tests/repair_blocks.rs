@@ -65,12 +65,21 @@ fn missing_and_corrupt_snapshot_blocks_require_a_verified_source() -> Result<()>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_source_repairs_pack_and_snapshot_without_working_copy() -> Result<()> {
+    repair_shared_pack(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_peer_preserves_damaged_pack_and_references() -> Result<()> {
+    repair_shared_pack(true).await
+}
+
+async fn repair_shared_pack(offline: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let [src, dst] = ["src", "dst"].map(|n| tmp.path().join(n));
     fs::create_dir(&src)?;
     fs::create_dir(&dst)?;
     let [a, b] = ["a", "b"].map(|n| Receiver::open(&tmp.path().join(n)).unwrap());
-    let _node = a.start_peer("127.0.0.1:0".parse()?).await?;
+    let node = a.start_peer("127.0.0.1:0".parse()?).await?;
     let data = vec![17u8; 96 * 1024];
     for name in ["one", "two"] {
         fs::write(src.join(name), &data)?;
@@ -82,6 +91,7 @@ async fn authenticated_source_repairs_pack_and_snapshot_without_working_copy() -
     let first = replica.sync(&code, true, true).await?;
     assert_eq!(first.downloaded_bytes, data.len() as u64);
     let snapshot = snapshots::create(&dst)?;
+    assert!(blocks::audit(&dst)?.is_empty());
     let pack_dir = dst.join(".RustSync/block-packs-v1");
     let file = fs::read_dir(&pack_dir)?.next().unwrap()?.path();
     fs::write(&file, b"broken")?;
@@ -89,6 +99,19 @@ async fn authenticated_source_repairs_pack_and_snapshot_without_working_copy() -
     assert_eq!(damage.len(), 1);
     assert_eq!(damage[0].current, 2);
     assert_eq!(damage[0].snapshots, 1);
+    if offline {
+        node.stop().await?;
+        let report = replica.repair_blocks().await?;
+        assert_eq!(report.damaged_before, 1);
+        assert_eq!(report.repaired, 0);
+        assert!(!report.issues.is_empty());
+        assert_eq!(report.remaining.len(), 1);
+        assert_eq!(report.remaining[0].hash, damage[0].hash);
+        assert_eq!(report.remaining[0].current, 2);
+        assert_eq!(report.remaining[0].snapshots, 1);
+        assert_eq!(fs::read(file)?, b"broken");
+        return Ok(());
+    }
     let report = replica.repair_blocks().await?;
     assert!(report.remaining.is_empty(), "{report:?}");
     assert_eq!(blocks::verify(&dst)?.damaged, 0);
