@@ -1,12 +1,17 @@
 """先 cargo test --test sync_bench --no-run，传入测试程序路径与场景名。输出 JSON。"""
-import json, os, subprocess, sys
+import json, os, subprocess, sys, tempfile, time
+from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8")
 from collections import defaultdict
 import psutil
 
 def run(exe, scenario):
+    with tempfile.TemporaryDirectory() as root:
+        return sample(exe, scenario, root)
+
+def sample(exe, scenario, root):
     # 内存为进程峰值，I/O 为本进程计数，均含同进程的回环对端。
-    env = dict(os.environ, RUSTSYNC_MEASURE="1", RS_SCENARIO=scenario)
+    env = dict(os.environ, RUSTSYNC_MEASURE="1", RS_SCENARIO=scenario, TEMP=root, TMP=root, TMPDIR=root)
     proc = subprocess.Popen([exe, "--ignored", "--nocapture"], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     monitor = psutil.Process(proc.pid)
@@ -14,13 +19,24 @@ def run(exe, scenario):
     reading = False
     peak = 0
     end = None
+    cache = None
+    cache_peak = next_poll = 0
     for line in proc.stdout:
         line = line.decode("utf-8", errors="replace").strip()
         print(line, flush=True)
-        if line == "RS_BEGIN":
+        # 单线程 libtest 会把用例名和首条输出写在同一行。
+        if line.split()[-1:] == ["RS_BEGIN"]:
             reading = True
+            cache = next(Path(root).glob("*/dst/.RustSync")) / "cache"
             before = monitor.io_counters()
         if reading and line.startswith("RS_PHASE "):
+            # 只扫描本次实验的目标端临时组装目录。事件之间可能漏掉瞬时峰值。
+            if time.monotonic() >= next_poll:
+                next_poll = time.monotonic() + .01
+                try:
+                    cache_peak = max(cache_peak, sum(p.stat().st_size for p in cache.iterdir() if p.is_file()))
+                except (FileNotFoundError, PermissionError):
+                    pass
             _, stage, us, size = line.split()
             stages[stage].append((int(us), int(size)))
         if line.startswith("RS_BYTES "):
@@ -38,7 +54,7 @@ def run(exe, scenario):
     result = dict(scenario=scenario, us=int(us), files=int(count), bytes=int(size),
                   mib_s=round(int(size)*1e6/int(us)/(1<<20),3), connections=len(stages["established"]), attempts=len(stages["connect"]), owner=int(owner), peer=int(peer), physical=int(physical), logical=int(logical),
                   read_bytes=after.read_bytes-before.read_bytes, write_bytes=after.write_bytes-before.write_bytes,
-                  peak_wset=peak if os.name=="nt" else None, rss=peak if os.name!="nt" else None)
+                  cache_peak_sample_bytes=cache_peak, peak_wset=peak if os.name=="nt" else None, rss=peak if os.name!="nt" else None)
     for name, samples in stages.items():
         times = sorted(t for t,_ in samples)
         result[name] = dict(n=len(times), us=sum(times), bytes=sum(s for _,s in samples),
