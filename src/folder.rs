@@ -1328,105 +1328,117 @@ impl FolderReplica {
         };
         let mut downloaded_bytes = 0_u64;
         let mut unavailable = 0usize;
-        for entry in &entries {
-            let availability = policy.policy(&entry.path);
-            if policy.should_release(&entry.path) {
-                if (packed && stored.contains(&entry.hash))
-                    || root
-                        .symlink_metadata(&entry.path)
-                        .is_ok_and(|meta| meta.is_file() && !crate::catalog::needs_recall(&meta))
-                {
-                    let _ = self.release_copy(&entry.path, true).await;
+        for chunk in entries.chunks(128) {
+            let released = catalog.released_batch(chunk)?;
+            let mut completed = Vec::new();
+            for entry in chunk {
+                let was_released = released.contains(&entry.path);
+                let availability = policy.policy(&entry.path);
+                if policy.should_release(&entry.path) {
+                    if (packed && stored.contains(&entry.hash))
+                        || root.symlink_metadata(&entry.path).is_ok_and(|meta| {
+                            meta.is_file() && !crate::catalog::needs_recall(&meta)
+                        })
+                    {
+                        let _ = self.release_copy(&entry.path, true).await;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if !force && availability != Some(Availability::Pinned) && catalog.is_released(entry)? {
-                continue;
-            }
-            let previous = manifest.get(&entry.path);
-            if mode == SyncMode::Selective
-                && availability.is_none()
-                && previous != Some(&entry.hash)
-            {
-                continue;
-            }
-            if packed
-                && previous == Some(&entry.hash)
-                && stored.contains(&entry.hash)
-                && !catalog.is_released(entry)?
-            {
-                if root.symlink_metadata(&entry.path).is_ok()
-                    && hash_file(&root, &entry.path)?.as_ref() == Some(&entry.hash)
-                {
-                    self.track_local(std::slice::from_ref(entry))?;
+                if !force && availability != Some(Availability::Pinned) && was_released {
+                    continue;
                 }
-                continue;
-            }
-            if !force
-                && previous == Some(&entry.hash)
-                && let Ok(meta) = root.symlink_metadata(&entry.path)
-                && meta.is_file()
-                && !crate::catalog::needs_recall(&meta)
-            {
-                // A timestamp-only refresh must preserve locally edited bodies.
-                if times_need_update(&meta, entry)
-                    && hash_file(&root, &entry.path)?.as_ref() == Some(&entry.hash)
+                let previous = manifest.get(&entry.path);
+                if mode == SyncMode::Selective
+                    && availability.is_none()
+                    && previous != Some(&entry.hash)
                 {
-                    apply_existing_times(&root, entry)?;
+                    continue;
                 }
-                continue;
-            }
-            let local = hash_file(&root, &entry.path)?;
-            if local.as_ref() != Some(&entry.hash) {
-                // An Explorer operation can arrive while we wait for a peer.
-                // Leave a late disappearance for the next monitored scan.
-                if peer.is_repository()
-                    && !packed
-                    && mode == SyncMode::Full
-                    && !force
+                if packed
                     && previous == Some(&entry.hash)
-                    && local.is_none()
-                    && (!discover || self.local_index.lock().unwrap().contains_key(&entry.path))
-                    && !catalog.is_released(entry)?
-                    && root
-                        .symlink_metadata(&entry.path)
-                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    && stored.contains(&entry.hash)
+                    && !was_released
                 {
+                    if root.symlink_metadata(&entry.path).is_ok()
+                        && hash_file(&root, &entry.path)?.as_ref() == Some(&entry.hash)
+                    {
+                        self.track_local(std::slice::from_ref(entry))?;
+                    }
                     continue;
                 }
-                if mode == SyncMode::Selective && availability.is_none() {
+                if !force
+                    && previous == Some(&entry.hash)
+                    && let Ok(meta) = root.symlink_metadata(&entry.path)
+                    && meta.is_file()
+                    && !crate::catalog::needs_recall(&meta)
+                {
+                    // A timestamp-only refresh must preserve locally edited bodies.
+                    if times_need_update(&meta, entry)
+                        && hash_file(&root, &entry.path)?.as_ref() == Some(&entry.hash)
+                    {
+                        apply_existing_times(&root, entry)?;
+                    }
                     continue;
                 }
-                let Some(job) = self.downloads.begin(&entry.path, false) else {
-                    continue;
-                };
-                let result = job
-                    .fetch(async {
-                        let body = self.receiver.get_once(&mut catalog, peer, entry).await?;
-                        Ok((body, self.lock().await?))
-                    })
-                    .await;
-                let ((cached, received), _guard) = match result {
-                    Ok(Some(download)) => download,
-                    Ok(None) => continue,
-                    Err(error) if error.is::<MissingBody>() => {
-                        unavailable += 1;
+                let local = hash_file(&root, &entry.path)?;
+                if local.as_ref() != Some(&entry.hash) {
+                    // An Explorer operation can arrive while we wait for a peer.
+                    // Leave a late disappearance for the next monitored scan.
+                    if peer.is_repository()
+                        && !packed
+                        && mode == SyncMode::Full
+                        && !force
+                        && previous == Some(&entry.hash)
+                        && local.is_none()
+                        && (!discover || self.local_index.lock().unwrap().contains_key(&entry.path))
+                        && !was_released
+                        && root
+                            .symlink_metadata(&entry.path)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    {
                         continue;
                     }
-                    Err(error) => return Err(error),
-                };
-                downloaded_bytes = downloaded_bytes.saturating_add(received);
-                if catalog.current_policy(&entry.path)? == Some(Availability::Online) {
-                    continue;
+                    if mode == SyncMode::Selective && availability.is_none() {
+                        continue;
+                    }
+                    let Some(job) = self.downloads.begin(&entry.path, false) else {
+                        continue;
+                    };
+                    let result = job
+                        .fetch(async {
+                            let body = self.receiver.get_once(&mut catalog, peer, entry).await?;
+                            Ok((body, self.lock().await?))
+                        })
+                        .await;
+                    let ((cached, received), _guard) = match result {
+                        Ok(Some(download)) => download,
+                        Ok(None) => continue,
+                        Err(error) if error.is::<MissingBody>() => {
+                            unavailable += 1;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    downloaded_bytes = downloaded_bytes.saturating_add(received);
+                    if catalog.current_policy(&entry.path)? == Some(Availability::Online)
+                        || catalog.is_released(entry)?
+                    {
+                        continue;
+                    }
+                    self.install_file(&root, entry, &cached, previous)?;
+                    // 普通文件已对用户可见，必须在解开安装锁前记录。分块目录可从版本表恢复。
+                    if !packed {
+                        catalog.complete_batch(&[(entry, true)])?;
+                        continue;
+                    }
+                } else {
+                    apply_existing_times(&root, entry)?;
                 }
-                self.install_file(&root, entry, &cached, previous)?;
-                self.touch(&entry.path)?;
-            } else {
-                apply_existing_times(&root, entry)?;
+                if previous != Some(&entry.hash) || local.as_ref() != Some(&entry.hash) {
+                    completed.push((entry, local.as_ref() != Some(&entry.hash)));
+                }
             }
-            if previous != Some(&entry.hash) {
-                catalog.mark_materialized(entry)?;
-            }
+            catalog.complete_batch(&completed)?;
         }
         if !packed && peer.is_repository() && mode == SyncMode::Full {
             external::remember(&catalog, &root, &entries, discover)?;

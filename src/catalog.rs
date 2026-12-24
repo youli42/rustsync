@@ -1,3 +1,4 @@
+mod batch;
 mod settings;
 use settings::read_storage;
 use std::{
