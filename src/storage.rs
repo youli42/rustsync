@@ -48,7 +48,7 @@ pub enum StorageKind {
     Blocks,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Storage {
     pub kind: Option<StorageKind>,
@@ -129,9 +129,7 @@ impl Storage {
     }
 
     pub fn touch(state: &Path, path: &str) -> Result<()> {
-        Self::update(state, |storage| {
-            storage.accessed.insert(path.to_owned(), now());
-        })
+        Catalog::open(state)?.touch(path)
     }
 }
 
@@ -145,7 +143,7 @@ pub(crate) fn set_policy(state: &Path, path: &str, policy: Availability) -> Resu
     if !path.is_empty() {
         validate_path(path)?;
     }
-    Storage::update(state, |storage| storage.set_policy(path, policy))
+    Catalog::open(state)?.set_policy(path, policy)
 }
 
 pub(crate) fn set_options(state: &Path, options: StorageOptions) -> Result<()> {

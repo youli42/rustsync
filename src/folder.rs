@@ -277,9 +277,11 @@ impl FolderReplica {
         {
             return Ok(file);
         }
-        if let Some(file) =
-            crate::catalog::local_body(&self.receiver.state, &entry, catalog.load_storage()?.kind)?
-        {
+        if let Some(file) = crate::catalog::local_body(
+            &self.receiver.state,
+            &entry,
+            catalog.storage_config()?.kind,
+        )? {
             return Ok(file);
         }
         let (temp, _) = self.receiver.fetch_body(&mut catalog, peer, &entry).await?;
@@ -389,7 +391,9 @@ impl FolderReplica {
     }
 
     pub fn storage_options(&self) -> Result<StorageOptions> {
-        Ok(Storage::load(&self.receiver.state)?.options)
+        Ok(Catalog::open(&self.receiver.state)?
+            .storage_config()?
+            .options)
     }
 
     pub fn set_storage_options(&self, options: StorageOptions) -> Result<()> {
@@ -508,7 +512,7 @@ impl FolderReplica {
                 .collect();
             let progress = crate::index_task::Task::new(&state, "补充本地图片索引", files.len());
             for entry in files {
-                let current = catalog.load_storage()?.options;
+                let current = catalog.storage_config()?.options;
                 if current.quality != options.quality || (!current.thumbnails && !current.metadata)
                 {
                     break;
@@ -529,7 +533,7 @@ impl FolderReplica {
                     })
                     && let Some(bytes) = crate::thumbnail::generate(&root, &entry, current.quality)
                 {
-                    let latest = catalog.load_storage()?.options;
+                    let latest = catalog.storage_config()?.options;
                     if latest.thumbnails && latest.quality == current.quality {
                         crate::thumbnail::store_offline(&state, &entry, &bytes)?;
                     }
@@ -1412,9 +1416,7 @@ impl FolderReplica {
                     Err(error) => return Err(error),
                 };
                 downloaded_bytes = downloaded_bytes.saturating_add(received);
-                if Storage::load(&self.receiver.state)?.policy(&entry.path)
-                    == Some(Availability::Online)
-                {
+                if catalog.current_policy(&entry.path)? == Some(Availability::Online) {
                     continue;
                 }
                 self.install_file(&root, entry, &cached, previous)?;
@@ -1761,7 +1763,7 @@ pub(crate) fn remove_copy(
     expected: &str,
     backup: bool,
 ) -> Result<()> {
-    if backup && Storage::load(state)?.options.block_store {
+    if backup && Catalog::open(state)?.storage_config()?.options.block_store {
         return crate::snapshots::recycle(state, root, path, expected);
     }
     let file = Path::new(path);

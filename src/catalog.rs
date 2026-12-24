@@ -1,3 +1,5 @@
+mod settings;
+use settings::read_storage;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -280,7 +282,7 @@ impl Share {
             for (path, (entry, _)) in catalog.evicted()? {
                 entries.entry(path).or_insert(entry);
             }
-            catalog.load_storage()?.options
+            catalog.storage_config()?.options
         } else {
             crate::StorageOptions {
                 thumbnails: true,
@@ -343,7 +345,7 @@ impl Share {
     /// can be signed while a large photo collection is being processed.
     pub fn generate_images(&self, files: Vec<FileEntry>) -> Result<()> {
         let catalog = Catalog::open(&self.state)?;
-        let options = catalog.load_storage()?.options;
+        let options = catalog.storage_config()?.options;
         if !options.thumbnails && !options.metadata {
             return Ok(());
         }
@@ -363,7 +365,7 @@ impl Share {
         let progress = crate::index_task::Task::new(&self.state, "生成图片索引", pending.len());
         let directory = thumbnail::share_directory(&self.state);
         for file in pending {
-            let current = catalog.load_storage()?.options;
+            let current = catalog.storage_config()?.options;
             if current.quality != options.quality || (!current.thumbnails && !current.metadata) {
                 break;
             }
@@ -375,7 +377,7 @@ impl Share {
                 && let Some(data) = thumbnail::generate(&self.root, &file, current.quality)
             {
                 let hash = blake3::hash(&data).to_hex().to_string();
-                let latest = catalog.load_storage()?.options;
+                let latest = catalog.storage_config()?.options;
                 if !latest.thumbnails || latest.quality != current.quality {
                     break;
                 }
@@ -722,7 +724,7 @@ impl Catalog {
     }
 
     pub fn open(state: &Path) -> Result<Self> {
-        let db = Connection::open(state.join("index.sqlite3"))?;
+        let mut db = Connection::open(state.join("index.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS device (
@@ -868,6 +870,7 @@ impl Catalog {
                 PRIMARY KEY (folder, device)
             );",
         )?;
+        settings::migrate(&mut db)?;
         Ok(Self(db, state.to_owned()))
     }
 
@@ -1041,7 +1044,7 @@ impl Catalog {
                 .map(|change| change.path.as_str()),
         )?;
         for file in conflicts {
-            if let Some(mut source) = local_body(&self.1, &file, read_storage(&tx)?.kind)? {
+            if let Some(mut source) = local_body(&self.1, &file, read_config(&tx)?.kind)? {
                 let directory = self.1.parent().context("missing local root")?;
                 ensure!(
                     self.1.file_name().is_some_and(|n| n == ".RustSync"),
@@ -1098,7 +1101,8 @@ impl Catalog {
             }
             IndexWrite::Update(None) => {}
             IndexWrite::Observed(moves) => {
-                let mut storage = read_storage(&tx)?;
+                let original = read_storage(&tx)?;
+                let mut storage = original.clone();
                 let mut files = Vec::new();
                 for (to, from) in moves {
                     ensure!(
@@ -1125,10 +1129,7 @@ impl Catalog {
                         storage.accessed.insert(to.clone(), value);
                     }
                 }
-                tx.execute(
-                    "INSERT OR REPLACE INTO storage_settings VALUES (1, ?1)",
-                    [serde_json::to_string(&storage)?],
-                )?;
+                settings::write(&tx, &original, &storage)?;
                 if let Some(plan) = crate::rename::Pending::published_files(files.into_iter()) {
                     tx.execute(
                         "INSERT INTO pending_rename VALUES(1,?1,1)",
@@ -1474,7 +1475,7 @@ impl Catalog {
         hash: &str,
     ) -> Result<(FileEntry, File)> {
         let entry = self.readable_entry(share, path, hash)?;
-        let Some(file) = local_body(&self.1, &entry, self.load_storage()?.kind)? else {
+        let Some(file) = local_body(&self.1, &entry, self.storage_config()?.kind)? else {
             return Err(StaleFile.into());
         };
         Ok((entry, file))
@@ -1809,7 +1810,8 @@ impl Catalog {
         destination: &str,
         trees: Option<&BTreeMap<String, String>>,
     ) -> Result<()> {
-        let mut storage = read_storage(tx)?;
+        let original = read_storage(tx)?;
+        let mut storage = original.clone();
         if let Some(trees) = trees
             && !storage.view_dirs.is_empty()
         {
@@ -1842,10 +1844,7 @@ impl Catalog {
             }
         }
         storage.rename(source, destination);
-        tx.execute(
-            "INSERT OR REPLACE INTO storage_settings VALUES (1, ?1)",
-            [serde_json::to_string(&storage)?],
-        )?;
+        settings::write(tx, &original, &storage)?;
         Ok(())
     }
 
@@ -1860,12 +1859,10 @@ impl Catalog {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut storage = read_storage(&tx)?;
+        let original = read_storage(&tx)?;
+        let mut storage = original.clone();
         update(&mut storage);
-        tx.execute(
-            "INSERT OR REPLACE INTO storage_settings VALUES (1, ?1)",
-            [serde_json::to_string(&storage)?],
-        )?;
+        settings::write(&tx, &original, &storage)?;
         tx.commit()?;
         Ok(())
     }
@@ -2182,7 +2179,8 @@ impl Catalog {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut saved = read_storage(&tx)?;
+        let original = read_storage(&tx)?;
+        let mut saved = original.clone();
         let now = crate::storage::now();
         for entry in files {
             // A stale peer may have returned an older directory after our upload.
@@ -2201,10 +2199,7 @@ impl Catalog {
                 params![entry.path, entry.hash],
             )?;
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO storage_settings VALUES (1, ?1)",
-            [serde_json::to_string(&saved)?],
-        )?;
+        settings::write(&tx, &original, &saved)?;
         tx.commit()?;
         Ok(())
     }
@@ -2486,7 +2481,7 @@ fn read_materialized(db: &Connection) -> Result<BTreeMap<String, String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn read_storage(db: &Connection) -> Result<crate::storage::Storage> {
+fn read_config(db: &Connection) -> Result<crate::storage::Storage> {
     let data: Option<String> = db
         .query_row(
             "SELECT payload FROM storage_settings WHERE id = 1",

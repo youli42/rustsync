@@ -540,7 +540,7 @@ impl HostedShare {
     }
 
     pub fn storage_options(&self) -> Result<StorageOptions> {
-        Ok(storage::Storage::load(&self.state)?.options)
+        Ok(Catalog::open(&self.state)?.storage_config()?.options)
     }
 
     pub fn set_storage_options(&self, options: StorageOptions) -> Result<()> {
@@ -1269,7 +1269,10 @@ impl Receiver {
             state: &self.state,
             direct_peers: &self.direct_peers,
             fetch_previews: self.state == self.identity_state
-                || storage::Storage::load(&self.state)?.options.thumbnails,
+                || Catalog::open(&self.state)?
+                    .storage_config()?
+                    .options
+                    .thumbnails,
         })
     }
 
@@ -1434,7 +1437,10 @@ impl Receiver {
                 token,
                 force,
                 fetch_previews: self.state == self.identity_state
-                    || storage::Storage::load(&self.state)?.options.thumbnails,
+                    || Catalog::open(&self.state)?
+                        .storage_config()?
+                        .options
+                        .thumbnails,
             },
             &self.state,
             &self.direct_peers,
@@ -1595,7 +1601,7 @@ impl Receiver {
         entry: &catalog::FileEntry,
     ) -> Result<(tempfile::NamedTempFile, u64)> {
         let (replica, basis) = catalog.download_sources(peer, entry)?;
-        let mut cached = if catalog.load_storage()?.options.block_store {
+        let mut cached = if catalog.storage_config()?.options.block_store {
             blocks::cached(&self.state, entry)
                 .unwrap_or(None)
                 .map(|f| (f, 0))
@@ -1607,7 +1613,7 @@ impl Receiver {
         {
             let client = self.replica_client(peer, replica)?;
             if peer.share.is_some()
-                && catalog.load_storage()?.options.block_store
+                && catalog.storage_config()?.options.block_store
                 && network::parts::supported(entry)
             {
                 let hosts = self.received_hosts(catalog, peer)?;

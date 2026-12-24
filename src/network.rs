@@ -1412,7 +1412,8 @@ async fn handle_replica(
                     let catalog = Catalog::open(&state)?;
                     let (_, entries) = catalog.replica_index(share)?;
                     let stored = crate::blocks::cached_hashes(&state)?;
-                    let live = if catalog.load_storage()?.kind == Some(crate::StorageKind::Files) {
+                    let live = if catalog.storage_config()?.kind == Some(crate::StorageKind::Files)
+                    {
                         Some((
                             catalog.resident_files()?,
                             cap_std::fs::Dir::open_ambient_dir(

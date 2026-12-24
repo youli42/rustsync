@@ -186,10 +186,12 @@ impl FolderReplica {
     }
 
     pub fn storage_kind(&self) -> Result<Option<StorageKind>> {
-        Ok(Storage::load(&self.receiver.state)?.kind)
+        Ok(Catalog::open(&self.receiver.state)?.storage_config()?.kind)
     }
     pub fn pending_storage(&self) -> Result<Option<StorageKind>> {
-        Ok(Storage::load(&self.receiver.state)?.rebuilding)
+        Ok(Catalog::open(&self.receiver.state)?
+            .storage_config()?
+            .rebuilding)
     }
 
     /// Enable ordinary-file history for pre-layout desktop repositories.
@@ -452,7 +454,7 @@ impl FolderReplica {
 
     pub(super) fn track_download(&self, entry: &FileEntry, cache: &Path) -> Result<bool> {
         let state = &self.receiver.state;
-        let saved = Storage::load(state)?;
+        let saved = Catalog::open(state)?.storage_config()?;
         match saved.kind {
             Some(StorageKind::Blocks) => {
                 let mut db = blocks::open(state)?;
