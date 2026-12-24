@@ -19,7 +19,7 @@ async fn first_sync() -> Result<()> {
         _ if i == 1 => 988 * 1024,
         _ => {
             let spread = (i / 2 * 137) % 291;
-            (if i % 2 == 0 {
+            (if i.is_multiple_of(2) {
                 511 - spread
             } else {
                 511 + spread
