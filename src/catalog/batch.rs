@@ -32,6 +32,11 @@ impl Catalog {
             ON f.path=json_extract(j.value,'$[0]') AND f.hash=json_extract(j.value,'$[1]')
             WHERE NOT EXISTS (SELECT 1 FROM released_files r WHERE r.path=f.path AND r.hash=f.hash)")?.execute([&json])?;
         if entries.iter().any(|(_, touch)| *touch) {
+            tx.prepare_cached("DELETE FROM delta_bases WHERE path IN (
+                SELECT m.path FROM json_each(?1) j JOIN materialized_files m
+                ON m.path=json_extract(j.value,'$[0]') AND m.hash=json_extract(j.value,'$[1]')
+                JOIN files f ON f.path=m.path AND f.hash=m.hash
+                WHERE json_extract(j.value,'$[2]') AND NOT EXISTS(SELECT 1 FROM released_files r WHERE r.path=m.path AND r.hash=m.hash))")?.execute([&json])?;
             tx.prepare_cached("INSERT INTO storage_accessed(path,value)
                 SELECT f.path,?2 FROM json_each(?1) j JOIN files f
                 ON f.path=json_extract(j.value,'$[0]') AND f.hash=json_extract(j.value,'$[1]')

@@ -6,7 +6,41 @@ use crate::network::{
 
 type BatchResult<'a> =
     std::pin::Pin<Box<dyn Future<Output = Result<(BTreeSet<String>, u64)>> + Send + 'a>>;
+pub(super) enum Body {
+    Cache(PathBuf),
+    Manifest(
+        crate::network::parts::Plan,
+        Option<crate::transfer::Transfer>,
+    ),
+}
 impl FolderReplica {
+    pub(super) async fn fetch_one(
+        &self,
+        catalog: &mut Catalog,
+        peer: Peer,
+        entry: &FileEntry,
+        direct: bool,
+    ) -> Result<(Body, u64)> {
+        if direct
+            && peer.share.is_some()
+            && crate::network::parts::supported(entry)
+            && let Some(replica) = catalog.download_sources(peer, entry)?.0
+        {
+            let _file = crate::measure::start("file").bytes(entry.size);
+            let hosts = self.receiver.received_hosts(catalog, peer)?;
+            let client = self.receiver.replica_client(peer, replica)?;
+            match client.download_manifest(entry, &hosts).await {
+                Ok((plan, bytes, transfer)) => return Ok((Body::Manifest(plan, transfer), bytes)),
+                Err(error) => eprintln!("块清单不可用，回退到普通下载：{error:#}"),
+            }
+        }
+        let (path, bytes) = self
+            .receiver
+            .get_with_mode(catalog, peer, entry, !direct)
+            .await?;
+        Ok((Body::Cache(path), bytes))
+    }
+
     /// 仅处理无工作副本、无旧版本的分块下载。其他路径沿用冲突、保留和多源恢复流程。
     pub(super) fn fetch_new_blocks<'a>(
         &'a self,

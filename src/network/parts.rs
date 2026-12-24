@@ -416,6 +416,19 @@ impl ReplicaClient<'_> {
         entry: &FileEntry,
         hosts: &[String],
     ) -> Result<(NamedTempFile, u64)> {
+        let (plan, bytes, completed) = self.download_manifest(entry, hosts).await?;
+        let out = finish(self.state, entry, plan, false).await?;
+        if let Some(t) = completed {
+            t.complete();
+        }
+        Ok((out, bytes))
+    }
+
+    pub(crate) async fn download_manifest(
+        &self,
+        entry: &FileEntry,
+        hosts: &[String],
+    ) -> Result<(Plan, u64, Option<Transfer>)> {
         let ep = endpoint(self.identity.clone(), None).await?;
         let selection = crate::measure::start("select");
         // v0.1.8 的中断下载没有布局标记。恢复时必须沿用旧边界才能复用已校验块。
@@ -534,11 +547,7 @@ impl ReplicaClient<'_> {
             }
             ensure!(!sources.is_empty(), "all block sources disconnected");
         }
-        let out = finish(self.state, entry, plan, false).await?;
-        if let Some(t) = completed {
-            t.complete();
-        }
         ep.close().await;
-        Ok((out, bytes))
+        Ok((plan, bytes, completed))
     }
 }

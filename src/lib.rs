@@ -1582,12 +1582,24 @@ impl Receiver {
         peer: network::Peer,
         entry: &catalog::FileEntry,
     ) -> Result<(PathBuf, u64)> {
+        self.get_with_mode(catalog, peer, entry, true).await
+    }
+
+    async fn get_with_mode(
+        &self,
+        catalog: &mut Catalog,
+        peer: network::Peer,
+        entry: &catalog::FileEntry,
+        allow_parts: bool,
+    ) -> Result<(PathBuf, u64)> {
         if let Some(path) = catalog.materialize(peer, entry, &self.state, None)? {
             return Ok((path, 0));
         }
 
         let _file = crate::measure::start("file").bytes(entry.size);
-        let (body, received) = self.fetch_body(catalog, peer, entry).await?;
+        let (body, received) = self
+            .fetch_with_mode(catalog, peer, entry, allow_parts)
+            .await?;
         let path = catalog
             .materialize(peer, entry, &self.state, Some(body))?
             .context("downloaded file was not saved to the cache")?;
@@ -1601,6 +1613,16 @@ impl Receiver {
         peer: network::Peer,
         entry: &catalog::FileEntry,
     ) -> Result<(tempfile::NamedTempFile, u64)> {
+        self.fetch_with_mode(catalog, peer, entry, true).await
+    }
+
+    async fn fetch_with_mode(
+        &self,
+        catalog: &mut Catalog,
+        peer: network::Peer,
+        entry: &catalog::FileEntry,
+        allow_parts: bool,
+    ) -> Result<(tempfile::NamedTempFile, u64)> {
         let (replica, basis) = catalog.download_sources(peer, entry)?;
         let mut cached = if catalog.storage_config()?.options.block_store {
             blocks::cached(&self.state, entry)
@@ -1613,7 +1635,8 @@ impl Receiver {
             && let Some(replica) = replica
         {
             let client = self.replica_client(peer, replica)?;
-            if peer.share.is_some()
+            if allow_parts
+                && peer.share.is_some()
                 && catalog.storage_config()?.options.block_store
                 && network::parts::supported(entry)
             {

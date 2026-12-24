@@ -1472,7 +1472,17 @@ impl FolderReplica {
                     };
                     let result = job
                         .fetch(async {
-                            let body = self.receiver.get_once(&mut catalog, peer, entry).await?;
+                            let direct = packed
+                                && !was_released
+                                && !stored.contains(&entry.hash)
+                                && !self
+                                    .receiver
+                                    .state
+                                    .join("cache")
+                                    .join(&entry.hash)
+                                    .try_exists()?;
+                            let body =
+                                Box::pin(self.fetch_one(&mut catalog, peer, entry, direct)).await?;
                             Ok((body, self.lock().await?))
                         })
                         .await;
@@ -1494,7 +1504,56 @@ impl FolderReplica {
                     {
                         continue;
                     }
-                    self.install_file(&root, entry, &cached, previous)?;
+                    match cached {
+                        batch::Body::Cache(path) => {
+                            self.install_file(&root, entry, &path, previous)?
+                        }
+                        batch::Body::Manifest(plan, transfer) => {
+                            catalog.download_sources(peer, entry)?;
+                            let config = catalog.storage_config()?;
+                            ensure!(
+                                config.kind == Some(StorageKind::Blocks)
+                                    && config.rebuilding.is_none(),
+                                "存储布局已变化"
+                            );
+                            let mut db = crate::blocks::open(&self.receiver.state)?;
+                            match crate::blocks::record_manifest(
+                                &mut db,
+                                entry,
+                                &plan,
+                                config.options.history_limit,
+                            ) {
+                                Ok(()) => {
+                                    if let Some(t) = transfer {
+                                        t.complete();
+                                    }
+                                }
+                                Err(err) => {
+                                    // 清单与已签发摘要不一致时，不再向同一来源请求这份清单。
+                                    drop(db);
+                                    drop(transfer);
+                                    drop(_guard);
+                                    eprintln!("无法使用分块清单，回退到文件传输：{err:#}");
+                                    let (path, bytes) = Box::pin(self.receiver.get_with_mode(
+                                        &mut catalog,
+                                        peer,
+                                        entry,
+                                        false,
+                                    ))
+                                    .await?;
+                                    downloaded_bytes = downloaded_bytes.saturating_add(bytes);
+                                    let _lock = self.lock().await?;
+                                    if catalog.current_policy(&entry.path)?
+                                        == Some(Availability::Online)
+                                        || catalog.is_released(entry)?
+                                    {
+                                        continue;
+                                    }
+                                    self.install_file(&root, entry, &path, previous)?;
+                                }
+                            }
+                        }
+                    }
                     // 普通文件已对用户可见，必须在解开安装锁前记录。分块目录可从版本表恢复。
                     if !packed {
                         catalog.complete_batch(&[(entry, true)])?;
