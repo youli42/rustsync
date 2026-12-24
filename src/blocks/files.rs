@@ -245,7 +245,7 @@ fn cleanup_with(db: &Connection, remove: impl Fn(&Connection, &str) -> Result<()
         {
             let mut reader = io::BufReader::new(File::open(item)?);
             let mut buf = [0; 64];
-            let mut exists = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM blocks WHERE hash=?1) OR EXISTS(SELECT 1 FROM incoming WHERE hash=?1)")?;
+            let mut exists = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM blocks WHERE hash=?1) OR EXISTS(SELECT 1 FROM incoming WHERE hash=?1) OR EXISTS(SELECT 1 FROM parts WHERE hash=?1) OR EXISTS(SELECT 1 FROM object_parts WHERE chunk=?1)")?;
             loop {
                 match reader.read_exact(&mut buf) {
                     Ok(()) => (),
@@ -279,7 +279,7 @@ fn cleanup_with(db: &Connection, remove: impl Fn(&Connection, &str) -> Result<()
     {
         let mut stmt = tx.prepare(
             "SELECT hash FROM expired_blocks e WHERE NOT EXISTS (SELECT 1 FROM blocks WHERE hash=e.hash)
-            AND NOT EXISTS (SELECT 1 FROM incoming WHERE hash=e.hash)",
+            AND NOT EXISTS (SELECT 1 FROM incoming WHERE hash=e.hash) AND NOT EXISTS(SELECT 1 FROM parts WHERE hash=e.hash) AND NOT EXISTS(SELECT 1 FROM object_parts WHERE chunk=e.hash)",
         )?;
         for hash in stmt.query_map([], |r| r.get::<_, String>(0))? {
             let hash = hash?;

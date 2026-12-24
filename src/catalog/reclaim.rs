@@ -71,6 +71,23 @@ impl Catalog {
         } else {
             None
         };
+        // 不能只凭版本表中的一行销毁最后一份完整缓存。磁盘核验在写事务外进行。
+        let block_version = blocks.as_ref().map(data_version).transpose()?;
+        let mut verified = BTreeSet::new();
+        if config.options.block_store
+            && let Some(db) = &blocks
+        {
+            let mut head=db.prepare("SELECT id FROM versions WHERE current=1 AND hash=?1 AND NOT EXISTS(SELECT 1 FROM plain_versions WHERE version=id) LIMIT 1")?;
+            for hash in batch {
+                if let Some(id) = head
+                    .query_row([hash], |row| row.get::<_, i64>(0))
+                    .optional()?
+                    && crate::blocks::read_version(db, id, std::io::sink()).is_ok()
+                {
+                    verified.insert(hash.as_str());
+                }
+            }
+        }
         let pending = if bodies && config.options.block_store {
             Self::read_view(&self.0)?
                 .pending
@@ -102,6 +119,11 @@ impl Catalog {
             None if bodies && state.join("blocks.sqlite3").is_file() => return Ok(0),
             None => None,
         };
+        if let Some(db) = &block_tx
+            && Some(data_version(db)?) != block_version
+        {
+            return Ok(0);
+        }
         let mut freed = 0;
         for hash in batch {
             if bodies {
@@ -109,7 +131,9 @@ impl Catalog {
                 let live=tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM files f WHERE f.hash=?1 AND NOT EXISTS(SELECT 1 FROM released_files r WHERE r.path=f.path AND r.hash=f.hash))")?.query_row([hash],|row|row.get::<_,bool>(0))?;
                 if let Some(db) = &block_tx {
                     if db.prepare_cached("SELECT EXISTS(SELECT 1 FROM versions JOIN plain_versions ON version=id WHERE name IS NULL AND hash=?1)")?.query_row([hash],|row|row.get::<_,bool>(0))?{continue}
-                    if live && (!config.options.block_store || !db.prepare_cached("SELECT EXISTS(SELECT 1 FROM versions WHERE current=1 AND hash=?1 AND NOT EXISTS(SELECT 1 FROM plain_versions WHERE version=id))")?.query_row([hash],|row|row.get::<_,bool>(0))?){continue}
+                    if live && !verified.contains(hash.as_str()) {
+                        continue;
+                    }
                 } else if live {
                     continue;
                 }
