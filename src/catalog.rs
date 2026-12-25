@@ -734,6 +734,8 @@ impl Catalog {
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 key BLOB NOT NULL CHECK (length(key) = 32)
             );
+            CREATE TABLE IF NOT EXISTS packed_replacements(
+                path TEXT PRIMARY KEY, old_hash TEXT NOT NULL, identity BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS member_view (
                 id INTEGER PRIMARY KEY CHECK (id=1), payload TEXT NOT NULL
             );
@@ -1046,8 +1048,33 @@ impl Catalog {
             repository && same_scope && matches!(operation, IndexWrite::Update(_)),
             &changes,
         )?;
+        // The tombstone may have been superseded while this peer was offline.
+        // Record the boundary with the signed merge, even for an index-only refresh.
+        let mut prior = BTreeMap::new();
+        if repository
+            && same_scope
+            && !changes.is_empty()
+            && read_config(&tx)?.kind == Some(crate::StorageKind::Blocks)
+        {
+            for change in &changes {
+                if let Some(old) = view.pending.get(&change.path)
+                    && let Some(file) = &old.file
+                {
+                    prior.insert(change.path.clone(), (old.identity(), file.hash.clone()));
+                }
+            }
+        }
         let (merged, conflicts) =
             view.merge(entries, replica.map_or(0, Replica::revision), changes);
+        for (path, (old, hash)) in prior {
+            if let Some(new) = view
+                .pending
+                .get(&path)
+                .filter(|c| c.file.is_some() && c.identity() != old)
+            {
+                tx.execute("INSERT INTO packed_replacements VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET identity=excluded.identity",params![path,hash,new.identity().as_slice()])?;
+            }
+        }
         check_namespace(
             merged.iter().map(|file| file.path.as_str()),
             view.pending
@@ -2136,6 +2163,61 @@ impl Catalog {
         let mut staged = NamedTempFile::new_in(cache)?;
         crate::blocks::copy_checked(file, staged.as_file_mut(), &entry.hash, entry.size)?;
         Ok(Some(staged))
+    }
+
+    // Under the replication lock. Commit the idempotent head change first,
+    // then clear only the intent we actually processed.
+    pub(crate) fn split_packed_replacements(&self) -> Result<()> {
+        let rows = self
+            .0
+            .prepare("SELECT path,old_hash,identity FROM packed_replacements")?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let view = self.member_view()?;
+        let mut db = crate::blocks::open(&self.1)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (path, old, id) in &rows {
+            if let Some(file) = view
+                .pending
+                .get(path)
+                .filter(|c| c.identity().as_slice() == id)
+                .and_then(|c| c.file.as_ref())
+            {
+                if file.hash == *old {
+                    // Live version ids are monotonic. Reuse the verified parts,
+                    // but never inherit retired versions of the former file.
+                    tx.execute(
+                        "UPDATE version_family SET family=version WHERE version IN
+                        (SELECT id FROM versions WHERE current=1 AND path=?1 AND hash=?2)",
+                        params![path, old],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE versions SET current=0 WHERE current=1 AND path=?1 AND hash=?2",
+                        params![path, old],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        let ack = self.0.unchecked_transaction()?;
+        for (path, _, id) in rows {
+            ack.execute(
+                "DELETE FROM packed_replacements WHERE path=?1 AND identity=?2",
+                params![path, id],
+            )?;
+        }
+        ack.commit()?;
+        Ok(())
     }
 
     pub(crate) fn release_recorded(&self, path: &str, hash: &str) -> Result<bool> {

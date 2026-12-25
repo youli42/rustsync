@@ -148,6 +148,15 @@ async fn selective_rename_archives_bytes_before_marking_online() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missed_delete_and_identical_recreation_breaks_ancestry() -> Result<()> {
+    check_recreation(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packed_recreation_breaks_ancestry() -> Result<()> {
+    check_recreation(true).await
+}
+
+async fn check_recreation(packed: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let (a, src) = device(tmp.path(), "src")?;
     let (b, dst) = device(tmp.path(), "dst")?;
@@ -160,6 +169,10 @@ async fn missed_delete_and_identical_recreation_breaks_ancestry() -> Result<()> 
     let _sa = src.serve();
     sync(&dst, &src.share_code(ShareCodeKind::Permanent).await?).await?;
     let _sb = dst.serve();
+    if packed {
+        dst.rebuild_storage(rustsync::StorageKind::Blocks)?;
+        sync(&dst, &key).await?;
+    }
     fs::write(&doc, "second")?;
     sync(&src, &key).await?;
     sync(&dst, &key).await?;
@@ -172,6 +185,15 @@ async fn missed_delete_and_identical_recreation_breaks_ancestry() -> Result<()> 
     sync(&dst, &key).await?;
     history(&dst, "doc", &[])?;
     assert!(dst.restore_version(old, "doc").is_err());
-    assert_eq!(fs::read(dst.directory.join("doc"))?, b"second");
+    if packed {
+        let versions = blocks::timeline(&dst.directory, "doc", None)?;
+        assert_eq!(versions.len(), 1);
+        assert!(versions[0].current);
+        let out = tempfile::tempdir()?;
+        let file = blocks::export_version(&dst.directory, "doc", versions[0].id, out.path())?;
+        assert_eq!(fs::read(file)?, b"second");
+    } else {
+        assert_eq!(fs::read(dst.directory.join("doc"))?, b"second");
+    }
     Ok(())
 }

@@ -166,7 +166,9 @@ impl FolderReplica {
         crate::rename::recover_if_needed(&receiver.state, &directory)?;
         if receiver.state.join("blocks.sqlite3").is_file() {
             let _guard = Catalog::lock_replication(&receiver.state)?;
-            crate::blocks::online::recover(&receiver.state, &Catalog::open(&receiver.state)?)?;
+            let cat = Catalog::open(&receiver.state)?;
+            cat.split_packed_replacements()?;
+            crate::blocks::online::recover(&receiver.state, &cat)?;
         }
         Ok(Self {
             directory,
@@ -1183,6 +1185,10 @@ impl FolderReplica {
         if peers.attempted > 0 && peers.succeeded == 0 {
             anyhow::bail!("无法更新索引，对端均未响应");
         }
+        {
+            let _guard = self.lock().await?;
+            Catalog::open(&self.receiver.state)?.split_packed_replacements()?;
+        }
         self.index_local(&entries).await
     }
 
@@ -1326,6 +1332,7 @@ impl FolderReplica {
         };
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let guard = self.lock().await?;
+        catalog.split_packed_replacements()?;
         if peer.is_repository() && config.kind == Some(StorageKind::Files) {
             external::split_recreated(self, &catalog, &root, &entries)?;
         }
