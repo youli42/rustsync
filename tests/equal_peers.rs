@@ -533,6 +533,7 @@ async fn concurrent_writes_preserve_conflict_and_last_copy() -> anyhow::Result<(
     let other = fb.directory.join("doc");
     fs::write(&path, "original")?;
     let pairing = fa.create_repository().await?;
+    fa.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
     assert!(fa.release("doc").await.is_err());
     let sa = fa.serve();
     let invite = fa.share_code(ShareCodeKind::Temporary).await?;
@@ -560,6 +561,8 @@ async fn concurrent_writes_preserve_conflict_and_last_copy() -> anyhow::Result<(
         }
     }
     assert!(conflicts.iter().any(|c| c == loser));
+    fa.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
+    fb.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
     let (ra, rb) = tokio::join!(fa.release("doc"), fb.release("doc"));
     assert!(ra.is_err() || rb.is_err());
     if path.exists() && other.exists() {

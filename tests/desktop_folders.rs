@@ -114,10 +114,12 @@ async fn one_listener_serves_multiple_folders_and_replicates_later_changes_on_di
         "added after joining"
     );
 
+    replica.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
     assert!(replica.release("nested/second.txt").await.unwrap() > 0);
     replica.sync(&pairing, true, false).await.unwrap();
     assert!(!target.join("nested").join("second.txt").exists());
     replica.download("nested/second.txt").await.unwrap();
+    replica.set_sync_mode(rustsync::SyncMode::Full).unwrap();
     assert!(replica.local_path("nested/second.txt").unwrap().is_file());
     assert!(replica.backup_deleted().unwrap());
     replica.set_backup_deleted(false).unwrap();
@@ -414,6 +416,7 @@ async fn member_changes_are_published_and_the_source_can_offload_and_restore_a_v
             .unwrap()
             .is_empty()
     );
+    replica.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
     assert!(replica.release("Photos/photo.png").await.is_err());
 
     share.set_policy("Photos", Availability::Pinned).unwrap();
@@ -489,6 +492,7 @@ async fn source_can_offload_to_an_outbound_only_replica_and_restore_over_the_sam
     );
     assert!(cache.is_file());
     assert!(!source.join("report.txt").exists());
+    replica.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
     assert!(replica.release("report.txt").await.is_err());
 
     assert_eq!(
@@ -551,6 +555,7 @@ async fn inventories_survive_reopening_and_only_count_the_indexed_version() {
     let index = folder.index().unwrap().unwrap();
     assert_eq!(index.files[0].holders, std::slice::from_ref(&owner_id));
     assert!(index.inventory_times[&owner_id] > 0);
+    folder.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
     folder.release("data").await.unwrap();
     folder.sync(&index.peer, true, false).await.unwrap();
     assert!(share.info().await.unwrap().entries[0].holders.is_empty());
@@ -591,6 +596,7 @@ async fn publisher_restores_from_another_member_when_reserved_body_is_unavailabl
     b.sync(&code, true, true).await.unwrap();
     share.release("data").await.unwrap();
     let hash = &share.info().await.unwrap().entries[0].content_hash;
+    a.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
     let reserved = if a.release("data").await.is_err() {
         &first
     } else {

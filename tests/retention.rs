@@ -216,6 +216,7 @@ async fn batch_pin_is_atomic_and_survives_a_late_download() -> anyhow::Result<()
     fs::write(dir.join("other"), "same")?;
     let repo = FolderReplica::open(&device, &dir)?;
     let pairing = repo.create_repository().await?;
+    repo.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
     repo.set_policy("folder/a", rustsync::Availability::Online)?;
     assert!(
         repo.pin_paths(vec!["folder".into(), "stale".into()])

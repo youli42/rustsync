@@ -951,7 +951,7 @@ impl Catalog {
         Self::read_view(&self.0)
     }
 
-    fn read_view(db: &Connection) -> Result<crate::changes::View> {
+    pub(crate) fn read_view(db: &Connection) -> Result<crate::changes::View> {
         let json: Option<String> = db
             .query_row("SELECT payload FROM member_view WHERE id=1", [], |r| {
                 r.get(0)
@@ -2053,8 +2053,21 @@ impl Catalog {
             .unwrap_or_default())
     }
 
+    fn require_selective(db: &Connection) -> Result<()> {
+        let mode: Option<String> = db
+            .query_row("SELECT mode FROM sync_preferences WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        ensure!(
+            mode == Some(serde_json::to_string(&SyncMode::Selective)?),
+            "全量同步不能释放本机副本"
+        );
+        Ok(())
+    }
+
     pub fn set_sync_mode(&self, mode: SyncMode) -> Result<()> {
-        if mode != self.sync_mode()? {
+        if mode == SyncMode::Full && mode != self.sync_mode()? {
             self.clear_working_copy()?;
         }
         self.0.execute(
@@ -2120,6 +2133,14 @@ impl Catalog {
         let mut staged = NamedTempFile::new_in(cache)?;
         crate::blocks::copy_checked(file, staged.as_file_mut(), &entry.hash, entry.size)?;
         Ok(Some(staged))
+    }
+
+    pub(crate) fn release_recorded(&self, path: &str, hash: &str) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM released_files WHERE path=?1 AND hash=?2)",
+            params![path, hash],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn resident_files(&self) -> Result<BTreeMap<String, String>> {
@@ -2202,6 +2223,7 @@ impl Catalog {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::require_selective(&tx)?;
         let original = read_storage(&tx)?;
         let mut saved = original.clone();
         for file in files {
@@ -2271,6 +2293,15 @@ impl Catalog {
         Ok(())
     }
 
+    pub(crate) fn skip_download(&self, entry: &FileEntry) -> Result<bool> {
+        if self.sync_mode()? == SyncMode::Full {
+            return Ok(false);
+        }
+        let policy = self.current_policy(&entry.path)?;
+        Ok(policy == Some(crate::Availability::Online)
+            || (policy != Some(crate::Availability::Pinned) && self.is_released(entry)?))
+    }
+
     pub fn is_released(&self, entry: &FileEntry) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT EXISTS (SELECT 1 FROM released_files WHERE path = ?1 AND hash = ?2)",
@@ -2280,7 +2311,7 @@ impl Catalog {
     }
 
     pub fn release(&mut self, path: &str, state: &Path) -> Result<u64> {
-        self.release_checked(path, state, |_, _| Ok(()))
+        self.release_checked(path, state, false, |_, _| Ok(()))
     }
 
     // Re-read both the version and retention policy under the same write lock
@@ -2289,12 +2320,16 @@ impl Catalog {
         &mut self,
         path: &str,
         state: &Path,
+        folder: bool,
         prepare: impl FnOnce(&FileEntry, &crate::storage::Storage) -> Result<()>,
     ) -> Result<u64> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (_, entry) = lookup(&tx, path)?;
+        if folder {
+            Self::require_selective(&tx)?;
+        }
         prepare(&entry, &read_storage(&tx)?)?;
         let basis: Option<String> = tx
             .query_row(

@@ -162,6 +162,10 @@ impl FolderReplica {
         );
         let receiver = device.in_folder(&directory)?;
         crate::rename::recover_if_needed(&receiver.state, &directory)?;
+        if receiver.state.join("blocks.sqlite3").is_file() {
+            let _guard = Catalog::lock_replication(&receiver.state)?;
+            crate::blocks::online::recover(&receiver.state, &Catalog::open(&receiver.state)?)?;
+        }
         Ok(Self {
             directory,
             receiver,
@@ -408,10 +412,18 @@ impl FolderReplica {
     }
 
     pub fn set_policy(&self, path: &str, policy: Availability) -> Result<()> {
+        ensure!(
+            policy != Availability::Online || self.sync_mode()? == SyncMode::Selective,
+            "全量同步不能设为仅在线"
+        );
         storage::set_policy(&self.receiver.state, path, policy)
     }
 
     pub fn keep_released_online(&self, paths: &[String]) -> Result<()> {
+        ensure!(
+            self.sync_mode()? == SyncMode::Selective,
+            "全量同步不能设为仅在线"
+        );
         if paths.is_empty() {
             return Ok(());
         }
@@ -492,9 +504,7 @@ impl FolderReplica {
     pub fn offline_preview(&self, path: &str) -> Result<Vec<u8>> {
         ensure!(self.storage_options()?.thumbnails, "未开启缩略图缓存。");
         Ok(self.preview(path)?.jpeg)
-    }
-
-    async fn index_local(&self, entries: &[FileEntry]) -> Result<()> {
+    }    async fn index_local(&self, entries: &[FileEntry]) -> Result<()> {
         let options = self.storage_options()?;
         if !options.metadata && !options.thumbnails {
             return Ok(());
@@ -684,6 +694,10 @@ impl FolderReplica {
         let _guard = self.lock().await?;
         let mut catalog = Catalog::open(&self.receiver.state)?;
         let (peer, entry) = catalog.lookup(path)?;
+        ensure!(
+            catalog.sync_mode()? == SyncMode::Selective,
+            "全量同步不能释放本机副本"
+        );
         if automatic && !catalog.load_storage()?.should_release(path) {
             return Ok(0);
         }
@@ -721,18 +735,28 @@ impl FolderReplica {
             self.index_local(std::slice::from_ref(&entry)).await?;
             external::before_release(&catalog, path)?;
         }
-        let cached = catalog.release_checked(path, &self.receiver.state, |latest, storage| {
-            ensure!(latest.hash == entry.hash, "释放期间文件版本发生变化");
-            ensure!(
-                !automatic || storage.should_release(path),
-                "保留策略或访问时间已更新，跳过自动释放"
-            );
-            if file.is_some() {
-                remove_verified(&root, &self.receiver.state, path, &entry.hash)?;
-            }
-            Ok(())
-        })?;
-        crate::blocks::forget(&self.receiver.state, path, None)?;
+        crate::blocks::online::prepare(
+            &self.receiver.state,
+            &catalog,
+            std::slice::from_ref(&entry),
+        )?;
+        let cached =
+            catalog.release_checked(path, &self.receiver.state, true, |latest, storage| {
+                ensure!(latest.hash == entry.hash, "释放期间文件版本发生变化");
+                ensure!(
+                    !automatic || storage.should_release(path),
+                    "保留策略或访问时间已更新，跳过自动释放"
+                );
+                if file.is_some() {
+                    remove_verified(&root, &self.receiver.state, path, &entry.hash)?;
+                }
+                Ok(())
+            })?;
+        if peer.is_repository() {
+            crate::blocks::online::recover(&self.receiver.state, &catalog)?;
+        } else {
+            crate::blocks::forget(&self.receiver.state, path, None)?;
+        }
         Ok(cached.saturating_add(file.map_or(0, |_| entry.size)))
     }
 
@@ -1015,7 +1039,7 @@ impl FolderReplica {
             let dirs = directories(&root)?.into_iter().collect();
             let plan =
                 external::Plan::prepare(self, &catalog, &view, &root, &dirs, &mut edits, complete)?;
-            plan.apply_local_removals(&mut catalog, &root, &state)?;
+
             for path in &plan.removed {
                 view.pending.remove(path);
             }
@@ -1035,11 +1059,14 @@ impl FolderReplica {
                     plan.backup(self, &catalog, &root)?;
                 }
                 plan.verify(&root)?;
+                plan.apply_local_removals(&mut catalog, &root, &state)?;
                 *entries =
                     publish_changes_locked(&self.receiver, edits, &new_dirs, None, &plan.moves)?;
                 if !plan.moves.is_empty() {
                     crate::rename::recover(&catalog, &state, &self.directory)?;
                 }
+            } else {
+                plan.apply_local_removals(&mut catalog, &root, &state)?;
             }
         } else if !edits.is_empty() {
             *entries = self.publish_edits(edits).await?;
@@ -1347,7 +1374,7 @@ impl FolderReplica {
                 for entry in &entries {
                     if !removed.contains(&entry.hash)
                         || manifest.contains_key(&entry.path)
-                        || saved.should_release(&entry.path)
+                        || (mode == SyncMode::Selective && saved.should_release(&entry.path))
                         || (mode == SyncMode::Selective
                             && saved.policy(&entry.path) != Some(Availability::Pinned))
                         || !root
@@ -1410,7 +1437,6 @@ impl FolderReplica {
                         !manifest.contains_key(&entry.path)
                             && !stored.contains(&entry.hash)
                             && !released.contains(&entry.path)
-                            && !policy.should_release(&entry.path)
                             && root
                                 .symlink_metadata(&entry.path)
                                 .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
@@ -1429,17 +1455,25 @@ impl FolderReplica {
                 }
                 let was_released = released.contains(&entry.path);
                 let availability = policy.policy(&entry.path);
-                if policy.should_release(&entry.path) {
+                if mode == SyncMode::Selective && policy.should_release(&entry.path) {
                     if (packed && stored.contains(&entry.hash))
                         || root.symlink_metadata(&entry.path).is_ok_and(|meta| {
                             meta.is_file() && !crate::catalog::needs_recall(&meta)
                         })
                     {
-                        let _ = self.release_copy(&entry.path, true).await;
+                        self.release_copy(&entry.path, true)
+                            .await
+                            .with_context(|| {
+                                format!("「{}」自动释放失败，将在下一轮重试", entry.path)
+                            })?;
                     }
                     continue;
                 }
-                if !force && availability != Some(Availability::Pinned) && was_released {
+                if mode == SyncMode::Selective
+                    && !force
+                    && availability != Some(Availability::Pinned)
+                    && was_released
+                {
                     continue;
                 }
                 let previous = manifest.get(&entry.path);
@@ -1529,9 +1563,7 @@ impl FolderReplica {
                         Err(error) => return Err(error),
                     };
                     downloaded_bytes = downloaded_bytes.saturating_add(received);
-                    if catalog.current_policy(&entry.path)? == Some(Availability::Online)
-                        || catalog.is_released(entry)?
-                    {
+                    if catalog.skip_download(entry)? {
                         continue;
                     }
                     match cached {
@@ -1573,10 +1605,7 @@ impl FolderReplica {
                                     .await?;
                                     downloaded_bytes = downloaded_bytes.saturating_add(bytes);
                                     let _lock = self.lock().await?;
-                                    if catalog.current_policy(&entry.path)?
-                                        == Some(Availability::Online)
-                                        || catalog.is_released(entry)?
-                                    {
+                                    if catalog.skip_download(entry)? {
                                         continue;
                                     }
                                     self.install_file(&root, entry, &path, previous)?;
@@ -1599,7 +1628,7 @@ impl FolderReplica {
             catalog.complete_batch(&completed)?;
         }
         session.close().await;
-        if !packed && peer.is_repository() && mode == SyncMode::Full {
+        if !packed && peer.is_repository() {
             external::remember(&catalog, &root, &entries, discover)?;
         }
         if packed {
@@ -2082,6 +2111,7 @@ mod release_tests {
         fs::write(working.join("doc"), "local")?;
         let repo = FolderReplica::open(&device, &working)?;
         repo.create_repository().await?;
+        repo.set_sync_mode(SyncMode::Selective)?;
         repo.set_policy("doc", Availability::Online)?;
         let observed = Storage::load(&repo.receiver.state)?;
         repo.pin_paths(vec!["doc".into()])?;

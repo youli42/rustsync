@@ -47,12 +47,14 @@ async fn remote_rename_to_online_destination_keeps_the_last_copy() -> Result<()>
     sync(&fb, &fa.share_code(ShareCodeKind::Permanent).await?).await?;
     let _sb = fb.serve();
     sync(&fa, &key).await?;
+    fa.set_sync_mode(SyncMode::Selective)?;
     fa.set_policy("new", Availability::Online)?;
     fb.rename("old", "new").await?;
     // The rename is published, but the publisher loses its copy before A syncs.
     fs::remove_file(fb.directory.join("new"))?;
     for force in [false, true] {
-        Box::pin(fa.sync(&key, false, force)).await?;
+        let failure = Box::pin(fa.sync(&key, false, force)).await.err().unwrap();
+        assert!(format!("{failure:#}").contains("自动释放失败"));
         assert!(!fa.directory.join("old").exists());
         assert_eq!(fs::read(fa.directory.join("new"))?, b"only copy");
     }
@@ -115,10 +117,10 @@ async fn full_sync_external_changes_and_history_on_both_peers() -> Result<()> {
         assert!(dir.join("empty").is_dir() && dir.join("new/sub/empty").is_dir());
         assert_eq!(fs::read(dir.join("new/sub/doc"))?, b"v3");
         assert_eq!(fs::read(dir.join("renamed"))?, b"v2");
-        assert_eq!(f.index()?.unwrap().files.len(), 3);
+        assert_eq!(f.index()?.unwrap().files.len(), 2);
         history(f, "new/sub/doc", &["v2", "v1"])?;
         history(f, "renamed", &["unrelated"])?;
-        assert_eq!(dir.join("remove").exists(), dir == root);
+        assert!(!dir.join("remove").exists());
     }
     fs::write(root.join("renamed"), "v4")?;
     fs::remove_dir(root.join("empty"))?;
@@ -129,6 +131,8 @@ async fn full_sync_external_changes_and_history_on_both_peers() -> Result<()> {
         assert!(!f.directory.join("empty").exists());
         assert_eq!(blocks::verify(&f.directory)?.damaged, 0);
     }
+    fa.set_sync_mode(SyncMode::Selective)?;
+    fb.set_sync_mode(SyncMode::Selective)?;
     // A delete racing with an edit of the same version must not discard the edit.
     fs::remove_file(root.join("renamed"))?;
     fs::write(other.join("renamed"), "concurrent")?;
@@ -274,9 +278,10 @@ async fn selective_and_online_only_missing_files_cannot_delete_remote_data() -> 
     assert_eq!(f.index()?.unwrap().files.len(), 1);
     f.set_sync_mode(SyncMode::Full)?;
     sync(&f, &key).await?;
-    assert!(!path.exists());
+    assert_eq!(fs::read(&path)?, b"safe");
     f.download_for_user("local", true).await?;
     assert_eq!(fs::read(&path)?, b"safe");
+    f.set_sync_mode(SyncMode::Selective)?;
     f.set_policy("local", Availability::Online)?;
     fs::remove_file(&path)?;
     sync(&f, &key).await?;
@@ -406,10 +411,7 @@ async fn copied_rename_reuses_bytes_without_joining_histories() -> Result<()> {
     sync(&pc, &key).await?;
     assert_eq!(before(), baseline);
     for f in [&pc, &phone] {
-        assert_eq!(
-            f.directory.join("old").exists(),
-            f.directory == pc.directory
-        );
+        assert!(!f.directory.join("old").exists());
         assert!(!f.directory.join("new").exists());
         for path in ["moved", "other"] {
             assert_eq!(fs::read(f.directory.join(path))?, b"second");
@@ -484,6 +486,7 @@ async fn explorer_removal_stays_online_until_requested() -> Result<()> {
     sync(&local, &source.share_code(ShareCodeKind::Permanent).await?).await?;
     let _sb = local.serve();
     sync(&source, &key).await?;
+    local.set_sync_mode(SyncMode::Selective)?;
     local.pin_paths(vec!["doc".into()])?;
     let path = local.directory.join("doc");
     let before = b.transfer_status().received_bytes;

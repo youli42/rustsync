@@ -88,8 +88,7 @@ fn object(_: &Dir, _: &str, _: bool) -> Option<String> {
 
 // 手动下载到下一轮扫描之间也可能发生改名或删除，只更新这一条基线。
 pub(super) fn remember_download(cat: &Catalog, root: &Dir, entry: &FileEntry) -> Result<()> {
-    if cat.sync_mode()? != SyncMode::Full || cat.storage_config()?.kind != Some(StorageKind::Files)
-    {
+    if cat.storage_config()?.kind != Some(StorageKind::Files) {
         return Ok(());
     }
     let Some(mut prior) = baseline(cat)? else {
@@ -132,8 +131,9 @@ pub(super) fn remember(cat: &Catalog, root: &Dir, entries: &[FileEntry], scan: b
         paths: BTreeMap::new(),
     };
     let previous = baseline(cat)?;
+    let selective = cat.sync_mode()? == SyncMode::Selective;
     let mut observe = |path: &str, version: String, family: Option<String>| {
-        if saved.should_release(path) {
+        if selective && saved.should_release(path) && family.is_some() {
             return;
         }
         let directory = family.is_none();
@@ -189,7 +189,7 @@ pub(super) fn remember(cat: &Catalog, root: &Dir, entries: &[FileEntry], scan: b
             observe(&path, version, None);
         }
     }
-    if cat.sync_mode()? == SyncMode::Full && saved.rebuilding.is_none() {
+    if saved.rebuilding.is_none() {
         cat.remember_working_copy(&serde_json::to_string(&next)?)?;
     }
     Ok(())
@@ -212,9 +212,10 @@ fn absent(root: &Dir, path: &str, prior: &Baseline) -> Result<bool> {
                 // A mount can disappear and expose an empty directory at
                 // the same path. Its children weren't individually deleted.
                 let parent = part.to_str().context("无效父目录")?;
-                if let Some(observed) = prior.paths.get(parent)
-                    && object(root, parent, true).as_ref() != Some(&observed.object)
-                {
+                if prior.paths.get(parent).is_none_or(|observed| {
+                    observed.family.is_some()
+                        || object(root, parent, true).as_ref() != Some(&observed.object)
+                }) {
                     return Ok(false);
                 }
             }
@@ -249,21 +250,23 @@ impl Plan {
             return Ok(plan);
         }
         if cat.sync_mode()? == SyncMode::Selective {
-            // 按需模式没有全量改名基线，只处理确实下载过且本次完整扫描确认缺失的文件。
             if complete && saved.kind == Some(StorageKind::Files) {
-                let Some(id) = object(root, "", true) else {
+                let Some(prior) = baseline(cat)? else {
                     return Ok(plan);
                 };
-                let prior = Baseline {
-                    root: id,
-                    paths: BTreeMap::new(),
-                };
+                if object(root, "", true).as_ref() != Some(&prior.root) {
+                    return Ok(plan);
+                }
                 let local = folder.local_index.lock().unwrap();
                 for (path, hash) in cat.resident_files()? {
                     if !local.contains_key(&path)
                         && !saved.should_release(&path)
                         && let Some(file) = view.pending.get(&path).and_then(|c| c.file.as_ref())
                         && hash == file.hash
+                        && prior.paths.get(&path).is_some_and(|old| {
+                            old.version == hex(view.pending[&path].fingerprint())
+                                && old.family == Some(hex(view.pending[&path].identity()))
+                        })
                         && absent(root, &path, &prior)?
                     {
                         plan.online.push(file.clone());
@@ -308,7 +311,7 @@ impl Plan {
         let local = folder.local_index.lock().unwrap();
         let mut moved_dirs = BTreeMap::new();
         for (path, old) in &prior.paths {
-            if local.contains_key(path) || dirs.contains(path) || saved.should_release(path) {
+            if local.contains_key(path) || dirs.contains(path) {
                 continue;
             }
             let file = view.pending.get(path).and_then(|c| c.file.as_ref());
@@ -354,22 +357,6 @@ impl Plan {
                 }
                 plan.moves.insert(to.clone(), path.clone());
                 plan.checks.insert(to, (id, directory));
-            } else if saved.kind == Some(StorageKind::Files) {
-                ensure!(complete, "本地目录扫描不完整，已暂停处理缺失文件");
-                if let Some(file) = file {
-                    plan.online.push(file.clone());
-                    continue;
-                }
-                // 不能用父目录的删除覆盖仍在线的子文件。
-                let prefix = format!("{path}/");
-                if view
-                    .pending
-                    .range(prefix.clone()..)
-                    .take_while(|(p, _)| p.starts_with(&prefix))
-                    .any(|(_, change)| change.file.is_some())
-                {
-                    continue;
-                }
             } else if let Some(file) = file {
                 plan.deleted.push(file.clone());
             }
@@ -489,8 +476,9 @@ impl Plan {
             object(root, "", true).as_ref() == Some(&prior.root),
             "工作目录已变化"
         );
+        crate::blocks::online::prepare(state, cat, &self.online)?;
         cat.mark_missing_online(&self.online, |path| absent(root, path, prior))?;
-        crate::blocks::forget_missing_heads(state, &self.online)
+        crate::blocks::online::recover(state, cat)
     }
 
     pub fn verify(&self, root: &Dir) -> Result<()> {

@@ -96,6 +96,7 @@ async fn restored_file_requires_a_fresh_peer_check_before_release() -> Result<()
     sync(&fb, &fa.share_code(ShareCodeKind::Temporary).await?, false).await?;
     let _sb = fb.serve();
     let doc = fb.directory.join("doc");
+    fb.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
     fb.release("doc").await?;
     assert!(!doc.exists());
     drop(sa);

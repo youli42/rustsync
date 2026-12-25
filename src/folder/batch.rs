@@ -103,9 +103,7 @@ impl FolderReplica {
                         settings.kind == Some(StorageKind::Blocks) && settings.rebuilding.is_none(),
                         "存储布局已变化"
                     );
-                    if catalog.is_released(entry)?
-                        || catalog.current_policy(&entry.path)? == Some(Availability::Online)
-                    {
+                    if catalog.skip_download(entry)? {
                         continue;
                     }
                     catalog.download_sources(peer, entry)?;

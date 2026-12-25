@@ -1,5 +1,6 @@
 //! File bodies are published before committing their manifests.
 pub(crate) mod files;
+pub(crate) mod online;
 mod pack;
 pub(crate) use files::BlockStore;
 mod plain;
@@ -117,6 +118,9 @@ pub(crate) fn open(state: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS by_path ON versions(path,id);
         CREATE INDEX IF NOT EXISTS retired_hash ON versions(hash) WHERE current=0;
         CREATE INDEX IF NOT EXISTS live_hash ON versions(hash) WHERE current=1;
+        CREATE TABLE IF NOT EXISTS online_family(
+            path TEXT PRIMARY KEY, identity BLOB NOT NULL, family INTEGER NOT NULL,
+            pending INTEGER, hash TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS version_family(
             version INTEGER PRIMARY KEY REFERENCES versions ON DELETE CASCADE,
             family INTEGER NOT NULL);
@@ -247,6 +251,7 @@ fn save_source(
 ) -> Result<()> {
     entry.validate()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let detached = online::family(&tx, &entry.path)?;
     let previous = tx
         .query_row(
             "SELECT id, hash, family FROM versions LEFT JOIN version_family ON version=id
@@ -294,6 +299,7 @@ fn save_source(
         tx.commit()?;
         return Ok(());
     }
+    tx.execute("DELETE FROM online_family WHERE path=?1", [&entry.path])?;
     plain::archive(&tx, &entry.path)?;
     // An observed replacement inherits the current file's identity. Old databases
     // lack deletion boundaries, so only adopt the last live version, never infer
@@ -323,7 +329,7 @@ fn save_source(
     // The family number survives expiry of its first version (AUTOINCREMENT).
     tx.execute(
         "INSERT INTO version_family VALUES(?1,?2)",
-        [id, family.unwrap_or(id)],
+        [id, family.or(detached).unwrap_or(id)],
     )?;
     if let Some(source) = source {
         store_parts(&tx, id, source, entry)?;
@@ -564,24 +570,6 @@ pub(crate) fn preserve_before_replace(state: &Path, path: &str, next: Option<&st
     Ok(())
 }
 
-// 仅移除指向已消失工作文件的当前记录。历史、快照与归档正文均保留。
-pub(crate) fn forget_missing_heads(state: &Path, entries: &[FileEntry]) -> Result<()> {
-    if !state.join("blocks.sqlite3").is_file() {
-        return Ok(());
-    }
-    let mut db = open(state)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for entry in entries {
-        tx.execute(
-            "DELETE FROM versions WHERE current=1 AND path=?1 AND hash=?2
-            AND id IN (SELECT version FROM plain_versions WHERE name IS NULL)",
-            params![entry.path, entry.hash],
-        )?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
 pub(crate) fn forget(state: &Path, path: &str, retain: Option<u32>) -> Result<()> {
     if !state.join("blocks.sqlite3").is_file() {
         return Ok(());
@@ -589,6 +577,7 @@ pub(crate) fn forget(state: &Path, path: &str, retain: Option<u32>) -> Result<()
     let mut db = open(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(limit) = retain {
+        tx.execute("DELETE FROM online_family WHERE path=?1", [path])?;
         plain::archive(&tx, path)?;
         tx.execute(
             "UPDATE versions SET current=0 WHERE path=?1 AND current=1",
@@ -895,10 +884,13 @@ pub fn file_history_page(directory: &Path, path: &str, before: Option<i64>) -> R
     }
     let mut db = open(&state)?;
     let tx = db.transaction()?;
-    let Some(family) = tx.query_row(
+    let family = tx.query_row(
         "SELECT family FROM versions JOIN version_family ON version=id WHERE current=1 AND path=?1",
         [path], |r| r.get::<_,i64>(0),
-    ).optional()? else { return Ok(FileHistory::default()); };
+    ).optional()?;
+    let Some(family) = family.or(online::family(&tx, path)?) else {
+        return Ok(FileHistory::default());
+    };
     let history_count = tx.query_row(
         "SELECT count(*) FROM version_family JOIN versions ON version=id
          WHERE family=?1 AND current=0 AND path=?2",
@@ -1025,6 +1017,12 @@ fn restore_target(
             )
             .optional()?;
         ensure!(latest == Some(head), "当前版本已更新，请刷新后重新比较");
+    }
+    if current.is_none() && online::has_link(tx, &path)? {
+        ensure!(
+            family.is_some() && family == online::family(tx, &path)?,
+            "文件身份已变化，请恢复副本"
+        );
     }
     if let Some((_, live)) = &current {
         ensure!(

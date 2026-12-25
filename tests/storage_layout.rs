@@ -148,6 +148,7 @@ async fn packed_peers_exchange_edits_and_keep_snapshots() -> anyhow::Result<()> 
         fb.cloud_range("video", &first, 65531, 4096).await?.unwrap(),
         data[65531..65531 + 4096]
     );
+    fb.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
     fb.release("video").await?;
     assert!(!fb.index()?.unwrap().files[0].local);
     fb.rebuild_storage(StorageKind::Files)?;
