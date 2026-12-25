@@ -44,6 +44,13 @@ APK 在 `src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-univers
 - 提交前检查 `cargo fmt --all -- --check` 和 `cargo clippy --workspace --all-targets -j 2 -- -D warnings`。
 - 测试包放在 `target/packages/`，文件名标明版本、代码提交、平台与架构。验证 EXE 独立启动和 APK 签名，注明未实测项。
 
+### Windows 自动化测试网络规则
+
+- 本机多设备模拟优先绑定 `127.0.0.1`，无需局域网访问时不添加防火墙规则。固定同一构建配置的 `CARGO_TARGET_DIR`。
+- 需要局域网入站连接时，先用 `cargo test --no-run` 编译，再按本次构建输出的可执行文件完整路径，仅为确需联网的测试程序自动添加临时入站规则。范围限专用网络和本地子网，按需限定协议和端口。
+- 使用本轮唯一的规则名称，记录成功创建的规则，在 `finally` 中清理并核验，测试失败或取消时也要执行。异常中断后仅清理能确认属于本轮的遗留规则。
+- 管理规则需要管理员权限。权限不足时继续可执行的本机测试，明确报告受阻的局域网测试。不得关闭系统防火墙、修改全局通知设置或更改其他应用的授权。
+
 ## Trilium 知识库
 项目目标与验收 `Z3uHq4iAE8e4` · 开源选型与许可 `ZZ61gSo1fkqY` · 开发记录 `afs0aPEXi9y7`。
 开工查最新子笔记，交付时按轮次简记改动、验证和剩余问题，写后回读。项目内仅保留 `agent.md`。
