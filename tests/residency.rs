@@ -148,15 +148,20 @@ async fn selective_rename_archives_bytes_before_marking_online() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missed_delete_and_identical_recreation_breaks_ancestry() -> Result<()> {
-    check_recreation(false).await
+    check_recreation(false, false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn packed_recreation_breaks_ancestry() -> Result<()> {
-    check_recreation(true).await
+    check_recreation(true, false).await
 }
 
-async fn check_recreation(packed: bool) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packed_index_only_tombstone_breaks_ancestry() -> Result<()> {
+    check_recreation(true, true).await
+}
+
+async fn check_recreation(packed: bool, index_only: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let (a, src) = device(tmp.path(), "src")?;
     let (b, dst) = device(tmp.path(), "dst")?;
@@ -180,6 +185,9 @@ async fn check_recreation(packed: bool) -> Result<()> {
     let old = blocks::file_history_page(&dst.directory, "doc", None)?.versions[0].id;
     fs::remove_file(&doc)?;
     sync(&src, &key).await?;
+    if index_only {
+        dst.sync_index_only(&key).await?;
+    }
     fs::write(&doc, "second")?;
     sync(&src, &key).await?;
     sync(&dst, &key).await?;

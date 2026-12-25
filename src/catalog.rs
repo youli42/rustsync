@@ -1057,22 +1057,27 @@ impl Catalog {
             && read_config(&tx)?.kind == Some(crate::StorageKind::Blocks)
         {
             for change in &changes {
-                if let Some(old) = view.pending.get(&change.path)
-                    && let Some(file) = &old.file
-                {
-                    prior.insert(change.path.clone(), (old.identity(), file.hash.clone()));
+                if let Some(old) = view.pending.get(&change.path) {
+                    // A previous index-only refresh may already have received
+                    // a tombstone, while the working head still exists.
+                    prior.insert(change.path.clone(), old.identity());
                 }
             }
         }
         let (merged, conflicts) =
             view.merge(entries, replica.map_or(0, Replica::revision), changes);
-        for (path, (old, hash)) in prior {
+        for (path, old) in prior {
             if let Some(new) = view
                 .pending
                 .get(&path)
                 .filter(|c| c.file.is_some() && c.identity() != old)
             {
-                tx.execute("INSERT INTO packed_replacements VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET identity=excluded.identity",params![path,hash,new.identity().as_slice()])?;
+                tx.execute(
+                    "INSERT INTO packed_replacements(path,old_hash,identity)
+                     SELECT path,hash,?2 FROM materialized_files WHERE path=?1
+                     ON CONFLICT(path) DO UPDATE SET identity=excluded.identity",
+                    params![path, new.identity().as_slice()],
+                )?;
             }
         }
         check_namespace(
