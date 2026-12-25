@@ -148,6 +148,15 @@ async fn first_sync() -> Result<()> {
         b.transfer_status().sent_bytes - peer_before,
         db.query_row("SELECT count(*) FROM blocks", [], |r| r.get::<_, i64>(0))?
     );
+    if scenario == "dual" {
+        let primary = a.transfer_status().sent_bytes - sent_before;
+        let secondary = b.transfer_status().sent_bytes - peer_before;
+        ensure!(
+            primary > 0 && secondary > 0,
+            "dual lanes {primary} + {secondary}"
+        );
+        ensure!(primary + secondary == report.downloaded_bytes);
+    }
     drop(sink);
     drop(registration);
     Ok(())

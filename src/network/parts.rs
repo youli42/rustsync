@@ -208,11 +208,12 @@ async fn receive(
     target: &str,
     plan: &Plan,
     mask: &[u8],
-    send: &mut SendStream,
-    recv: &mut RecvStream,
+    streams: (&mut SendStream, &mut RecvStream),
     transfer: &Transfer,
+    idle: Duration,
 ) -> Result<u64> {
-    write_frame(send, mask).await?;
+    let (send, recv) = streams;
+    timeout(idle, write_frame(send, mask)).await??;
     let mut db = crate::blocks::open(state)?;
     let mut bytes = 0;
     let mut batch = Vec::new();
@@ -222,7 +223,7 @@ async fn receive(
             continue;
         }
         let network = crate::measure::start("receive");
-        let data = read_payload(recv, p.len).await?;
+        let data = read_payload_within(recv, p.len, idle).await?;
         drop(network.bytes(data.len() as u64));
         let verify = crate::measure::start("verify").bytes(p.len as u64);
         ensure!(
@@ -290,7 +291,16 @@ pub(super) async fn receive_upload(
     ensure!(supported(entry), "unsupported size");
     let plan = read_plan(recv, entry.size).await?;
     let mask = masks(state, &entry.hash, &plan, 1, true)?.pop().unwrap();
-    receive(state, &entry.hash, &plan, &mask, send, recv, transfer).await?;
+    receive(
+        state,
+        &entry.hash,
+        &plan,
+        &mask,
+        (send, recv),
+        transfer,
+        IO_TIMEOUT,
+    )
+    .await?;
     finish(state, entry, plan, true).await
 }
 
@@ -307,6 +317,7 @@ async fn finish(
 
 // 只在首个完整清单到达后给其余来源短暂的并行机会。慢源不能阻挡健康源，
 // 唯一可用的慢源仍享有完整连接和清单超时。取消时不留下后台写入任务。
+#[cfg(test)]
 async fn ready_sources<T>(attempts: [impl Future<Output = Option<T>>; 3]) -> Vec<T> {
     ready_with_grace(attempts, Duration::from_millis(80)).await
 }
@@ -363,13 +374,101 @@ async fn source_grace_starts_only_after_success() {
     );
 }
 
-struct Source {
+// 多路并行只缩短单帧的等待时间。单源和上传仍保留正常 I/O 超时。
+fn lane_idle(count: usize) -> Duration {
+    if count > 1 {
+        Duration::from_millis(1500)
+    } else {
+        IO_TIMEOUT
+    }
+}
+
+struct Source<P> {
     conn: Connection,
     send: SendStream,
     recv: RecvStream,
-    plan: Plan,
+    plan: P,
 }
 impl ReplicaClient<'_> {
+    fn part_peers(&self) -> Result<Vec<Peer>> {
+        let owner = (!self.origin.is_repository()
+            && !Catalog::open(self.state)?.member_view()?.offline)
+            .then_some(self.origin);
+        let mut peers = owner
+            .into_iter()
+            .chain(self.candidates()?)
+            .collect::<Vec<_>>();
+        peers.sort_by_key(|peer| self.slow_parts(*peer));
+        peers.truncate(3);
+        Ok(peers)
+    }
+
+    fn slow_parts(&self, peer: Peer) -> bool {
+        self.direct_peers
+            .polls
+            .slow_parts(self.replica.ticket.share, peer.id)
+    }
+
+    fn defer_parts(&self, peer: Peer) {
+        self.direct_peers
+            .polls
+            .mark_slow_parts(self.replica.ticket.share, peer.id);
+    }
+
+    // 失败节点只作备选。当前轮没有健康清单时，仍然允许慢源完成。
+    async fn sources<P: PartialEq + Clone, F: Future<Output = Result<Source<P>>>>(
+        &self,
+        peers: &[Peer],
+        grace: Duration,
+        fetch: impl Fn(Peer) -> F,
+    ) -> Vec<(Peer, Source<P>)> {
+        let mut choices = [Vec::new(), Vec::new()];
+        for &peer in peers {
+            choices[self.slow_parts(peer) as usize].push(peer);
+        }
+        let _wait = crate::measure::start("lanes");
+        for group in choices {
+            if group.is_empty() {
+                continue;
+            }
+            let attempts = std::array::from_fn(|i| {
+                let peer = group.get(i).copied();
+                let fetch = &fetch;
+                async move {
+                    let peer = peer?;
+                    Some((peer, fetch(peer).await.ok()?))
+                }
+            });
+            let mut ready = ready_with_grace(attempts, grace).await;
+            if ready.is_empty() {
+                continue;
+            }
+            for peer in group {
+                if !ready.iter().any(|(p, _)| p.id == peer.id) {
+                    self.defer_parts(peer);
+                }
+            }
+            // 不同版本可能选择不同的分块边界，禁止混用掩码。
+            let plan = ready[0].1.plan.clone();
+            ready.retain(|(_, source)| source.plan == plan);
+            return ready;
+        }
+        Vec::new()
+    }
+
+    async fn part_connect(
+        &self,
+        endpoint: &Endpoint,
+        peer: Peer,
+        hosts: &[String],
+    ) -> Result<Connection> {
+        if peer.id == self.origin.id {
+            routed_dial(endpoint, peer, hosts, self.direct_peers, peer.share).await
+        } else {
+            self.connect(endpoint, peer, &[]).await
+        }
+    }
+
     async fn part_source(
         &self,
         endpoint: &Endpoint,
@@ -377,13 +476,9 @@ impl ReplicaClient<'_> {
         hosts: &[String],
         entry: &FileEntry,
         adaptive: bool,
-    ) -> Result<Source> {
-        let conn = if peer.id == self.origin.id {
-            routed_dial(endpoint, peer, hosts, self.direct_peers, peer.share).await?
-        } else {
-            self.connect(endpoint, peer, &[]).await?
-        };
-        let (mut send, mut recv) = conn.open_bi().await?;
+    ) -> Result<Source<Plan>> {
+        let conn = self.part_connect(endpoint, peer, hosts).await?;
+        let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
         let req = Request::File {
             adaptive,
             window: None,
@@ -444,49 +539,16 @@ impl ReplicaClient<'_> {
             }
             adaptive
         };
-        let mut peers = self.candidates()?.into_iter();
-        let endpoint = &ep;
-        let optional = |peer: Option<Peer>| async move {
-            let peer = peer?;
-            self.part_source(endpoint, peer, hosts, entry, adaptive)
-                .await
-                .ok()
-                .map(|source| (peer, source))
-        };
-        let owner = (!self.origin.is_repository()
-            && !Catalog::open(self.state)?.member_view()?.offline)
-            .then_some(self.origin);
+        let mut peers = self.part_peers()?;
         drop(selection);
-        let lanes_wait = crate::measure::start("lanes");
-        // 大文件的第二来源可能还需从分块仓库组装清单。只在首轮给它额外时间。
-        let grace = if entry.size > batch::FILE_LIMIT
-            && !self
-                .direct_peers
-                .polls
-                .slow_manifest(self.replica.ticket.share)
-        {
+        let fetch = |peer| self.part_source(&ep, peer, hosts, entry, adaptive);
+        let grace = if entry.size > batch::FILE_LIMIT {
             Duration::from_secs(1)
         } else {
             Duration::from_millis(80)
         };
-        let peers = [owner, peers.next(), peers.next()];
-        let started = std::time::Instant::now();
-        let mut sources = ready_with_grace(
-            [optional(owner), optional(peers[1]), optional(peers[2])],
-            grace,
-        )
-        .await;
-        if !sources.is_empty()
-            && sources.len() < peers.iter().flatten().count()
-            && started.elapsed() >= grace
-        {
-            self.direct_peers
-                .polls
-                .mark_slow_manifest(self.replica.ticket.share, self.origin.id);
-        }
-        drop(lanes_wait);
-        let plan = sources.first().context("no block sources")?.1.plan.clone();
-        sources.retain(|(_, s)| s.plan == plan);
+        let mut sources = self.sources(&peers, grace, fetch).await;
+        let mut plan = sources.first().context("no block sources")?.1.plan.clone();
         let mut bytes = 0;
         let mut completed = None;
         // A failed lane must not discard work already committed by the others.
@@ -496,8 +558,10 @@ impl ReplicaClient<'_> {
             // Keep the three lanes in the parent future. Aborting a JoinSet only
             // requests cancellation: a worker can still commit another SQLite
             // batch after a restarted receiver has already sampled the cache.
+            let idle = lane_idle(sources.len());
             let mut lanes = std::mem::take(&mut sources).into_iter().zip(masks);
-            let receive_lane = |lane: Option<((Peer, Source), Vec<u8>)>| async move {
+            type Lane = Option<((Peer, Source<Plan>), Vec<u8>)>;
+            let receive_lane = |lane: Lane| async move {
                 let ((peer, mut source), mask) = lane?;
                 let transfer = self.direct_peers.transfers.start(
                     &self.origin.folder_id(),
@@ -510,9 +574,9 @@ impl ReplicaClient<'_> {
                     &entry.hash,
                     &source.plan,
                     &mask,
-                    &mut source.send,
-                    &mut source.recv,
+                    (&mut source.send, &mut source.recv),
                     &transfer,
+                    idle,
                 )
                 .await;
                 let _ = source.send.finish();
@@ -524,13 +588,12 @@ impl ReplicaClient<'_> {
                 Box::pin(receive_lane(lanes.next())),
             );
             debug_assert!(lanes.next().is_none());
-            let mut survivors = Vec::new();
             let mut failed = false;
             for (peer, outcome, transfer) in [a, b, c].into_iter().flatten() {
                 bytes += transfer.bytes();
-                if outcome.is_ok() {
-                    survivors.push(peer);
-                } else {
+                if outcome.is_err() {
+                    self.defer_parts(peer);
+                    peers.retain(|p| p.id != peer.id);
                     failed = true;
                 }
                 completed = Some(transfer);
@@ -538,14 +601,13 @@ impl ReplicaClient<'_> {
             if !failed {
                 break;
             }
-            for peer in survivors {
-                if let Ok(source) = self.part_source(&ep, peer, hosts, entry, adaptive).await
-                    && source.plan == plan
-                {
-                    sources.push((peer, source));
-                }
-            }
-            ensure!(!sources.is_empty(), "all block sources disconnected");
+            sources = self.sources(&peers, grace, fetch).await;
+            plan = sources
+                .first()
+                .context("all block sources disconnected")?
+                .1
+                .plan
+                .clone();
         }
         ep.close().await;
         Ok((plan, bytes, completed))

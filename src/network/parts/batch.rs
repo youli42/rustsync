@@ -57,6 +57,10 @@ pub(in crate::network) async fn serve(
     let id = match content {
         Content::Origin(_, id) | Content::Replica(_, id) => id,
     };
+    #[cfg(test)]
+    let mut fault = fault_tests::fault(&content);
+    #[cfg(test)]
+    fault_tests::interrupt(&mut fault, None).await?;
     let mut prepared = Vec::new();
     for pair in files.chunks(2) {
         let mut jobs = Vec::new();
@@ -101,6 +105,8 @@ pub(in crate::network) async fn serve(
         for data in file.chunks {
             let want = bits.next() == Some(1);
             if want {
+                #[cfg(test)]
+                fault_tests::interrupt(&mut fault, Some(())).await?;
                 write_frame(send, &data).await?;
             }
             transfer.progress(data.len(), if want { data.len() } else { 0 });
@@ -114,12 +120,12 @@ pub(in crate::network) async fn serve(
 #[derive(Default)]
 pub(crate) struct Session {
     endpoint: Option<Endpoint>,
-    connection: Option<Connection>,
+    connections: BTreeMap<EndpointId, Connection>,
     pub disabled: bool,
 }
 impl Session {
     pub async fn close(&mut self) {
-        self.connection.take();
+        self.connections.clear();
         if let Some(ep) = self.endpoint.take() {
             ep.close().await;
         }
@@ -138,92 +144,159 @@ impl Session {
                 .collect(),
         };
         let frame = encode(&req, REQUEST_LIMIT)?;
-        if self.connection.is_none() {
-            let ep = endpoint(client.identity.clone(), None).await?;
-            let owner = (!client.origin.is_repository()
-                && !Catalog::open(client.state)?.member_view()?.offline)
-                .then_some(client.origin);
-            let mut peers = client.candidates()?.into_iter();
-            let dial = |peer: Option<Peer>| {
-                let ep = &ep;
-                async move {
-                    let peer = peer?;
-                    if peer.id == client.origin.id {
-                        routed_dial(ep, peer, hosts, client.direct_peers, peer.share)
-                            .await
-                            .ok()
-                    } else {
-                        client.connect(ep, peer, &[]).await.ok()
-                    }
+        if self.endpoint.is_none() {
+            self.endpoint = Some(endpoint(client.identity.clone(), None).await?);
+        }
+        let ep = self.endpoint.as_ref().unwrap();
+        let mut peers = client.part_peers()?;
+        let mut total = 0;
+        loop {
+            let connections = &self.connections;
+            let frame = &frame;
+            let fetch = |peer: Peer| async move {
+                let conn = match connections.get(&peer.id) {
+                    Some(conn) if conn.close_reason().is_none() => conn.clone(),
+                    _ => client.part_connect(ep, peer, hosts).await?,
+                };
+                offer(conn, frame, files).await
+            };
+            let mut sources = client.sources(&peers, Duration::from_secs(1), fetch).await;
+            let plans = sources.first().context("没有可用批量清单")?.1.plan.clone();
+            let idle = lane_idle(sources.len());
+            let masks = distribute(client.state, files, &plans, sources.len())?;
+            let mut lanes = sources.drain(..).zip(masks);
+            type Lane = Option<((Peer, Source<Vec<Plan>>), Vec<u8>)>;
+            let recv = |lane: Lane| async move {
+                let ((peer, mut source), mask) = lane?;
+                let mut bytes = 0;
+                let result =
+                    receive_batch(client, files, &mut source, mask, idle, &mut bytes).await;
+                Some((peer, source.conn, result, bytes))
+            };
+            let (a, b, c) = tokio::join!(
+                Box::pin(recv(lanes.next())),
+                Box::pin(recv(lanes.next())),
+                Box::pin(recv(lanes.next())),
+            );
+            let mut failed = false;
+            for (peer, conn, result, bytes) in [a, b, c].into_iter().flatten() {
+                total += bytes;
+                if result.is_ok() {
+                    self.connections.insert(peer.id, conn);
+                } else {
+                    self.connections.remove(&peer.id);
+                    client.defer_parts(peer);
+                    peers.retain(|p| p.id != peer.id);
+                    failed = true;
+                }
+            }
+            if !failed {
+                return Ok((plans, total));
+            }
+            // 所有并发写入已结束，重新读取已验证的块，只向剩余节点请求缺口。
+            ensure!(!peers.is_empty(), "批量传输来源均已中断");
+        }
+    }
+}
+
+async fn offer(conn: Connection, frame: &[u8], files: &[&FileEntry]) -> Result<Source<Vec<Plan>>> {
+    let manifest = crate::measure::start("manifest");
+    let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
+    write_frame(&mut send, frame).await?;
+    ensure!(
+        matches!(
+            read_frame_within::<Response>(&mut recv, REQUEST_LIMIT, INDEX_TIMEOUT).await?,
+            Response::BlockBatch { version: VERSION }
+        ),
+        "对端不支持批量清单"
+    );
+    let plans: Vec<Plan> = read_frame_within(&mut recv, 128 * 1024, INDEX_TIMEOUT).await?;
+    ensure!(plans.len() == files.len(), "清单数量不符");
+    for (entry, plan) in files.iter().zip(&plans) {
+        page_end(plan, 0, entry.size)?;
+    }
+    drop(manifest);
+    Ok(Source {
+        conn,
+        send,
+        recv,
+        plan: plans,
+    })
+}
+
+fn distribute(
+    state: &Path,
+    files: &[&FileEntry],
+    plans: &[Plan],
+    count: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let mut seen = BTreeSet::new();
+    let db = crate::blocks::open(state)?;
+    let mut masks = vec![vec![0; plans.iter().map(Vec::len).sum()]; count];
+    let mut next = 0;
+    let mut index = 0;
+    for (entry, plan) in files.iter().zip(plans) {
+        for part in plan {
+            if seen.insert(&part.hash) && lookup(&db, &entry.hash, part, false)?.is_none() {
+                masks[next][index] = 1;
+                next = (next + 1) % count;
+            }
+            index += 1;
+        }
+    }
+    Ok(masks)
+}
+
+async fn receive_batch(
+    client: &ReplicaClient<'_>,
+    files: &[&FileEntry],
+    source: &mut Source<Vec<Plan>>,
+    mask: Vec<u8>,
+    idle: Duration,
+    bytes: &mut u64,
+) -> Result<()> {
+    timeout(idle, write_frame(&mut source.send, &mask)).await??;
+    source.send.finish()?;
+    let mut bits = mask.into_iter();
+    let mut db = crate::blocks::open(client.state)?;
+    let mut pending = Vec::new();
+    for (entry, plan) in files.iter().zip(&source.plan) {
+        let transfer = client.direct_peers.transfers.start(
+            &client.origin.folder_id(),
+            source.conn.remote_id(),
+            entry,
+            false,
+        );
+        for part in plan {
+            if bits.next() != Some(1) {
+                continue;
+            }
+            let receive = crate::measure::start("receive");
+            let data = match read_payload_within(&mut source.recv, part.len, idle).await {
+                Ok(data) => data,
+                Err(error) => {
+                    persist(&mut db, &mut pending)?;
+                    return Err(error);
                 }
             };
-            let connections =
-                ready_sources([dial(owner), dial(peers.next()), dial(peers.next())]).await;
-            self.connection = Some(connections.into_iter().next().context("没有可用来源")?);
-            self.endpoint = Some(ep);
-        }
-        let conn = self.connection.as_ref().unwrap();
-        let manifest = crate::measure::start("manifest");
-        let (mut send, mut recv) = timeout(IO_TIMEOUT, conn.open_bi()).await??;
-        write_frame(&mut send, &frame).await?;
-        ensure!(
-            matches!(
-                read_frame_within::<Response>(&mut recv, REQUEST_LIMIT, INDEX_TIMEOUT).await?,
-                Response::BlockBatch { version: VERSION }
-            ),
-            "对端不支持批量清单"
-        );
-        let plans: Vec<Plan> = read_frame_within(&mut recv, 128 * 1024, INDEX_TIMEOUT).await?;
-        ensure!(plans.len() == files.len(), "清单数量不符");
-        drop(manifest);
-        let mut seen = BTreeSet::new();
-        let mut mask = Vec::new();
-        let mut db = crate::blocks::open(client.state)?;
-        for (entry, plan) in files.iter().zip(&plans) {
-            page_end(plan, 0, entry.size)?;
-            for part in plan {
-                let wanted =
-                    seen.insert(&part.hash) && lookup(&db, &entry.hash, part, false)?.is_none();
-                mask.push(u8::from(wanted));
-            }
-        }
-        write_frame(&mut send, &mask).await?;
-        send.finish()?;
-        let mut bits = mask.into_iter();
-        let mut bytes = 0;
-        let mut pending = Vec::new();
-        for (entry, plan) in files.iter().zip(&plans) {
-            let transfer = client.direct_peers.transfers.start(
-                &client.origin.folder_id(),
-                conn.remote_id(),
-                entry,
-                false,
+            drop(receive.bytes(data.len() as u64));
+            let verify = crate::measure::start("verify").bytes(part.len as u64);
+            ensure!(
+                data.len() == part.len && blake3::hash(&data).to_hex().as_str() == part.hash,
+                "损坏的批量数据块"
             );
-            for part in plan {
-                if bits.next() != Some(1) {
-                    continue;
-                }
-                let receive = crate::measure::start("receive");
-                let data = read_payload(&mut recv, part.len).await?;
-                drop(receive.bytes(data.len() as u64));
-                let verify = crate::measure::start("verify").bytes(part.len as u64);
-                ensure!(
-                    data.len() == part.len && blake3::hash(&data).to_hex().as_str() == part.hash,
-                    "损坏的批量数据块"
-                );
-                drop(verify);
-                bytes += data.len() as u64;
-                transfer.progress(part.len, part.len);
-                pending.push((&entry.hash, &part.hash, data));
-                if pending.len() == 32 {
-                    persist(&mut db, &mut pending)?;
-                }
+            drop(verify);
+            *bytes += data.len() as u64;
+            transfer.progress(part.len, part.len);
+            pending.push((&entry.hash, &part.hash, data));
+            if pending.len() == 32 {
+                persist(&mut db, &mut pending)?;
             }
-            transfer.complete_sent_part();
         }
-        persist(&mut db, &mut pending)?;
-        Ok((plans, bytes))
+        transfer.complete_sent_part();
     }
+    persist(&mut db, &mut pending)?;
+    Ok(())
 }
 
 fn persist(
@@ -252,3 +325,6 @@ fn persist(
     tx.commit()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod fault_tests;

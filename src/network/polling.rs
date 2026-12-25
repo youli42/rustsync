@@ -18,7 +18,7 @@ struct Health {
     session: Option<Session>,
     failures: u32,
     latency: Duration,
-    slow_manifest: Option<Instant>,
+    slow_parts: Option<Instant>,
 }
 
 struct Session {
@@ -41,20 +41,21 @@ impl Health {
 }
 
 impl Pool {
-    pub(super) fn slow_manifest(&self, share: ShareId) -> bool {
-        self.0.lock().unwrap().iter().any(|((s, _), h)| {
-            *s == share
-                && h.slow_manifest
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
-        })
+    pub(super) fn slow_parts(&self, share: ShareId, id: EndpointId) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&(share, id))
+            .and_then(|h| h.slow_parts)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
     }
-    pub(super) fn mark_slow_manifest(&self, share: ShareId, id: EndpointId) {
+    pub(super) fn mark_slow_parts(&self, share: ShareId, id: EndpointId) {
         self.0
             .lock()
             .unwrap()
             .entry((share, id))
             .or_default()
-            .slow_manifest = Some(Instant::now());
+            .slow_parts = Some(Instant::now());
     }
     pub(crate) fn clear(&self) {
         self.0.lock().unwrap().clear();
