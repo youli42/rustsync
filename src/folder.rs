@@ -1,9 +1,11 @@
 mod batch;
+mod bulk;
 #[cfg(windows)]
 mod cloud_install;
 mod directories_sync;
 mod external;
 mod layout;
+mod previews;
 #[cfg(any(windows, target_os = "linux", target_os = "android"))]
 pub(crate) mod resources;
 mod view;
@@ -504,62 +506,6 @@ impl FolderReplica {
     pub fn offline_preview(&self, path: &str) -> Result<Vec<u8>> {
         ensure!(self.storage_options()?.thumbnails, "未开启缩略图缓存。");
         Ok(self.preview(path)?.jpeg)
-    }    async fn index_local(&self, entries: &[FileEntry]) -> Result<()> {
-        let options = self.storage_options()?;
-        if !options.metadata && !options.thumbnails {
-            return Ok(());
-        }
-        let files: Vec<_> = entries
-            .iter()
-            .filter(|entry| crate::thumbnail::supported(&entry.path))
-            .cloned()
-            .collect();
-        if files.is_empty() {
-            return Ok(());
-        }
-        let state = self.receiver.state.clone();
-        let directory = self.directory.clone();
-        tokio::task::spawn_blocking(move || {
-            let root = Dir::open_ambient_dir(&directory, ambient_authority())?;
-            let catalog = Catalog::open(&state)?;
-            let local = catalog.materialized_files()?;
-            let files: Vec<_> = files
-                .into_iter()
-                .filter(|entry| local.get(&entry.path) == Some(&entry.hash))
-                .collect();
-            let progress = crate::index_task::Task::new(&state, "补充本地图片索引", files.len());
-            for entry in files {
-                let current = catalog.storage_config()?.options;
-                if current.quality != options.quality || (!current.thumbnails && !current.metadata)
-                {
-                    break;
-                }
-                if root
-                    .symlink_metadata(&entry.path)
-                    .is_ok_and(|m| crate::catalog::needs_recall(&m))
-                {
-                    continue;
-                }
-                if current.metadata {
-                    catalog.index_image(&root, &entry)?;
-                }
-                if current.thumbnails
-                    && !crate::thumbnail::offline_path(&state, &entry).is_file()
-                    && !entry.preview_hash.as_ref().is_some_and(|hash| {
-                        crate::thumbnail::path(&state, hash).is_ok_and(|p| p.is_file())
-                    })
-                    && let Some(bytes) = crate::thumbnail::generate(&root, &entry, current.quality)
-                {
-                    let latest = catalog.storage_config()?.options;
-                    if latest.thumbnails && latest.quality == current.quality {
-                        crate::thumbnail::store_offline(&state, &entry, &bytes)?;
-                    }
-                }
-                progress.advance(1);
-            }
-            Ok(())
-        })
-        .await?
     }
 
     async fn report_inventory(
@@ -731,8 +677,8 @@ impl FolderReplica {
                 "检查远端副本期间文件已变更"
             );
         }
+        self.index_local(std::slice::from_ref(&entry)).await?;
         if file.is_some() {
-            self.index_local(std::slice::from_ref(&entry)).await?;
             external::before_release(&catalog, path)?;
         }
         crate::blocks::online::prepare(
@@ -1088,6 +1034,10 @@ impl FolderReplica {
         expected: &BTreeMap<String, String>,
     ) -> Result<()> {
         ensure!(self.pending_storage()?.is_none(), "请先在设置中继续重建");
+        if expected.is_empty() && self.repository_pairing()?.is_some() {
+            let revision = Catalog::open(&self.receiver.state)?.member_view()?.delete_revision();
+            return self.delete_selection(&BTreeSet::from([path.to_owned()]), expected, &revision);
+        }
         let digest = deletion_digest(path, expected)?;
         let catalog = Catalog::open(&self.receiver.state)?;
         let (peer, replica) = catalog.replica_owner()?.context("没有可用的发布端")?;
@@ -1226,6 +1176,7 @@ impl FolderReplica {
     /// Refresh the signed file list and enabled image details without materializing files.
     pub async fn sync_index_only(&self, pairing: &str) -> Result<()> {
         ensure!(self.pending_storage()?.is_none(), "请先在设置中继续重建");
+        self.index_resident().await?;
         let (_, entries, peers) = self.receiver.sync_connection(pairing, None, false).await?;
         if peers.attempted > 0 && peers.succeeded == 0 {
             anyhow::bail!("无法更新索引，对端均未响应");
@@ -1633,9 +1584,8 @@ impl FolderReplica {
         }
         if packed {
             Catalog::collect_in_background(&self.receiver.state).await?;
-        } else {
-            self.index_local(&entries).await?;
         }
+        self.index_local(&entries).await?;
         if policy.kind.is_some() && policy.options.history_days > 0 {
             crate::blocks::apply_retention(&self.receiver.state, policy.options)?;
         }

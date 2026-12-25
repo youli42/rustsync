@@ -120,6 +120,7 @@ pub struct IndexSnapshot {
     pub peer: String,
     pub files: Vec<FileStatus>,
     pub directories: Vec<String>,
+    pub delete_revision: String,
     #[serde(skip)]
     pub directory_versions: BTreeMap<String, String>,
     pub predefined_hosts: Vec<String>,

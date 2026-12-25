@@ -12,7 +12,7 @@ use tempfile::NamedTempFile;
 use crate::catalog::{FileEntry, validate_hash};
 
 pub(crate) const MAX_BYTES: usize = 256 * 1024;
-const MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 8192;
 use crate::IndexQuality;
 

@@ -1270,7 +1270,9 @@ impl Catalog {
         } else {
             BTreeSet::new()
         };
-        let directory_versions = Self::read_view(&tx)?.trees();
+        let view = Self::read_view(&tx)?;
+        let directory_versions = view.trees();
+        let delete_revision = view.delete_revision();
         check_namespace(
             files.iter().map(|file| file.path.as_str()),
             directory_versions.keys().map(String::as_str),
@@ -1281,6 +1283,7 @@ impl Catalog {
             files,
             directories: directory_versions.keys().cloned().collect(),
             directory_versions,
+            delete_revision,
             predefined_hosts,
             peers,
             forgotten,
