@@ -1,6 +1,9 @@
 //! 巡检使用只读连接。修复只允许覆盖仍有引用且哈希已核对的块。
 use super::*;
-use std::io::{Seek, SeekFrom};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Seek, SeekFrom},
+};
 
 #[derive(Debug, Serialize)]
 pub struct Damage {
@@ -123,6 +126,90 @@ pub fn repair_from(directory: &Path, trusted: &Path) -> Result<RepairReport> {
     finish(directory, &initial, issues)
 }
 
+// 块表本身可能损坏。使用版本独立保存的起点，绝不累加可疑的块长。
+// 旧版本没有范围索引时，从已验证的整文件重切，仅采用哈希匹配的块。
+fn repair_body(
+    db: &mut Connection,
+    body: &mut File,
+    version: i64,
+    size: u64,
+    wanted: &mut BTreeMap<String, usize>,
+    repaired: &mut BTreeSet<String>,
+) -> Result<()> {
+    let starts: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT starts FROM range_index WHERE version=?1",
+            [version],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(bytes) = starts {
+        let (offsets, tail) = bytes.as_chunks::<8>();
+        if tail.is_empty() {
+            for (hash, &seq) in wanted.iter() {
+                let Some(&start) = offsets.get(seq) else {
+                    continue;
+                };
+                let start = u64::from_le_bytes(start);
+                let end = offsets
+                    .get(seq + 1)
+                    .copied()
+                    .map(u64::from_le_bytes)
+                    .unwrap_or(size);
+                if end > size || !(1..=262144).contains(&end.saturating_sub(start)) {
+                    continue;
+                }
+                body.seek(SeekFrom::Start(start))?;
+                let mut data = vec![0; (end - start) as usize];
+                body.read_exact(&mut data)?;
+                if blake3::hash(&data).to_hex().as_str() == hash {
+                    put(db, hash, &data)?;
+                    repaired.insert(hash.clone());
+                }
+            }
+            wanted.retain(|hash, _| !repaired.contains(hash));
+        }
+    }
+    // Files from dev.1 can have a third layout, distinct from both v0.1.8
+    // and the current profiles. Never relink or rewrite their manifests.
+    for profile in 0..3 {
+        if wanted.is_empty() {
+            break;
+        }
+        body.rewind()?;
+        let stream = match profile {
+            0 => crate::chunking::stream(&mut *body, size, false),
+            1 => crate::chunking::stream(&mut *body, size, true),
+            _ if (131_073..=8_388_608).contains(&size) => {
+                let (min, avg) = if size <= 1_048_576 {
+                    (24, 96)
+                } else {
+                    (32, 128)
+                };
+                fastcdc::v2020::StreamCDC::new(&mut *body, min * 1024, avg * 1024, 256 * 1024)
+            }
+            _ => break,
+        };
+        for part in stream {
+            let data = part?.data;
+            let hash = blake3::hash(&data).to_string();
+            if wanted.remove(&hash).is_some() {
+                put(db, &hash, &data)?;
+                repaired.insert(hash);
+                if wanted.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    ensure!(
+        wanted.is_empty(),
+        "无法从已验证正文重建 {} 个块",
+        wanted.len()
+    );
+    read_version(db, version, std::io::sink())
+}
+
 // 仅使用当前共享路径，禁止通过网络按块哈希探测另一设备的私人历史。
 pub(crate) async fn repair_remote(
     receiver: &crate::Receiver,
@@ -132,34 +219,45 @@ pub(crate) async fn repair_remote(
     let mut issues = Vec::new();
     let mut db = open(&receiver.state)?;
     let mut catalog = crate::catalog::Catalog::open(&receiver.state)?;
-    let mut paths = std::collections::BTreeSet::new();
-    for item in &initial {
-        let mut stmt=db.prepare("SELECT DISTINCT path,versions.hash FROM versions JOIN parts ON version=id WHERE current=1 AND parts.hash=?1")?;
-        for row in stmt.query_map([&item.hash], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })? {
-            paths.insert(row?);
+    let mut paths = BTreeMap::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT v.path,v.hash,v.id,min(p.seq) FROM versions v JOIN parts p ON p.version=v.id
+             WHERE v.current=1 AND p.hash=?1 GROUP BY v.id",
+        )?;
+        for item in &initial {
+            let mut rows = stmt.query([&item.hash])?;
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(0)?;
+                let expected: String = row.get(1)?;
+                let version: i64 = row.get(2)?;
+                paths
+                    .entry((path, expected, version))
+                    .or_insert_with(BTreeMap::new)
+                    .insert(item.hash.clone(), usize::try_from(row.get::<_, i64>(3)?)?);
+            }
         }
     }
-    for (path, expected) in paths {
-        let result=async{
-            let (peer,entry)=catalog.lookup(&path)?;
-            ensure!(entry.hash==expected,"索引已更新");
-            let (mut body,_)=receiver.fetch_body(&mut catalog,peer,&entry).await?;
-            let mut offset=0;
-            let parts=db.prepare("SELECT hash,size FROM parts JOIN blocks USING(hash) WHERE version=(SELECT id FROM versions WHERE current=1 AND path=?1 AND hash=?2) ORDER BY seq")?.query_map(params![path,expected],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            for (hash,len) in parts{
-                ensure!((1..=262144).contains(&len),"块长度异常");
-                if initial.iter().any(|d|d.hash==hash) && BlockStore::read(&db,&hash,len).is_err(){
-                    let mut data=vec![0;len as usize];
-                    body.seek(SeekFrom::Start(offset))?;
-                    body.read_exact(&mut data)?;
-                    put(&mut db,&hash,&data)?;
-                }
-                offset+=u64::from(len);
-            }
-            Ok::<_,anyhow::Error>(())
-        }.await;
+    let mut repaired = BTreeSet::new();
+    for ((path, expected, version), mut wanted) in paths {
+        wanted.retain(|hash, _| !repaired.contains(hash));
+        if wanted.is_empty() {
+            continue;
+        }
+        let result = async {
+            let (peer, entry) = catalog.lookup(&path)?;
+            ensure!(entry.hash == expected, "索引已更新");
+            let (mut body, _) = receiver.fetch_body(&mut catalog, peer, &entry).await?;
+            repair_body(
+                &mut db,
+                body.as_file_mut(),
+                version,
+                entry.size,
+                &mut wanted,
+                &mut repaired,
+            )
+        }
+        .await;
         if let Err(error) = result {
             issues.push(format!("{path}：{error}"));
         }
