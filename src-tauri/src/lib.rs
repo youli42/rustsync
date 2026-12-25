@@ -12,6 +12,8 @@ mod cloud;
 mod imports;
 mod preview;
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod working_tree;
 
 #[derive(Default)]
@@ -279,6 +281,8 @@ async fn run_scheduler(handle: tauri::AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.on_window_event(tray::on_window_event);
     #[cfg(target_os = "android")]
     let builder = builder.plugin(android::storage::init());
     builder
@@ -326,6 +330,10 @@ pub fn run() {
                 folder_changes: Default::default(),
                 startup: tokio::sync::watch::channel(None).0,
             });
+            #[cfg(windows)]
+            if let Err(error) = tray::install(app.handle()) {
+                eprintln!("无法创建托盘，关闭窗口将退出 RustSync：{error}");
+            }
             let handle = app.handle().clone();
             async_runtime::spawn(async move {
                 #[cfg(target_os = "android")]
