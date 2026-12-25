@@ -157,7 +157,7 @@ function updateRepositories(preferred) {
       peers: pending ? [] : shareMembers(id, index.peers ?? [], index.member_names)
         .filter(peer => !index.forgotten?.includes(peer.peerId)),
     });
-    return { ...repo, pending, joinError: join_error };
+    return { ...repo, pending, joinError: join_error, deleteRevision: index?.delete_revision };
   });
   const preferredId = repoIds.get(preferred);
   if (preferredId || !state.repos.some((repo) => repo.id === state.activeRepoId)) {
@@ -702,6 +702,7 @@ function setRepoAvailability(id, availability) {
 }
 
 async function applyAvailability(repo, path, availability, id) {
+  if (availability === 'online' && repo.syncMode === 'full') return;
   if (entryActions.has(id)) return;
   entryActions.add(id);
   try {
@@ -746,19 +747,40 @@ let deleting;
 const deleteDialog = byId('deleteEverywhere');
 
 function openDelete(id) {
-  const found = findItemAcrossRepos(id);
-  if (!found || deleting) return;
-  const {item, repo} = found;
-  const files = collectAllFiles([item]).filter(file => file.type === 'file');
-  if (!files.length || files.some(file => !file.contentHash || file.receiving || state.activeDownloads[file.id])) {
-    toasts.warn('请等待传输完成或停止下载后再删除');
-    return;
+  if (deleting || byId('deleteConfirm').disabled) return;
+  const requests = [], summary = [], backups = [];
+  const targets = id ? new Set([id]) : state.selectedIds;
+  for (const repo of state.repos) {
+    // Stop descending at each selected root, so a selected child cannot
+    // contribute twice to the confirmation or the signed batch.
+    const roots = [];
+    function visit(items) {
+      for (const item of items) {
+        if (targets.has(item.id)) roots.push(item);
+        else if (item.children) visit(item.children);
+      }
+    }
+    visit(repo.files);
+    if (!roots.length) continue;
+    const rows = collectAllFiles(roots);
+    const files = rows.filter(row => row.type === 'file');
+    if (files.some(file => !file.contentHash || file.receiving || state.activeDownloads[file.id])) {
+      toasts.warn('请等待传输完成或停止下载后再删除');
+      return;
+    }
+    const paths = roots.map(root => root.path);
+    requests.push({ id: repo.backendId, path: paths[0], paths, revision: repo.deleteRevision,
+      expected: Object.fromEntries(files.map(file => [file.path, file.contentHash])) });
+    summary.push(repo.name + '（' + (rows.length - files.length) + ' 个文件夹、' + files.length + ' 个文件）\n' +
+      roots.map(root => '・' + root.path + (root.children ? '/' : '')).join('\n'));
+    backups.push(repo.name + (repo.backupDeleted
+      ? ' 已开启备份。已下载的文件在使用分块存储时进入本机回收站，否则保留在 .RustSync/backup。'
+      : ' 未开启备份，删除后无法从本机备份恢复。'));
   }
-  deleting = { id: repo.backendId, path: item.path,
-    expected: Object.fromEntries(files.map(file => [file.path, file.contentHash])) };
-  byId('deleteTarget').textContent = `${repo.name} / ${item.path}（${files.length} 个文件）`;
-  byId('deleteBackup').textContent = repo.backupDeleted
-    ? '本机已开启备份。已下载的文件在使用分块存储时进入本机回收站，否则保留在 .RustSync/backup。' : '本机未开启备份，删除后无法从本机备份恢复。';
+  if (!requests.length) return;
+  deleting = requests;
+  byId('deleteTarget').textContent = summary.join('\n');
+  byId('deleteBackup').textContent = backups.join('\n');
   deleteDialog.showModal();
   toasts.attachToModal(deleteDialog);
 }
@@ -824,10 +846,17 @@ byId('deleteForm').addEventListener('submit', async event => {
   byId('deleteConfirm').disabled = true;
   deleteDialog.close();
   try {
-    await invoke('delete_everywhere', request);
-    toasts.success('已从共享目录删除，其他设备将在同步时处理');
-  } catch (error) {
-    notices.error('未能完成全部删除，请刷新后核对', error, {blocking:true});
+    const failures = [];
+    for (const batch of request) {
+      try {
+        await invoke('delete_everywhere', batch);
+      } catch (error) {
+        const repo = state.repos.find(repo => repo.backendId === batch.id);
+        failures.push((repo?.name ?? batch.id) + ' · ' + error);
+      }
+    }
+    if (failures.length) notices.error('未能完成全部删除，请刷新后核对', failures.join('\n'), {blocking:true});
+    else toasts.success('已从共享目录删除，其他设备将在同步时处理');
   } finally {
     byId('deleteConfirm').disabled = false;
     await loadFolders().catch(console.error);
@@ -1828,6 +1857,12 @@ byId('layoutApply').addEventListener('click', async () => {
   }
 });
 
+function renderReleaseSettings() {
+  const full = getActiveRepo().syncMode === 'full';
+  byId('autoReleaseRow').hidden = full;
+  byId('idleDaysRow').hidden = full || !byId('autoRelease').checked;
+}
+
 function displayStorageOptions(options) {
   displayLayout(options);
   byId('historyLimit').value = options.history_limit ?? 5;
@@ -1836,7 +1871,7 @@ function displayStorageOptions(options) {
   byId('retentionConfirm').hidden = true;
   byId('historyRow').hidden = false;
   byId('autoRelease').checked = options.idle_days > 0;
-  byId('idleDaysRow').hidden = !byId('autoRelease').checked;
+  renderReleaseSettings();
   byId('idleDays').value = options.idle_days || 30;
   byId('storeThumbnails').checked = options.thumbnails;
   byId('indexQuality').value = options.quality ?? 'standard';
@@ -2096,6 +2131,7 @@ function renderRepoSettings() {
   }
   byId('settingsRepoPath').textContent = repo.localPath;
   byId('settingsPeerAddress').textContent = repo.pairing || '—';
+  renderReleaseSettings();
   if (!byId('repoSyncMode').disabled) byId('repoSyncMode').value = repo.syncMode ?? 'full';
   if (!byId('backupDeleted').disabled) byId('backupDeleted').checked = repo.backupDeleted ?? false;
 }
@@ -2538,7 +2574,7 @@ for (const field of storageFields) {
     if (!view?.options || field.disabled) return;
     const days = byId('idleDays');
     const autoRelease = byId('autoRelease').checked;
-    byId('idleDaysRow').hidden = !autoRelease;
+    renderReleaseSettings();
     if (autoRelease && !days.reportValidity()) {
       displayStorageOptions(view.options);
       return;

@@ -281,8 +281,11 @@
             <button data-on-click="batchPinSelected()" class="hover:text-indigo-400 flex items-center gap-1 transition-colors">
               <i data-lucide="pin" class="w-3.5 h-3.5"></i>始终离线
             </button>
-            <button data-on-click="batchFreeSelected()" class="hover:text-amber-400 flex items-center gap-1 transition-colors">
+            <button id="batchFree" data-on-click="batchFreeSelected()" class="hover:text-amber-400 flex items-center gap-1 transition-colors">
               <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>释放空间
+            </button>
+            <button aria-label="在所有设备中删除" title="在所有设备中删除" data-on-click="openDelete()" class="text-rose-300 flex items-center gap-1">
+              <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>删除
             </button>
             <button aria-label="取消多选" data-on-click="clearSelection()" class="ml-1 text-slate-400 hover:text-white">
               <i data-lucide="x" class="w-3.5 h-3.5"></i>
@@ -504,7 +507,7 @@
                     <span>保留被远端删除的文件<small>全设备删除时也保留本机副本。使用分块存储时进入本机回收站，否则归档到 .RustSync/backup。关闭后不再生成新备份。</small></span>
                     <input id="backupDeleted" class="switch" type="checkbox" role="switch" />
                   </label>
-                  <label class="setting-toggle">
+                  <label id="autoReleaseRow" class="setting-toggle">
                     <span>自动释放闲置文件<small>首次开启默认 30 天。始终离线的文件不会被自动释放。</small></span>
                     <input id="autoRelease" class="switch" type="checkbox" role="switch" />
                   </label>
@@ -972,7 +975,7 @@
     <form id="deleteForm" class="space-y-4">
       <h2 id="deleteTitle" class="text-sm font-semibold">在所有设备中删除？</h2>
       <p id="deleteTarget" class="text-sm break-all"></p>
-      <p class="text-xs leading-relaxed">此操作会从共享目录移除所选文件。离线设备下次同步时执行删除。各设备按自己的设置保留备份，已关闭备份的设备将直接删除文件。</p>
+      <p class="text-xs leading-relaxed">此操作会从共享目录移除所选文件、文件夹及其全部内容。离线设备下次同步时执行删除。各设备按自己的设置保留备份，已关闭备份的设备将直接删除文件。</p>
       <p id="deleteBackup" class="text-xs text-amber-600 dark:text-amber-400"></p>
       <div class="flex justify-end gap-2">
         <button type="button" id="deleteCancel" class="settings-button" autofocus>取消</button>

@@ -2559,3 +2559,59 @@ test('同步根注销列出路径，批量清理跳过活动、有效和无法�
   assert.deepEqual(calls.map(c=>c.id),['hidden','old1','old2']);
   assert.match(errors[0][1],/old1.*目录状态已变化/);
 });
+
+test('安卓空目录可以从菜单确认删除，提交签名版本', async () => {
+  const repo = share('A', []);
+  repo.index.directories = ['empty'];
+  repo.index.delete_revision = 'r1';
+  const ui = desktop([repo]);
+  ui.state.android = true;
+  const item = ui.getActiveRepo().files[0];
+  ui.openContextMenu(item.id, null, { preventDefault(){}, stopPropagation(){} });
+  assert.match(ui.byId('contextMenu').innerHTML,/在所有设备中删除/);
+  ui.openDelete(item.id);
+  assert.match(ui.byId('deleteTarget').textContent,/1 个文件夹/);
+  await ui.byId('deleteForm').listeners.submit({preventDefault(){}});
+  const request = ui.calls.find(c => c.command === 'delete_everywhere');
+  assert.equal(request.revision, 'r1');
+  assert.deepEqual([...request.paths], ['empty']);
+  assert.deepEqual({...request.expected}, {});
+});
+
+test('安卓和桌面混合多选按仓库只提交一次，去除重叠目录并冻结确认范围', async () => {
+  for (const android of [false,true]) {
+    const repo = share('A', [{path:'a/sub/v',content_hash:'v1'}, {path:'x',content_hash:'v2',local:true}]);
+    repo.index.directories = ['a','a/sub','a/empty'];
+    repo.index.delete_revision = 'r1';
+    const ui = desktop([repo]);
+    ui.state.android = android;
+    for (const row of ui.collectAllFiles(ui.getActiveRepo().files)) ui.state.selectedIds.add(row.id);
+    ui.openDelete();
+    assert.match(ui.byId('deleteTarget').textContent,/3 个文件夹.*2 个文件/);
+    assert.equal(ui.calls.length, 0);
+    repo.index.delete_revision = 'changed';
+    await ui.byId('deleteForm').listeners.submit({preventDefault(){}});
+    const calls = ui.calls.filter(c => c.command === 'delete_everywhere');
+    assert.equal(calls.length, 1);
+    assert.deepEqual([...calls[0].paths].sort(), ['a','x']);
+    assert.equal(calls[0].revision, 'r1');
+    assert.deepEqual({...calls[0].expected}, {'a/sub/v':'v1',x:'v2'});
+  }
+});
+
+test('全量模式隐藏仓库、行、菜单、多选和自动释放操作，也拦截操作调用', async () => {
+  const repo = share('A', [{path:'x',content_hash:'v1',local:true}]);
+  repo.sync_mode = 'full';
+  const ui = desktop([repo]);
+  const item = ui.getActiveRepo().files[0];
+  ui.openContextMenu(item.id, null, { preventDefault(){}, stopPropagation(){} });
+  ui.toggleSelection(item.id);
+  assert.doesNotMatch(ui.byId('contextMenu').innerHTML,/释放本地空间/);
+  assert.doesNotMatch(ui.byId('fileTableBody').innerHTML,/freeLocalSpace/);
+  assert.doesNotMatch(ui.byId('repoListContainer').innerHTML,/释放本地空间/);
+  assert.equal(ui.byId('batchFree').hidden, true);
+  await ui.freeLocalSpace(item.id);
+  assert.ok(!ui.calls.some(c => c.command === 'set_availability'));
+  await ui.openRepoSettings(ui.state.activeRepoId);
+  assert.equal(ui.byId('autoReleaseRow').hidden, true);
+});

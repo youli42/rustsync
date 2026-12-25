@@ -396,9 +396,9 @@
                   <button type="button" data-on-click="setRepoAvailability('${repo.id}', 'pinned')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="pin" class="w-3.5 h-3.5"></i>始终离线
                   </button>
-                  <button type="button" data-on-click="setRepoAvailability('${repo.id}', 'online')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                  ${repo.syncMode === 'full' ? '' : `<button type="button" data-on-click="setRepoAvailability('${repo.id}', 'online')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>释放本地空间
-                  </button>`}
+                  </button>`}`}
                   <button type="button" data-on-click="toggleSyncPause('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="${repo.paused ? 'play' : 'pause'}" class="w-3.5 h-3.5"></i>${repo.paused ? '恢复同步' : '暂停同步'}
                   </button>
@@ -672,7 +672,7 @@
       buttons.push(`<button type="button" data-on-click="toggleAlwaysOffline('${item.id}', event)" class="pin-action" aria-pressed="${Boolean(item.alwaysOffline)}" aria-label="始终离线" title="${pinActionLabel(item)}">
         <i data-lucide="pin" class="w-3.5 h-3.5" aria-hidden="true"></i>
       </button>`);
-      if (!item.alwaysOffline && (folder ? item.localCount > 0 : fullyLocal(item))) {
+      if (repo.syncMode !== 'full' && !item.alwaysOffline && (folder ? item.localCount > 0 : fullyLocal(item))) {
         const label = folder ? '释放文件夹空间' : '释放空间';
         buttons.push(`<button type="button" data-on-click="freeLocalSpace('${item.id}', event)" class="col-start-3 rounded-md text-slate-400 hover:text-sky-500 hover:bg-slate-100 dark:hover:bg-slate-800" title="${label}" aria-label="${label}">
           <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>
@@ -921,8 +921,13 @@
         return;
       }
 
-      let totalSize = 0;
-      for (const { item } of selectedFiles()) totalSize += item.size;
+      let totalSize = 0, allowRelease = false, hasFull = false;
+      for (const { item, repo } of selectedFiles()) {
+        totalSize += item.size;
+        if (repo.syncMode === 'full') hasFull = true;
+        else allowRelease = true;
+      }
+      document.getElementById('batchFree').hidden = !allowRelease || hasFull;
       label.textContent = `已选 ${state.selectedIds.size} 项 · ${formatBytes(totalSize)}`;
       bar.classList.remove('hidden');
       lucide.createIcons();
@@ -942,6 +947,7 @@
     }
 
     function batchFreeSelected() {
+      if (document.getElementById('batchFree').hidden) return;
       for (const id of state.selectedIds) {
         freeLocalSpace(id);
       }
@@ -985,6 +991,7 @@
     // 右侧属性与预览检视器 (Inspector)
     // ==========================================
     function availabilityControl(item) {
+      if (findItemAcrossRepos(item.id)?.repo.syncMode === 'full') return '';
       const directory = item.type === 'folder';
       const local = fullyLocal(item) || (directory && item.filesCount === 0);
       const selected = item.alwaysOffline ? 'pinned' : local ? 'offline' :
@@ -1242,10 +1249,11 @@
           state.activeDownloads[item.id] ? action('停止下载', 'square', `cancelDownload('${item.id}', event)`) : '',
           item.alwaysOffline ? '' : action('离线', 'download', `setEntryAvailability('${item.id}', 'offline')`),
           action(pinActionLabel(item), 'pin', `toggleAlwaysOffline('${item.id}')`),
-          action('释放本地空间', 'cloud-off', `setEntryAvailability('${item.id}', 'online')`),
+          repo.syncMode === 'full' ? '' : action('释放本地空间', 'cloud-off', `setEntryAvailability('${item.id}', 'online')`),
         ].join(''),
-        !item.receiving && (item.type === 'file' || item.filesCount) ?
-          action('在所有设备中删除', 'trash-2', `openDelete('${item.id}')`) : '',
+        !item.receiving ?
+          action('在所有设备中删除', 'trash-2',
+            state.selectedIds.has(item.id) && state.selectedIds.size > 1 ? 'openDelete()' : `openDelete('${item.id}')`) : '',
       ].filter(Boolean).join('<hr class="my-1 border-slate-200 dark:border-slate-700">');
       menu.classList.remove('hidden');
       document.getElementById('menuShade').hidden = !state.android;

@@ -1129,15 +1129,20 @@ async fn card_thumbnail(
     id: String,
     path: String,
 ) -> Result<Response, String> {
-    if let Ok(local) = local_file(&desktop, &id, &path).await
-        && let Some(bytes) =
-            async_runtime::spawn_blocking(move || rustsync::browser_thumbnail(&local))
-                .await
-                .map_err(message)?
-    {
-        return Ok(Response::new(bytes));
+    // A mounted Explorer path may hydrate an online-only body on open.
+    // Use the validated working copy only when there is no cached preview.
+    if let Ok(preview) = cached_preview(&desktop, &id, &path).await {
+        return Ok(preview);
     }
-    cached_preview(&desktop, &id, &path).await
+    let repo = desktop.repository(&id).await?;
+    async_runtime::spawn_blocking(move || {
+        let local = repo.folder.local_path(&path).map_err(message)?;
+        rustsync::browser_thumbnail(&local)
+            .map(Response::new)
+            .ok_or_else(|| "本机没有可用的缩略图".to_owned())
+    })
+    .await
+    .map_err(message)?
 }
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
@@ -1327,6 +1332,11 @@ async fn apply_availability(
     availability: Availability,
     defer_downloads: Option<bool>,
 ) -> Result<(), String> {
+    if availability == Availability::Online
+        && repo.folder.sync_mode().map_err(message)? == SyncMode::Full
+    {
+        return Err("全量同步不能释放本机副本".into());
+    }
     // Keep the snapshot, releases and policy change together so sync cannot
     // re-fetch earlier files using the old pin policy. Match rebuild lock order.
     let _sync = if availability == Availability::Online {
@@ -1799,17 +1809,23 @@ async fn save_storage_options(
 async fn delete_everywhere(
     desktop: State<'_, Desktop>,
     id: String,
-    path: String,
+    paths: std::collections::BTreeSet<String>,
     expected: BTreeMap<String, String>,
+    revision: String,
 ) -> Result<(), String> {
     let repo = desktop.repository(&id).await?;
     let _sync = repo.mutation_guard().await?;
     #[cfg(windows)]
     let _projection = repo.cloud.gate.lock().await;
-    repo.folder
-        .delete_everywhere(&path, &expected)
-        .await
-        .map_err(message)
+    let repository = repo.clone();
+    async_runtime::spawn_blocking(move || {
+        repository
+            .folder
+            .delete_selection(&paths, &expected, &revision)
+    })
+    .await
+    .map_err(message)?
+    .map_err(message)
 }
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
@@ -2437,6 +2453,7 @@ fn check_folder_release(partial: bool) {
         let invitation = fa.share_code(ShareCodeKind::Temporary).await.unwrap();
         Box::pin(fb.sync(&invitation, true, false)).await.unwrap();
         // The inherited pin has not downloaded c yet when the user releases docs.
+        fb.set_sync_mode(SyncMode::Selective).unwrap();
         fb.release("docs/c").await.unwrap();
         fb.set_policy("docs", Availability::Pinned).unwrap();
         let pairing = fb.repository_pairing().unwrap().unwrap();

@@ -524,7 +524,7 @@ body.android {
   .android #floatingActionBar:not(.hidden) {
     width: calc(100% - 1.5rem); bottom: calc(3.5rem + env(safe-area-inset-bottom));
     border-radius: 1rem; padding: .5rem .75rem; gap: .25rem;
-    display: grid; grid-template-columns: repeat(3, 1fr); justify-items: center;
+    display: grid; grid-template-columns: repeat(4, 1fr); justify-items: center;
   }
   .android #floatingActionBar > div { display: none; }
   .android #selectedStatsText { grid-column: 1 / -1; line-height: 2rem; }
@@ -660,3 +660,7 @@ body.android {
 .directory-picker [role=status]:empty { display: none; }
 .directory-picker button:disabled { @apply cursor-not-allowed opacity-50; }
 #forgetPeerDialog form button[autofocus] { @apply bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200; }
+
+#deleteTarget, #deleteBackup { white-space: pre-wrap; max-height: 28dvh; overflow: auto; }
+#floatingActionBar { width: max-content; max-width: 96vw; flex-wrap: wrap; }
+#floatingActionBar button[hidden] { display: none; }

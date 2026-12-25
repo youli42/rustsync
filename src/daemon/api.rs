@@ -500,8 +500,9 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
             Box::pin(delete_everywhere(
                 State(d),
                 arg!("id"),
-                arg!("path"),
-                arg!("expected")
+                arg!("paths"),
+                arg!("expected"),
+                arg!("revision")
             ))
             .await?
         ),

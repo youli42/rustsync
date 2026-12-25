@@ -207,6 +207,19 @@ impl Connection {
         };
         let pinned = state.PinState == CF_PIN_STATE_PINNED;
         if state.PinState == CF_PIN_STATE_UNPINNED {
+            // A full replica must reject Explorer dehydration, including
+            // partial placeholders during a transition from selective mode.
+            if repo.folder.sync_mode().map_err(message)? == rustsync::SyncMode::Full {
+                pin(
+                    h.0,
+                    if file.pinned {
+                        CF_PIN_STATE_PINNED
+                    } else {
+                        CF_PIN_STATE_UNSPECIFIED
+                    },
+                )?;
+                return Err("全量同步不能释放本机副本".into());
+            }
             drop(h);
             // Windows only requests release. Reuse the same last-copy and
             // concurrent-edit checks as an explicit release from RustSync.
