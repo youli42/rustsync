@@ -101,6 +101,10 @@ fn one_shot_commands_use_the_selected_repository_and_check_last_copy() {
     assert!(run(&["list", "b"], None).contains("not-downloaded\t7\tdoc"));
     run(&["get", "b", "doc"], None);
     assert_eq!(fs::read(root.join("b/doc")).unwrap(), b"example");
+    let denied = cli(&["release", "b", "doc"], None);
+    assert!(!denied.status.success());
+    assert_eq!(fs::read(root.join("b/doc")).unwrap(), b"example");
+    run(&["sync", "b", "--selective", "--index-only"], None);
     run(&["release", "b", "doc"], None);
     assert!(!root.join("b/doc").exists());
     run(&["get", "b", "doc"], None);

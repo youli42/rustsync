@@ -114,7 +114,9 @@ async fn one_listener_serves_multiple_folders_and_replicates_later_changes_on_di
         "added after joining"
     );
 
-    replica.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
+    replica
+        .set_sync_mode(rustsync::SyncMode::Selective)
+        .unwrap();
     assert!(replica.release("nested/second.txt").await.unwrap() > 0);
     replica.sync(&pairing, true, false).await.unwrap();
     assert!(!target.join("nested").join("second.txt").exists());
@@ -416,7 +418,9 @@ async fn member_changes_are_published_and_the_source_can_offload_and_restore_a_v
             .unwrap()
             .is_empty()
     );
-    replica.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
+    replica
+        .set_sync_mode(rustsync::SyncMode::Selective)
+        .unwrap();
     assert!(replica.release("Photos/photo.png").await.is_err());
 
     share.set_policy("Photos", Availability::Pinned).unwrap();
@@ -492,7 +496,9 @@ async fn source_can_offload_to_an_outbound_only_replica_and_restore_over_the_sam
     );
     assert!(cache.is_file());
     assert!(!source.join("report.txt").exists());
-    replica.set_sync_mode(rustsync::SyncMode::Selective).unwrap();
+    replica
+        .set_sync_mode(rustsync::SyncMode::Selective)
+        .unwrap();
     assert!(replica.release("report.txt").await.is_err());
 
     assert_eq!(

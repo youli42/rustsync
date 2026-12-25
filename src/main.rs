@@ -48,6 +48,9 @@ enum Command {
         /// Refresh metadata only, without publishing local edits or downloading files.
         #[arg(long)]
         index_only: bool,
+        /// Persist on-demand sync for this repository, allowing local release.
+        #[arg(long)]
+        selective: bool,
     },
     /// 只读巡检分块与所有版本，修复需要显式指定一个来源。
     Audit {
@@ -190,6 +193,7 @@ async fn run() -> Result<()> {
             directory,
             join: joining,
             index_only,
+            selective,
         } => {
             let (folder, pairing) = if joining {
                 let folder = FolderReplica::open(&receiver, &directory)?;
@@ -199,6 +203,9 @@ async fn run() -> Result<()> {
             } else {
                 existing(&receiver, &directory)?
             };
+            if selective {
+                folder.set_sync_mode(rustsync::SyncMode::Selective)?;
+            }
             if index_only {
                 folder.sync_index_only(&pairing).await?;
                 let index = folder.index()?.context("缺少本机索引")?;

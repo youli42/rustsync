@@ -38,6 +38,8 @@ async fn monitored_edits_deletes_and_renames_match_forced_reconciliation() -> Re
     assert_eq!((idle.files, idle.downloaded_bytes), (4, 0));
     fs::write(src.join("edit"), b"updated")?;
     fs::rename(src.join("old"), src.join("new"))?;
+    publisher.sync(&key, true, true).await?;
+    publisher.set_sync_mode(rustsync::SyncMode::Selective)?;
     fs::remove_file(src.join("remove"))?;
     publisher.sync(&key, true, true).await?;
     let changed = receiver
