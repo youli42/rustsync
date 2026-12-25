@@ -3,16 +3,17 @@ use fastcdc::v2020::StreamCDC;
 use std::io::Read;
 const K: usize = 1024;
 pub(crate) fn stream<R: Read>(reader: R, size: u64, legacy: bool) -> StreamCDC<R> {
-    let (min, avg) = if legacy {
-        (16, 64)
+    let (min, avg, max) = if legacy {
+        (16, 64, 256)
     } else {
         match size {
-            0..=131072 => (128, 192),
-            131073..=1048576 => (24, 96),
-            _ => (32, 128),
+            0..=131072 => (128, 192, 256),
+            // 中型文件保留 64 KiB 目标，抬高最短块以控制索引，限制局改的单块代价。
+            131073..=8_388_608 => (40, 64, 128),
+            _ => (32, 128, 256),
         }
     };
-    StreamCDC::new(reader, min * K, avg * K, 256 * K)
+    StreamCDC::new(reader, min * K, avg * K, max * K)
 }
 
 #[cfg(test)]
@@ -28,7 +29,9 @@ mod tests {
     }
     #[test]
     fn small_files_and_legacy_limits() {
-        for n in [1, 16384, 65536, 131071, 131072, 131073, 1048576, 2097152] {
+        for n in [
+            1, 16384, 65536, 131071, 131072, 131073, 1048576, 2097152, 8_388_608, 8_388_609,
+        ] {
             let mut data = vec![0; n];
             blake3::Hasher::new().finalize_xof().fill(&mut data);
             let plan = chunks(&data, false);
@@ -40,6 +43,32 @@ mod tests {
                 assert!(*len <= 256 * K && (*len >= 16 * K || i + 1 == plan.len()));
             }
         }
+    }
+    #[test]
+    fn medium_edits_cost_no_more_than_legacy() {
+        let mut bytes = [0usize; 2];
+        let mut refs = [0usize; 2];
+        for i in 0..4u64 {
+            let mut data = vec![0; 600 * K];
+            blake3::Hasher::new()
+                .update(&i.to_le_bytes())
+                .finalize_xof()
+                .fill(&mut data);
+            let before = [false, true].map(|legacy| chunks(&data, legacy));
+            for byte in &mut data[200 * K..200 * K + 4096] {
+                *byte ^= 1;
+            }
+            for (j, plan) in before.iter().enumerate() {
+                refs[j] += plan.len();
+                bytes[j] += chunks(&data, j == 1)
+                    .iter()
+                    .filter(|part| !plan.contains(part))
+                    .map(|p| p.1)
+                    .sum::<usize>();
+            }
+        }
+        assert!(bytes[0] <= bytes[1], "adaptive/legacy delta {bytes:?}");
+        assert!(refs[0] < refs[1], "adaptive/legacy refs {refs:?}");
     }
     #[test]
     #[ignore = "分块参数校准"]
