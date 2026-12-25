@@ -1,8 +1,11 @@
 [package]
 name = "rustsync-desktop"
-version = "0.1.11-dev.1"
+version = "0.1.11-dev.2"
 edition = "2024"
 rust-version = "1.92"
+
+[features]
+portable = []
 
 [lib]
 name = "rustsync_app"
