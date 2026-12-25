@@ -364,6 +364,13 @@
                 </span>
                 <button type="button" id="managePermission" class="settings-button" disabled>前往设置</button>
               </div>
+              <div class="settings-card">
+                <div class="setting-row">
+                  <span>失效的同步登记<small class="block">仅列出可访问、未运行且缺少仓库记录的目录。</small></span>
+                  <button type="button" id="checkStale" class="settings-button">检查失效登记</button>
+                </div>
+                <div id="staleRows" aria-live="polite"></div>
+              </div>
             </section>
             <section aria-labelledby="pluginHeading">
               <div class="settings-heading"><i data-lucide="puzzle" class="w-4 h-4"></i><h2 id="pluginHeading">插件管理</h2></div>

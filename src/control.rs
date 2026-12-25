@@ -84,6 +84,19 @@ impl Preferences {
         Some(settings)
     }
 
+    fn unregister(&mut self, id: &str) {
+        self.repositories.remove(id);
+        #[cfg(windows)]
+        {
+            self.hidden_roots.remove(id);
+            self.cloud_roots.remove(id);
+            self.mount_cleanup.remove(id);
+        }
+        self.services.remove(id);
+        self.plugins.overrides.remove(id);
+        self.paused.remove(id);
+    }
+
     fn retain_repositories(&mut self) {
         self.repositories.retain(|id, config| {
             Receiver::repository_id(&config.pairing).is_ok_and(|actual| actual == *id)
@@ -684,15 +697,23 @@ impl Desktop {
         {
             return Err("目录不能与资源管理器按需浏览目录重叠。".into());
         }
-        if config
+        if let Some(other) = config
             .repositories
             .values()
             .map(|entry| entry.directory.as_path())
             .chain(config.pending.values().map(|join| join.directory.as_path()))
-            .chain(config.removals.values().map(|job| job.config.directory.as_path()))
-            .any(|other| directory.starts_with(other) || other.starts_with(directory))
+            .chain(
+                config
+                    .removals
+                    .values()
+                    .map(|job| job.config.directory.as_path()),
+            )
+            .find(|other| directory.starts_with(other) || other.starts_with(directory))
         {
-            return Err("同步目录不能重叠，请选择其他目录。".into());
+            return Err(format!(
+                "同步目录不能重叠，请选择其他目录。冲突目录为「{}」。",
+                other.display()
+            ));
         }
         if self.settings_path.starts_with(directory) {
             return Err("同步目录不能包含应用数据目录。".into());
@@ -2093,16 +2114,7 @@ async fn remove_local(
         if let Some(job) = prefs.removals.get_mut(&id) {
             job.committed = true;
         }
-        prefs.repositories.remove(&id);
-        #[cfg(windows)]
-        {
-            prefs.hidden_roots.remove(&id);
-            prefs.cloud_roots.remove(&id);
-            prefs.mount_cleanup.remove(&id);
-        }
-        prefs.services.remove(&id);
-        prefs.plugins.overrides.remove(&id);
-        prefs.paused.remove(&id);
+        prefs.unregister(&id);
     }) {
         if let Some(job) = &staged {
             job.resolve()?;
@@ -2208,6 +2220,24 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, mut prefs: Preferences)
         if config.volume.verify(&config.directory, false).is_err() {
             issues.push(format!("仓库路径不可用 {}", config.directory.display()));
             continue;
+        }
+        #[cfg(target_os = "android")]
+        match FolderReplica::missing_membership(&config.directory) {
+            Ok(false) => {}
+            Ok(true) => {
+                issues.push(format!(
+                    "「{}」缺少仓库记录。可在「软件设置 → 存储权限」检查失效登记。",
+                    config.directory.display()
+                ));
+                continue;
+            }
+            Err(error) => {
+                issues.push(format!(
+                    "无法核验「{}」的仓库索引，已保留登记。{error}",
+                    config.directory.display()
+                ));
+                continue;
+            }
         }
         match FolderReplica::open(receiver, &config.directory).and_then(|folder| {
             if folder.repository_pairing()?.as_deref() != Some(&config.pairing) {

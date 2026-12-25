@@ -1185,6 +1185,7 @@ async function submitIpConnect() {
     toasts.success('已添加文件夹，设备上线后将自动同步');
   } catch (error) {
     if (requestConversion('receive', directory, error)) return;
+    if (state.android && await offerStaleRemoval(directory, error)) return;
     if (String(error).includes('仓库已添加')) { closeIpConnectModal(); await loadFolders(); }
     notices.error('添加文件夹失败', error, { blocking: true });
   } finally {
@@ -1502,6 +1503,56 @@ function confirmRemoval(title, paths, warning, action, run) {
   };
   dialog.showModal();
 }
+
+function askForgetStale([id, directory]) {
+  confirmRemoval('解除失效的同步登记？', [directory],
+    '此目录缺少原仓库记录。解除后将清除本机的旧同步配置和服务设置，保留现有文件，不影响其他设备。若准备恢复原仓库，请取消并先恢复备份。',
+    '解除登记', async () => {
+      await invoke('forget_stale', {id, directory, confirmed:true});
+      byId('staleRows').textContent = '';
+      toasts.success('已解除登记，请重新创建或加入同步文件夹。');
+    });
+}
+
+async function offerStaleRemoval(directory, error) {
+  if (!/同步目录不能重叠|共享文件夹已添加/.test(String(error?.message ?? error))) return false;
+  try {
+    const entries = await invoke('stale_folders');
+    const match = entries.find(([,path]) => path === directory);
+    if (!match) return false;
+    askForgetStale(match);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+byId('checkStale').onclick = async () => {
+  const button = byId('checkStale'), rows = byId('staleRows');
+  button.disabled = true;
+  rows.textContent = '';
+  try {
+    const entries = await invoke('stale_folders');
+    if (!entries.length) rows.textContent = '未发现可解除的失效登记。请确认存储权限和目录是否可用。';
+    for (const entry of entries) {
+      const row = document.createElement('div'), path = document.createElement('span');
+      row.className = 'setting-row';
+      path.className = 'break-all';
+      path.textContent = entry[1];
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'settings-button';
+      remove.textContent = '解除登记';
+      remove.onclick = () => askForgetStale(entry);
+      row.append(path, remove);
+      rows.append(row);
+    }
+  } catch (error) {
+    notices.error('检查失效登记失败', error);
+  } finally {
+    button.disabled = false;
+  }
+};
 
 function askDeleteRepository(repoId = state.activeRepoId) {
   closeRepoMenus();
@@ -2703,6 +2754,7 @@ byId('share-setup-form').addEventListener('submit', async (event) => {
     toasts.success('已创建同步文件夹');
   } catch (error) {
     if (requestConversion('create', directory, error)) return;
+    if (state.android && await offerStaleRemoval(directory, error)) return;
     if (String(error).includes('仓库已添加')) { setup.close(); await loadFolders(); }
     notices.error('创建同步文件夹失败', error, { blocking: true });
   } finally {

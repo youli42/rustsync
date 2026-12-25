@@ -103,6 +103,39 @@ pub struct FolderReplica {
 }
 
 impl FolderReplica {
+    /// Inspect a saved root without recreating missing metadata. Older clients
+    /// could leave an initialized but unpaired catalog after a failed restore.
+    pub fn missing_membership(directory: &Path) -> Result<bool> {
+        ensure!(
+            directory.canonicalize()? == directory && directory.is_dir(),
+            "目录已变化"
+        );
+        fs::read_dir(directory)?.next().transpose()?;
+        let state = directory.join(METADATA);
+        match fs::symlink_metadata(&state) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(e.into()),
+            Ok(meta) => ensure!(
+                meta.is_dir() && state.canonicalize()? == state,
+                "元数据路径异常"
+            ),
+        }
+        let index = state.join("index.sqlite3");
+        ensure!(
+            fs::symlink_metadata(&index)?.is_file() && index.canonicalize()? == index,
+            "索引路径异常"
+        );
+        let db = rusqlite::Connection::open_with_flags(
+            index,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(
+            db.query_row("SELECT NOT EXISTS(SELECT 1 FROM source)", [], |row| {
+                row.get(0)
+            })?,
+        )
+    }
+
     /// Validate the saved device membership before serving or opening files.
     /// Never initialize an empty repository as a side effect of restoring one.
     pub fn repository_pairing(&self) -> Result<Option<String>> {

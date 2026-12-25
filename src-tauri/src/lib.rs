@@ -212,6 +212,82 @@ async fn open_file(desktop: State<'_, Desktop>, id: String, path: String) -> Res
     open::that_detached(local).map_err(message)
 }
 
+// Caller holds folder_changes, including during the final confirmation check.
+#[cfg(any(target_os = "android", all(test, desktop)))]
+async fn stale_entries(desktop: &Desktop) -> Result<Vec<(String, PathBuf)>, String> {
+    if desktop.startup.borrow().is_none() {
+        return Err("正在恢复同步目录，请稍后重试。".into());
+    }
+    let candidates = {
+        let running = desktop.repositories.lock().await;
+        let prefs = desktop.preferences.lock().unwrap();
+        prefs
+            .repositories
+            .iter()
+            .filter(|(id, _)| {
+                !running.contains_key(*id)
+                    && !prefs.pending.contains_key(*id)
+                    && !prefs.removals.contains_key(*id)
+            })
+            .map(|(id, repo)| (id.clone(), repo.directory.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut result = Vec::new();
+    for (id, directory) in candidates {
+        #[cfg(target_os = "android")]
+        if !desktop
+            .storage
+            .can_restore(desktop.settings_path.parent().unwrap(), &directory)
+            .await
+        {
+            continue;
+        }
+        if matches!(FolderReplica::missing_membership(&directory), Ok(true)) {
+            result.push((id, directory));
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn stale_folders(desktop: State<'_, Desktop>) -> Result<Vec<(String, PathBuf)>, String> {
+    let _guard = desktop.folder_changes.lock().await;
+    stale_entries(&desktop).await
+}
+
+#[cfg(any(target_os = "android", all(test, desktop)))]
+async fn unregister_stale(
+    desktop: &Desktop,
+    id: String,
+    directory: PathBuf,
+    confirmed: bool,
+) -> Result<(), String> {
+    let _guard = desktop.folder_changes.lock().await;
+    if !confirmed
+        || !stale_entries(desktop)
+            .await?
+            .iter()
+            .any(|(key, path)| key == &id && path == &directory)
+    {
+        return Err("登记或目录状态已变化，请重新检查。".into());
+    }
+    desktop.save(|prefs| prefs.unregister(&id))?;
+    rustsync::plugin_io::revoke_repo(&id);
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn forget_stale(
+    desktop: State<'_, Desktop>,
+    id: String,
+    directory: PathBuf,
+    confirmed: bool,
+) -> Result<(), String> {
+    unregister_stale(&desktop, id, directory, confirmed).await
+}
+
 #[cfg(target_os = "android")]
 #[tauri::command]
 async fn storage_permission(
@@ -369,6 +445,10 @@ pub fn run() {
             list_folders,
             forget_peer,
             startup_issues,
+            #[cfg(target_os = "android")]
+            stale_folders,
+            #[cfg(target_os = "android")]
+            forget_stale,
             transfer_status,
             invitation_mode,
             set_sync_mode,
@@ -434,6 +514,87 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[test]
+    fn stale_registration_requires_confirmation_and_rechecks_membership() {
+        async_runtime::block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = tmp.path().join("device");
+            let device = Receiver::open_device(&state).unwrap();
+            let root = tmp.path().join("work");
+            fs::create_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            fs::write(root.join("file"), b"keep").unwrap();
+            let folder = FolderReplica::open(&device, &root).unwrap();
+            let pairing = folder.create_repository().await.unwrap();
+            let id = Receiver::repository_id(&pairing).unwrap();
+            drop(folder);
+            let desktop = Desktop {
+                settings_path: state.join("desktop.json"),
+                preferences: Default::default(),
+                listener: Default::default(),
+                repositories: Default::default(),
+                folder_changes: Default::default(),
+                startup: tokio::sync::watch::channel(Some(Vec::new())).0,
+            };
+            desktop
+                .save(|p| {
+                    p.repositories.insert(
+                        id.clone(),
+                        RepositoryConfig {
+                            directory: root.clone(),
+                            pairing,
+                        },
+                    );
+                    p.paused.insert(id.clone());
+                })
+                .unwrap();
+            assert!(stale_entries(&desktop).await.unwrap().is_empty());
+            let meta = root.join(".RustSync");
+            let backup = tmp.path().join("saved");
+            fs::rename(&meta, &backup).unwrap();
+            assert_eq!(
+                stale_entries(&desktop).await.unwrap(),
+                vec![(id.clone(), root.clone())]
+            );
+            assert!(!meta.exists());
+            assert!(
+                unregister_stale(&desktop, id.clone(), root.clone(), false)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                unregister_stale(&desktop, id.clone(), root.join("child"), true)
+                    .await
+                    .is_err()
+            );
+            fs::rename(&backup, &meta).unwrap();
+            assert!(
+                unregister_stale(&desktop, id.clone(), root.clone(), true)
+                    .await
+                    .is_err()
+            );
+            fs::rename(&meta, &backup).unwrap();
+            assert!(
+                FolderReplica::open(&device, &root)
+                    .unwrap()
+                    .repository_pairing()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(desktop.check_overlap(&root).is_err());
+            unregister_stale(&desktop, id.clone(), root.clone(), true)
+                .await
+                .unwrap();
+            assert!(desktop.check_overlap(&root).is_ok());
+            let prefs: Preferences =
+                serde_json::from_slice(&fs::read(&desktop.settings_path).unwrap()).unwrap();
+            assert!(!prefs.repositories.contains_key(&id) && !prefs.paused.contains(&id));
+            assert_eq!(fs::read(root.join("file")).unwrap(), b"keep");
+            assert!(meta.exists());
+        });
+    }
 
     #[cfg(desktop)]
     #[test]

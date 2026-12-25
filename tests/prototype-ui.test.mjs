@@ -2615,3 +2615,25 @@ test('全量模式隐藏仓库、行、菜单、多选和自动释放操作，�
   await ui.openRepoSettings(ui.state.activeRepoId);
   assert.equal(ui.byId('autoReleaseRow').hidden, true);
 });
+test('Android 失效登记只在确认后解除，不自动创建或删除文件', async () => {
+  const ui = desktop([]);
+  ui.state.android = true;
+  const el = ui.byId, dir = '/storage/emulated/0/Documents/test';
+  const calls = [];
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (cmd,args) => {
+    if (cmd === 'start_share') { calls.push(cmd); throw Error('同步目录不能重叠，请选择其他目录。'); }
+    if (cmd === 'stale_folders') return [['old',dir]];
+    if (cmd === 'forget_stale') {calls.push(args); return;}
+    return invoke(cmd,args);
+  };
+  el('newRepoPathInput').value = dir;
+  const submit = () => el('share-setup-form').listeners.submit({preventDefault(){}});
+  await submit();
+  assert.equal(el('removalPaths').textContent,dir);
+  el('removalCancel').onclick();
+  assert.deepEqual(calls,['start_share']);
+  await submit();
+  await el('removalConfirm').onclick();
+  assert.equal(JSON.stringify(calls),JSON.stringify(['start_share','start_share',{id:'old',directory:dir,confirmed:true}]));
+});
