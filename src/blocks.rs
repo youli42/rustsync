@@ -564,6 +564,24 @@ pub(crate) fn preserve_before_replace(state: &Path, path: &str, next: Option<&st
     Ok(())
 }
 
+// 仅移除指向已消失工作文件的当前记录。历史、快照与归档正文均保留。
+pub(crate) fn forget_missing_heads(state: &Path, entries: &[FileEntry]) -> Result<()> {
+    if !state.join("blocks.sqlite3").is_file() {
+        return Ok(());
+    }
+    let mut db = open(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for entry in entries {
+        tx.execute(
+            "DELETE FROM versions WHERE current=1 AND path=?1 AND hash=?2
+            AND id IN (SELECT version FROM plain_versions WHERE name IS NULL)",
+            params![entry.path, entry.hash],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn forget(state: &Path, path: &str, retain: Option<u32>) -> Result<()> {
     if !state.join("blocks.sqlite3").is_file() {
         return Ok(());

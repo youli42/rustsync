@@ -86,6 +86,36 @@ fn object(_: &Dir, _: &str, _: bool) -> Option<String> {
     None
 }
 
+// 手动下载到下一轮扫描之间也可能发生改名或删除，只更新这一条基线。
+pub(super) fn remember_download(cat: &Catalog, root: &Dir, entry: &FileEntry) -> Result<()> {
+    if cat.sync_mode()? != SyncMode::Full || cat.storage_config()?.kind != Some(StorageKind::Files)
+    {
+        return Ok(());
+    }
+    let Some(mut prior) = baseline(cat)? else {
+        return Ok(());
+    };
+    if object(root, "", true).as_ref() != Some(&prior.root) {
+        return Ok(());
+    }
+    let view = cat.member_view()?;
+    if let Some(change) = view.pending.get(&entry.path)
+        && change.file.as_ref().is_some_and(|f| f.hash == entry.hash)
+        && let Some(id) = object(root, &entry.path, false)
+    {
+        prior.paths.insert(
+            entry.path.clone(),
+            Observed {
+                object: id,
+                version: hex(change.fingerprint()),
+                family: Some(hex(change.identity())),
+            },
+        );
+        cat.remember_working_copy(&serde_json::to_string(&prior)?)?;
+    }
+    Ok(())
+}
+
 fn hex(id: [u8; 32]) -> String {
     blake3::Hash::from_bytes(id).to_string()
 }
@@ -199,6 +229,7 @@ pub(super) struct Plan {
     pub moves: BTreeMap<String, String>,
     checks: BTreeMap<String, (String, bool)>,
     deleted: Vec<FileEntry>,
+    online: Vec<FileEntry>,
     baseline: Option<Baseline>,
 }
 
@@ -214,10 +245,32 @@ impl Plan {
     ) -> Result<Self> {
         let mut plan = Self::default();
         let saved = cat.load_storage()?;
-        if cat.sync_mode()? != SyncMode::Full
-            || saved.kind == Some(StorageKind::Blocks)
-            || saved.rebuilding.is_some()
-        {
+        if saved.kind == Some(StorageKind::Blocks) || saved.rebuilding.is_some() {
+            return Ok(plan);
+        }
+        if cat.sync_mode()? == SyncMode::Selective {
+            // 按需模式没有全量改名基线，只处理确实下载过且本次完整扫描确认缺失的文件。
+            if complete && saved.kind == Some(StorageKind::Files) {
+                let Some(id) = object(root, "", true) else {
+                    return Ok(plan);
+                };
+                let prior = Baseline {
+                    root: id,
+                    paths: BTreeMap::new(),
+                };
+                let local = folder.local_index.lock().unwrap();
+                for (path, hash) in cat.resident_files()? {
+                    if !local.contains_key(&path)
+                        && !saved.should_release(&path)
+                        && let Some(file) = view.pending.get(&path).and_then(|c| c.file.as_ref())
+                        && hash == file.hash
+                        && absent(root, &path, &prior)?
+                    {
+                        plan.online.push(file.clone());
+                    }
+                }
+                plan.baseline = Some(prior);
+            }
             return Ok(plan);
         }
         let Some(prior) = baseline(cat)? else {
@@ -301,6 +354,22 @@ impl Plan {
                 }
                 plan.moves.insert(to.clone(), path.clone());
                 plan.checks.insert(to, (id, directory));
+            } else if saved.kind == Some(StorageKind::Files) {
+                ensure!(complete, "本地目录扫描不完整，已暂停处理缺失文件");
+                if let Some(file) = file {
+                    plan.online.push(file.clone());
+                    continue;
+                }
+                // 不能用父目录的删除覆盖仍在线的子文件。
+                let prefix = format!("{path}/");
+                if view
+                    .pending
+                    .range(prefix.clone()..)
+                    .take_while(|(p, _)| p.starts_with(&prefix))
+                    .any(|(_, change)| change.file.is_some())
+                {
+                    continue;
+                }
             } else if let Some(file) = file {
                 plan.deleted.push(file.clone());
             }
@@ -409,6 +478,19 @@ impl Plan {
             }
         }
         Ok(())
+    }
+
+    pub fn apply_local_removals(&self, cat: &mut Catalog, root: &Dir, state: &Path) -> Result<()> {
+        if self.online.is_empty() {
+            return Ok(());
+        }
+        let prior = self.baseline.as_ref().context("缺少目录基线")?;
+        ensure!(
+            object(root, "", true).as_ref() == Some(&prior.root),
+            "工作目录已变化"
+        );
+        cat.mark_missing_online(&self.online, |path| absent(root, path, prior))?;
+        crate::blocks::forget_missing_heads(state, &self.online)
     }
 
     pub fn verify(&self, root: &Dir) -> Result<()> {

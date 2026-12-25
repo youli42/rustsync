@@ -109,20 +109,16 @@ async fn full_sync_external_changes_and_history_on_both_peers() -> Result<()> {
     sync(&fa, &key).await?;
     for f in [&fa, &fb] {
         let dir = &f.directory;
-        for p in ["remove", "old", "blank", "same"] {
+        for p in ["old", "blank", "same"] {
             assert!(!dir.join(p).exists(), "{dir:?}/{p}");
         }
         assert!(dir.join("empty").is_dir() && dir.join("new/sub/empty").is_dir());
         assert_eq!(fs::read(dir.join("new/sub/doc"))?, b"v3");
         assert_eq!(fs::read(dir.join("renamed"))?, b"v2");
-        assert_eq!(f.index()?.unwrap().files.len(), 2);
+        assert_eq!(f.index()?.unwrap().files.len(), 3);
         history(f, "new/sub/doc", &["v2", "v1"])?;
         history(f, "renamed", &["unrelated"])?;
-        assert!(
-            fs::read_dir(dir.join(".RustSync/backup"))?
-                .filter_map(Result::ok)
-                .any(|e| fs::read(e.path()).is_ok_and(|bytes| bytes == b"deleted"))
-        );
+        assert_eq!(dir.join("remove").exists(), dir == root);
     }
     fs::write(root.join("renamed"), "v4")?;
     fs::remove_dir(root.join("empty"))?;
@@ -139,9 +135,10 @@ async fn full_sync_external_changes_and_history_on_both_peers() -> Result<()> {
     sync(&fa, &key).await?;
     sync(&fb, &key).await?;
     sync(&fa, &key).await?;
-    for f in [&fa, &fb] {
-        assert_eq!(fs::read(f.directory.join("renamed"))?, b"concurrent");
-    }
+    assert!(!root.join("renamed").exists());
+    assert_eq!(fs::read(other.join("renamed"))?, b"concurrent");
+    fa.download_for_user("renamed", true).await?;
+    assert_eq!(fs::read(root.join("renamed"))?, b"concurrent");
     // Releasing a resident file must never be treated as an external delete.
     let db = rusqlite::Connection::open(other.join(".RustSync/index.sqlite3"))?;
     db.execute_batch(
@@ -277,6 +274,8 @@ async fn selective_and_online_only_missing_files_cannot_delete_remote_data() -> 
     assert_eq!(f.index()?.unwrap().files.len(), 1);
     f.set_sync_mode(SyncMode::Full)?;
     sync(&f, &key).await?;
+    assert!(!path.exists());
+    f.download_for_user("local", true).await?;
     assert_eq!(fs::read(&path)?, b"safe");
     f.set_policy("local", Availability::Online)?;
     fs::remove_file(&path)?;
@@ -407,7 +406,10 @@ async fn copied_rename_reuses_bytes_without_joining_histories() -> Result<()> {
     sync(&pc, &key).await?;
     assert_eq!(before(), baseline);
     for f in [&pc, &phone] {
-        assert!(!f.directory.join("old").exists());
+        assert_eq!(
+            f.directory.join("old").exists(),
+            f.directory == pc.directory
+        );
         assert!(!f.directory.join("new").exists());
         for path in ["moved", "other"] {
             assert_eq!(fs::read(f.directory.join(path))?, b"second");
@@ -462,5 +464,55 @@ async fn selective_external_rename_keeps_old_version_without_network_fetch() -> 
             assert_eq!(fs::read(f.directory.join(path))?, b"same");
         }
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explorer_removal_stays_online_until_requested() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, source) = device(tmp.path(), "source")?;
+    let (b, local) = device(tmp.path(), "local")?;
+    let addr = "127.0.0.1:0".parse()?;
+    let _an = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    fs::create_dir_all(source.directory.join("dir"))?;
+    for p in ["doc", "same", "dir/child"] {
+        fs::write(source.directory.join(p), "original")?;
+    }
+    let key = source.create_repository().await?;
+    let _sa = source.serve();
+    sync(&local, &source.share_code(ShareCodeKind::Permanent).await?).await?;
+    let _sb = local.serve();
+    sync(&source, &key).await?;
+    local.pin_paths(vec!["doc".into()])?;
+    let path = local.directory.join("doc");
+    let before = b.transfer_status().received_bytes;
+    fs::remove_file(&path)?;
+    fs::remove_dir_all(local.directory.join("dir"))?;
+    sync(&local, &key).await?;
+    sync(&source, &key).await?;
+    for p in ["doc", "dir/child"] {
+        assert_eq!(fs::read(source.directory.join(p))?, b"original");
+        assert!(!local.directory.join(p).exists());
+    }
+    assert_eq!(fs::read(local.directory.join("same"))?, b"original");
+    fs::write(source.directory.join("doc"), "updated")?;
+    sync(&source, &key).await?;
+    local.sync(&key, true, true).await?;
+    assert_eq!(b.transfer_status().received_bytes, before);
+    let (_, reopened) = device(tmp.path(), "local")?;
+    sync(&reopened, &key).await?;
+    let idx = reopened.index()?.unwrap();
+    let doc = idx.files.iter().find(|f| f.path == "doc").unwrap();
+    assert!(!doc.local && !doc.pinned && !path.exists());
+    assert_eq!(blocks::verify(&reopened.directory)?.damaged, 0);
+    reopened.download_for_user("doc", true).await?;
+    assert_eq!(fs::read(&path)?, b"updated");
+    fs::remove_file(&path)?;
+    sync(&reopened, &key).await?;
+    assert!(!path.exists());
+    fs::write(&path, "updated")?;
+    sync(&reopened, &key).await?;
+    assert_eq!(fs::read(&path)?, b"updated");
     Ok(())
 }

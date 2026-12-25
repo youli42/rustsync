@@ -43,7 +43,27 @@ async fn monitored_edits_deletes_and_renames_match_forced_reconciliation() -> Re
     let changed = receiver
         .sync_with_local_scan(&key, true, false, false)
         .await?;
-    assert_eq!(changed.files, 3);
+    assert_eq!(changed.files, 4);
+    assert!(!src.join("remove").exists());
+    assert!(
+        receiver
+            .index()?
+            .unwrap()
+            .files
+            .iter()
+            .any(|f| f.path == "remove" && f.local)
+    );
+    // 资源管理器只释放本机副本，显式删除共享文件仍应进入对端增量队列。
+    publisher
+        .delete_everywhere(
+            "remove",
+            &[("remove".into(), blake3::hash(b"remove").to_string())].into(),
+        )
+        .await?;
+    let deleted = receiver
+        .sync_with_local_scan(&key, true, false, false)
+        .await?;
+    assert_eq!(deleted.files, 3);
     let heads = || -> Result<Vec<(String, String)>> {
         let versions = rusqlite::Connection::open(dst.join(".RustSync/blocks.sqlite3"))?;
         Ok(versions

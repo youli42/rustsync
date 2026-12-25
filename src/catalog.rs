@@ -2193,6 +2193,36 @@ impl Catalog {
         Ok(())
     }
 
+    // 外部删除只改变本机意愿，不发送墓碑，不清理尚可恢复的缓存或远端副本。
+    pub(crate) fn mark_missing_online(
+        &mut self,
+        files: &[FileEntry],
+        absent: impl Fn(&str) -> Result<bool>,
+    ) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let original = read_storage(&tx)?;
+        let mut saved = original.clone();
+        for file in files {
+            let (_, current) = lookup(&tx, &file.path)?;
+            ensure!(
+                current.hash == file.hash && absent(&file.path)?,
+                "文件已变化，请重新同步"
+            );
+            saved
+                .policies
+                .insert(file.path.clone(), crate::Availability::Online);
+            tx.execute(
+                "INSERT OR IGNORE INTO released_files VALUES (?1, ?2)",
+                params![file.path, file.hash],
+            )?;
+        }
+        settings::write(&tx, &original, &saved)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// A file contributed here has the same retention policy as a manual download.
     pub fn accept_local_copies(&mut self, files: &[FileEntry]) -> Result<()> {
         use crate::storage::Availability;

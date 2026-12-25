@@ -782,6 +782,7 @@ impl FolderReplica {
         } else {
             self.index_local(std::slice::from_ref(&entry)).await?;
         }
+        external::remember_download(&catalog, &root, &entry)?;
         if keep {
             self.keep_download(path)?;
         } else {
@@ -900,7 +901,7 @@ impl FolderReplica {
         } else {
             None
         };
-        let catalog = Catalog::open(&self.receiver.state)?;
+        let mut catalog = Catalog::open(&self.receiver.state)?;
         let Some(replica) = catalog.replica(peer)? else {
             return Ok(false);
         };
@@ -1014,6 +1015,7 @@ impl FolderReplica {
             let dirs = directories(&root)?.into_iter().collect();
             let plan =
                 external::Plan::prepare(self, &catalog, &view, &root, &dirs, &mut edits, complete)?;
+            plan.apply_local_removals(&mut catalog, &root, &state)?;
             for path in &plan.removed {
                 view.pending.remove(path);
             }
