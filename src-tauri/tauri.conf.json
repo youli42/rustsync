@@ -1,6 +1,6 @@
 {
   "productName": "RustSync",
-  "version": "0.1.11-dev.3",
+  "version": "0.1.11",
   "identifier": "org.rustsync.desktop",
   "build": { "frontendDist": "../desktop-ui" },
   "app": {
