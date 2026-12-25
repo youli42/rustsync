@@ -1334,6 +1334,34 @@ impl FolderReplica {
                 .any(|p| !relative_paths.contains(p.as_str()))
         {
             external::follow_history(self, &catalog, &manifest)?;
+            if config.kind == Some(StorageKind::Files) && config.rebuilding.is_none() {
+                // 删除旧路径之前保留同内容新路径所需的正文，不合并两者的版本链。
+                let removed: BTreeSet<_> = manifest
+                    .iter()
+                    .filter(|(path, _)| !relative_paths.contains(path.as_str()))
+                    .map(|(_, hash)| hash)
+                    .collect();
+                let saved = catalog.load_storage()?;
+                for entry in &entries {
+                    if !removed.contains(&entry.hash)
+                        || manifest.contains_key(&entry.path)
+                        || saved.should_release(&entry.path)
+                        || (mode == SyncMode::Selective
+                            && saved.policy(&entry.path) != Some(Availability::Pinned))
+                        || !root
+                            .symlink_metadata(&entry.path)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    {
+                        continue;
+                    }
+                    let cache = self.receiver.state.join("cache").join(&entry.hash);
+                    if !crate::catalog::body_is_valid(&cache, entry)?
+                        && let Some(staged) = catalog.stage_matching_body(entry)?
+                    {
+                        staged.persist(cache)?;
+                    }
+                }
+            }
         }
         for (path, previous) in &manifest {
             if relative_paths.contains(path.as_str()) {

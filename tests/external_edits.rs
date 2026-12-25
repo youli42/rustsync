@@ -369,3 +369,98 @@ async fn replaced_parent_is_not_evidence_of_a_mass_deletion() -> Result<()> {
     assert_eq!(f.index()?.unwrap().files.len(), 1);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copied_rename_reuses_bytes_without_joining_histories() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, pc) = device(tmp.path(), "pc")?;
+    let (b, phone) = device(tmp.path(), "phone")?;
+    let addr = "127.0.0.1:0".parse()?;
+    let _an = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    fs::write(pc.directory.join("old"), "first")?;
+    let key = pc.create_repository().await?;
+    let _sa = pc.serve();
+    sync(&phone, &pc.share_code(ShareCodeKind::Permanent).await?).await?;
+    let _sb = phone.serve();
+    fs::write(pc.directory.join("old"), "second")?;
+    sync(&pc, &key).await?;
+    sync(&phone, &key).await?;
+    let before = || {
+        (
+            a.transfer_status().received_bytes,
+            b.transfer_status().received_bytes,
+        )
+    };
+    let baseline = before();
+    let root = &phone.directory;
+    fs::copy(root.join("old"), root.join("new"))?;
+    fs::remove_file(root.join("old"))?;
+    sync(&phone, &key).await?;
+    sync(&pc, &key).await?;
+    // 同内容副本必须能独立改名，且不能继承旧路径的历史。
+    fs::copy(root.join("new"), root.join("other"))?;
+    sync(&phone, &key).await?;
+    sync(&pc, &key).await?;
+    fs::rename(root.join("new"), root.join("moved"))?;
+    sync(&phone, &key).await?;
+    sync(&pc, &key).await?;
+    assert_eq!(before(), baseline);
+    for f in [&pc, &phone] {
+        assert!(!f.directory.join("old").exists());
+        assert!(!f.directory.join("new").exists());
+        for path in ["moved", "other"] {
+            assert_eq!(fs::read(f.directory.join(path))?, b"second");
+            history(f, path, &[])?;
+        }
+        assert_eq!(blocks::verify(&f.directory)?.damaged, 0);
+    }
+    fs::write(root.join("other"), "independent")?;
+    sync(&phone, &key).await?;
+    sync(&pc, &key).await?;
+    for f in [&pc, &phone] {
+        assert_eq!(fs::read(f.directory.join("moved"))?, b"second");
+        assert_eq!(fs::read(f.directory.join("other"))?, b"independent");
+        history(f, "moved", &[])?;
+        history(f, "other", &["second"])?;
+        assert_eq!(blocks::verify(&f.directory)?.damaged, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selective_external_rename_keeps_old_version_without_network_fetch() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, pc) = device(tmp.path(), "pc")?;
+    let (b, phone) = device(tmp.path(), "phone")?;
+    let addr = "127.0.0.1:0".parse()?;
+    let _an = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    fs::write(pc.directory.join("old"), "same")?;
+    let key = pc.create_repository().await?;
+    let _sa = pc.serve();
+    sync(&phone, &pc.share_code(ShareCodeKind::Permanent).await?).await?;
+    let _sb = phone.serve();
+    sync(&pc, &key).await?;
+    phone.set_sync_mode(SyncMode::Selective)?;
+    let received = || {
+        (
+            a.transfer_status().received_bytes,
+            b.transfer_status().received_bytes,
+        )
+    };
+    let baseline = received();
+    fs::rename(phone.directory.join("old"), phone.directory.join("new"))?;
+    sync(&phone, &key).await?;
+    sync(&pc, &key).await?;
+    assert!(!phone.directory.join("old").exists());
+    assert_eq!(blocks::verify(&phone.directory)?.damaged, 0);
+    assert_eq!(phone.download("old").await?, 0);
+    assert_eq!(received(), baseline);
+    for f in [&pc, &phone] {
+        for path in ["old", "new"] {
+            assert_eq!(fs::read(f.directory.join(path))?, b"same");
+        }
+    }
+    Ok(())
+}

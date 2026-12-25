@@ -1597,9 +1597,14 @@ impl Receiver {
         }
 
         let _file = crate::measure::start("file").bytes(entry.size);
-        let (body, received) = self
-            .fetch_with_mode(catalog, peer, entry, allow_parts)
-            .await?;
+        let (body, received) = if catalog.storage_config()?.kind == Some(StorageKind::Files)
+            && let Some(local) = catalog.stage_matching_body(entry)?
+        {
+            (local, 0)
+        } else {
+            self.fetch_with_mode(catalog, peer, entry, allow_parts)
+                .await?
+        };
         let path = catalog
             .materialize(peer, entry, &self.state, Some(body))?
             .context("downloaded file was not saved to the cache")?;

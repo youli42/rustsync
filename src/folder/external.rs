@@ -331,8 +331,38 @@ impl Plan {
         let root = Dir::open_ambient_dir(&folder.directory, ambient_authority())?;
         let destinations: BTreeMap<_, _> = self.moves.iter().map(|(to, from)| (from, to)).collect();
         let mut db = crate::blocks::open(state)?;
+        // 新路径尚未登记为本地副本。只借用经校验的正文，绝不据此迁移文件身份。
+        let mut candidates = BTreeMap::new();
+        for entry in edits.values().flatten() {
+            candidates
+                .entry(&entry.hash)
+                .or_insert_with(Vec::new)
+                .push(&entry.path);
+        }
+        let scanned_body = |old: &FileEntry| -> Result<Option<File>> {
+            for path in candidates.get(&old.hash).into_iter().flatten() {
+                if let Some(file) = crate::catalog::working_body(state, path, &old.hash, old.size)?
+                {
+                    return Ok(Some(file));
+                }
+            }
+            Ok(None)
+        };
+        let selective = catalog.sync_mode()? == SyncMode::Selective;
         for old in entries {
             let Some(edit) = edits.get(&old.path) else {
+                // 按需同步不能把缺失当作删除。保留旧版本，但不恢复旧路径。
+                if selective
+                    && history
+                    && candidates.contains_key(&old.hash)
+                    && catalog.is_resident(old)?
+                    && root
+                        .symlink_metadata(&old.path)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    && let Some(body) = scanned_body(old)?
+                {
+                    crate::blocks::recover_plain(&mut db, old, body, true)?;
+                }
                 continue;
             };
             let next = destinations.get(&old.path).copied().unwrap_or(&old.path);
@@ -349,6 +379,8 @@ impl Plan {
             let body = if let Some(file) =
                 crate::catalog::local_body(state, old, Some(StorageKind::Files))?
             {
+                file
+            } else if let Some(file) = scanned_body(old)? {
                 file
             } else if let Some(file) = catalog.matching_working_body(old)? {
                 file

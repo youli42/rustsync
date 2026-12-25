@@ -2111,6 +2111,17 @@ impl Catalog {
         Ok(None)
     }
 
+    pub(crate) fn stage_matching_body(&self, entry: &FileEntry) -> Result<Option<NamedTempFile>> {
+        let Some(file) = self.matching_working_body(entry)? else {
+            return Ok(None);
+        };
+        let cache = self.1.join("cache");
+        std::fs::create_dir_all(&cache)?;
+        let mut staged = NamedTempFile::new_in(cache)?;
+        crate::blocks::copy_checked(file, staged.as_file_mut(), &entry.hash, entry.size)?;
+        Ok(Some(staged))
+    }
+
     pub fn resident_files(&self) -> Result<BTreeMap<String, String>> {
         let mut query = self.0.prepare(
             "SELECT path, hash FROM materialized_files AS m WHERE NOT EXISTS
