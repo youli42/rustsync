@@ -1185,7 +1185,7 @@ async function submitIpConnect() {
     toasts.success('已添加文件夹，设备上线后将自动同步');
   } catch (error) {
     if (requestConversion('receive', directory, error)) return;
-    if (state.android && await offerStaleRemoval(directory, error)) return;
+    if (await offerStaleRemoval(directory, error)) return;
     if (String(error).includes('仓库已添加')) { closeIpConnectModal(); await loadFolders(); }
     notices.error('添加文件夹失败', error, { blocking: true });
   } finally {
@@ -1506,10 +1506,11 @@ function confirmRemoval(title, paths, warning, action, run) {
 
 function askForgetStale([id, directory]) {
   confirmRemoval('解除失效的同步登记？', [directory],
-    '此目录缺少原仓库记录。解除后将清除本机的旧同步配置和服务设置，保留现有文件，不影响其他设备。若准备恢复原仓库，请取消并先恢复备份。',
+    '此目录缺少原仓库记录。解除后将清除本机的旧同步配置和服务设置，保留现有文件，不影响其他设备。若准备恢复原仓库，请取消并先恢复备份。' + (windowsStorage ? '资源管理器中的旧导航项请在导航栏设置中单独核对。' : ''),
     '解除登记', async () => {
       await invoke('forget_stale', {id, directory, confirmed:true});
       byId('staleRows').textContent = '';
+      if (windowsStorage && state.settingsScope === 'app') void loadNavigation();
       toasts.success('已解除登记，请重新创建或加入同步文件夹。');
     });
 }
@@ -1518,7 +1519,10 @@ async function offerStaleRemoval(directory, error) {
   if (!/同步目录不能重叠|共享文件夹已添加/.test(String(error?.message ?? error))) return false;
   try {
     const entries = await invoke('stale_folders');
-    const match = entries.find(([,path]) => path === directory);
+    // The daemon resolves relative names against its selected disk. Match
+    // only the exact root reported by the backend, never a basename alone.
+    const match = entries.find(([,path]) => path === directory ||
+      String(error?.message ?? error).endsWith('冲突目录为「' + path + '」。'));
     if (!match) return false;
     askForgetStale(match);
     return true;
@@ -2754,7 +2758,7 @@ byId('share-setup-form').addEventListener('submit', async (event) => {
     toasts.success('已创建同步文件夹');
   } catch (error) {
     if (requestConversion('create', directory, error)) return;
-    if (state.android && await offerStaleRemoval(directory, error)) return;
+    if (await offerStaleRemoval(directory, error)) return;
     if (String(error).includes('仓库已添加')) { setup.close(); await loadFolders(); }
     notices.error('创建同步文件夹失败', error, { blocking: true });
   } finally {

@@ -340,6 +340,7 @@
         <nav class="mobile-settings-nav" aria-label="设置分区">
           <div data-settings-scope="app" hidden>
             <button id="permissionJump" hidden data-on-click="jumpSettings('permissionHeading')">存储权限</button>
+            <button data-on-click="jumpSettings('registrationHeading')">同步登记</button>
             <button data-on-click="jumpSettings('networkSettingsHeading')">网络监听</button>
             <button id="navigationJump" hidden data-on-click="jumpSettings('navigationHeading')">资源管理器导航栏</button>
             <button data-on-click="jumpSettings('deviceHeading')">设备与连接</button>
@@ -364,6 +365,9 @@
                 </span>
                 <button type="button" id="managePermission" class="settings-button" disabled>前往设置</button>
               </div>
+            </section>
+            <section aria-labelledby="registrationHeading">
+              <h2 id="registrationHeading" class="settings-heading">同步登记</h2>
               <div class="settings-card">
                 <div class="setting-row">
                   <span>失效的同步登记<small class="block">仅列出可访问、未运行且缺少仓库记录的目录。</small></span>

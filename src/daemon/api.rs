@@ -542,6 +542,10 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
         "stop_share" => {
             json!(Box::pin(stop_share(State(d), arg!("id"), arg!("pendingOnly"))).await?)
         }
+        "stale_folders" => json!(stale_folders(State(d)).await?),
+        "forget_stale" => {
+            json!(forget_stale(State(d), arg!("id"), arg!("directory"), arg!("confirmed")).await?)
+        }
         "startup_issues" => json!(Box::pin(startup_issues(State(d))).await?),
         _ => return Err("未知操作".into()),
     };

@@ -212,82 +212,6 @@ async fn open_file(desktop: State<'_, Desktop>, id: String, path: String) -> Res
     open::that_detached(local).map_err(message)
 }
 
-// Caller holds folder_changes, including during the final confirmation check.
-#[cfg(any(target_os = "android", all(test, desktop)))]
-async fn stale_entries(desktop: &Desktop) -> Result<Vec<(String, PathBuf)>, String> {
-    if desktop.startup.borrow().is_none() {
-        return Err("正在恢复同步目录，请稍后重试。".into());
-    }
-    let candidates = {
-        let running = desktop.repositories.lock().await;
-        let prefs = desktop.preferences.lock().unwrap();
-        prefs
-            .repositories
-            .iter()
-            .filter(|(id, _)| {
-                !running.contains_key(*id)
-                    && !prefs.pending.contains_key(*id)
-                    && !prefs.removals.contains_key(*id)
-            })
-            .map(|(id, repo)| (id.clone(), repo.directory.clone()))
-            .collect::<Vec<_>>()
-    };
-    let mut result = Vec::new();
-    for (id, directory) in candidates {
-        #[cfg(target_os = "android")]
-        if !desktop
-            .storage
-            .can_restore(desktop.settings_path.parent().unwrap(), &directory)
-            .await
-        {
-            continue;
-        }
-        if matches!(FolderReplica::missing_membership(&directory), Ok(true)) {
-            result.push((id, directory));
-        }
-    }
-    Ok(result)
-}
-
-#[cfg(target_os = "android")]
-#[tauri::command]
-async fn stale_folders(desktop: State<'_, Desktop>) -> Result<Vec<(String, PathBuf)>, String> {
-    let _guard = desktop.folder_changes.lock().await;
-    stale_entries(&desktop).await
-}
-
-#[cfg(any(target_os = "android", all(test, desktop)))]
-async fn unregister_stale(
-    desktop: &Desktop,
-    id: String,
-    directory: PathBuf,
-    confirmed: bool,
-) -> Result<(), String> {
-    let _guard = desktop.folder_changes.lock().await;
-    if !confirmed
-        || !stale_entries(desktop)
-            .await?
-            .iter()
-            .any(|(key, path)| key == &id && path == &directory)
-    {
-        return Err("登记或目录状态已变化，请重新检查。".into());
-    }
-    desktop.save(|prefs| prefs.unregister(&id))?;
-    rustsync::plugin_io::revoke_repo(&id);
-    Ok(())
-}
-
-#[cfg(target_os = "android")]
-#[tauri::command]
-async fn forget_stale(
-    desktop: State<'_, Desktop>,
-    id: String,
-    directory: PathBuf,
-    confirmed: bool,
-) -> Result<(), String> {
-    unregister_stale(&desktop, id, directory, confirmed).await
-}
-
 #[cfg(target_os = "android")]
 #[tauri::command]
 async fn storage_permission(
@@ -445,9 +369,7 @@ pub fn run() {
             list_folders,
             forget_peer,
             startup_issues,
-            #[cfg(target_os = "android")]
             stale_folders,
-            #[cfg(target_os = "android")]
             forget_stale,
             transfer_status,
             invitation_mode,
@@ -554,6 +476,33 @@ mod tests {
             let meta = root.join(".RustSync");
             let backup = tmp.path().join("saved");
             fs::rename(&meta, &backup).unwrap();
+            let saved = desktop.preferences.lock().unwrap().clone();
+            restore(&desktop, &device, saved).await;
+            assert!(!meta.exists(), "restore recreated missing metadata");
+            let moved = tmp.path().join("offline");
+            fs::rename(&root, &moved).unwrap();
+            assert!(stale_entries(&desktop).await.unwrap().is_empty());
+            fs::rename(&moved, &root).unwrap();
+            fs::create_dir(&meta).unwrap();
+            fs::write(meta.join("index.sqlite3"), b"corrupt").unwrap();
+            assert!(stale_entries(&desktop).await.unwrap().is_empty());
+            fs::rename(&meta, tmp.path().join("damaged")).unwrap();
+            #[cfg(windows)]
+            {
+                desktop
+                    .preferences
+                    .lock()
+                    .unwrap()
+                    .mount_cleanup
+                    .insert(id.clone());
+                assert!(stale_entries(&desktop).await.unwrap().is_empty());
+                desktop
+                    .preferences
+                    .lock()
+                    .unwrap()
+                    .mount_cleanup
+                    .remove(&id);
+            }
             assert_eq!(
                 stale_entries(&desktop).await.unwrap(),
                 vec![(id.clone(), root.clone())]

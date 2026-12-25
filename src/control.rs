@@ -708,7 +708,12 @@ impl Desktop {
                     .values()
                     .map(|job| job.config.directory.as_path()),
             )
-            .find(|other| directory.starts_with(other) || other.starts_with(directory))
+            .find(|other| {
+                #[cfg(windows)]
+                { cloud::overlap(directory, other) }
+                #[cfg(not(windows))]
+                { directory.starts_with(other) || other.starts_with(directory) }
+            })
         {
             return Err(format!(
                 "同步目录不能重叠，请选择其他目录。冲突目录为「{}」。",
@@ -2141,6 +2146,87 @@ async fn remove_local(
     Ok(())
 }
 
+// Caller holds folder_changes, including during the final confirmation check.
+async fn stale_entries(desktop: &Desktop) -> Result<Vec<(String, PathBuf)>, String> {
+    if desktop.startup.borrow().is_none() {
+        return Err("正在恢复同步目录，请稍后重试。".into());
+    }
+    let candidates = {
+        let running = desktop.repositories.lock().await;
+        let prefs = desktop.preferences.lock().unwrap();
+        prefs
+            .repositories
+            .iter()
+            .filter(|(id, _)| {
+                #[cfg(windows)]
+                if prefs.mount_cleanup.contains(*id) {
+                    return false;
+                }
+                !running.contains_key(*id)
+                    && !prefs.pending.contains_key(*id)
+                    && !prefs.removals.contains_key(*id)
+            })
+            .map(|(id, repo)| (id.clone(), repo.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut result = Vec::new();
+    for (id, config) in candidates {
+        let directory = config.directory;
+        #[cfg(not(any(desktop, mobile)))]
+        if config.volume.verify_directory(&directory).is_err() {
+            continue;
+        }
+        #[cfg(target_os = "android")]
+        if !desktop
+            .storage
+            .can_restore(desktop.settings_path.parent().unwrap(), &directory)
+            .await
+        {
+            continue;
+        }
+        if matches!(FolderReplica::missing_membership(&directory), Ok(true)) {
+            result.push((id, directory));
+        }
+    }
+    Ok(result)
+}
+
+#[cfg_attr(any(desktop, mobile), tauri::command)]
+async fn stale_folders(desktop: State<'_, Desktop>) -> Result<Vec<(String, PathBuf)>, String> {
+    let _guard = desktop.folder_changes.lock().await;
+    stale_entries(&desktop).await
+}
+
+async fn unregister_stale(
+    desktop: &Desktop,
+    id: String,
+    directory: PathBuf,
+    confirmed: bool,
+) -> Result<(), String> {
+    let _guard = desktop.folder_changes.lock().await;
+    if !confirmed
+        || !stale_entries(desktop)
+            .await?
+            .iter()
+            .any(|(key, path)| key == &id && path == &directory)
+    {
+        return Err("登记或目录状态已变化，请重新检查。".into());
+    }
+    desktop.save(|prefs| prefs.unregister(&id))?;
+    rustsync::plugin_io::revoke_repo(&id);
+    Ok(())
+}
+
+#[cfg_attr(any(desktop, mobile), tauri::command)]
+async fn forget_stale(
+    desktop: State<'_, Desktop>,
+    id: String,
+    directory: PathBuf,
+    confirmed: bool,
+) -> Result<(), String> {
+    unregister_stale(&desktop, id, directory, confirmed).await
+}
+
 // The webview may subscribe before or after the native startup scan. Keep
 // the completed report available even when no webview was listening.
 async fn startup_report(
@@ -2217,16 +2303,15 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, mut prefs: Preferences)
             continue;
         }
         #[cfg(not(any(desktop, mobile)))]
-        if config.volume.verify(&config.directory, false).is_err() {
+        if config.volume.verify_directory(&config.directory).is_err() {
             issues.push(format!("仓库路径不可用 {}", config.directory.display()));
             continue;
         }
-        #[cfg(target_os = "android")]
         match FolderReplica::missing_membership(&config.directory) {
             Ok(false) => {}
             Ok(true) => {
                 issues.push(format!(
-                    "「{}」缺少仓库记录。可在「软件设置 → 存储权限」检查失效登记。",
+                    "「{}」缺少仓库记录。可在「软件设置 → 同步登记」检查失效登记。",
                     config.directory.display()
                 ));
                 continue;
