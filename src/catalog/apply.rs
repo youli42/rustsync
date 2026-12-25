@@ -32,10 +32,14 @@ pub(super) fn record(
 ) -> Result<()> {
     if !incremental || changes.iter().any(|c| c.directory) {
         db.execute("UPDATE apply_state SET serial=serial+1,head=NULL", [])?;
-    } else if db.execute(
-        "UPDATE apply_state SET serial=serial+1 WHERE head IS NOT NULL",
-        [],
-    )? != 0
+    } else if db
+        .query_row(
+            "UPDATE apply_state SET serial=serial+1 RETURNING head IS NOT NULL",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false)
     {
         let mut stmt = db.prepare("INSERT OR IGNORE INTO apply_queue VALUES(?1)")?;
         for c in changes {
@@ -51,6 +55,32 @@ pub(crate) struct Apply {
 }
 
 impl Catalog {
+    pub fn apply_serial(&self) -> Result<Option<i64>> {
+        Ok(self
+            .0
+            .query_row("SELECT serial FROM apply_state WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    // Another merge may have committed after the network snapshot was read.
+    // A later serial change prevents acknowledgement even if it arrives here.
+    pub fn queued_files(&self, paths: &BTreeSet<String>) -> Result<Vec<FileEntry>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.0.prepare(
+            "SELECT f.path,f.size,f.hash,p.hash,t.payload FROM files f
+             LEFT JOIN file_previews p ON p.path=f.path
+             LEFT JOIN file_times t ON t.path=f.path
+             WHERE f.path IN (SELECT value FROM json_each(?1)) ORDER BY f.path",
+        )?;
+        Ok(stmt
+            .query_map([serde_json::to_string(paths)?], read_entry)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn begin_apply(&mut self, monitored: bool) -> Result<Apply> {
         let tx = self
             .0
@@ -102,6 +132,7 @@ impl Catalog {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn select(entries: &[FileEntry], paths: &BTreeSet<String>) -> Vec<FileEntry> {
     paths
         .iter()
@@ -130,12 +161,24 @@ mod tests {
         let initial = cat.begin_apply(true)?;
         assert!(initial.subset.is_none());
         cat.acknowledge(initial.serial)?;
+        let full = cat.begin_apply(false)?;
+        record(&cat.0, true, &[])?;
+        cat.acknowledge(full.serial)?;
+        let retry = cat.begin_apply(true)?;
+        assert!(retry.subset.is_none());
+        cat.acknowledge(retry.serial)?;
         let idle = cat.begin_apply(true)?;
         assert!(idle.subset.unwrap().is_empty());
         cat.set_policy("d", crate::Availability::Pinned)?;
         cat.acknowledge(idle.serial)?;
         let paths = cat.begin_apply(true)?.subset.unwrap();
         assert_eq!(paths, BTreeSet::from(["d/a".into()]));
+        assert_eq!(cat.queued_files(&paths)?[0].hash, "a");
+        cat.0
+            .execute("UPDATE files SET hash='later' WHERE path='d/a'", [])?;
+        assert_eq!(cat.queued_files(&paths)?[0].hash, "later");
+        cat.0.execute("DELETE FROM files WHERE path='d/a'", [])?;
+        assert!(cat.queued_files(&paths)?.is_empty());
         blocks.execute("DELETE FROM versions", [])?;
         assert!(cat.begin_apply(true)?.subset.is_none());
         Ok(())

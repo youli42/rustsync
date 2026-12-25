@@ -1,6 +1,14 @@
 use super::*;
 
-const BATCH: usize = 32;
+const BATCH: usize = 24;
+
+#[derive(Default)]
+struct Pass {
+    blocks: Option<Connection>,
+    // Only reuse on the same connection until an external commit. This
+    // collector itself never edits member_view or storage preferences.
+    pending: Option<(i64, BTreeSet<String>)>,
+}
 
 fn aged(path: &Path) -> Option<u64> {
     let meta = path.symlink_metadata().ok()?;
@@ -9,6 +17,16 @@ fn aged(path: &Path) -> Option<u64> {
 
 fn data_version(db: &Connection) -> Result<i64> {
     Ok(db.pragma_query_value(None, "data_version", |row| row.get(0))?)
+}
+
+// Deduplicate overlapping sweeps in this process. Other processes are
+// still protected by SQLite transactions and the final reference checks.
+static ACTIVE: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
+struct Sweep(PathBuf);
+impl Drop for Sweep {
+    fn drop(&mut self) {
+        ACTIVE.lock().unwrap().remove(&self.0);
+    }
 }
 
 impl Catalog {
@@ -29,6 +47,11 @@ impl Catalog {
     }
 
     pub fn collect_garbage(&mut self, state: &Path) -> Result<u64> {
+        let key = state.canonicalize()?;
+        if !ACTIVE.lock().unwrap().insert(key.clone()) {
+            return Ok(0);
+        }
+        let _sweep = Sweep(key);
         let mut freed = 0;
         for (name, suffix) in [("cache", ""), ("previews", ".jpg")] {
             let directory = state.join(name);
@@ -36,6 +59,8 @@ impl Catalog {
                 continue;
             }
             let mut batch = Vec::new();
+            let mut pass = Pass::default();
+
             for entry in fs::read_dir(&directory)?.flatten() {
                 let name = entry.file_name();
                 let Some(hash) = name.to_str().and_then(|s| s.strip_suffix(suffix)) else {
@@ -46,38 +71,47 @@ impl Catalog {
                 }
                 batch.push(hash.to_owned());
                 if batch.len() == BATCH {
-                    freed += self.reclaim(state, &directory, suffix, &batch)?;
+                    freed += self.reclaim(state, &directory, suffix, &batch, &mut pass)?;
                     batch.clear();
+                    // A yielding collector may immediately re-acquire the lock while
+                    // competing SQLite writers are asleep in their busy handler.
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
             if !batch.is_empty() {
-                freed += self.reclaim(state, &directory, suffix, &batch)?;
+                freed += self.reclaim(state, &directory, suffix, &batch, &mut pass)?;
             }
         }
         Ok(freed)
     }
 
-    fn reclaim(&mut self, state: &Path, dir: &Path, suffix: &str, batch: &[String]) -> Result<u64> {
+    fn reclaim(
+        &mut self,
+        state: &Path,
+        dir: &Path,
+        suffix: &str,
+        batch: &[String],
+        pass: &mut Pass,
+    ) -> Result<u64> {
         let version = data_version(&self.0)?;
         let config = self.storage_config()?;
         if config.rebuilding.is_some() {
             return Ok(0);
         }
         let bodies = suffix.is_empty();
-        let mut blocks = if bodies && state.join("blocks.sqlite3").is_file() {
+        if bodies && pass.blocks.is_none() && state.join("blocks.sqlite3").is_file() {
             let db = crate::blocks::open(state)?;
             db.busy_timeout(Duration::ZERO)?;
-            Some(db)
-        } else {
-            None
-        };
+            pass.blocks = Some(db);
+        }
+        let blocks = &mut pass.blocks;
         // 不能只凭版本表中的一行销毁最后一份完整缓存。磁盘核验在写事务外进行。
         let block_version = blocks.as_ref().map(data_version).transpose()?;
         let mut verified = BTreeSet::new();
         if config.options.block_store
-            && let Some(db) = &blocks
+            && let Some(db) = blocks.as_ref()
         {
-            let mut head=db.prepare("SELECT id FROM versions WHERE current=1 AND hash=?1 AND NOT EXISTS(SELECT 1 FROM plain_versions WHERE version=id) LIMIT 1")?;
+            let mut head=db.prepare_cached("SELECT id FROM versions WHERE current=1 AND hash=?1 AND NOT EXISTS(SELECT 1 FROM plain_versions WHERE version=id) LIMIT 1")?;
             for hash in batch {
                 if let Some(id) = head
                     .query_row([hash], |row| row.get::<_, i64>(0))
@@ -88,16 +122,20 @@ impl Catalog {
                 }
             }
         }
-        let pending = if bodies && config.options.block_store {
-            Self::read_view(&self.0)?
-                .pending
-                .into_values()
-                .filter(|change| change.needs_upload())
-                .filter_map(|change| change.file.map(|entry| entry.hash))
-                .collect::<BTreeSet<_>>()
-        } else {
-            Default::default()
-        };
+        if pass.pending.as_ref().is_none_or(|(v, _)| *v != version) {
+            let hashes = if bodies && config.options.block_store {
+                Self::read_view(&self.0)?
+                    .pending
+                    .into_values()
+                    .filter(|change| change.needs_upload())
+                    .filter_map(|change| change.file.map(|entry| entry.hash))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            pass.pending = Some((version, hashes));
+        }
+        let pending = &pass.pending.as_ref().unwrap().1;
         // 数据版本在扫描和获取写锁间变化时，留到下一批次重新评估。避免双库锁顺序等待。
         let wait = crate::measure::start("gc_wait");
         let tx = self
@@ -235,7 +273,7 @@ mod tests {
         other
             .0
             .execute("INSERT INTO files VALUES('doc',9,?1)", [hash])?;
-        cat.reclaim(root.path(), &cache, "", &candidates)?;
+        cat.reclaim(root.path(), &cache, "", &candidates, &mut Pass::default())?;
         assert!(path.exists());
         other.0.execute("DELETE FROM files", [])?;
         cat.collect_garbage(root.path())?;

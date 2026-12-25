@@ -747,17 +747,18 @@ impl FolderReplica {
             self.finish_plain_download(&entry)?;
         }
         catalog.mark_materialized(&entry)?;
-        if self.storage_kind()? == Some(StorageKind::Blocks) {
-            Catalog::collect_in_background(&self.receiver.state).await?;
-        } else {
-            self.index_local(std::slice::from_ref(&entry)).await?;
-        }
+        let packed = catalog.storage_config()?.kind == Some(StorageKind::Blocks);
         external::remember_download(&catalog, &root, &entry)?;
         if keep {
             self.keep_download(path)?;
         } else {
             self.touch(path)?;
         }
+        drop(_guard);
+        if packed {
+            Catalog::collect_in_background(&self.receiver.state).await?;
+        }
+        self.index_local(std::slice::from_ref(&entry)).await?;
         Ok(received)
     }
 
@@ -1199,6 +1200,17 @@ impl FolderReplica {
         };
         // The failed merge rolled back. Only move a file we already own,
         // using the normal verified, no-clobber rename and its recovery log.
+        // A monitored idle refresh has no scan input. Read the old index only
+        // on the exceptional collision path, after the failed merge rolled back.
+        let fallback;
+        let local = if local.is_empty() {
+            let cat = Catalog::open(&self.receiver.state)?;
+            let (_, replica) = cat.replica_owner()?.context("未连接仓库")?;
+            fallback = cat.replica_index(replica.ticket.share)?.1;
+            &fallback
+        } else {
+            local
+        };
         let paths: BTreeSet<_> = local.iter().map(|entry| entry.path.as_str()).collect();
         for pair in &conflicts.0 {
             let Some(source) = pair.iter().find(|p| paths.contains(p.as_str())) else {
@@ -1252,11 +1264,8 @@ impl FolderReplica {
         let scan_first = local.is_some();
         let discover = force || scan || !scan_first;
         let (peer, mut entries, mut peers) = match local {
-            Some((peer, replica)) => (
-                peer,
-                catalog.replica_index(replica.ticket.share)?.1,
-                crate::PeerSync::default(),
-            ),
+            // upload_changes refreshes the index under the replication lock.
+            Some((peer, _)) => (peer, Vec::new(), crate::PeerSync::default()),
             None => self.receiver.sync_connection(pairing, None, force).await?,
         };
         let mut contributions = Vec::new();
@@ -1270,6 +1279,7 @@ impl FolderReplica {
                     backup_deleted,
                 )
                 .await?;
+        let prior_serial = catalog.apply_serial()?;
         if scan_first {
             catalog.accept_local_copies(&contributions)?;
             self.track_local(&contributions)?;
@@ -1280,7 +1290,7 @@ impl FolderReplica {
                 .sync_connection(&peer.to_string(), None, false)
                 .await?;
         }
-        let total_files = entries.len();
+        let mut total_files = entries.len();
         let config = catalog.storage_config()?;
         let mut checkpoint = if scan_first
             && mode == SyncMode::Full
@@ -1294,7 +1304,14 @@ impl FolderReplica {
         let subset = checkpoint.as_ref().and_then(|c| c.subset.as_ref());
         let incremental = subset.is_some();
         if let Some(paths) = subset {
-            entries = crate::catalog::apply::select(&entries, paths);
+            entries = catalog.queued_files(paths)?;
+        } else if let Some(check) = &checkpoint
+            && prior_serial != Some(check.serial)
+        {
+            entries = catalog
+                .replica_index(peer.share.context("缺少仓库标识")?)?
+                .1;
+            total_files = entries.len();
         }
         let relative_paths: BTreeSet<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
         if !scan_first {
