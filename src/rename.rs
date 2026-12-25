@@ -272,6 +272,7 @@ pub(crate) fn recover(catalog: &Catalog, state: &Path, directory: &Path) -> Resu
         for item in plan.items() {
             validate(&item.source, &item.destination)?;
         }
+        crate::blocks::online::follow_moves(state, catalog)?;
         crate::blocks::rename_many(
             state,
             plan.items()

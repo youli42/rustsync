@@ -2129,7 +2129,7 @@ impl Catalog {
 
     pub(crate) fn stage_matching_body(&self, entry: &FileEntry) -> Result<Option<NamedTempFile>> {
         let Some(file) = self.matching_working_body(entry)? else {
-            return Ok(None);
+            return crate::blocks::online::stage_archive(&self.1, entry);
         };
         let cache = self.1.join("cache");
         std::fs::create_dir_all(&cache)?;

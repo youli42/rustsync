@@ -27,6 +27,11 @@ pub fn timeline(directory: &Path, path: &str, anchor: Option<i64>) -> Result<Vec
     let Some(db) = database(directory)? else {
         return Ok(vec![]);
     };
+    let detached = if anchor.is_none() && db.table_exists(None, "online_family")? {
+        online::family(&db, path)?
+    } else {
+        None
+    };
     let mut query = db.prepare(
         "WITH origin AS (
             SELECT id, family FROM versions LEFT JOIN version_family ON version=id
@@ -34,11 +39,11 @@ pub fn timeline(directory: &Path, path: &str, anchor: Option<i64>) -> Result<Vec
          )
          SELECT id,path,hash,size,recorded,current FROM versions
          WHERE path=?1 AND (id=(SELECT id FROM origin) OR id IN
-           (SELECT version FROM version_family WHERE family=(SELECT family FROM origin)))
+           (SELECT version FROM version_family WHERE family=COALESCE((SELECT family FROM origin),?3)))
          ORDER BY current DESC,id DESC LIMIT 1001",
     )?;
     let rows = query
-        .query_map(params![path, anchor], read_version_row)?
+        .query_map(params![path, anchor, detached], read_version_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(
         anchor.is_none() || !rows.is_empty(),

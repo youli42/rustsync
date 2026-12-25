@@ -149,7 +149,7 @@ pub(super) fn remember(cat: &Catalog, root: &Dir, entries: &[FileEntry], scan: b
                 let meta = match root.symlink_metadata(path) {
                     Ok(meta) => meta,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        return prior.map(|n| n.object.clone());
+                        return None;
                     }
                     Err(_) => return None,
                 };
@@ -596,6 +596,51 @@ pub(super) fn follow_history(
     }
     if !moves.is_empty() {
         crate::blocks::rename_many(&folder.receiver.state, moves)?;
+    }
+    Ok(())
+}
+
+/// A peer may miss the tombstone entirely. A new signed lineage at the
+/// same path must retire the old head even when the body did not change.
+pub(super) fn split_recreated(
+    folder: &FolderReplica,
+    cat: &Catalog,
+    root: &Dir,
+    entries: &[FileEntry],
+) -> Result<()> {
+    let Some(prior) = baseline(cat)? else {
+        return Ok(());
+    };
+    let view = cat.member_view()?;
+    let state = &folder.receiver.state;
+    let mut limit = None;
+    for entry in entries {
+        let path = &entry.path;
+        let Some(old) = prior.paths.get(path).and_then(|o| o.family.as_ref()) else {
+            continue;
+        };
+        let Some(change) = view
+            .pending
+            .get(path)
+            .filter(|c| c.file.as_ref().is_some_and(|f| f.hash == entry.hash))
+        else {
+            continue;
+        };
+        if *old == hex(change.identity()) {
+            continue;
+        }
+        let keep = match limit {
+            Some(n) => n,
+            None => {
+                let n = cat.storage_config()?.options.history_limit;
+                limit = Some(n);
+                n
+            }
+        };
+        crate::blocks::forget(state, path, Some(keep))?;
+        if hash_file(root, path)?.as_ref() == Some(&entry.hash) {
+            crate::blocks::save_head(&mut crate::blocks::open(state)?, entry, None, keep)?;
+        }
     }
     Ok(())
 }

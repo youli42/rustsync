@@ -161,6 +161,7 @@ async fn packed_peers_exchange_edits_and_keep_snapshots() -> anyhow::Result<()> 
     hash.update_reader(base)?;
     assert_eq!(hash.finalize().to_string(), first);
     fb.download("video").await?;
+    fb.set_sync_mode(rustsync::SyncMode::Full)?;
     assert!(fb.index()?.unwrap().files[0].local);
     let snap = snapshots::create(&dst)?;
     data[65535] ^= 1;

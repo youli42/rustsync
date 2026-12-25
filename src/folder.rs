@@ -479,11 +479,8 @@ impl FolderReplica {
                 storage.accessed.insert(path.clone(), now);
             }
         })?;
-        for file in index.files {
-            if !file.local && covers(&file.path) {
-                self.defer_download(&file.path);
-            }
-        }
+        // The manual queue and periodic sync share Downloads::begin. A pin
+        // must not pause background recovery if the UI queue never starts.
         Ok(())
     }
 
@@ -571,6 +568,8 @@ impl FolderReplica {
     }
 
     pub fn set_sync_mode(&self, mode: SyncMode) -> Result<()> {
+        let _guard = Catalog::try_lock_replication(&self.receiver.state)
+            .context("仓库正在应用更改，请稍后切换同步模式")?;
         Catalog::open(&self.receiver.state)?.set_sync_mode(mode)
     }
 
@@ -1036,7 +1035,9 @@ impl FolderReplica {
     ) -> Result<()> {
         ensure!(self.pending_storage()?.is_none(), "请先在设置中继续重建");
         if expected.is_empty() && self.repository_pairing()?.is_some() {
-            let revision = Catalog::open(&self.receiver.state)?.member_view()?.delete_revision();
+            let revision = Catalog::open(&self.receiver.state)?
+                .member_view()?
+                .delete_revision();
             return self.delete_selection(&BTreeSet::from([path.to_owned()]), expected, &revision);
         }
         let digest = deletion_digest(path, expected)?;
@@ -1325,11 +1326,15 @@ impl FolderReplica {
         };
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let guard = self.lock().await?;
+        if peer.is_repository() && config.kind == Some(StorageKind::Files) {
+            external::split_recreated(self, &catalog, &root, &entries)?;
+        }
         if peer.is_repository()
             && manifest
                 .keys()
                 .any(|p| !relative_paths.contains(p.as_str()))
         {
+            crate::blocks::online::follow_moves(&self.receiver.state, &catalog)?;
             external::follow_history(self, &catalog, &manifest)?;
             if config.kind == Some(StorageKind::Files) && config.rebuilding.is_none() {
                 // 删除旧路径之前保留同内容新路径所需的正文，不合并两者的版本链。
@@ -1393,6 +1398,7 @@ impl FolderReplica {
         };
         let mut downloaded_bytes = 0_u64;
         let mut unavailable = 0usize;
+        let mut release_error = None;
         let mut session = crate::network::parts::batch::Session::default();
         for chunk in entries.chunks(128) {
             let released = catalog.released_batch(chunk)?;
@@ -1424,16 +1430,14 @@ impl FolderReplica {
                 let was_released = released.contains(&entry.path);
                 let availability = policy.policy(&entry.path);
                 if mode == SyncMode::Selective && policy.should_release(&entry.path) {
-                    if (packed && stored.contains(&entry.hash))
+                    let resident = (packed && stored.contains(&entry.hash))
                         || root.symlink_metadata(&entry.path).is_ok_and(|meta| {
                             meta.is_file() && !crate::catalog::needs_recall(&meta)
-                        })
-                    {
-                        self.release_copy(&entry.path, true)
-                            .await
-                            .with_context(|| {
-                                format!("「{}」自动释放失败，将在下一轮重试", entry.path)
-                            })?;
+                        });
+                    if resident && let Err(err) = self.release_copy(&entry.path, true).await {
+                        release_error.get_or_insert_with(|| {
+                            err.context(format!("「{}」自动释放失败，将在下一轮重试", entry.path))
+                        });
                     }
                     continue;
                 }
@@ -1608,6 +1612,9 @@ impl FolderReplica {
         }
         if let Err(error) = self.report_inventory(peer, &entries).await {
             eprintln!("inventory refresh failed, keeping previous reports: {error:#}");
+        }
+        if let Some(err) = release_error {
+            return Err(err);
         }
         if unavailable > 0 {
             return Err(anyhow::Error::new(MissingBody)

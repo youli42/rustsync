@@ -71,13 +71,31 @@ async fn review_redownload_history() -> Result<()> {
     dst.download_for_user("doc", true).await?;
     assert_eq!(fs::read(&p)?, b"updated-v2");
     history(&dst, "doc", &["v1"])?;
-    dst.release("doc").await?;
+    let db = rusqlite::Connection::open(dst.directory.join(".RustSync/blocks.sqlite3"))?;
+    db.execute_batch("CREATE TRIGGER interrupt BEFORE DELETE ON versions WHEN OLD.current=1 BEGIN SELECT RAISE(ABORT,'after catalog commit'); END;")?;
+    assert!(
+        format!("{:#}", dst.release("doc").await.unwrap_err()).contains("after catalog commit")
+    );
+    assert!(!p.exists());
+    db.execute_batch("DROP TRIGGER interrupt")?;
+    drop(db);
+    let dst = FolderReplica::open(&b, &dst.directory)?;
+    assert_eq!(blocks::verify(&dst.directory)?.damaged, 0);
     history(&dst, "doc", &["v1"])?;
     dst.pin_paths(vec!["doc".into()])?;
     sync(&dst, &key).await?;
     history(&dst, "doc", &["v1"])?;
-    let old = blocks::file_history_page(&dst.directory, "doc", None)?.versions[0].id;
-    dst.restore_version(old, "doc")?;
+    assert_eq!(fs::read(&p)?, b"updated-v2");
+    dst.release("doc").await?;
+    src.rename("doc", "moved").await?;
+    sync(&dst, &key).await?;
+    history(&dst, "moved", &["v1"])?;
+    assert_eq!(blocks::timeline(&dst.directory, "moved", None)?.len(), 1);
+    dst.download_for_user("moved", true).await?;
+    history(&dst, "moved", &["v1"])?;
+    let p = dst.directory.join("moved");
+    let old = blocks::file_history_page(&dst.directory, "moved", None)?.versions[0].id;
+    dst.restore_version(old, "moved")?;
     assert_eq!(fs::read(&p)?, b"v1");
     Ok(())
 }
@@ -106,5 +124,54 @@ async fn review_parent_replace() -> Result<()> {
     );
     assert!(index.files[0].pinned);
     assert_eq!(fs::read(parent.join("data"))?, b"safe");
+    Ok(())
+}
+
+#[tokio::test]
+async fn selective_rename_archives_bytes_before_marking_online() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_a, f) = device(tmp.path(), "a")?;
+    let root = &f.directory;
+    fs::write(root.join("old"), "first")?;
+    let key = f.create_repository().await?;
+    f.set_sync_mode(SyncMode::Selective)?;
+    fs::rename(root.join("old"), root.join("new"))?;
+    sync(&f, &key).await?;
+    fs::write(root.join("new"), "changed")?;
+    sync(&f, &key).await?;
+    // No peer has ever been connected. The archived body must be sufficient.
+    assert_eq!(f.download("old").await?, 0);
+    assert_eq!(fs::read(root.join("old"))?, b"first");
+    assert_eq!(fs::read(root.join("new"))?, b"changed");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missed_delete_and_identical_recreation_breaks_ancestry() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, src) = device(tmp.path(), "src")?;
+    let (b, dst) = device(tmp.path(), "dst")?;
+    let bind = "127.0.0.1:0".parse()?;
+    let _a = a.start_peer(bind).await?;
+    let _b = b.start_peer(bind).await?;
+    let doc = src.directory.join("doc");
+    fs::write(&doc, "first")?;
+    let key = src.create_repository().await?;
+    let _sa = src.serve();
+    sync(&dst, &src.share_code(ShareCodeKind::Permanent).await?).await?;
+    let _sb = dst.serve();
+    fs::write(&doc, "second")?;
+    sync(&src, &key).await?;
+    sync(&dst, &key).await?;
+    history(&dst, "doc", &["first"])?;
+    let old = blocks::file_history_page(&dst.directory, "doc", None)?.versions[0].id;
+    fs::remove_file(&doc)?;
+    sync(&src, &key).await?;
+    fs::write(&doc, "second")?;
+    sync(&src, &key).await?;
+    sync(&dst, &key).await?;
+    history(&dst, "doc", &[])?;
+    assert!(dst.restore_version(old, "doc").is_err());
+    assert_eq!(fs::read(dst.directory.join("doc"))?, b"second");
     Ok(())
 }
