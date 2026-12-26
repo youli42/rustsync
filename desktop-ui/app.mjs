@@ -2997,8 +2997,8 @@ byId('importConfirm').addEventListener('click', async () => {
 });
 
 async function initialize() {
-  if (bridge.server) await bridge.ready;
   initTheme();
+  if (bridge.server) await bridge.ready;
   updateRepositories();
   renderTransferBar();
   try {

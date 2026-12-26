@@ -19,15 +19,23 @@ export function webBridge(reload) {
   const previous = shell.map(element => element.style.display);
   shell.forEach(element => { element.style.display = 'none'; });
   const login = document.createElement('main');
-  login.style.cssText = 'display:grid;place-items:center;overflow:auto;min-height:100%;background:#f8fafc;padding:16px';
-  login.innerHTML = `<form id="server-login" method="post" autocomplete="on" style="width:min(390px,100%);display:grid;gap:16px;padding:28px;color:#334155;background:white;border-radius:16px;box-shadow:0 16px 80px #0f172a20">
-    <strong style="color:#c2410c;font-size:14px">RustSync　/　服务器管理</strong>
-    <h1 style="font-size:22px;font-weight:650">连接同步服务</h1>
+  login.className = 'grid min-h-full place-items-center overflow-auto bg-slate-50 p-4 dark:bg-slate-950';
+  login.innerHTML = `<form id="server-login" method="post" autocomplete="on"
+    class="grid w-full max-w-sm gap-5 rounded-2xl border border-slate-200 bg-white p-6 text-slate-700 shadow-xl shadow-slate-900/5 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <strong class="text-sm text-orange-700 dark:text-orange-300">RustSync · 服务器管理</strong>
+      <select id="loginTheme" aria-label="外观主题" data-on-change="toggleTheme(this.value)"
+        class="rounded-lg border border-slate-200 bg-slate-50 p-2 text-xs dark:border-slate-600 dark:bg-slate-800">
+        <option value="system">跟随系统</option><option value="light">亮色</option><option value="dark">暗色</option>
+      </select>
+    </div>
+    <h1 class="text-xl font-semibold text-slate-900 dark:text-slate-50">连接同步服务</h1>
     <input type="hidden" name="username" autocomplete="username" value="rustsync">
-    <label for="server-token" style="font-size:13px">管理令牌
-    <input id="server-token" name="password" type="password" required autocomplete="current-password" autocapitalize="none" spellcheck="false" placeholder="输入服务器管理令牌" style="display:block;width:100%;margin-top:6px;padding:10px 42px 10px 10px;border:1px solid #cbd5e1;border-radius:8px"></label>
-    <button type="submit" style="background:#c2410c;color:white;border-radius:8px;padding:10px">登录</button>
-    <small role="status">令牌仅在当前页面有效，刷新页面后需重新登录。</small>
+    <label for="server-token" class="text-sm">管理令牌
+    <input id="server-token" name="password" type="password" required autocomplete="current-password" autocapitalize="none" spellcheck="false" placeholder="输入服务器管理令牌"
+      class="mt-2 block w-full rounded-lg border border-slate-300 bg-white p-3 pr-11 text-base placeholder:text-slate-500 focus:border-orange-500 focus:ring-2 focus:ring-orange-500/30 dark:border-slate-600 dark:bg-slate-950 dark:placeholder:text-slate-400"></label>
+    <button type="submit" class="rounded-lg bg-orange-700 p-3 font-medium text-white hover:bg-orange-800 disabled:opacity-60 dark:bg-orange-400 dark:text-slate-950 dark:hover:bg-orange-300">登录</button>
+    <small role="status" class="text-xs leading-relaxed text-slate-600 dark:text-slate-400">令牌仅在当前页面有效，刷新页面后需重新登录。</small>
   </form>`;
   document.body.append(login);
   const badge = document.createElement('button');

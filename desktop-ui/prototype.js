@@ -255,8 +255,7 @@
       applyTheme();
     }
 
-    function toggleTheme() {
-      const mode = document.getElementById('settingsTheme').value;
+    function toggleTheme(mode = document.getElementById('settingsTheme').value) {
       localStorage.setItem('rustsync-theme', mode);
       applyTheme();
     }
@@ -274,6 +273,8 @@
       document.documentElement.classList.toggle('dark', dark);
       document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
       document.getElementById('settingsTheme').value = mode;
+      const loginTheme = document.getElementById('loginTheme');
+      if (loginTheme) loginTheme.value = mode;
       const icon = document.getElementById('themeIcon');
       icon.setAttribute('data-lucide', { system: 'monitor', light: 'sun', dark: 'moon' }[mode]);
       icon.parentElement.title = { system: '跟随系统，切换到亮色', light: '亮色，切换到暗色', dark: '暗色，切换到跟随系统' }[mode];
