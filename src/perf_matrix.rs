@@ -1,6 +1,11 @@
-use crate::{FolderReplica, Receiver, ShareCodeKind, StorageKind, StorageOptions, blocks};
+use crate::{Catalog, FolderReplica, Receiver, ShareCodeKind, StorageKind, StorageOptions, blocks};
 use anyhow::{Result, ensure};
-use std::{fs, path::Path, time::Instant};
+use std::{
+    fs,
+    path::Path,
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
 
 fn sample(group: &str, i: usize) -> Vec<u8> {
     let n = match group {
@@ -60,6 +65,67 @@ fn check(dst: &Path, hashes: &[blake3::Hash]) -> Result<(i64, i64)> {
     Ok(db.query_row("SELECT (SELECT count(*) FROM parts),page_count*page_size/1024 FROM pragma_page_count,pragma_page_size",[],|r|Ok((r.get(0)?,r.get(1)?)))?)
 }
 
+fn concurrent_gc(state: &Path) -> Result<thread::JoinHandle<Result<()>>> {
+    let state = state.to_owned();
+    let cache = state.join("cache");
+    fs::create_dir_all(&cache)?;
+    let mut paths = Vec::new();
+    for i in 0..1024u32 {
+        let bytes = i.to_le_bytes();
+        let p = cache.join(blake3::hash(&bytes).to_string());
+        let f = fs::File::create_new(&p)?;
+        std::io::Write::write_all(&mut &f, &bytes)?;
+        f.set_modified(SystemTime::now() - Duration::from_secs(1800))?;
+        paths.push(p);
+    }
+    let mut cat = Catalog::open(&state)?;
+    let db = rusqlite::Connection::open(state.join("index.sqlite3"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let probe = thread::spawn(move || -> Result<Vec<u128>> {
+        let mut waits = vec![];
+        loop {
+            let start = Instant::now();
+            db.execute_batch("BEGIN IMMEDIATE")?;
+            waits.push(start.elapsed().as_micros());
+            db.execute_batch("ROLLBACK")?;
+            if rx.recv_timeout(Duration::from_millis(5))
+                != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                return Ok(waits);
+            }
+        }
+    });
+    Ok(thread::spawn(move || {
+        let start = Instant::now();
+        cat.collect_garbage(&state)?;
+        let first = start.elapsed().as_micros();
+        let remaining = || -> Result<usize> {
+            let mut n = 0;
+            for p in &paths {
+                n += usize::from(p.try_exists()?);
+            }
+            Ok(n)
+        };
+        let left = remaining()?;
+        let mut retries = 0;
+        while remaining()? > 0 {
+            retries += 1;
+            ensure!(retries <= 20);
+            cat.collect_garbage(&state)?;
+        }
+        let full = start.elapsed().as_micros();
+        tx.send(())?;
+        let mut waits = probe.join().unwrap()?;
+        waits.sort_unstable();
+        eprintln!(
+            "SWEEP {first} {full} {left} {retries} {} {}",
+            waits[waits.len() * 95 / 100],
+            waits.last().unwrap()
+        );
+        Ok(())
+    }))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "isolated loopback benchmark"]
 async fn matrix() -> Result<()> {
@@ -97,9 +163,15 @@ async fn matrix() -> Result<()> {
     let code = origin.share_code(ShareCodeKind::Permanent).await?;
     let peer = FolderReplica::open(&b, &dst)?;
     peer.rebuild_storage(StorageKind::Blocks)?;
+    let gc = matches!(group.as_str(), "gc" | "slow")
+        .then(|| concurrent_gc(&dst.join(".RustSync")))
+        .transpose()?;
     let now = Instant::now();
     let report = peer.sync(&code, true, true).await?;
     let first = now.elapsed().as_micros();
+    if let Some(worker) = gc {
+        worker.join().unwrap()?;
+    }
     ensure!(report.files == count && report.downloaded_bytes == total as u64);
     let (parts, kib) = check(&dst, &hashes)?;
     let old = blocks::timeline(&dst, "00000.bin", None)?[0].id;

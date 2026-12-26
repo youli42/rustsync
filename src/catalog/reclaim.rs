@@ -4,6 +4,7 @@ const BATCH: usize = 24;
 
 #[derive(Default)]
 struct Pass {
+    locked: Option<Duration>,
     blocks: Option<Connection>,
     // Only reuse on the same connection until an external commit. This
     // collector itself never edits member_view or storage preferences.
@@ -60,6 +61,9 @@ impl Catalog {
             }
             let mut batch = Vec::new();
             let mut pass = Pass::default();
+            // Start conservatively on unknown disks. Adapt only to time under
+            // the write lock, excluding verification and competing writers.
+            let mut limit = 6;
 
             for entry in fs::read_dir(&directory)?.flatten() {
                 let name = entry.file_name();
@@ -70,9 +74,14 @@ impl Catalog {
                     continue;
                 }
                 batch.push(hash.to_owned());
-                if batch.len() == BATCH {
+                if batch.len() == limit {
                     freed += self.reclaim(state, &directory, suffix, &batch, &mut pass)?;
                     batch.clear();
+                    limit = match pass.locked.take().map(|d| d.as_millis()) {
+                        Some(0..=1) => (limit * 2).min(BATCH),
+                        Some(5..) => (limit / 2).max(6),
+                        _ => limit,
+                    };
                     // A yielding collector may immediately re-acquire the lock while
                     // competing SQLite writers are asleep in their busy handler.
                     std::thread::sleep(Duration::from_millis(1));
@@ -93,10 +102,38 @@ impl Catalog {
         batch: &[String],
         pass: &mut Pass,
     ) -> Result<u64> {
+        // A writer can invalidate the scan or take the block DB even during
+        // the initial reads. Drop both transactions before retrying once.
+        for attempt in 0..2 {
+            match self.try_reclaim(state, dir, suffix, batch, pass) {
+                Ok(Some(freed)) => return Ok(freed),
+                Ok(None) => (),
+                Err(error)
+                    if error
+                        .downcast_ref::<rusqlite::Error>()
+                        .and_then(rusqlite::Error::sqlite_error_code)
+                        == Some(rusqlite::ErrorCode::DatabaseBusy) => {}
+                Err(error) => return Err(error),
+            }
+            if attempt == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(0)
+    }
+
+    fn try_reclaim(
+        &mut self,
+        state: &Path,
+        dir: &Path,
+        suffix: &str,
+        batch: &[String],
+        pass: &mut Pass,
+    ) -> Result<Option<u64>> {
         let version = data_version(&self.0)?;
         let config = self.storage_config()?;
         if config.rebuilding.is_some() {
-            return Ok(0);
+            return Ok(Some(0));
         }
         let bodies = suffix.is_empty();
         if bodies && pass.blocks.is_none() && state.join("blocks.sqlite3").is_file() {
@@ -142,25 +179,20 @@ impl Catalog {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         drop(wait);
+        let acquired = Instant::now();
         let _lock = crate::measure::start("gc_locked");
         if data_version(&tx)? != version || !dir.symlink_metadata()?.is_dir() {
-            return Ok(0);
+            return Ok(None);
         }
         let block_tx = match blocks.as_mut() {
-            Some(db) => match db.transaction_with_behavior(TransactionBehavior::Immediate) {
-                Ok(guard) => Some(guard),
-                Err(err) if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
-                    return Ok(0);
-                }
-                Err(err) => return Err(err.into()),
-            },
-            None if bodies && state.join("blocks.sqlite3").is_file() => return Ok(0),
+            Some(db) => Some(db.transaction_with_behavior(TransactionBehavior::Immediate)?),
+            None if bodies && state.join("blocks.sqlite3").is_file() => return Ok(None),
             None => None,
         };
         if let Some(db) = &block_tx
             && Some(data_version(db)?) != block_version
         {
-            return Ok(0);
+            return Ok(None);
         }
         let mut freed = 0;
         for hash in batch {
@@ -190,7 +222,8 @@ impl Catalog {
         }
         drop(block_tx);
         tx.commit()?;
-        Ok(freed)
+        pass.locked = Some(acquired.elapsed());
+        Ok(Some(freed))
     }
 }
 
@@ -269,15 +302,151 @@ mod tests {
         f.set_modified(SystemTime::now() - 2 * GARBAGE_GRACE)?;
         drop(f);
         let candidates = [hash.clone()];
-        let other = Catalog::open(root.path())?;
-        other
-            .0
-            .execute("INSERT INTO files VALUES('doc',9,?1)", [hash])?;
+        // The other connection has an uncommitted reference when the
+        // candidate list is handed to the collector.
+        let mut other = Catalog::open(root.path())?;
+        let (ready, started) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || -> Result<()> {
+            let tx = other
+                .0
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("INSERT INTO files VALUES('doc',9,?1)", [hash])?;
+            ready.send(())?;
+            std::thread::sleep(Duration::from_millis(25));
+            tx.commit()?;
+            Ok(())
+        });
+        started.recv()?;
         cat.reclaim(root.path(), &cache, "", &candidates, &mut Pass::default())?;
+        writer.join().unwrap()?;
         assert!(path.exists());
-        other.0.execute("DELETE FROM files", [])?;
+        cat.0.execute("DELETE FROM files", [])?;
         cat.collect_garbage(root.path())?;
         assert!(!path.exists());
+        Ok(())
+    }
+
+    fn stale(cache: &Path, bytes: &[u8]) -> Result<String> {
+        let hash = blake3::hash(bytes).to_string();
+        let mut file = File::create(cache.join(&hash))?;
+        file.write_all(bytes)?;
+        file.set_modified(SystemTime::now() - 2 * GARBAGE_GRACE)?;
+        Ok(hash)
+    }
+
+    #[test]
+    fn interrupted_sweep_preserves_live_and_plain_history() -> Result<()> {
+        const CHILD: &str = "RUSTSYNC_GC_TEST_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let state = Path::new(&root);
+            let mut cat = Catalog::open(state)?;
+            let cache = state.join("cache");
+            let batch =
+                [b"live".as_slice(), b"history", b"first"].map(|b| blake3::hash(b).to_string());
+            // Simulate references committed by other writers after enumeration.
+            Catalog::open(state)?
+                .0
+                .execute("INSERT INTO files VALUES('live',4,?1)", [&batch[0]])?;
+            let db = crate::blocks::open(state)?;
+            db.execute(
+                "INSERT INTO versions(path,hash,size,recorded,current) VALUES('old',?1,7,1,0)",
+                [&batch[1]],
+            )?;
+            db.execute(
+                "INSERT INTO plain_versions VALUES(?1,NULL)",
+                [db.last_insert_rowid()],
+            )?;
+            let mut pass = Pass::default();
+            assert_eq!(cat.reclaim(state, &cache, "", &batch, &mut pass)?, 5);
+            // Terminate between batches without running destructors.
+            std::process::exit(71);
+        }
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        fs::write(dir.join("doc"), b"snapshot")?;
+        let snapshot = crate::snapshots::create(dir)?;
+        let state = &dir.join(".RustSync");
+        let cache = state.join("cache");
+        fs::create_dir_all(&cache)?;
+        let trash_hash = stale(&cache, b"trash")?;
+        crate::snapshots::recycle_cached(
+            state,
+            &FileEntry {
+                path: "deleted".into(),
+                size: 5,
+                hash: trash_hash.clone(),
+                preview_hash: None,
+                times: None,
+                scan: None,
+            },
+        )?;
+        let trash = crate::snapshots::list(dir, true, None)?.items[0].id;
+        fs::remove_file(dir.join("doc"))?;
+        let live = stale(&cache, b"live")?;
+        let history = stale(&cache, b"history")?;
+        let first = stale(&cache, b"first")?;
+        let next = stale(&cache, b"next")?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "catalog::reclaim::tests::interrupted_sweep_preserves_live_and_plain_history",
+            ])
+            .env(CHILD, state)
+            .status()?;
+        assert_eq!(status.code(), Some(71));
+        assert!(!cache.join(first).try_exists()?);
+        assert!(cache.join(&next).try_exists()?);
+        assert_eq!(Catalog::open(state)?.collect_garbage(state)?, 9);
+        assert!(!cache.join(trash_hash).try_exists()?);
+        for (id, name, body) in [(snapshot, "doc", "snapshot"), (trash, "deleted", "trash")] {
+            let restored = dir.join(crate::snapshots::recover(dir, id)?);
+            assert_eq!(fs::read(restored.join(name))?, body.as_bytes());
+        }
+        assert!(!cache.join(next).try_exists()?);
+        assert_eq!(fs::read(cache.join(live))?, b"live");
+        assert_eq!(fs::read(cache.join(history))?, b"history");
+        Ok(())
+    }
+
+    #[test]
+    fn busy_block_reads_leave_candidates_for_revalidation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = temp.path();
+        let cache = state.join("cache");
+        fs::create_dir_all(&cache)?;
+        let hash = stale(&cache, b"busy")?;
+        let batch = std::slice::from_ref(&hash);
+        let mut cat = Catalog::open(state)?;
+        let db = crate::blocks::open(state)?;
+        db.busy_timeout(Duration::ZERO)?;
+        let mut pass = Pass {
+            blocks: Some(db),
+            ..Default::default()
+        };
+        let writer = crate::blocks::open(state)?;
+        writer.execute_batch("BEGIN EXCLUSIVE")?;
+        assert_eq!(cat.reclaim(state, &cache, "", batch, &mut pass)?, 0);
+        assert!(cache.join(&hash).try_exists()?);
+        writer.execute_batch("ROLLBACK")?;
+        assert_eq!(cat.reclaim(state, &cache, "", batch, &mut pass)?, 4);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sharing_violation_retries_after_reopen() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir()?;
+        let state = root.path();
+        let cache = state.join("cache");
+        fs::create_dir_all(&cache)?;
+        let path = cache.join(stale(&cache, b"retry")?);
+        let handle = File::options().read(true).share_mode(1).open(&path)?;
+        assert_eq!(Catalog::open(state)?.collect_garbage(state)?, 0);
+        drop(handle);
+        assert_eq!(fs::read(&path)?, b"retry");
+        assert_eq!(Catalog::open(state)?.collect_garbage(state)?, 5);
+        assert!(!path.try_exists()?);
         Ok(())
     }
 }
