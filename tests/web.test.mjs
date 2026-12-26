@@ -193,3 +193,47 @@ for (const local of [true, false]) {
     assert.equal(calls.at(-1).headers.Authorization, 'Bearer session-secret');
   });
 }
+
+test('服务器状态面板和错误提示跟随暗色主题，文件下载保留原名', async t => {
+  const previous = {document: globalThis.document, fetch: globalThis.fetch, location: globalThis.location};
+  t.after(() => Object.assign(globalThis, previous));
+  const rows = [];
+  const body = {replaceChildren() { rows.length = 0; }, append(row) { rows.push(row); }};
+  const panel = {
+    style: {}, lastElementChild: {}, showModal() {}, remove() {},
+    querySelector: key => key === '[role=status]' ? body : {}
+  };
+  const link = {click() { this.clicked = true; }};
+  let badge;
+  globalThis.location = {protocol: 'https:'};
+  globalThis.document = {
+    querySelectorAll: () => [], querySelector: () => ({append(node) { badge = node; }}),
+    getElementById: () => ({}), body: {append() {}},
+    createElement: tag => ({
+      main: {style: {}, querySelector: () => ({}), remove() {}},
+      dialog: panel, a: link
+    })[tag] ?? {style: {}}
+  };
+  let requests = 0;
+  globalThis.fetch = async url => {
+    if (url === '/api/open_file') return {ok: true, blob: async () => new Blob(['photo'])};
+    if (url === '/session') return {ok: true, json: async () => 'session'};
+    return {ok: true, json: async () => ++requests === 1 ? {} : {
+      host: {}, network: {name: 'server', actual: 'local'}, storage: {disk: 'data'},
+      repositories: [], issues: ['离线']
+    }};
+  };
+  const bridge = webBridge();
+  await bridge.ready;
+  badge.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(panel.className, /dark:bg-slate-900/);
+  assert.match(panel.className, /dark:text-slate-200/);
+  assert.doesNotMatch(panel.style.cssText, /background:|color:/);
+  assert.equal(rows.at(-1).textContent, '离线');
+  assert.match(rows.at(-1).className, /dark:text-red-300/);
+  t.mock.method(globalThis, 'setTimeout', fn => fn());
+  await bridge.invoke('open_file', {id: 'A', path: '相册/图片.png'});
+  assert.equal(link.download, '图片.png');
+  assert.equal(link.clicked, true);
+});

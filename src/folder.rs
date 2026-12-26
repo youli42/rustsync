@@ -635,6 +635,23 @@ impl FolderReplica {
         self.receiver.preview(path)
     }
 
+    /// Open only a resident copy, without fetching a peer or exposing a mount.
+    pub fn open_download(&self, path: &str) -> Result<File> {
+        let state = &self.receiver.state;
+        let catalog = Catalog::open(state)?;
+        if catalog.storage_config()?.kind != Some(StorageKind::Blocks) {
+            return Ok(File::open(self.local_path(path)?)?);
+        }
+        let (_, entry) = catalog.lookup(path)?;
+        ensure!(
+            catalog.resident_files()?.get(path) == Some(&entry.hash),
+            "文件尚未下载，请刷新后重试"
+        );
+        Ok(crate::blocks::cached(state, &entry)?
+            .context("本地分块不可用，请检查仓库完整性")?
+            .into_file())
+    }
+
     pub fn local_path(&self, path: &str) -> Result<PathBuf> {
         let catalog = Catalog::open(&self.receiver.state)?;
         let (_, entry) = catalog.lookup(path)?;

@@ -879,6 +879,8 @@
         return;
       }
 
+      // On the Web a server-side copy alone does not download to the browser.
+      if (state.server) return openLocalFile(item.id);
       if (item.availability === 'cloud' && !state.activeDownloads[item.id]) {
         startDownload(item.id);
       } else {

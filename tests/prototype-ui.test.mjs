@@ -2639,3 +2639,21 @@ for (const platform of ['Android','Win32','Linux']) test(platform + ' 失效登�
   await el('removalConfirm').onclick();
   assert.equal(JSON.stringify(calls),JSON.stringify(['start_share','start_share',{id:'old',directory:dir,confirmed:true}]));
 });
+
+test('Web 双击仅在线文件，服务器取得正文后才触发浏览器下载', async () => {
+  for (const available of [true, false]) {
+    const entry = {path:'相册/照片.jpg', size:8, holders:['nas']};
+    const ui = desktop([share('A', [entry], {nas:'NAS'})]);
+    ui.state.server = true;
+    ui.updateSharedConnections([{share:'A', first:'local', second:'nas'}]);
+    const invoke = ui.core.invoke;
+    ui.core.invoke = async (cmd, args) => {
+      if (cmd === 'download_file') entry.local = available;
+      return invoke(cmd, args);
+    };
+    const repo = ui.state.repos[0];
+    await ui.handleRowDblClick(repo.files[0].children[0].id, repo.id, {stopPropagation() {}});
+    const commands = ui.calls.filter(c => c.path === entry.path && ['download_file','open_file'].includes(c.command));
+    assert.deepEqual(commands.map(c => c.command), available ? ['download_file','open_file'] : ['download_file']);
+  }
+});

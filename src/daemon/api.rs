@@ -269,8 +269,12 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
         "open_file" => {
             let id: String = arg!("id");
             let path: String = arg!("path");
-            let file = local_file(d, &id, &path).await?;
-            let f = tokio::fs::File::open(file).await.map_err(message)?;
+            let repo = d.repository(&id).await?;
+            let file = tokio::task::spawn_blocking(move || repo.folder.open_download(&path))
+                .await
+                .map_err(message)?
+                .map_err(message)?;
+            let f = tokio::fs::File::from_std(file);
             let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(f));
             return Ok((
                 [

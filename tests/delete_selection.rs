@@ -27,6 +27,29 @@ async fn delete_empty_directory() -> Result<()> {
 }
 
 #[tokio::test]
+async fn download_reads_plain_and_packed_without_materializing() -> Result<()> {
+    use std::io::Read;
+    let temp = tempfile::tempdir()?;
+    let (_dev, repo) = open(temp.path(), "download")?;
+    let path = "相册/photo.bin";
+    fs::create_dir(repo.directory.join("相册"))?;
+    let bytes = vec![0x85; 512 * 1024];
+    fs::write(repo.directory.join(path), &bytes)?;
+    repo.create_repository().await?;
+    for packed in [false, true] {
+        if packed {
+            repo.rebuild_storage(StorageKind::Blocks)?;
+        }
+        let mut data = Vec::new();
+        repo.open_download(path)?.read_to_end(&mut data)?;
+        assert_eq!(data, bytes);
+        assert_eq!(repo.directory.join(path).exists(), !packed);
+        assert!(repo.open_download("missing").is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn packed_batch_checks_the_confirmation_and_preserves_trash() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (_dev, repo) = open(temp.path(), "local")?;
