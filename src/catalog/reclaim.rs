@@ -252,20 +252,35 @@ impl Catalog {
                 protected.insert(hash?);
             }
         }
+        let mut deletions = Vec::new();
         for hash in batch {
             if protected.contains(hash) || pending.contains(hash) {
                 continue;
             }
             let path = dir.join(format!("{hash}{suffix}"));
-            if let Some(size) = aged(&path)
-                && fs::remove_file(&path).is_ok()
-            {
-                freed += size;
+            if let Some(size) = aged(&path) {
+                deletions.push((hash.clone(), path, size));
             }
         }
         drop(block_tx);
         tx.commit()?;
         pass.locked = Some(acquired.elapsed());
+        for (hash, path, size) in deletions {
+            let check = self
+                .0
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let referenced = if suffix.is_empty() {
+                check.prepare_cached("SELECT EXISTS(SELECT 1 FROM replica_holds WHERE hash=?1) OR EXISTS(SELECT 1 FROM delta_bases WHERE hash=?1) OR EXISTS(SELECT 1 FROM files f WHERE f.hash=?1 AND NOT EXISTS(SELECT 1 FROM released_files r WHERE r.path=f.path AND r.hash=f.hash))")?.query_row([&hash], |r| r.get::<_, bool>(0))?
+            } else {
+                check
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM file_previews WHERE hash=?1)")?
+                    .query_row([&hash], |r| r.get::<_, bool>(0))?
+            };
+            check.commit()?;
+            if !referenced && aged(&path).is_some() && fs::remove_file(&path).is_ok() {
+                freed += size;
+            }
+        }
         Ok(Some(freed))
     }
 }
