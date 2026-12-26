@@ -2657,3 +2657,49 @@ test('Web 双击仅在线文件，服务器取得正文后才触发浏览器下�
     assert.deepEqual(commands.map(c => c.command), available ? ['download_file','open_file'] : ['download_file']);
   }
 });
+
+test('Web 图片画廊定位双击原图，限同目录翻页，关闭后释放资源', async () => {
+  const ui = desktop([share('A', ['a/2.jpg','a/10.jpg','b/3.jpg','a/readme.txt'].map(path =>
+    ({path,local:true,size:4})))], '', true);
+  const bundled = JSON.parse(readFileSync(new URL('../src/bundled-views.json',import.meta.url),'utf8'));
+  const requests = [];
+  ui.core.invoke = async (cmd,args) => {
+    if (cmd === 'plugin_manager') return {services:[],bundled,warnings:[],
+      registry:{installed:{},disabled:[],enabled_builtins:['local.photo-shelf']}};
+    requests.push([cmd,args.path]);
+    return new Blob(['test']);
+  };
+  const repo = ui.getActiveRepo();
+  const image = ui.collectAllFiles(repo.files).find(f=>f.path==='a/10.jpg');
+  await ui.handleRowDblClick(image.id,repo.id,{stopPropagation(){}});
+  const dialog=ui.byId('pluginDialog');
+  assert.equal(dialog.open,true);
+  assert.equal(ui.byId('pluginTitle').textContent,'10.jpg');
+  const [bar,stage]=ui.byId('pluginBody').children;
+  assert.equal(bar.children[1].textContent,'2 / 2');
+  assert.equal(bar.children[2].disabled,true);
+  const first=stage.children[0];
+  first.onload();
+  bar.children[3].listeners.click();
+  assert.equal(stage.dataset.actual,'true');
+  await bar.children[0].listeners.click();
+  assert.deepEqual(requests,[['image_blob','a/10.jpg'],['image_blob','a/2.jpg']]);
+  assert.equal(stage.dataset.actual,'false');
+  await assert.rejects(fetch(first.src));
+  const last=stage.children[0].src;
+  dialog.listeners.close();
+  await assert.rejects(fetch(last));
+});
+
+test('Web 仓库停用画廊时保留原文件下载并提示', async () => {
+  const ui=desktop([share('A',[{path:'2.jpg',local:true,size:4}])],'',true);
+  const bundled=JSON.parse(readFileSync(new URL('../src/bundled-views.json',import.meta.url),'utf8'));
+  const invoke=ui.core.invoke;
+  ui.core.invoke=async (cmd,args)=>cmd==='plugin_manager'?{services:[],bundled,warnings:[],
+    registry:{installed:{},disabled:[],enabled_builtins:['local.photo-shelf'],
+      overrides:{A:{'local.photo-shelf':{enabled:false}}}}}:invoke(cmd,args);
+  const repo=ui.getActiveRepo();
+  await ui.handleRowDblClick(repo.files[0].id,repo.id,{stopPropagation(){}});
+  assert.equal(ui.calls.at(-1).command,'open_file');
+  assert.match(ui.messages.at(-1),/浏览器下载.*2.jpg/);
+});

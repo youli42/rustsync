@@ -396,6 +396,88 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
     }
     body.append(el('small',(state.server?'管理当前服务器的插件。':'管理本机插件。')+'内置插件直接开启即可。外部插件支持 .js 脚本与 .rsplugin、.json 视图文件，最大 64 KiB。','plugin-foot'));
   }
+  // Direct Web opening uses the bundled gallery's reader and repository switch.
+  // A downloaded script with the same ID must never take over double-clicks.
+  async function openImage(repo, file) {
+    if (!file.previewType || file.size > 64 * 1024 * 1024) return false;
+    if (!data) await load();
+    const app = data && installed().find(p => p.builtin && p.id === 'local.photo-shelf');
+    const view = app?.views.find(v => v.layout === 'reader');
+    if (!view?.extensions.includes(file.ext) || !effective(app,repo)) return false;
+    const parent = path => path.slice(0,path.lastIndexOf('/')+1);
+    const items = matchFiles(files(repo.files).filter(f => f.availability === 'local' &&
+      f.previewType && f.size <= 64 * 1024 * 1024 && parent(f.path) === parent(file.path)),view);
+    let index = items.findIndex(f => f.path === file.path);
+    let imageUrl;
+    if (index < 0) return false;
+    closeDrawers();
+    screen('image',app.name);
+    byId('pluginBack').hidden = true;
+    if (!dialog.open) dialog.showModal();
+    const bar = el('div',null,'plugin-config');
+    const stage = el('div',null,'photo-stage');
+    const count = el('small');
+    const previous = button('上一张',() => show(index-1));
+    const next = button('下一张',() => show(index+1));
+    const zoom = button('原始大小',() => {
+      const actual = stage.dataset.actual !== 'true';
+      stage.dataset.actual = String(actual);
+      zoom.textContent = actual ? '适应窗口' : '原始大小';
+    });
+    const save = button('下载原图',() => {
+      const link = el('a');
+      link.href = imageUrl;
+      link.download = items[index].name;
+      link.click();
+      message('已交给浏览器下载：' + link.download);
+    },'plugin-primary');
+    bar.append(previous,count,next,zoom,save);
+    async function show(position) {
+      if (position < 0 || position >= items.length) return;
+      release();
+      index = position;
+      const ticket = revision, item = items[index];
+      byId('pluginTitle').textContent = item.name;
+      previous.disabled = index === 0;
+      next.disabled = index === items.length-1;
+      count.textContent = (index+1)+' / '+items.length;
+      zoom.disabled = save.disabled = true;
+      zoom.textContent = '原始大小';
+      stage.dataset.actual = 'false';
+      stage.replaceChildren();
+      body.append(bar,stage);
+      message('正在读取原图…');
+      try {
+        const blob = await invoke('image_blob',{id:repo.backendId,path:item.path});
+        if (ticket !== revision) return;
+        const img = el('img');
+        img.alt = item.name;
+        img.onload = () => {
+          if (ticket !== revision) return;
+          zoom.disabled = false;
+          message(img.naturalWidth+' × '+img.naturalHeight+' · '+formatBytes(blob.size));
+        };
+        img.onerror = () => {
+          if (ticket === revision) message('浏览器无法显示这张图片，可下载原图。',true);
+        };
+        imageUrl = URL.createObjectURL(blob.slice(0,blob.size,item.previewType));
+        urls.push(imageUrl);
+        img.src = imageUrl;
+        save.disabled = false;
+        stage.append(img);
+      } catch (error) {
+        if (ticket === revision) message('读取原图失败：'+error,true);
+      }
+    }
+    dialog.onkeydown = event => {
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        void show(index + (event.key === 'ArrowLeft' ? -1 : 1));
+      }
+    };
+    void show(index);
+    return true;
+  }
   function run(app) {
     screen('app',app.name);
     const allowed=available(app);
@@ -480,7 +562,11 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
       } else {
         const queue = [];
         items.slice(index,index+step).forEach((f,i) => {
-          const tile = button('',() => draw(index+i,true,f.path));
+          const tile = button('',async () => {
+            if (state.server && app.builtin && app.id === 'local.photo-shelf' &&
+                f.availability === 'local' && await openImage(repo,f)) return;
+            draw(index+i,true,f.path);
+          });
           tile.title = f.path;
           if (view.layout === 'gallery') {
             const frame = el('div');
@@ -505,8 +591,8 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
   byId('pluginRefresh').addEventListener('click',refreshView);
   byId('pluginBack').addEventListener('click',render);
   byId('pluginClose').addEventListener('click',() => dialog.close());
-  dialog.addEventListener('close',() => {activePicker=redraw=currentFiles=null;release(); if (!busy) serial++;});
-  dialog.addEventListener('cancel',e => {if (page !== 'manager') {e.preventDefault(); render();}});
+  dialog.addEventListener('close',() => {dialog.onkeydown=null;activePicker=redraw=currentFiles=null;release(); if (!busy) serial++;});
+  dialog.addEventListener('cancel',e => {if (page !== 'manager' && page !== 'image') {e.preventDefault(); render();}});
   byId('pluginInstall').addEventListener('click',() => picker.click());
   picker.addEventListener('change',async () => {
     const file = picker.files?.[0];
@@ -548,5 +634,5 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
       body.scrollTop=scroll;
     } else byId('pluginRefresh').textContent='刷新列表';
   }
-  return {repositoriesChanged,refresh:() => load(),links:shortcuts,open,serviceStatus};
+  return {repositoriesChanged,refresh:() => load(),links:shortcuts,open,openImage,serviceStatus};
 }

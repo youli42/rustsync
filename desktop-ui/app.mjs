@@ -895,14 +895,20 @@ byId('renameForm').addEventListener('submit', async event => {
 });
 
 async function openLocalFile(id) {
-  const found = findItemAcrossRepos(id);
+  let found = findItemAcrossRepos(id);
   if (!found || found.item.type !== 'file') return;
   if (found.item.availability !== 'local') {
     await startDownload(id);
-    if (findItemAcrossRepos(id)?.item.availability !== 'local') return;
+    found = findItemAcrossRepos(id);
+    if (found?.item.availability !== 'local') return;
   }
   try {
+    if (state.server) {
+      if (await plugins.openImage(found.repo, found.item)) return;
+      toasts.info('正在准备下载：' + found.item.name);
+    }
     await invoke('open_file', { id: found.repo.backendId, path: found.item.path });
+    if (state.server) toasts.success('已交给浏览器下载：' + found.item.name);
   } catch (error) {
     notices.error('打开文件失败', error, { blocking: true });
   }

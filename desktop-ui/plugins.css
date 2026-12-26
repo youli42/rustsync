@@ -159,3 +159,16 @@
   #pluginDialog[data-page=app] #pluginBody {overflow:auto}
   #pluginDialog .js-stage {min-height:210px}
 }
+
+#pluginDialog[data-page=image] {width:min(1160px,96vw);height:90dvh}
+#pluginDialog[data-page=image] #pluginBody {
+  display:flex;flex-direction:column;min-height:0;flex:1;padding:12px;
+}
+#pluginDialog[data-page=image] #pluginTitle {
+  white-space:nowrap;text-overflow:ellipsis;overflow:hidden;
+}
+#pluginDialog[data-page=image] .plugin-config {justify-content:center;margin-bottom:12px}
+#pluginDialog[data-page=image] small {color:var(--muted);font-variant-numeric:tabular-nums}
+.photo-stage {flex:1;min-height:0;display:flex;overflow:auto;overscroll-behavior:contain;border-radius:10px;background:var(--surface)}
+.photo-stage img {margin:auto;flex:none;max-width:100%;max-height:100%;object-fit:contain}
+.photo-stage[data-actual=true] img {max-width:none;max-height:none}

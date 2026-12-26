@@ -232,6 +232,9 @@ test('服务器状态面板和错误提示跟随暗色主题，文件下载保�
   assert.doesNotMatch(panel.style.cssText, /background:|color:/);
   assert.equal(rows.at(-1).textContent, '离线');
   assert.match(rows.at(-1).className, /dark:text-red-300/);
+  const image = await bridge.invoke('image_blob', {id: 'A', path: '相册/图片.png'});
+  assert.equal(await image.text(), 'photo');
+  assert.equal(link.clicked, undefined);
   t.mock.method(globalThis, 'setTimeout', fn => fn());
   await bridge.invoke('open_file', {id: 'A', path: '相册/图片.png'});
   assert.equal(link.download, '图片.png');

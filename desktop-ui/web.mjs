@@ -189,9 +189,11 @@ export function webBridge(reload) {
     if (command === 'start_share' || command === 'join_share') {
       args = { ...args, disk: selectedDisk?.(command) };
     }
-    const res = await fetch('/api/' + command, { method: 'POST', headers: headers(), body: JSON.stringify(args) });
+    const endpoint = command === 'image_blob' ? 'open_file' : command;
+    const res = await fetch('/api/' + endpoint, { method: 'POST', headers: headers(), body: JSON.stringify(args) });
     if (res.status === 401) return location.reload();
     if (!res.ok) throw Error(await res.text());
+    if (command === 'image_blob') return res.blob();
     if (['plugin_read','card_thumbnail','preview_file','preview_wav','preview_video'].includes(command)) return res.arrayBuffer();
     if (command === 'open_file') {
       const a = document.createElement('a');

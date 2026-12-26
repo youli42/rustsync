@@ -4,7 +4,7 @@
     "api_version": 1,
     "version": "1.0",
     "name": "图片画廊",
-    "description": "按最近修改时间浏览图片，或按文件名顺序翻页。",
+    "description": "按时间或文件名浏览图片。Web 端双击图片可查看原图、缩放、翻页和下载。",
     "views": [
       {
         "name": "最近图片",
@@ -16,7 +16,9 @@
           "png",
           "webp",
           "gif",
-          "bmp"
+          "bmp",
+          "avif",
+          "ico"
         ]
       },
       {
@@ -29,7 +31,9 @@
           "png",
           "webp",
           "gif",
-          "bmp"
+          "bmp",
+          "avif",
+          "ico"
         ]
       }
     ]
