@@ -69,7 +69,21 @@ async fn first_sync() -> Result<()> {
         if scenario == "slow" {
             let addr = bn.bound();
             bn.stop().await?;
-            sink = Some(std::net::UdpSocket::bind(addr)?);
+            // Linux 上 QUIC 后台任务可能在 stop 返回后才释放 UDP 端口。
+            // 仅在准备阶段等待原端口，不更换已通告的地址。
+            let stopped = Instant::now();
+            sink = Some(loop {
+                match std::net::UdpSocket::bind(addr) {
+                    Ok(socket) => break socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::AddrInUse
+                            && stopped.elapsed().as_secs() < 5 =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            });
         }
     }
     if scenario == "edit" {

@@ -148,7 +148,9 @@ impl Session {
             self.endpoint = Some(endpoint(client.identity.clone(), None).await?);
         }
         let ep = self.endpoint.as_ref().unwrap();
+        let selection = crate::measure::start("select");
         let mut peers = client.part_peers()?;
+        drop(selection);
         let mut total = 0;
         loop {
             let connections = &self.connections;
