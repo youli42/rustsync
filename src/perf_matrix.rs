@@ -41,7 +41,7 @@ fn sample(group: &str, i: usize) -> Vec<u8> {
     }
     if group == "video" {
         let mut y = b"YUV4MPEG2 W640 H360 F24:1 Ip A1:1 C420jpeg\n".to_vec();
-        for frame in data.chunks_exact(640 * 360 * 3 / 2) {
+        for frame in data.as_chunks::<{ 640 * 360 * 3 / 2 }>().0 {
             y.extend(b"FRAME\n");
             y.extend(frame);
         }
