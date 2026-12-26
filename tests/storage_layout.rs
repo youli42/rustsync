@@ -323,3 +323,88 @@ async fn removal_blocks_on_unrecovered_late_edit() -> anyhow::Result<()> {
     assert_eq!(fs::read(work.join("doc"))?, b"replacement");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packed_updates_mix_resume_and_new_manifests_without_losing_history() -> anyhow::Result<()>
+{
+    use rustsync::{ShareCodeKind, StorageOptions, snapshots};
+    let tmp = tempfile::tempdir()?;
+    let [src, dst, out] = ["src", "dst", "out"].map(|part| tmp.path().join(part));
+    for dir in [&src, &dst, &out] {
+        fs::create_dir(dir)?;
+    }
+    let mut originals = vec![];
+    for i in 0..4u64 {
+        let mut data = vec![0; 600 * 1024];
+        blake3::Hasher::new()
+            .update(&i.to_le_bytes())
+            .finalize_xof()
+            .fill(&mut data);
+        fs::write(src.join(i.to_string()), &data)?;
+        originals.push(data);
+    }
+    let a = Receiver::open(&tmp.path().join("a"))?;
+    let b = Receiver::open(&tmp.path().join("b"))?;
+    let addr = "127.0.0.1:0".parse()?;
+    let _a = a.start_peer(addr).await?;
+    let _b = b.start_peer(addr).await?;
+    let host = a.host_folder(&src).await?;
+    host.set_storage_options(StorageOptions {
+        block_store: true,
+        history_limit: 3,
+        ..Default::default()
+    })?;
+    let code = host.share_code(ShareCodeKind::Permanent).await?;
+    let peer = FolderReplica::open(&b, &dst)?;
+    peer.rebuild_storage(StorageKind::Blocks)?;
+    peer.sync(&code, true, true).await?;
+    let snap = snapshots::create(&dst)?;
+    let db = rusqlite::Connection::open(dst.join(".RustSync/blocks.sqlite3"))?;
+    let mut hashes = vec![];
+    for (i, body) in originals.iter().enumerate() {
+        let mut data = body.clone();
+        for byte in &mut data[204800..208896] {
+            *byte ^= 1;
+        }
+        fs::write(src.join(i.to_string()), &data)?;
+        hashes.push(blake3::hash(&data).to_string());
+    }
+    // File 0 already has the first verified block of the new version.
+    db.execute(
+        "INSERT INTO adaptive_targets(target) VALUES(?1)",
+        [&hashes[0]],
+    )?;
+    assert_eq!(
+        db.execute(
+            "INSERT INTO incoming(target,hash,size)
+        SELECT ?1,p.hash,b.size FROM parts p JOIN blocks b ON p.hash=b.hash
+        JOIN versions v ON v.id=p.version WHERE v.path='0' AND v.current=1 AND p.seq=0",
+            [&hashes[0]]
+        )?,
+        1
+    );
+    host.scan_directory(true).await?;
+    let report = peer.sync(&code, true, true).await?;
+    assert_eq!(report.downloaded_bytes, 376_972);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM incoming", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    for (i, body) in originals.iter().enumerate() {
+        let name = i.to_string();
+        let versions = blocks::timeline(&dst, &name, None)?;
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].hash, hashes[i]);
+        let file = blocks::export_version(&dst, &name, versions[1].id, &out)?;
+        assert_eq!(blake3::hash(&fs::read(file)?), blake3::hash(body));
+    }
+    let tree = out.join(snapshots::export(&dst, snap, None, &out)?);
+    for (i, body) in originals.iter().enumerate() {
+        assert_eq!(
+            blake3::hash(&fs::read(tree.join(i.to_string()))?),
+            blake3::hash(body)
+        );
+    }
+    assert_eq!(blocks::verify(&dst)?.damaged, 0);
+    Ok(())
+}

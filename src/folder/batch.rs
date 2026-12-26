@@ -41,13 +41,15 @@ impl FolderReplica {
         Ok((Body::Cache(path), bytes))
     }
 
-    /// 仅处理无工作副本、无旧版本的分块下载。其他路径沿用冲突、保留和多源恢复流程。
-    pub(super) fn fetch_new_blocks<'a>(
+    /// 合并新文件和已有分块版本的更新。保留单文件续传、缓存与冲突处理。
+    pub(super) fn fetch_blocks<'a>(
         &'a self,
         catalog: &'a mut Catalog,
         peer: Peer,
         session: &'a mut Session,
         mut candidates: Vec<FileEntry>,
+        manifest: &'a BTreeMap<String, String>,
+        root: &'a Dir,
     ) -> BatchResult<'a> {
         Box::pin(async move {
             let mut handled = BTreeSet::new();
@@ -72,6 +74,26 @@ impl FolderReplica {
                     && bytes + entry.size <= BATCH_LIMIT
                 {
                     files.next();
+                    if let Some(previous) = manifest.get(&entry.path) {
+                        // A cached copy, partial download (including legacy layouts)
+                        // or a replaced head needs the normal single-file path.
+                        if !crate::network::parts::supported(entry)
+                            || self
+                                .receiver
+                                .state
+                                .join("cache")
+                                .join(&entry.hash)
+                                .try_exists()?
+                            || !packed_update(&db, entry, previous)?
+                            || db
+                                .prepare_cached(
+                                    "SELECT EXISTS(SELECT 1 FROM incoming WHERE target=?1)",
+                                )?
+                                .query_row([&entry.hash], |r| r.get::<_, bool>(0))?
+                        {
+                            continue;
+                        }
+                    }
                     if let Some(job) = self.downloads.begin(&entry.path, false) {
                         jobs.push((job, crate::measure::start("file").bytes(entry.size)));
                         entries.push(entry);
@@ -98,6 +120,15 @@ impl FolderReplica {
                         handled.remove(entry.path.as_str());
                         continue;
                     };
+                    if let Some(previous) = manifest.get(&entry.path)
+                        && (!root
+                            .symlink_metadata(&entry.path)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                            || !packed_update(&db, entry, previous)?)
+                    {
+                        handled.remove(entry.path.as_str());
+                        continue;
+                    }
                     let settings = catalog.storage_config()?;
                     ensure!(
                         settings.kind == Some(StorageKind::Blocks) && settings.rebuilding.is_none(),
@@ -125,4 +156,13 @@ impl FolderReplica {
             Ok((handled, received))
         })
     }
+}
+
+fn packed_update(db: &rusqlite::Connection, entry: &FileEntry, previous: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM versions WHERE path=?1 AND hash=?2 AND current=1
+         AND NOT EXISTS(SELECT 1 FROM plain_versions WHERE version=id))",
+        )?
+        .query_row([entry.path.as_str(), previous], |row| row.get(0))?)
 }

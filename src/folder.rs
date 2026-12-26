@@ -1465,7 +1465,7 @@ impl FolderReplica {
                 let candidates = chunk
                     .iter()
                     .filter(|entry| {
-                        !manifest.contains_key(&entry.path)
+                        manifest.get(&entry.path) != Some(&entry.hash)
                             && !stored.contains(&entry.hash)
                             && !released.contains(&entry.path)
                             && root
@@ -1475,7 +1475,14 @@ impl FolderReplica {
                     .cloned()
                     .collect();
                 let (done, bytes) = self
-                    .fetch_new_blocks(&mut catalog, peer, &mut session, candidates)
+                    .fetch_blocks(
+                        &mut catalog,
+                        peer,
+                        &mut session,
+                        candidates,
+                        &manifest,
+                        &root,
+                    )
                     .await?;
                 handled = done;
                 downloaded_bytes = downloaded_bytes.saturating_add(bytes);
