@@ -63,14 +63,24 @@ impl Catalog {
             let mut pass = Pass::default();
             // Start conservatively on unknown disks. Adapt only to time under
             // the write lock, excluding verification and competing writers.
-            let mut limit = 6;
+            let mut limit = 12;
 
             for entry in fs::read_dir(&directory)?.flatten() {
                 let name = entry.file_name();
                 let Some(hash) = name.to_str().and_then(|s| s.strip_suffix(suffix)) else {
                     continue;
                 };
-                if validate_hash(hash).is_err() || aged(&entry.path()).is_none() {
+                // Windows already returned size and timestamps with the directory entry.
+                // Re-read live metadata under the locks before unlinking.
+                if validate_hash(hash).is_err()
+                    || !entry.metadata().is_ok_and(|m| {
+                        m.is_file()
+                            && m.modified()
+                                .ok()
+                                .and_then(|t| t.elapsed().ok())
+                                .is_some_and(|age| age >= GARBAGE_GRACE)
+                    })
+                {
                     continue;
                 }
                 batch.push(hash.to_owned());
@@ -78,8 +88,8 @@ impl Catalog {
                     freed += self.reclaim(state, &directory, suffix, &batch, &mut pass)?;
                     batch.clear();
                     limit = match pass.locked.take().map(|d| d.as_millis()) {
-                        Some(0..=1) => (limit * 2).min(BATCH),
-                        Some(5..) => (limit / 2).max(6),
+                        Some(0..=3) => (limit * 2).min(BATCH),
+                        Some(9..) => (limit / 2).max(10),
                         _ => limit,
                     };
                     // A yielding collector may immediately re-acquire the lock while
@@ -148,14 +158,25 @@ impl Catalog {
         if config.options.block_store
             && let Some(db) = blocks.as_ref()
         {
-            let mut head=db.prepare_cached("SELECT id FROM versions WHERE current=1 AND hash=?1 AND NOT EXISTS(SELECT 1 FROM plain_versions WHERE version=id) LIMIT 1")?;
-            for hash in batch {
-                if let Some(id) = head
-                    .query_row([hash], |row| row.get::<_, i64>(0))
-                    .optional()?
-                    && crate::blocks::read_version(db, id, std::io::sink()).is_ok()
-                {
-                    verified.insert(hash.as_str());
+            // Only a live file can require proof of an alternate copy.
+            // This is a prefilter. Recheck the actual references below.
+            let live = self.0.prepare_cached(
+                "SELECT DISTINCT hash FROM files WHERE hash IN (SELECT value FROM json_each(?1))"
+            )?.query_map([serde_json::to_string(batch)?], |row|row.get::<_,String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !live.is_empty() {
+                let mut head = db.prepare_cached(
+                    "SELECT id FROM versions WHERE current=1 AND hash=?1
+                     AND NOT EXISTS(SELECT 1 FROM plain_versions WHERE version=id) LIMIT 1",
+                )?;
+                for hash in live {
+                    if let Some(id) = head
+                        .query_row([&hash], |row| row.get::<_, i64>(0))
+                        .optional()?
+                        && crate::blocks::read_version(db, id, std::io::sink()).is_ok()
+                    {
+                        verified.insert(hash);
+                    }
                 }
             }
         }
@@ -195,22 +216,44 @@ impl Catalog {
             return Ok(None);
         }
         let mut freed = 0;
-        for hash in batch {
-            if bodies {
-                if pending.contains(hash) || tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM replica_holds WHERE hash=?1) OR EXISTS(SELECT 1 FROM delta_bases WHERE hash=?1)")?.query_row([hash],|row|row.get::<_,bool>(0))?{continue}
-                let live=tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM files f WHERE f.hash=?1 AND NOT EXISTS(SELECT 1 FROM released_files r WHERE r.path=f.path AND r.hash=f.hash))")?.query_row([hash],|row|row.get::<_,bool>(0))?;
-                if let Some(db) = &block_tx {
-                    if db.prepare_cached("SELECT EXISTS(SELECT 1 FROM versions JOIN plain_versions ON version=id WHERE name IS NULL AND hash=?1)")?.query_row([hash],|row|row.get::<_,bool>(0))?{continue}
-                    if live && !verified.contains(hash.as_str()) {
-                        continue;
-                    }
-                } else if live {
-                    continue;
+        // One query per database and batch, with both write locks still held.
+        let candidates = serde_json::to_string(batch)?;
+        let mut protected = BTreeSet::new();
+        if bodies {
+            let mut refs = tx.prepare_cached(
+                "SELECT value,
+                   EXISTS(SELECT 1 FROM replica_holds WHERE hash=j.value)
+                   OR EXISTS(SELECT 1 FROM delta_bases WHERE hash=j.value),
+                   EXISTS(SELECT 1 FROM files f WHERE f.hash=j.value AND NOT EXISTS(
+                     SELECT 1 FROM released_files r WHERE r.path=f.path AND r.hash=f.hash))
+                 FROM json_each(?1) j",
+            )?;
+            let mut rows = refs.query([&candidates])?;
+            while let Some(row) = rows.next()? {
+                let hash: String = row.get(0)?;
+                if row.get::<_, bool>(1)? || (row.get::<_, bool>(2)? && !verified.contains(&hash)) {
+                    protected.insert(hash);
                 }
-            } else if tx
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM file_previews WHERE hash=?1)")?
-                .query_row([hash], |row| row.get::<_, bool>(0))?
-            {
+            }
+            if let Some(db) = &block_tx {
+                let mut plain = db.prepare_cached(
+                    "SELECT DISTINCT hash FROM versions JOIN plain_versions ON version=id
+                     WHERE name IS NULL AND hash IN (SELECT value FROM json_each(?1))",
+                )?;
+                for hash in plain.query_map([&candidates], |row| row.get::<_, String>(0))? {
+                    protected.insert(hash?);
+                }
+            }
+        } else {
+            let mut previews = tx.prepare_cached(
+                "SELECT DISTINCT hash FROM file_previews WHERE hash IN (SELECT value FROM json_each(?1))"
+            )?;
+            for hash in previews.query_map([&candidates], |row| row.get::<_, String>(0))? {
+                protected.insert(hash?);
+            }
+        }
+        for hash in batch {
+            if protected.contains(hash) || pending.contains(hash) {
                 continue;
             }
             let path = dir.join(format!("{hash}{suffix}"));
