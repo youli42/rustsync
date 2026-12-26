@@ -40,3 +40,8 @@
 ## 构建和验证边界
 
 Windows 使用 `cargo build --locked --release -p rustsync-desktop --features portable`，启用同目录 Data/Desktop 与 Data/WebView2。Android 使用原测试应用标识和调试签名。Linux 使用 cargo zigbuild，目标 x86_64-unknown-linux-gnu.2.28。上述实验均不能代替安卓文件提供器、实际跨设备断网、Windows Cloud Files 或 Linux 实机验证。
+
+
+## #36 真实磁盘复测
+
+在 D 盘 NTFS 上使用与候选相同的 1,024 个过期缓存、4 × 600 KiB 同步数据和独立状态目录，基线与 `e4af88a` 各三轮。候选完整回收中位数 429.4 ms，基线 459.7 ms。最大写锁等待中位数从 62.2 ms 降至 31.4 ms，最坏值从 182.2 ms 降至 46.8 ms。三轮均无剩余候选或复扫，当前哈希、块完整性和局改同步均通过。详见 [round5-real-disk.md](round5-real-disk.md)。该结果只代表本机 NTFS，不能替代 HDD、USB、网络文件系统和断电测试。
