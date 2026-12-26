@@ -32,15 +32,16 @@ export function webBridge(reload) {
   document.body.append(login);
   const badge = document.createElement('button');
   badge.type = 'button';
-  badge.style.cssText = 'font-size:12px;color:#c2410c;white-space:nowrap';
+  badge.className = 'text-xs whitespace-nowrap text-orange-700 dark:text-orange-300';
   badge.title = '查看服务器状态';
   badge.onclick = () => {
     const panel = document.createElement('dialog');
-    panel.style.cssText = 'width:min(510px,94vw);max-height:85vh;margin:auto;padding:22px;border:none;border-radius:14px;color:#334155;background:white;box-shadow:0 16px 80px #0f172a30';
+    panel.className = 'bg-white text-slate-700 dark:bg-slate-900 dark:text-slate-200 backdrop:bg-slate-950/60';
+    panel.style.cssText = 'width:min(510px,94vw);max-height:85vh;margin:auto;padding:22px;border:none;border-radius:14px;box-shadow:0 16px 80px #0f172a30';
     panel.innerHTML = `<section style="display:flex;justify-content:space-between;align-items:center">
       <strong>服务器状态</strong><button type="button" style="padding:5px 10px">关闭</button>
       </section><div role="status" style="padding:16px 0;line-height:1.8;font-size:13px;overflow-wrap:anywhere">正在读取…</div>
-      <button type="button" style="color:#c2410c;font-size:13px">退出登录</button>`;
+      <button type="button" class="text-orange-700 dark:text-orange-300 text-[13px]">退出登录</button>`;
     panel.querySelector('button').onclick = () => panel.close();
     panel.lastElementChild.hidden = local;
     panel.lastElementChild.onclick = () => { token = ''; location.reload(); };
@@ -48,9 +49,9 @@ export function webBridge(reload) {
     panel.showModal();
     const body = panel.querySelector('[role=status]');
     const gib = bytes => bytes == null ? '—' : (bytes / 2 ** 30).toFixed(1) + ' GiB';
-    const line = (text, color = '#334155') => {
+    const line = (text, classes = '') => {
       const row = document.createElement('p');
-      row.style.color = color;
+      row.className = classes;
       row.textContent = text;
       body.append(row);
       return row;
@@ -60,7 +61,7 @@ export function webBridge(reload) {
       try {
         const { host, network, repositories, storage, issues } = await invoke('status');
         body.replaceChildren();
-        line(network.name + ' · ' + network.actual, '#c2410c');
+        line(network.name + ' · ' + network.actual, 'text-orange-700 dark:text-orange-300');
         line('CPU ' + (host.cpus ?? '—') + ' 核　最近一分钟负载 ' + (host.load_1m ?? '—'));
         line('可用内存 ' + gib(host.memory_available) + ' / ' + gib(host.memory_total));
         line('默认存储 · ' + storage.disk + (storage.online ? '' : '（离线）'));
@@ -73,11 +74,11 @@ export function webBridge(reload) {
           if (peers && !repo.paused) {
             const summary = peers.attempted ? '上次索引查询成功 ' + peers.succeeded + '/' + peers.attempted + ' · 复用连接 ' + peers.reused : '暂无可查询的对端';
             line(summary + (!peers.succeeded ? ' · 仅使用本地索引' : peers.succeeded < peers.attempted ? ' · 部分对端未响应' : ''),
-              peers.succeeded && peers.succeeded === peers.attempted ? '#475569' : '#b45309');
+              peers.succeeded && peers.succeeded === peers.attempted ? 'text-slate-600 dark:text-slate-400' : 'text-amber-700 dark:text-amber-300');
           }
-          if (repo.last_run?.error) line(repo.last_run.error, '#b91c1c');
+          if (repo.last_run?.error) line(repo.last_run.error, 'text-red-700 dark:text-red-300');
         }
-        for (const issue of issues) line(issue, '#b91c1c');
+        for (const issue of issues) line(issue, 'text-red-700 dark:text-red-300');
       } catch (error) { body.textContent = error.message; }
       if (panel.open) timer = setTimeout(refresh, 5000);
     }
