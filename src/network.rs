@@ -1513,7 +1513,7 @@ async fn handle_replica(
                     tracked
                         .get_or_insert_with(|| (direct_peers.track(device), group.track(device)));
                 }
-                handle_content(
+                let result = handle_content(
                     send,
                     &mut recv,
                     request,
@@ -1521,7 +1521,15 @@ async fn handle_replica(
                     &direct_peers.transfers,
                     device,
                 )
-                .await?
+                .await;
+                #[cfg(test)]
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<parts::batch::fault_tests::Disconnect>())
+                {
+                    conn.close(1u32.into(), b"test disconnect");
+                }
+                result?
             }
             _ => bail!("unexpected content request"),
         }

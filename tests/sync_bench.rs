@@ -1,4 +1,6 @@
 //! 使用固定种子、独立临时目录与回环网络。见 scripts/sync_bench.py。
+#[path = "support/case29.rs"]
+mod case29;
 use anyhow::{Result, ensure};
 use rustsync::{FolderReplica, Receiver, ShareCodeKind, StorageKind, StorageOptions, blocks};
 use std::{fs, time::Instant};
@@ -15,17 +17,7 @@ async fn first_sync() -> Result<()> {
     let size = |i: usize| match scenario.as_str() {
         "small" => 1024 + ((i * 3253) % 126) * 1024,
         "large" | "edit" | "resume" => 16 * 1024 * 1024,
-        _ if i == 0 => 220 * 1024,
-        _ if i == 1 => 988 * 1024,
-        _ => {
-            let spread = (i / 2 * 137) % 291;
-            (if i.is_multiple_of(2) {
-                511 - spread
-            } else {
-                511 + spread
-            }) * 1024
-                + if i == 57 { 15729 } else { 0 }
-        }
+        _ => case29::case_size(i),
     };
     let count = match scenario.as_str() {
         "small" => 1000,

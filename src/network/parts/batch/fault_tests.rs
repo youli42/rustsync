@@ -1,8 +1,15 @@
+include!("../../../../tests/support/case29.rs");
 use super::*;
 use crate::{FolderReplica, Receiver, ShareCodeKind, StorageKind, StorageOptions, blocks};
 use std::sync::{LazyLock, Mutex};
 
 static FAULTS: LazyLock<Mutex<BTreeMap<PathBuf, (Fault, usize)>>> = LazyLock::new(Default::default);
+
+// 同一进程内跨任务计时，不把日志管道的缓冲延迟计入接管耗时。
+pub(super) fn micros() -> u128 {
+    static BASE: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    BASE.elapsed().as_micros()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Fault {
@@ -22,13 +29,28 @@ pub(super) fn fault(content: &Content<'_>) -> Option<(Fault, usize)> {
     Some((*fault, 0))
 }
 
+#[derive(Debug)]
+pub(in crate::network) struct Disconnect;
+impl std::fmt::Display for Disconnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("simulated disconnect")
+    }
+}
+impl std::error::Error for Disconnect {}
+
 pub(super) async fn interrupt(fault: &mut Option<(Fault, usize)>, body: Option<()>) -> Result<()> {
     if let Some((kind, count)) = fault {
         match (&*kind, body, *count) {
             (Fault::Manifest, None, _)
             | (Fault::Body, Some(()), 0)
-            | (Fault::Pause, Some(()), 2) => tokio::time::sleep(Duration::from_secs(30)).await,
-            (Fault::Disconnect, Some(()), 2) => anyhow::bail!("simulated disconnect"),
+            | (Fault::Pause, Some(()), 2) => {
+                eprintln!("RS_FAULT {kind:?} {count} {}", micros());
+                tokio::time::sleep(Duration::from_secs(30)).await
+            }
+            (Fault::Disconnect, Some(()), 2) => {
+                eprintln!("RS_FAULT {kind:?} {count} {}", micros());
+                return Err(Disconnect.into());
+            }
             (_, Some(()), _) => *count += 1,
             _ => {}
         }
@@ -38,22 +60,46 @@ pub(super) async fn interrupt(fault: &mut Option<(Fault, usize)>, body: Option<(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn stalled_replica_is_replaced_without_waiting_again_on_next_batch() -> Result<()> {
-    for kind in [
-        Fault::Manifest,
-        Fault::Body,
-        Fault::Pause,
-        Fault::Disconnect,
-    ] {
+    run_faults(
+        false,
+        &[
+            Fault::Manifest,
+            Fault::Body,
+            Fault::Pause,
+            Fault::Disconnect,
+        ],
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "58-file failover benchmark"]
+async fn full_sync_fault() -> Result<()> {
+    let kind = match std::env::var("RS_FAULT")?.as_str() {
+        "manifest" => Fault::Manifest,
+        "body" => Fault::Body,
+        "pause" => Fault::Pause,
+        "disconnect" => Fault::Disconnect,
+        _ => anyhow::bail!("unknown RS_FAULT"),
+    };
+    run_faults(true, &[kind]).await
+}
+
+async fn run_faults(full: bool, kinds: &[Fault]) -> Result<()> {
+    for &kind in kinds {
         let tmp = tempfile::tempdir()?;
         let [src, copy, dst] = ["src", "copy", "dst"].map(|n| tmp.path().join(n));
         for dir in [&src, &copy, &dst] {
             fs::create_dir(dir)?;
         }
         let mut hashes = Vec::new();
-        for i in 0..COUNT + 2 {
-            let mut data = vec![0; 64 * 1024];
+        let mut total = 0u64;
+        for i in 0..if full { 58 } else { COUNT + 2 } {
+            let size = if full { case_size(i) } else { 64 * 1024 };
+            total += size as u64;
+            let mut data = vec![0; size];
             blake3::Hasher::new()
-                .update(&i.to_le_bytes())
+                .update(&(i as u64).to_le_bytes())
                 .finalize_xof()
                 .fill(&mut data);
             hashes.push(blake3::hash(&data).to_string());
@@ -80,12 +126,23 @@ async fn stalled_replica_is_replaced_without_waiting_again_on_next_batch() -> Re
         target.rebuild_storage(StorageKind::Blocks)?;
         let state = copy.canonicalize()?.join(".RustSync");
         FAULTS.lock().unwrap().insert(state.clone(), (kind, 0));
+        let primary = a.transfer_status().sent_bytes;
+        let secondary = b.transfer_status().sent_bytes;
+        eprintln!("RS_BEGIN");
         let start = std::time::Instant::now();
         let report = timeout(
             Duration::from_secs(15),
             Box::pin(target.sync(&code, true, true)),
         )
         .await??;
+        eprintln!(
+            "RS_END {} {} {} {} {}",
+            start.elapsed().as_micros(),
+            report.files,
+            report.downloaded_bytes,
+            a.transfer_status().sent_bytes - primary,
+            b.transfer_status().sent_bytes - secondary
+        );
         let hits = FAULTS.lock().unwrap().remove(&state).unwrap().1;
         eprintln!(
             "{kind:?} {:?} hits={hits} bytes={}",
@@ -93,7 +150,8 @@ async fn stalled_replica_is_replaced_without_waiting_again_on_next_batch() -> Re
             report.downloaded_bytes
         );
         assert_eq!(hits, 1, "{kind:?}");
-        assert_eq!(report.downloaded_bytes, hashes.len() as u64 * 65536);
+        assert_eq!(report.files, hashes.len());
+        assert_eq!(report.downloaded_bytes, total);
         assert_eq!(blocks::verify(&dst)?.damaged, 0);
         let db = rusqlite::Connection::open(dst.join(".RustSync/blocks.sqlite3"))?;
         let got = db

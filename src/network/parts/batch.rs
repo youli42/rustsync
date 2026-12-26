@@ -288,6 +288,10 @@ async fn receive_batch(
                 "损坏的批量数据块"
             );
             drop(verify);
+            #[cfg(test)]
+            if *bytes == 0 && idle == IO_TIMEOUT {
+                eprintln!("RS_SINGLE_VERIFIED {}", fault_tests::micros());
+            }
             *bytes += data.len() as u64;
             transfer.progress(part.len, part.len);
             pending.push((&entry.hash, &part.hash, data));
@@ -329,4 +333,4 @@ fn persist(
 }
 
 #[cfg(test)]
-mod fault_tests;
+pub(in crate::network) mod fault_tests;
