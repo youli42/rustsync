@@ -8,8 +8,9 @@ pub(crate) fn stream<R: Read>(reader: R, size: u64, legacy: bool) -> StreamCDC<R
     } else {
         match size {
             0..=131072 => (128, 192, 256),
-            // 中型文件保留 64 KiB 目标，抬高最短块以控制索引，限制局改的单块代价。
-            131073..=8_388_608 => (40, 64, 128),
+            // 提高目标长度并收紧上限，兼顾块索引和局改重传。
+            131073..=1_048_576 => (40, 76, 104),
+            1_048_577..=8_388_608 => (40, 64, 128),
             _ => (32, 128, 256),
         }
     };
@@ -30,7 +31,8 @@ mod tests {
     #[test]
     fn small_files_and_legacy_limits() {
         for n in [
-            1, 16384, 65536, 131071, 131072, 131073, 1048576, 2097152, 8_388_608, 8_388_609,
+            1, 16384, 65536, 131071, 131072, 131073, 1048576, 1048577, 2097152, 8_388_608,
+            8_388_609,
         ] {
             let mut data = vec![0; n];
             blake3::Hasher::new().finalize_xof().fill(&mut data);
@@ -40,7 +42,12 @@ mod tests {
             }
             assert_eq!(plan.iter().map(|p| p.1).sum::<usize>(), n);
             for (i, (_, len)) in plan.iter().enumerate() {
-                assert!(*len <= 256 * K && (*len >= 16 * K || i + 1 == plan.len()));
+                let (min, max) = match n {
+                    131_073..=1_048_576 => (40, 104),
+                    1_048_577..=8_388_608 => (40, 128),
+                    _ => (16, 256),
+                };
+                assert!(*len <= max * K && (*len >= min * K || i + 1 == plan.len()));
             }
         }
     }

@@ -1865,3 +1865,6 @@ impl Receiver {
         })
     }
 }
+
+#[cfg(test)]
+mod perf_matrix;

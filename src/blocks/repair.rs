@@ -170,9 +170,8 @@ fn repair_body(
             wanted.retain(|hash, _| !repaired.contains(hash));
         }
     }
-    // Files from dev.1 can have a third layout, distinct from both v0.1.8
-    // and the current profiles. Never relink or rewrite their manifests.
-    for profile in 0..3 {
+    // Replay previous boundaries without rewriting retained manifests.
+    for profile in 0..4 {
         if wanted.is_empty() {
             break;
         }
@@ -180,6 +179,10 @@ fn repair_body(
         let stream = match profile {
             0 => crate::chunking::stream(&mut *body, size, false),
             1 => crate::chunking::stream(&mut *body, size, true),
+            2 if (131_073..=1_048_576).contains(&size) => {
+                fastcdc::v2020::StreamCDC::new(&mut *body, 40 * 1024, 64 * 1024, 128 * 1024)
+            }
+            2 => continue,
             _ if (131_073..=8_388_608).contains(&size) => {
                 let (min, avg) = if size <= 1_048_576 {
                     (24, 96)
@@ -263,4 +266,51 @@ pub(crate) async fn repair_remote(
         }
     }
     finish(directory, &initial, issues)
+}
+
+#[test]
+fn repair_pre_split_medium_manifest_without_range_index() -> Result<()> {
+    use std::io::Write;
+    let temp = tempfile::tempdir()?;
+    let mut db = open(temp.path())?;
+    let mut bytes = vec![0; 600 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    let hash = blake3::hash(&bytes).to_string();
+    let mut body = tempfile::tempfile()?;
+    body.write_all(&bytes)?;
+    db.execute(
+        "INSERT INTO versions(path,hash,size,recorded,current) VALUES('old',?1,?2,1,0)",
+        params![hash, bytes.len() as i64],
+    )?;
+    let version = db.last_insert_rowid();
+    let mut wanted = BTreeMap::new();
+    let chunks = fastcdc::v2020::StreamCDC::new(&bytes[..], 40 * 1024, 64 * 1024, 128 * 1024);
+    for (seq, part) in chunks.enumerate() {
+        let data = part?.data;
+        let key = blake3::hash(&data).to_string();
+        db.execute(
+            "INSERT INTO blocks VALUES(?1,?2)",
+            params![key, data.len() as i64],
+        )?;
+        db.execute(
+            "INSERT INTO parts VALUES(?1,?2,?3)",
+            params![version, seq as i64, key],
+        )?;
+        wanted.insert(key, data.len());
+    }
+    let count = wanted.len();
+    let mut repaired = BTreeSet::new();
+    repair_body(
+        &mut db,
+        &mut body,
+        version,
+        bytes.len() as u64,
+        &mut wanted,
+        &mut repaired,
+    )?;
+    assert_eq!(repaired.len(), count);
+    let mut actual = vec![];
+    read_version(&db, version, &mut actual)?;
+    assert_eq!(blake3::hash(&actual).to_string(), hash);
+    Ok(())
 }
