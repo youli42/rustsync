@@ -319,6 +319,18 @@ impl FolderReplica {
                     v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                     "无效列表"
                 ),
+                "coverHidden" => ensure!(v.is_boolean(), "无效封面选项"),
+                "illustrations" => {
+                    let map = v.as_object().context("无效插图映射")?;
+                    for (chapter, paths) in map {
+                        crate::catalog::validate_path(chapter)?;
+                        let items = paths.as_array().context("无效插图列表")?;
+                        ensure!(items.len() <= 32, "每章最多 32 张插图");
+                        for item in items {
+                            crate::catalog::validate_path(item.as_str().context("无效插图路径")?)?;
+                        }
+                    }
+                }
                 "cover" | "illustration" | "chapterFile" => {
                     let p = v.as_str().context("无效路径")?;
                     if !p.is_empty() {
@@ -345,5 +357,89 @@ impl FolderReplica {
         file.rewind()?;
         let version = self.resource_commit(path, expected, Mutation::Put(file))?;
         Ok(json!({"data":data,"version":version}))
+    }
+}
+
+/// Personal reading positions live in a separately selected repository, never in media.json.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ReadingPosition {
+    pub work: String,
+    pub device: String,
+    pub chapter: String,
+    pub hash: String,
+    pub page: u32,
+    pub scroll: u32,
+    pub member: Option<String>,
+    pub time: u64,
+}
+
+impl FolderReplica {
+    pub fn reading_position(
+        &self,
+        work: &str,
+        device: &str,
+        expected: Option<&str>,
+        update: Option<ReadingPosition>,
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        use std::io::{Read, Seek, Write};
+        for id in [work, device] {
+            ensure!(
+                id.len() == 36
+                    && id
+                        .bytes()
+                        .enumerate()
+                        .all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) {
+                            b == b'-'
+                        } else {
+                            b.is_ascii_hexdigit()
+                        }),
+                "无效的续读标识"
+            );
+        }
+        let path = format!("rs-read-{work}-{device}.json");
+        let validate = |p: &ReadingPosition| -> Result<()> {
+            ensure!(
+                p.work == work && p.device == device && p.time < 9007199254740991,
+                "续读标识不一致"
+            );
+            crate::catalog::validate_path(&p.chapter)?;
+            crate::catalog::validate_hash(&p.hash)?;
+            if let Some(name) = &p.member {
+                crate::catalog::validate_path(name)?;
+            }
+            Ok(())
+        };
+        let entry = self.resource_index()?.remove(&path);
+        let tag = entry.as_ref().map(|e| e.tag.as_str());
+        let current = if let Some(e) = entry.as_ref() {
+            ensure!(e.size <= 16384, "进度文件过大");
+            let mut bytes = Vec::new();
+            self.open_download(&path)?
+                .take(16385)
+                .read_to_end(&mut bytes)?;
+            ensure!(
+                Some(blake3::hash(&bytes).to_string()) == e.hash,
+                "进度文件已变化"
+            );
+            let saved: ReadingPosition = serde_json::from_slice(&bytes)?;
+            validate(&saved)?;
+            Some(saved)
+        } else {
+            None
+        };
+        let Some(position) = update else {
+            return Ok(json!({"version":tag,"data":current}));
+        };
+        ensure!(tag == expected, "进度已变化，请重新加载");
+        validate(&position)?;
+        let bytes = serde_json::to_vec(&position)?;
+        ensure!(bytes.len() <= 16384, "进度文件过大");
+        let mut file = self.resource_temp()?;
+        file.write_all(&bytes)?;
+        file.rewind()?;
+        let version = self.resource_commit(&path, expected, Mutation::Put(file))?;
+        Ok(json!({"version":version,"data":position}))
     }
 }

@@ -41,6 +41,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use catalog::{Catalog, Share};
+pub use folder::resources::ReadingPosition;
 pub use folder::{FolderReplica, SyncMode};
 use iroh::EndpointId;
 pub use presence::mesh::{NetworkRoute, NetworkStatus};

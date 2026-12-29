@@ -37,6 +37,67 @@ async fn comic_info(
 }
 
 #[tauri::command]
+async fn reading_position(
+    desktop: State<'_, Desktop>,
+    id: String,
+    work: String,
+    device: String,
+    expected: Option<String>,
+    update: Option<rustsync::ReadingPosition>,
+) -> Result<serde_json::Value, String> {
+    let repo = desktop.repository(&id).await?;
+    if update.is_some() {
+        repo.require_running()?;
+    }
+    async_runtime::spawn_blocking(move || {
+        repo.folder
+            .reading_position(&work, &device, expected.as_deref(), update)
+            .map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn import_cover(
+    desktop: State<'_, Desktop>,
+    id: String,
+    directory: String,
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    let repo = desktop.repository(&id).await?;
+    repo.require_running()?;
+    let suffix = name
+        .strip_prefix("rs-cover-")
+        .and_then(|s| s.strip_suffix(".jpg"))
+        .ok_or("封面文件名无效")?;
+    if suffix.len() != 36
+        || !suffix.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+        || bytes.len() > 4194304
+    {
+        return Err("封面无效或超过 4 MiB".into());
+    }
+    let permit = rustsync::plugin_io::DECODERS
+        .acquire()
+        .await
+        .map_err(message)?;
+    async_runtime::spawn_blocking(move || {
+        use std::io::{Seek, Write};
+        let _permit = permit;
+        let jpeg = rustsync::normalize_cover(&bytes).ok_or("无法解码封面")?;
+        let mut tmp = tempfile::tempfile().map_err(message)?;
+        tmp.write_all(&jpeg).map_err(message)?;
+        tmp.rewind().map_err(message)?;
+        repo.folder
+            .import_file(&directory, &name, tmp)
+            .map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
 async fn media_record(
     desktop: State<'_, Desktop>,
     id: String,
@@ -74,8 +135,7 @@ async fn reading_page(
     }
     let repo = desktop.repository(&id).await?;
     async_runtime::spawn_blocking(move || {
-        let local = repo.folder.local_path(&path).map_err(message)?;
-        preview::reading_page(fs::File::open(local).map_err(message)?, page)
+        preview::reading_page(repo.folder.open_download(&path).map_err(message)?, page)
     })
     .await
     .map_err(message)?
@@ -442,6 +502,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             comic_info,
+            reading_position,
+            import_cover,
             media_record,
             reading_page,
             login_start,
