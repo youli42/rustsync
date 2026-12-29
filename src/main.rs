@@ -78,12 +78,14 @@ async fn main() -> Result<()> {
     tokio::spawn(run()).await?
 }
 
-fn existing(device: &Receiver, directory: &std::path::Path) -> Result<(FolderReplica, String)> {
-    let folder = FolderReplica::open(device, directory)?;
+async fn existing(
+    device: &Receiver,
+    directory: &std::path::Path,
+) -> Result<(FolderReplica, String)> {
+    let folder = FolderReplica::restore_async(device, &directory.canonicalize()?, None).await?;
     let pairing = folder
         .repository_pairing()?
         .context("请先使用 repo 创建仓库，或使用 --join 加入")?;
-    folder.enable_file_history()?;
     Ok((folder, pairing))
 }
 
@@ -119,7 +121,8 @@ async fn run() -> Result<()> {
             );
             let receiver = Receiver::open_device(&state)?;
             receiver.set_direct_hosts(&hosts)?;
-            let folder = FolderReplica::open(&receiver, &directory)?;
+            let folder =
+                FolderReplica::restore_async(&receiver, &directory.canonicalize()?, None).await?;
             Some(folder.repair_blocks().await?)
         } else {
             None
@@ -150,7 +153,7 @@ async fn run() -> Result<()> {
             bind,
             permanent,
         } => {
-            let folder = FolderReplica::open(&receiver, &directory)?;
+            let folder = FolderReplica::open_async(&receiver, &directory).await?;
             folder.enable_file_history()?;
             let node = receiver.start_peer(bind).await?;
             let pairing = if joining {
@@ -196,12 +199,12 @@ async fn run() -> Result<()> {
             selective,
         } => {
             let (folder, pairing) = if joining {
-                let folder = FolderReplica::open(&receiver, &directory)?;
+                let folder = FolderReplica::open_async(&receiver, &directory).await?;
                 folder.enable_file_history()?;
                 let pairing = join(&folder).await?;
                 (folder, pairing)
             } else {
-                existing(&receiver, &directory)?
+                existing(&receiver, &directory).await?
             };
             if selective {
                 folder.set_sync_mode(rustsync::SyncMode::Selective)?;
@@ -226,7 +229,7 @@ async fn run() -> Result<()> {
             }
         }
         Command::List { directory } => {
-            let (folder, _) = existing(&receiver, &directory)?;
+            let (folder, _) = existing(&receiver, &directory).await?;
             let index = folder.index()?.context("缺少本机索引")?;
             println!("STATUS\tBYTES\tPATH");
             for file in index.files {
@@ -239,16 +242,16 @@ async fn run() -> Result<()> {
             }
         }
         Command::Get { directory, path } => {
-            let (folder, _) = existing(&receiver, &directory)?;
+            let (folder, _) = existing(&receiver, &directory).await?;
             folder.download(&path).await?;
             println!("{}", folder.local_path(&path)?.display());
         }
         Command::Preview { directory, path } => {
-            let (folder, _) = existing(&receiver, &directory)?;
+            let (folder, _) = existing(&receiver, &directory).await?;
             println!("{}", folder.preview(&path)?.path.display());
         }
         Command::Release { directory, path } => {
-            let (folder, _) = existing(&receiver, &directory)?;
+            let (folder, _) = existing(&receiver, &directory).await?;
             let freed = folder.release(&path).await?;
             println!("Released {path:?} ({freed} bytes freed)");
         }

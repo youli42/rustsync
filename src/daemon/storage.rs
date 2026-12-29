@@ -402,7 +402,9 @@ pub(super) async fn migrate(
     )
     .map_err(message)?;
     let volume = d.volume(&directory)?;
-    let folder = FolderReplica::open(device, &directory).map_err(message)?;
+    let folder = FolderReplica::restore_async(device, &directory, Some(&repo.config.pairing))
+        .await
+        .map_err(message)?;
     let pairing = repo.config.pairing.clone();
     if folder.repository_pairing().map_err(message)?.as_ref() != Some(&pairing) {
         return Err("目标仓库身份校验失败".into());

@@ -77,7 +77,9 @@ async fn run(state: &Path, shared: &Path) -> Option<i32> {
     let mut failed = false;
     for (id, config) in prefs.repositories {
         let dir = &config.directory;
-        if prefs.paused.contains(&id)
+        if prefs.removals.contains_key(&id)
+            || Receiver::repository_id(&config.pairing).ok().as_ref() != Some(&id)
+            || prefs.paused.contains(&id)
             || !dir.is_dir()
             || !dir.canonicalize().is_ok_and(|p| p == *dir)
         {
@@ -88,14 +90,15 @@ async fn run(state: &Path, shared: &Path) -> Option<i32> {
         {
             continue;
         }
-        let Ok(folder) = FolderReplica::open(&receiver, dir) else {
+        let Ok(folder) = FolderReplica::restore_async(&receiver, dir, Some(&config.pairing)).await
+        else {
             failed = true;
             continue;
         };
-        if !matches!(folder.repository_pairing(), Ok(Some(ref pair)) if pair == &config.pairing)
-            || !matches!(folder.pending_storage(), Ok(None))
-            || folder.enable_file_history().is_err()
-        {
+        if STOP.load(Ordering::Acquire) || UI.load(Ordering::Acquire) {
+            return Some(0);
+        }
+        if !matches!(folder.pending_storage(), Ok(None)) {
             continue;
         }
         repos.push(Repository::new(folder, config));
@@ -116,6 +119,12 @@ async fn run(state: &Path, shared: &Path) -> Option<i32> {
             }
         } else {
             failed = true;
+        }
+    }
+    for repo in repos {
+        let registration = repo.registration.lock().unwrap().take();
+        if let Some(registration) = registration {
+            registration.stop().await.ok()?;
         }
     }
     listener.stop().await.ok()?;

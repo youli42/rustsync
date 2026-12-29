@@ -109,7 +109,8 @@ impl Preferences {
         self.mount_cleanup
             .retain(|id| self.repositories.contains_key(id) && self.cloud_roots.contains_key(id));
         #[cfg(windows)]
-        self.hidden_roots.retain(|id| self.repositories.contains_key(id));
+        self.hidden_roots
+            .retain(|id| self.repositories.contains_key(id));
         self.paused
             .retain(|id| self.repositories.contains_key(id) || self.pending.contains_key(id));
         for (id, config) in std::mem::take(&mut self.legacy_webdav) {
@@ -228,7 +229,9 @@ async fn attempt_join(
             "无法访问接收目录，请检查路径和权限".into(),
         ));
     }
-    let folder = FolderReplica::open(&receiver, &directory).map_err(local)?;
+    let folder = FolderReplica::open_async(&receiver, &directory)
+        .await
+        .map_err(local)?;
     let pairing = match folder.repository_pairing().map_err(local)? {
         // Recover a crash between installation and committing the preferences.
         Some(current) => {
@@ -710,9 +713,13 @@ impl Desktop {
             )
             .find(|other| {
                 #[cfg(windows)]
-                { cloud::overlap(directory, other) }
+                {
+                    cloud::overlap(directory, other)
+                }
                 #[cfg(not(windows))]
-                { directory.starts_with(other) || other.starts_with(directory) }
+                {
+                    directory.starts_with(other) || other.starts_with(directory)
+                }
             })
         {
             return Err(format!(
@@ -876,7 +883,9 @@ fn transfer_status(receiver: State<'_, Receiver>) -> TransferSnapshot {
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
 async fn invitation_mode(pairing: String) -> Result<Option<SyncMode>, String> {
-    Receiver::wait_for_invitation(&pairing).await.map_err(message)?;
+    Receiver::wait_for_invitation(&pairing)
+        .await
+        .map_err(message)?;
     Receiver::invitation_mode(&pairing).map_err(message)
 }
 
@@ -1082,19 +1091,26 @@ async fn queue_join(
     storage: Option<StorageKind>,
     confirmed: Option<bool>,
 ) -> Result<String, String> {
-    Receiver::wait_for_invitation(&pairing).await.map_err(message)?;
+    Receiver::wait_for_invitation(&pairing)
+        .await
+        .map_err(message)?;
     let _guard = desktop.folder_changes.lock().await;
     let id = Receiver::repository_invitation_id(&pairing).map_err(message)?;
     {
         let prefs = desktop.preferences.lock().unwrap();
-        if prefs.repositories.contains_key(&id) || prefs.pending.contains_key(&id) || prefs.removals.contains_key(&id) {
+        if prefs.repositories.contains_key(&id)
+            || prefs.pending.contains_key(&id)
+            || prefs.removals.contains_key(&id)
+        {
             return Err("此共享文件夹已添加。".into());
         }
     }
     let directory = desktop.sync_directory(&directory, true).await?;
     desktop.check_overlap(&directory)?;
     validate_creation(&directory, storage, confirmed)?;
-    let folder = FolderReplica::open(receiver, &directory).map_err(message)?;
+    let folder = FolderReplica::open_async(receiver, &directory)
+        .await
+        .map_err(message)?;
     if let Some(current) = folder.repository_pairing().map_err(message)? {
         if Receiver::repository_id(&current).map_err(message)? != id {
             return Err("此目录已加入其他仓库".into());
@@ -1421,7 +1437,9 @@ async fn apply_availability(
     if let Some(error) = error {
         // Keep inherited pins for failed files, but do not fetch successful
         // releases again when the sync lock is dropped.
-        repo.folder.keep_released_online(&released).map_err(message)?;
+        repo.folder
+            .keep_released_online(&released)
+            .map_err(message)?;
         return Err(error);
     }
     // A failed release must not schedule a delayed removal on the next reconnect.
@@ -1939,7 +1957,9 @@ async fn start_share(
     let directory = desktop.sync_directory(&directory, false).await?;
     desktop.check_overlap(&directory)?;
     validate_creation(&directory, storage, confirmed)?;
-    let folder = FolderReplica::open(&receiver, &directory).map_err(message)?;
+    let folder = FolderReplica::open_async(&receiver, &directory)
+        .await
+        .map_err(message)?;
     if folder.repository_pairing().map_err(message)?.is_none() {
         folder.initialize_files().map_err(message)?;
     }
@@ -2307,36 +2327,24 @@ async fn restore(desktop: &Desktop, receiver: &Receiver, mut prefs: Preferences)
             issues.push(format!("仓库路径不可用 {}", config.directory.display()));
             continue;
         }
-        match FolderReplica::missing_membership(&config.directory) {
-            Ok(false) => {}
-            Ok(true) => {
-                issues.push(format!(
-                    "「{}」缺少仓库记录。可在「软件设置 → 同步登记」检查失效登记。",
-                    config.directory.display()
-                ));
-                continue;
-            }
-            Err(error) => {
-                issues.push(format!(
-                    "无法核验「{}」的仓库索引，已保留登记。{error}",
-                    config.directory.display()
-                ));
-                continue;
-            }
-        }
-        match FolderReplica::open(receiver, &config.directory).and_then(|folder| {
-            if folder.repository_pairing()?.as_deref() != Some(&config.pairing) {
-                return Err(std::io::Error::other("本机仓库与设置不匹配").into());
-            }
-            folder.enable_file_history()?;
-            Ok(folder)
-        }) {
+        match FolderReplica::restore_async(receiver, &config.directory, Some(&config.pairing)).await
+        {
             Ok(folder) => {
-                let repo = Arc::new(Repository::with_pause(
-                    folder,
-                    config,
-                    prefs.paused.contains(&id),
-                ));
+                // folder_changes serializes startup and permission retries.
+                // Never attach the result of a stale preferences snapshot.
+                let paused = {
+                    let current = desktop.preferences.lock().unwrap();
+                    if current.removals.contains_key(&id)
+                        || !current.repositories.get(&id).is_some_and(|saved| {
+                            saved.directory == config.directory && saved.pairing == config.pairing
+                        })
+                    {
+                        issues.push(format!("仓库登记已变化 {}", config.directory.display()));
+                        continue;
+                    }
+                    current.paused.contains(&id)
+                };
+                let repo = Arc::new(Repository::with_pause(folder, config, paused));
                 #[cfg(windows)]
                 repo.cloud.hidden.store(
                     prefs.hidden_roots.contains(&id),
@@ -2425,9 +2433,7 @@ async fn poll_joins(desktop: &Desktop, receiver: &Receiver) {
             Ok(Ok((folder, pairing))) => {
                 match desktop.register_folder(id.clone(), folder, pairing).await {
                     Ok(()) => {
-                        if let Err(error) =
-                            finish_creation(desktop, &id, join.storage).await
-                        {
+                        if let Err(error) = finish_creation(desktop, &id, join.storage).await {
                             #[cfg(windows)]
                             if let Ok(repo) = desktop.repository(&id).await {
                                 repo.cloud.status.lock().unwrap().1 = Some(error.clone());
@@ -2489,7 +2495,12 @@ async fn schedule_sync(desktop: &Desktop) {
         while tasks.try_join_next().is_some() {}
         #[cfg(target_os = "android")]
         {
-            let active = desktop.repositories.lock().await.values().any(|r| !r.paused());
+            let active = desktop
+                .repositories
+                .lock()
+                .await
+                .values()
+                .any(|r| !r.paused());
             if scheduled != Some(active) {
                 match desktop.storage.schedule_sync(active).await {
                     Ok(()) => scheduled = Some(active),

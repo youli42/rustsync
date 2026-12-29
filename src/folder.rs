@@ -106,6 +106,13 @@ impl FolderReplica {
     /// Inspect a saved root without recreating missing metadata. Older clients
     /// could leave an initialized but unpaired catalog after a failed restore.
     pub fn missing_membership(directory: &Path) -> Result<bool> {
+        let Some(catalog) = Self::saved_catalog(directory)? else {
+            return Ok(true);
+        };
+        Ok(catalog.source()?.is_none())
+    }
+
+    fn saved_catalog(directory: &Path) -> Result<Option<Catalog>> {
         ensure!(
             directory.canonicalize()? == directory && directory.is_dir(),
             "目录已变化"
@@ -113,7 +120,7 @@ impl FolderReplica {
         fs::read_dir(directory)?.next().transpose()?;
         let state = directory.join(METADATA);
         match fs::symlink_metadata(&state) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
             Ok(meta) => ensure!(
                 meta.is_dir() && state.canonicalize()? == state,
@@ -125,21 +132,16 @@ impl FolderReplica {
             fs::symlink_metadata(&index)?.is_file() && index.canonicalize()? == index,
             "索引路径异常"
         );
-        let db = rusqlite::Connection::open_with_flags(
-            index,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        Ok(
-            db.query_row("SELECT NOT EXISTS(SELECT 1 FROM source)", [], |row| {
-                row.get(0)
-            })?,
-        )
+        Ok(Some(Catalog::read_only(&state)?))
     }
 
     /// Validate the saved device membership before serving or opening files.
     /// Never initialize an empty repository as a side effect of restoring one.
     pub fn repository_pairing(&self) -> Result<Option<String>> {
-        let catalog = Catalog::open(&self.receiver.state)?;
+        self.checked_pairing(&Catalog::open(&self.receiver.state)?)
+    }
+
+    fn checked_pairing(&self, catalog: &Catalog) -> Result<Option<String>> {
         let Some(peer) = catalog.source()? else {
             return Ok(None);
         };
@@ -189,6 +191,55 @@ impl FolderReplica {
         Ok(pairing)
     }
 
+    /// Create or join. A missing catalog is permitted only on this path.
+    pub async fn open_async(device: &Receiver, directory: &Path) -> Result<Self> {
+        let device = device.clone();
+        let dir = directory.to_owned();
+        tokio::task::spawn_blocking(move || Self::open(&device, &dir))
+            .await
+            .context("仓库打开任务中断")?
+    }
+
+    /// Reopen a saved member. Validate the ticket before running any recovery.
+    pub async fn restore_async(
+        device: &Receiver,
+        directory: &Path,
+        expected: Option<&str>,
+    ) -> Result<Self> {
+        let device = device.clone();
+        let directory = directory.to_owned();
+        let expected = expected.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let catalog =
+                Self::saved_catalog(&directory)?.context("缺少仓库记录，请检查失效登记")?;
+            let receiver = device.with_folder_state(directory.join(METADATA));
+            let folder = Self::from_receiver(receiver, directory)?;
+            let pairing = folder
+                .checked_pairing(&catalog)?
+                .context("缺少仓库成员记录")?;
+            drop(catalog);
+            ensure!(
+                expected.as_ref().is_none_or(|p| p == &pairing),
+                "本机仓库与设置不匹配"
+            );
+            folder.recover_open()?;
+            ensure!(
+                folder.directory.canonicalize()? == folder.directory
+                    && folder
+                        .checked_pairing(
+                            &Self::saved_catalog(&folder.directory)?.context("仓库记录已移除")?
+                        )?
+                        .as_ref()
+                        == Some(&pairing),
+                "仓库在打开时已变化"
+            );
+            folder.enable_file_history()?;
+            Ok(folder)
+        })
+        .await
+        .context("仓库恢复任务中断")?
+    }
+
     pub fn open(device: &Receiver, directory: &Path) -> Result<Self> {
         let directory = directory.canonicalize()?;
         ensure!(
@@ -196,13 +247,16 @@ impl FolderReplica {
             "应用数据目录不能位于同步文件夹内"
         );
         let receiver = device.in_folder(&directory)?;
-        crate::rename::recover_if_needed(&receiver.state, &directory)?;
-        if receiver.state.join("blocks.sqlite3").is_file() {
-            let _guard = Catalog::lock_replication(&receiver.state)?;
-            let cat = Catalog::open(&receiver.state)?;
-            cat.split_packed_replacements()?;
-            crate::blocks::online::recover(&receiver.state, &cat)?;
-        }
+        let folder = Self::from_receiver(receiver, directory)?;
+        folder.recover_open()?;
+        Ok(folder)
+    }
+
+    fn from_receiver(receiver: Receiver, directory: PathBuf) -> Result<Self> {
+        ensure!(
+            !receiver.identity_state.starts_with(&directory),
+            "应用数据目录不能位于同步文件夹内"
+        );
         Ok(Self {
             directory,
             receiver,
@@ -210,6 +264,22 @@ impl FolderReplica {
             range_reads: Default::default(),
             local_index: Default::default(),
         })
+    }
+
+    fn recover_open(&self) -> Result<()> {
+        let receiver = &self.receiver;
+        let directory = &self.directory;
+        crate::rename::recover_if_needed(&receiver.state, directory)?;
+        if receiver.state.join("blocks.sqlite3").is_file() {
+            let _guard = Catalog::lock_replication(&receiver.state)?;
+            let cat = Catalog::open(&receiver.state)?;
+            cat.split_packed_replacements()?;
+            crate::blocks::online::recover(&receiver.state, &cat)?;
+        }
+        if receiver.state.join("index.sqlite3").is_file() {
+            Catalog::open(&receiver.state)?.recover_staged();
+        }
+        Ok(())
     }
 
     #[cfg(windows)]

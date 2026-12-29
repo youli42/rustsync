@@ -957,11 +957,14 @@ impl Receiver {
     }
 
     pub fn in_folder(&self, directory: &Path) -> Result<Self> {
-        let state = folder::metadata_directory(directory)?;
+        Ok(self.with_folder_state(folder::metadata_directory(directory)?))
+    }
+
+    fn with_folder_state(&self, state: PathBuf) -> Self {
         let mut receiver = self.clone();
         receiver.state = state;
         receiver.direct_peers.polls = Default::default();
-        Ok(receiver)
+        receiver
     }
 
     pub fn serve_folder(&self) -> ReplicaRegistration {
@@ -1635,7 +1638,7 @@ impl Receiver {
 
         let _file = crate::measure::start("file").bytes(entry.size);
         let (body, received) = if catalog.storage_config()?.kind == Some(StorageKind::Files)
-            && let Some(local) = catalog.stage_download_body(entry)?
+            && let Some(local) = catalog.stage_matching_body(entry)?
         {
             (local, 0)
         } else {

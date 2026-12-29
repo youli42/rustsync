@@ -730,6 +730,14 @@ impl Catalog {
         Ok(file)
     }
 
+    pub(crate) fn read_only(state: &Path) -> Result<Self> {
+        let db = Connection::open_with_flags(
+            state.join("index.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(Self(db, state.to_owned()))
+    }
+
     pub fn open(state: &Path) -> Result<Self> {
         let mut db = Connection::open(state.join("index.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(5))?;
