@@ -300,3 +300,76 @@ test('画廊同步后更新子目录，超大原图保留缩略图，仓库移�
   assert.equal(byId('pluginDialog').dataset.page,'manager');
   assert.match(byId('pluginNotice').textContent,/移除/);
 });
+
+import {shelfBooks} from '../desktop-ui/shelf.mjs';
+
+function shelfFiles(...paths) {
+  return paths.map(path=>({path,type:'file',name:path.split('/').at(-1),ext:path.split('.').at(-1),availability:'local'}));
+}
+
+test('书架按完整目录区分同名作品，封面不混入页码，缺原件仍保留位置',()=>{
+  const books=shelfBooks(shelfFiles('甲/书/第10话/1.png','甲/书/第2话/10.png','甲/书/第2话/2.png',
+    '甲/书/cover.jpg','乙/书/01/01.png','相册/旅行.webp'));
+  assert.equal(books.length,3);
+  const comic=books.find(b=>b.path==='甲/书');
+  assert.equal(comic.cover.name,'cover.jpg');
+  assert.deepEqual(comic.pages.map(p=>p.file.name),['2.png','10.png','1.png']);
+  assert.equal(books.find(b=>b.path==='相册').kind,'图片');
+});
+
+test('书架仅关联同目录唯一同名插图，不把歧义图片藏起来',()=>{
+  const books=shelfBooks(shelfFiles('小说/第10章.md','小说/第2章.txt','小说/封面.jpg',
+    '小说/第2章.png','小说/第10章.jpg','小说/第10章.png','另册/第2章.jpg','独立.txt'));
+  const novel=books.find(b=>b.kind==='小说'&&b.path==='小说');
+  assert.equal(novel.cover.name,'封面.jpg');
+  assert.equal(novel.pages[0].art.path,'小说/第2章.png');
+  assert.ok(!novel.pages[1].art);
+  assert.equal(books.filter(b=>b.kind==='图片').flatMap(b=>b.pages).length,3);
+  assert.ok(!books.find(b=>b.path==='独立.txt').cover);
+});
+
+test('仅将墨页已启用格式的本机漫画压缩包列入书架',()=>{
+  const files=shelfFiles('书.cbz','书.cbr','备份.zip','照片.rar');
+  files[1].availability='cloud';
+  assert.equal(shelfBooks(files).length,0);
+  assert.deepEqual(shelfBooks(files,['cbz','cbr','zip','rar']).map(b=>b.path),['书.cbz']);
+});
+
+import {identify,matchBook,rule,safe,providers} from '../desktop-ui/media.mjs';
+
+test('媒体目录按路径分层覆盖，年份相册不并入漫画，排除项不出现',()=>{
+  const files=shelfFiles('旅行/2025/01.jpg','库/02/01.jpg','库/不显示/01.jpg','库/相册/02/01.jpg');
+  const rules={'库':'漫画','库/不显示':'排除','库/相册':'相册'};
+  const books=shelfBooks(files,[],rules);
+  assert.equal(rule('库/相册/02',rules),'相册');
+  assert.equal(books.length,3);
+  assert.equal(books.find(b=>b.path==='旅行/2025').kind,'图片');
+  assert.equal(books.find(b=>b.path==='库').kind,'漫画');
+  assert.equal(books.find(b=>b.path==='库/相册/02').kind,'图片');
+});
+
+test('章节搜索叠加目录、状态、共享及私密标签；合集在新索引上重算',()=>{
+  const q={folder:'书',direct:true,search:'笔名 第10章',tags:'春天,自用',all:true,status:'在读'};
+  const make=paths=>{
+    const books=shelfBooks(shelfFiles(...paths));
+    identify(books,new Map());
+    const b=books[0];b.meta={authors:['笔名'],tags:['春天']};return b;
+  };
+  const mark={path:'书/第2章.txt',privateTags:['自用']};
+  assert.equal(matchBook(make(['书/第2章.txt']),q,mark),false);
+  const b=make(['书/第2章.txt','书/第10章.txt']);
+  assert.ok(matchBook(b,q,mark));assert.equal(b.hit,1);
+  assert.ok(!matchBook(b,q,{...mark,done:true}));
+  assert.ok(!matchBook(b,q,{path:mark.path}));
+  assert.ok(matchBook(b,{...q,all:false},{path:mark.path}));
+  assert.ok(!matchBook(b,{...q,folder:'书架'},mark));
+});
+
+test('同名异构文件的资料隔离且不接受外链或越界路径',()=>{
+  const books=shelfBooks(shelfFiles('书/海风.txt','书/海风.cbz'),['cbz']);
+  identify(books,new Map());
+  assert.deepEqual(books.map(b=>b.side).sort(),['书/海风.cbz.media.json','书/海风.txt.media.json']);
+  for(const path of ['../a','/a','x/../b','https://example.invalid','C:\\a','x//y'])assert.ok(!safe(path));
+  assert.ok(safe('插图/01.jpg'));
+  assert.equal(providers.length,0);
+});

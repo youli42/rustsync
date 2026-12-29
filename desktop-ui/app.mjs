@@ -1995,7 +1995,7 @@ function openFileHistory(id, compare = false) {
 
 const servicePanels = [webdavPanel({ byId, document, navigator, notices, toasts, copySetting }), sftpPanel({byId, notices})];
 const plugins = pluginManager({
-  cardBlob,
+  cardBlob, native: !bridge.server,
   byId, document, invoke, state, panels: servicePanels, closeDrawers, files: collectAllFiles, formatBytes,
   serviceChanged() {
     if(state.settingsScope==='repo') {
@@ -2811,6 +2811,7 @@ byId('stopActivePeer').addEventListener('click', async (event) => {
 });
 
 const actions = {
+  openMediaFolder(id){const found=findItemAcrossRepos(id);if(found)plugins.showLibrary(found.item.path,found.repo.id);},
   startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, openFileHistory, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
   openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, toggleSyncPause, removePending, askForgetPeer, askDeleteRepository,
   cancelDownload, stopFolderDownloads,

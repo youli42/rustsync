@@ -1239,6 +1239,7 @@
         [
           state.android ? `<div class="menu-filename">${escapeText(item.name)}</div>` : '',
           state.android ? action(state.selectedIds.has(fileId) ? '取消选中' : '多选', 'list-checks', `toggleSelection('${fileId}')`) : '',
+          !state.server && item.type==='folder' ? action('作为媒体库浏览','library',`openMediaFolder('${item.id}')`) : '',
           action('重命名', 'pencil', `openRename('${item.id}')`),
           state.android ? '' : action(state.server ? '查看服务器路径' : '在资源管理器中显示', 'folder-open', `revealEntry('${item.id}')`),
           action('属性', 'info', `showEntryProperties('${item.id}')`),

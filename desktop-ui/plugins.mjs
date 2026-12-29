@@ -1,3 +1,4 @@
+import { mountShelf } from './shelf.mjs';
 import { accessLabels, parseScript, checkScript, launchScript, forgetScript } from './js-plugin.mjs';
 export function matchFiles(files, view) {
   const types = new Set(view.extensions);
@@ -7,7 +8,7 @@ export function matchFiles(files, view) {
       || natural.compare(a.path,b.path));
 }
 
-export function pluginManager({cardBlob,byId, document, invoke, state, panels, serviceChanged, configure, files, formatBytes, closeDrawers}) {
+export function pluginManager({native,cardBlob,byId, document, invoke, state, panels, serviceChanged, configure, files, formatBytes, closeDrawers}) {
   const dialog = byId('pluginDialog'), body = byId('pluginBody'), notice = byId('pluginNotice');
   const search = byId('pluginSearch'), picker = byId('pluginFile');
   let data, tab = 'all', busy = false, revision = 0, urls = [], page = 'manager', serial = 0;
@@ -28,7 +29,7 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
     notice.hidden = !text;
     notice.className = error ? 'plugin-error' : '';
   }
-  let stopScript, activePicker, redraw, currentFiles, browsing;
+  let shelf, stopScript, activePicker, redraw, currentFiles, browsing;
   // Rebuilding a repository for a peer status update does not change its content.
   function sameFiles(a,b){
     return a===b || (a?.length===b?.length && a.every((f,i)=>{
@@ -49,6 +50,10 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
   function refreshView() {
     if (!activePicker) return;
     const id = activePicker.value;
+    if (page==='library' && !repos().some(r=>r.id===id)) {
+      showLibrary();
+      return;
+    }
     if (!repos().some(r=>r.id===id)) {
       render();
       message('所选仓库已移除或暂不可用。',true);
@@ -59,6 +64,8 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
     redraw?.();
   }
   function release() {
+    shelf?.stop();
+    shelf=null;
     stopScript?.();
     stopScript = null;
     revision++;
@@ -225,7 +232,7 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
       if(changing && data.services.some(s=>s.descriptor.id===request.plugin)) serviceChanged?.();
       if(request.action==='set') byId('repoPluginNotice').textContent=data.warnings.join(' · ')||'已保存';
       shortcuts();
-      if (!dialog.open) return;
+      if (!dialog.open || page==='library') return;
       const app = launch && installed().find(p => p.id === launch && effective(p,active()) && !p.service);
       if (app) return run(app);
       if (changing && !['toggle','set'].includes(request.action)) {tab = 'all'; search.value = '';}
@@ -586,13 +593,46 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
     }
     draw(0);
   }
+  if (native) {
+    byId('shelfNav').hidden=false;
+    byId('shelfNav').addEventListener('click',()=>showLibrary());
+  }
+  function showLibrary(initialFolder,repoId){
+      closeDrawers();
+      if (!dialog.open) dialog.showModal();
+      screen('app','媒体库');
+      page='library';
+      byId('pluginBack').hidden=true;
+      const pick=activePicker=repoSelect(()=>{trackSelection();redraw();});
+      if(repoId)pick.value=repoId;
+      trackSelection();
+      redraw=()=>{
+        release();
+        const repo=repos().find(r=>r.id===pick.value);
+        if (!repo) return message('请先创建或加入仓库。');
+        const ink=data && installed().find(p=>p.builtin && p.id==='example.ink-reader' && effective(p,repo));
+        const archiveFormats=ink ? values(ink,repo).formats : [];
+        function openArchive(file) {
+          const selected=repoSelect(null,[repo]);
+          selected.disabled=true;
+          const stop=launchScript({cardBlob,app:{...ink,resolveSettings:r=>values(ink,r),
+            authorize:r=>invoke('plugin_manager',{request:{action:'resolve',plugin:ink.id,repo:r.backendId,version:ink.version}})},
+            body,repos:()=>[repo],pick:selected,files:()=>[file],invoke,message});
+          return ()=>{stop();message();};
+        }
+        shelf=mountShelf({body,pick,repo,files:files(repo.files),invoke,cardBlob,el,button,archiveFormats,openArchive,initialFolder,remount:redraw,
+          locate:f=>{dialog.close();if(state.android)window.showEntryProperties(f.id);else window.revealEntry(f.id);}});
+        initialFolder=undefined;
+      };
+      redraw();
+  }
   byId('pluginNav').addEventListener('click',() => open());
   byId('pluginSettings').addEventListener('click',() => open());
   byId('pluginRefresh').addEventListener('click',refreshView);
   byId('pluginBack').addEventListener('click',render);
   byId('pluginClose').addEventListener('click',() => dialog.close());
   dialog.addEventListener('close',() => {dialog.onkeydown=null;activePicker=redraw=currentFiles=null;release(); if (!busy) serial++;});
-  dialog.addEventListener('cancel',e => {if (page !== 'manager' && page !== 'image') {e.preventDefault(); render();}});
+  dialog.addEventListener('cancel',e => {if (page==='library') {if(shelf?.back()) e.preventDefault();return;} if (page !== 'manager' && page !== 'image') {e.preventDefault(); render();}});
   byId('pluginInstall').addEventListener('click',() => picker.click());
   picker.addEventListener('change',async () => {
     const file = picker.files?.[0];
@@ -622,10 +662,11 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
     if(row?.r.backendId===repo) row.label.textContent=serviceLabel(row.p,row.r);
   }
   function repositoriesChanged(){
-    if(!data) return;
+    if(!data && page!=='library') return;
     if(!dialog.open) return;
     if(!activePicker) return;
     const selected=repos().find(r=>r.id===activePicker.value);
+    if(!selected && page==='library' && !repos().length && !activePicker.value) return;
     if(!selected) return refreshView();
     if(sameFiles(currentFiles,selected.files)) return;
     if(browsing){
@@ -634,5 +675,5 @@ export function pluginManager({cardBlob,byId, document, invoke, state, panels, s
       body.scrollTop=scroll;
     } else byId('pluginRefresh').textContent='刷新列表';
   }
-  return {repositoriesChanged,refresh:() => load(),links:shortcuts,open,openImage,serviceStatus};
+  return {showLibrary,repositoriesChanged,refresh:() => load(),links:shortcuts,open,openImage,serviceStatus};
 }
