@@ -612,15 +612,19 @@ export function pluginManager({native,cardBlob,byId, document, invoke, state, pa
         if (!repo) return message('请先创建或加入仓库。');
         const ink=data && installed().find(p=>p.builtin && p.id==='example.ink-reader' && effective(p,repo));
         const archiveFormats=ink ? values(ink,repo).formats : [];
-        function openArchive(file) {
+        const inkSettings=ink&&values(ink,repo);
+        function openArchive(file,subset=[file]) {
           const selected=repoSelect(null,[repo]);
           selected.disabled=true;
           const stop=launchScript({cardBlob,app:{...ink,resolveSettings:r=>values(ink,r),
             authorize:r=>invoke('plugin_manager',{request:{action:'resolve',plugin:ink.id,repo:r.backendId,version:ink.version}})},
-            body,repos:()=>[repo],pick:selected,files:()=>[file],invoke,message});
+            body,repos:()=>[repo],pick:selected,files:()=>subset,invoke,message});
           return ()=>{stop();message();};
         }
         shelf=mountShelf({body,pick,repo,files:files(repo.files),invoke,cardBlob,el,button,archiveFormats,openArchive,initialFolder,remount:redraw,
+          bridgeInk:!!ink&&inkSettings.remember!==false,
+          inkFolders:!!ink&&inkSettings.formats?.includes('图片目录'),
+          otherRepos:()=>repos().filter(r=>r.backendId!==repo.backendId&&!r.paused).map(r=>({id:r.backendId,name:r.name,files:files(r.files)})),
           locate:f=>{dialog.close();if(state.android)window.showEntryProperties(f.id);else window.revealEntry(f.id);}});
         initialFolder=undefined;
       };

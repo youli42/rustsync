@@ -258,6 +258,10 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
         if (JSON.stringify(frame.save).length>8192) throw Error('插件保存记录超过 8 KiB。');
         delete records[scope];
         records[scope]=frame.save;
+        if(app.builtin&&app.id==='example.ink-reader'&&frame.save?.name&&context.settings.remember!==false){
+          const source=file||items.find(f=>f.name===frame.save.name);
+          if(source)records[scope]={...frame.save,readAt:Date.now(),revision:source.contentHash};
+        }
         while (Object.keys(records).length>100 || JSON.stringify(records).length>131072) delete records[Object.keys(records)[0]];
         try {localStorage.setItem(key,JSON.stringify(records));} catch {message('本机存储不可用，无法保存进度。',true);}
       }

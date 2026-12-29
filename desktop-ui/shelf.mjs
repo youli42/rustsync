@@ -1,3 +1,4 @@
+import {loadInk,writeInk,inkPosition,exportPosition,resolvePosition,uuid} from './reading.mjs';
 import {parent,inside,join,safe,split,words,rule,identify,matchBook} from './media.mjs';
 const order = new Intl.Collator('zh-CN',{numeric:true});
 const dir = path => path.slice(0,Math.max(0,path.lastIndexOf('/')));
@@ -15,6 +16,7 @@ export function shelfBooks(files,archiveFormats=[],rules={},show=false) {
       add('漫画',f.path,[{file:f,archive:true}]);
       continue;
     }
+    if(/^rs-cover-[a-f0-9-]{36}\.jpg$/i.test(f.name))continue;
     const text=['txt','md'].includes(f.ext);
     if (!text && !/^(jpg|jpeg|png|webp|gif|bmp|avif|ico)$/.test(f.ext)) continue;
     if (!groups.has(folder)) groups.set(folder,{texts:[],images:[]});
@@ -73,7 +75,7 @@ export function shelfBooks(files,archiveFormats=[],rules={},show=false) {
   return [...books.values()].sort((a,b)=>order.compare(a.path,b.path));
 }
 
-export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archiveFormats,openArchive,initialFolder,remount,locate}) {
+export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archiveFormats,openArchive,initialFolder,remount,locate,otherRepos=()=>[],bridgeInk=false,inkFolders=false}) {
   const prefix='rustsync.shelf.1.'+JSON.stringify(repo.backendId)+'.';
   const storage=prefix+'library';
   let settings={};
@@ -198,8 +200,99 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
     const m=b.meta={...b.shared,...mark.draft};
     b.title=typeof m.title==='string'&&m.title||b.base;
     const imageFor=p=>safe(p)&&index.get(join(b.root,p))?.previewType?index.get(join(b.root,p)):null;
-    b.cover=imageFor(m.cover)||b.original;
-    for(const p of b.pages)p.art=p.file.path===join(b.root,m.chapterFile)?imageFor(m.illustration)||p.original:p.original;
+    b.cover=m.coverHidden?null:imageFor(m.cover)||b.original;
+    for(const p of b.pages){
+      const chapter=p.file.path.slice(b.root?b.root.length+1:0);
+      const paths=words(m.illustrations?.[chapter]);
+      if(!paths.length&&chapter===m.chapterFile)paths.push(m.illustration);
+      p.arts=paths.length?paths.map(imageFor).filter(Boolean):[p.original].filter(Boolean);
+      p.art=p.arts[0];
+    }
+  }
+  function devicePanel(book){
+    const panel=el('details',null,'reading-devices');
+    panel.append(el('summary','跨设备续读'));
+    panel.ontoggle=()=>{
+      if(!panel.open)return;
+      while(panel.children.length>1)panel.lastChild.remove();
+      if(!uuid.test(book.shared?.id)||book.duplicate){
+        panel.append(el('p','请先把作品资料保存到目录，并确保作品 ID 唯一。'));return;
+      }
+      const options=otherRepos();
+      if(!options.length){panel.append(el('p','请另建或加入只在自己设备间同步的个人仓库。'));return;}
+      panel.append(el('p','仅选择自己的个人仓库。仓库成员可看到作品 ID、章节文件名、版本哈希、位置和阅读时间。不会发送收藏或私密标签。'));
+      const list=el('div'),status=el('p');
+      let request=0;
+      const load=async id=>{
+        const ticket=++request;
+        list.replaceChildren();status.textContent='';
+        const target=otherRepos().find(r=>r.id===id);
+        if(!target)return;
+        try{
+          let device=localStorage.getItem('rustsync.reader.device');
+          if(!uuid.test(device)){device=crypto.randomUUID();localStorage.setItem('rustsync.reader.device',device);}
+          const work=book.shared.id;
+          const prefix='rs-read-'+work+'-';
+          const devices=new Set([device]);
+          for(const f of target.files){
+            if(f.type!=='file'||!f.path.startsWith(prefix)||!f.path.endsWith('.json'))continue;
+            const key=f.path.slice(prefix.length,-5);
+            if(uuid.test(key))devices.add(key);
+          }
+          const mark=marks.get(book);
+          const args={id,work};
+          for(const key of devices){
+            if(ticket!==request||!panel.isConnected)return;
+            try{
+              const {data,version}=await invoke('reading_position',{...args,device:key});
+              if(ticket!==request||!panel.isConnected)return;
+              if(key===device){
+                const send=btn('发送本机进度',async()=>{
+                  send.disabled=true;
+                  try{
+                    const update=exportPosition(book,mark,device);
+                    if(data&&update.time<data.time)throw Error('此设备已有更新的记录，请先核对。');
+                    await invoke('reading_position',{...args,device,expected:version,update});
+                    status.textContent='已写入个人仓库，另一端同步后可接着读。';
+                  }catch(e){status.textContent=String(e);}
+                },!mark.path);
+                list.append(row(send,el('small',mark.path?leaf(mark.path)+' · 本机 '+device.slice(0,6):'请先阅读本作品')));
+              }
+              if(!data)continue;
+              const index=resolvePosition(book,data);
+              const label=(key===device?'本机 ': '设备 ')+key.slice(0,6)+' · '+new Date(data.time).toLocaleString()+' · '+(data.member||data.chapter)+' · 第 '+(data.page+1)+' 页';
+              list.append(row(el('span',label),btn(index<0?'文件版本不匹配':'接着读',()=>{
+                const p=book.pages[index];
+                if(p.archive){
+                  if(!bridgeInk)return;
+                  const next={path:p.file.path,hash:data.hash,member:data.member,time:Date.now(),page:0,y:0,done:false};
+                  writeInk(localStorage,repo.backendId,p,next);save(book,next);
+                }
+                read(book,index,data.page,data.scroll);
+              },index<0||(book.pages[index]?.archive&&!bridgeInk))));
+            }catch(e){if(ticket===request)list.append(el('p',String(e)));}
+          }
+        }catch(e){status.textContent=String(e);}
+      };
+      const select=choice([['','选择个人仓库'],...options.map(r=>[r.id,r.name])],'',load,'个人仓库');
+      panel.append(row(select,btn('重新读取',()=>load(select.value))),list,status);
+    };
+    return panel;
+  }
+  function inkUpdate(book,records){
+    if(!bridgeInk)return;
+    try{
+      const update=inkPosition(records,repo.backendId,book,marks.get(book));
+      if(update)save(book,update);
+    }catch{warning.textContent='墨页进度暂不可用';}
+  }
+  function launchInk(book,file){
+    clear();
+    back=returnDetail||wall;
+    const leave=()=>wall();
+    body.append(btn('返回书架',leave));
+    const subset=book.pages.filter(p=>parent(p.file.path)===parent(file.path)).map(p=>p.file);
+    stopArchive=openArchive(file,subset);
   }
   function detail(b,edit=false){
     clear();back=wall;
@@ -228,6 +321,8 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
       info.append(el('p',m.summary||'暂无简介'),row(...[...words(m.tags),...words(mark.privateTags)].map(t=>btn('# '+t,()=>{q.tags=t;reset();}))),
         row(btn(mark.path?'继续阅读':'开始阅读',()=>read(b,resume,mark.page||0,mark.y||0)),btn('编辑资料',()=>detail(b,true)),btn(mark.star?'取消收藏':'收藏',()=>{save(b,{star:!mark.star});detail(b);})));
       for(const other of books.filter(o=>o!==b&&o.meta.id&&words(m.relatedIds).includes(o.meta.id)))info.append(btn('关联 · '+other.title,()=>detail(other)));
+      if(inkFolders&&b.kind!=='小说'&&!b.pages[0].archive)info.append(btn('用墨页阅读',()=>launchInk(b,b.pages[resume].file)));
+      info.append(devicePanel(b));
       panel.classList.add('media-overview');
       const chapters=el('div',null,'media-chapters');
       body.append(chapters);
@@ -250,10 +345,63 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
     }
     const images=[...index.values()].filter(f=>f.previewType&&inside(f.path,b.root)&&/^(png|jpe?g|gif|webp|bmp|avif|ico)$/.test(f.ext));
     const relative=f=>f.path.slice(b.root?b.root.length+1:0);
-    for(const [key,label,items] of [['cover','封面',images],['chapterFile','关联章节',b.pages.map(p=>p.file)],['illustration','插图',images]]){
-      const line=el('label',label);
-      fields[key]=choice([['','自动'],...pairs([...new Set([...(safe(m[key])?[m[key]]:[]),...items.map(relative)])])],m[key]||'',()=>{},label);
-      line.append(fields[key]);info.append(line);
+    const imageOptions=images.map(relative);
+    let upload=null;
+    const coverLine=el('label','封面');
+    const coverPick=choice([['','自动选择'],[':none','不显示封面'],...pairs([...new Set([...(safe(m.cover)?[m.cover]:[]),...imageOptions])])],
+      m.coverHidden?':none':m.cover||'',v=>{
+        upload=null;coverHint.textContent='';
+        void image(v===':none'?null:v?index.get(join(b.root,v)):b.original,cover);
+      },'封面');
+    coverLine.append(coverPick);info.append(coverLine);
+    const picker=el('input');picker.type='file';picker.accept='image/jpeg,image/png,image/webp';picker.hidden=true;
+    const coverHint=el('small','导入会生成独立 JPEG，确认写入后同步，不替换原图。');
+    picker.onchange=()=>{
+      const file=picker.files[0];if(!file)return;
+      if(file.size>4194304||!['image/jpeg','image/png','image/webp'].includes(file.type)){
+        coverHint.textContent='请选择 4 MiB 以内的 JPG、PNG 或 WebP。';return;
+      }
+      const name='rs-cover-'+crypto.randomUUID()+'.jpg';
+      upload={file,name};
+      coverPick.value='';
+      const img=el('img');img.src=URL.createObjectURL(file);urls.push(img.src);
+      cover.replaceChildren(img);coverHint.textContent=file.name+' · 待确认写入';
+      preview.replaceChildren();
+    };
+    info.append(picker,row(btn('导入封面',()=>picker.click()),btn('移除封面',()=>{
+      upload=null;coverPick.value=':none';cover.textContent='暂无封面';preview.replaceChildren();
+      coverHint.textContent='仅取消显示，保留已有文件。';
+    }),coverHint));
+    const illustrations=new Map(Object.entries(m.illustrations||{}).filter(([k,v])=>safe(k)&&Array.isArray(v)).map(([k,v])=>[k,words(v)]));
+    if(safe(m.chapterFile)&&safe(m.illustration)&&!illustrations.has(m.chapterFile))illustrations.set(m.chapterFile,[m.illustration]);
+    if(b.kind==='小说'){
+      const box=el('div',null,'illustration-editor');
+      const assigned=el('div');
+      const chapters=b.pages.map(p=>relative(p.file));
+      const chapter=choice(pairs(chapters),chapters[0],()=>{},'关联章节');
+      const art=choice([['','选择图片'],...pairs(imageOptions)],'',()=>{},'插图');
+      const show=()=>{
+        assigned.replaceChildren();
+        for(const [chapterName,paths] of illustrations){
+          paths.forEach((name,i)=>{
+            const remove=btn('移除',()=>{
+              paths.splice(i,1);if(!paths.length)illustrations.delete(chapterName);
+              preview.replaceChildren();show();
+            });
+            const thumbnail=el('span',null,'art-mini');
+            void image(index.get(join(b.root,name)),thumbnail);
+            assigned.append(row(thumbnail,el('span',chapterName+' · '+(i+1)+' / '+name),remove));
+          });
+        }
+      };
+      const add=btn('添加插图',()=>{
+        if(!chapter.value||!art.value)return;
+        const paths=illustrations.get(chapter.value)||[];
+        if(!paths.includes(art.value)&&paths.length<32)paths.push(art.value);
+        illustrations.set(chapter.value,paths);art.value='';preview.replaceChildren();show();
+      });
+      box.append(el('strong','章节插图'),row(chapter,art,add),assigned,el('small','按添加顺序显示在章首。未指定的章节使用同名图片。'));
+      info.append(box);show();
     }
     const related=books.filter(o=>o!==b&&o.meta.id&&!o.duplicate);
     const links=el('div','关联作品');
@@ -280,33 +428,53 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
     }));
     const enabled=el('input');enabled.type='checkbox';
     const label=el('label','允许本次将资料保存到文件夹 · 将同步给仓库成员');label.append(enabled);
-    const draft=()=>{
+    const draft=(previewOnly=false)=>{
       const data={id:m.id||mark.draft?.id||crypto.randomUUID(),type:b.kind,relatedIds:[...ids]};
       for(const [k,node] of Object.entries(fields))if(k!=='privateTags')data[k]=['aliases','authors','tags'].includes(k)?split(node.value):node.value.trim();
+      data.coverHidden=coverPick.value===':none';
+      data.cover=upload?.name||(data.coverHidden?'':coverPick.value);
+      if(b.kind==='小说'){
+        data.illustrations=Object.fromEntries(illustrations);
+        const first=illustrations.entries().next().value;
+        data.chapterFile=first?.[0]||'';data.illustration=first?.[1][0]||'';
+      }
+      if(previewOnly)return data;
       save(b,{draft:data,baseVersion:mark.draft?mark.baseVersion:b.version||null,basePath:mark.draft?mark.basePath:b.side,privateTags:split(fields.privateTags.value)});
       apply(b);return data;
     };
     info.append(label,row(btn('导出 JSON',()=>{
+      if(upload){notice.textContent='导入封面需预览并确认写入。';return;}
       const data=draft();
       const out=el('textarea');out.readOnly=true;out.rows=9;out.style.width='100%';
       out.value=JSON.stringify({schemaVersion:1,...data},null,2);
       preview.replaceChildren(el('p','复制便携资料 · '+b.side),out);out.select();
-    }),btn('仅存本机',()=>{draft();detail(b);}),btn('预览写入',()=>{
+    }),btn('仅存本机',()=>{if(upload){notice.textContent='导入封面需预览并确认写入。';return;}draft();detail(b);}),btn('预览写入',()=>{
       if(stale){notice.textContent='请先处理版本冲突';return;}
       if(!enabled.checked||b.error){notice.textContent=b.error||'请先允许本次写入';return;}
-      const patch=draft();
+      const patch=draft(true);
       const expected=b.version||null;
       const diff=Object.fromEntries(Object.entries(patch).filter(([k,v])=>JSON.stringify(v)!==JSON.stringify(b.shared?.[k])));
       const confirm=btn('确认写入',async()=>{
         confirm.disabled=true;
         try{
+          if(upload){
+            const {file,name}=upload;
+            const bytes=Array.from(new Uint8Array(await file.arrayBuffer()));
+            if(!confirm.isConnected)return;
+            await invoke('import_cover',{id:repo.backendId,directory:b.root,name,bytes});
+            index.set(join(b.root,name),{type:'file',path:join(b.root,name),name,ext:'jpg',availability:'local',previewType:'image/jpeg'});
+            upload=null;
+            const opt=el('option',name);opt.value=name;coverPick.append(opt);coverPick.value=name;
+          }
+          if(!confirm.isConnected)return;
+          draft();
           const result=await invoke('media_record',{id:repo.backendId,path:b.side,expected,patch});
           if(!preview.isConnected)return;
           b.shared=result.data;b.version=result.version;save(b,{draft:null});apply(b);
           if(preview.isConnected)detail(b);
         }catch(e){notice.textContent='写入失败，保留双方版本和本机草稿。'+e;}
       });
-      preview.replaceChildren(el('strong',b.side),el('pre',JSON.stringify(diff,null,2)),confirm);
+      preview.replaceChildren(el('strong',b.side+(upload?' + '+join(b.root,upload.name):'')),el('pre',JSON.stringify(diff,null,2)),confirm);
     }),btn('取消',()=>detail(b))),notice,preview);
     info.oninput=()=>preview.replaceChildren();
   }
@@ -392,10 +560,14 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
     const ticket=generation;
     persist();
 
+    if(bridgeInk){
+      const records=loadInk(localStorage);
+      for(const book of books)inkUpdate(book,records);
+    }
     const hidden=new Set();
     for(const book of books){
       if(book.kind!=='图片'&&book.cover&&(!q.show||!book.pages.some(p=>p.art===book.cover)))hidden.add(book.cover);
-      if(!q.show)for(const page of book.pages)if(page.art)hidden.add(page.art);
+      if(!q.show)for(const page of book.pages)for(const art of page.arts)hidden.add(art);
     }
     for(const book of books.filter(b=>b.kind==='图片')){
       book.allPages ||= book.pages;
@@ -438,7 +610,7 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
         progress.max=b.pages.length;
         progress.value=i+(b.kind==='小说'?Math.min(.98,((m.page||0)+1)*4096/Math.max(4096,b.pages[i].file.size||0)):1);
         progress.setAttribute('aria-label',b.title+' 阅读进度');
-        const location=b.kind==='小说'?stem(b.pages[i].file)+' · 第 '+((m.page||0)+1)+' 页':(i+1)+' / '+b.pages.length+' 张';
+        const location=m.member|| (b.kind==='小说'?stem(b.pages[i].file)+' · 第 '+((m.page||0)+1)+' 页':(i+1)+' / '+b.pages.length+' 张');
         text.append(el('strong',b.title),el('small',location),progress);
         tile.append(art,text);rail.append(tile);
       }
@@ -498,7 +670,7 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
     clear();
     const ticket=generation;
     back=returnDetail||wall;
-    const {file,art}=book.pages[index], novel=book.kind==='小说';
+    const {file}=book.pages[index], novel=book.kind==='小说';
     if (novel && file.size!=null && page*4096>=file.size) page=0;
     if (book.pages[index].archive) {
       body.append(btn('返回书架',wall));
@@ -534,7 +706,7 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
         if(ticket!==generation) return;
         more=result.truncated;
         stage.replaceChildren();
-        if (art && !page) {
+        if(!page)for(const art of book.pages[index].arts){
           const thumb=button('',()=>{
             const scroll=body.scrollTop;
             clear();
@@ -555,6 +727,7 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
       await image(file,zoom,true);
       if(ticket!==generation) return;
     }
+    if(!novel&&inkFolders)bar.prepend(btn('墨页',()=>launchInk(book,file)));
     const forward=more?()=>read(book,index,page+1):next;
     const disabled=!more&&index===book.pages.length-1;
     flip=right=>{
@@ -568,6 +741,9 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
       done:disabled&&body.scrollTop+body.clientHeight>=body.scrollHeight-10,
       y:body.scrollTop,hash:file.contentHash,time:Date.now()});
     record();
+    if(bridgeInk&&inkFolders&&!novel){
+      try{writeInk(localStorage,repo.backendId,book.pages[index],marks.get(book));}catch{warning.textContent='无法更新墨页进度';}
+    }
     body.onscroll=()=>{if(ticket===generation) record();};
   }
   async function rebuild(){

@@ -373,3 +373,33 @@ test('同名异构文件的资料隔离且不接受外链或越界路径',()=>{
   assert.ok(safe('插图/01.jpg'));
   assert.equal(providers.length,0);
 });
+
+import {loadInk,writeInk,inkPosition,exportPosition,resolvePosition} from '../desktop-ui/reading.mjs';
+
+test('Ink and shelf share the newest page in one repository without losing layout',()=>{
+  let value=JSON.stringify({'["r","卷"]':{rtl:true,name:'1.jpg'}});
+  const storage={getItem:()=>value,setItem:(_,s)=>{value=s;}};
+  const page={file:{path:'卷/2.jpg',name:'2.jpg',contentHash:'hash'}};
+  writeInk(storage,'r',page,{time:42});
+  const records=loadInk(storage),book={kind:'漫画',pages:[page]};
+  assert.equal(records['["r","卷"]'].rtl,true);
+  assert.equal(inkPosition(records,'r',book,{}).path,page.file.path);
+  assert.equal(inkPosition(records,'other',book,{}),undefined);
+  assert.equal(inkPosition(records,'r',book,{time:44}),undefined);
+  page.file.contentHash='changed';
+  assert.equal(inkPosition(records,'r',book,{}),undefined);
+});
+
+test('personal positions survive a move and reject ambiguous IDs and mismatched versions',()=>{
+  const file={path:'旧/章.txt',size:8200,contentHash:'hash'};
+  const book={kind:'小说',root:'旧',shared:{id:'work'},pages:[{file}]};
+  const mark={path:file.path,time:42,hash:'hash',page:2,y:12.3,privateTags:['secret'],star:true};
+  const pos=exportPosition(book,mark,'device');
+  assert.deepEqual(pos,{work:'work',device:'device',chapter:'章.txt',time:42,hash:'hash',page:2,scroll:12,member:null});
+  file.path='新/章.txt';book.root='新';
+  assert.equal(resolvePosition(book,pos),0);
+  for(const change of [{work:'x'},{chapter:'../章.txt'},{page:3},{hash:'old'},{member:'x'}])
+    assert.equal(resolvePosition(book,{...pos,...change}),-1);
+  assert.equal(resolvePosition({...book,duplicate:true},pos),-1);
+  assert.throws(()=>exportPosition(book,mark,'device'));
+});
