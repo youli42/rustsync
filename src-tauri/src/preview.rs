@@ -8,6 +8,48 @@ pub struct Text {
     truncated: bool,
 }
 
+// Align both edges to the same UTF-8 boundary for forward and backward paging.
+pub fn reading_page(mut reader: impl Read + Seek, page: u32) -> Result<Text, String> {
+    const BLOCK: u64 = 4096;
+    let start = u64::from(page) * BLOCK;
+    let prefix = start.min(3) as usize;
+    reader
+        .seek(SeekFrom::Start(start - prefix as u64))
+        .map_err(super::message)?;
+    let mut bytes = Vec::new();
+    reader
+        .take(BLOCK + prefix as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(super::message)?;
+    let edge = |mut i: usize| {
+        while i > 0 && bytes.get(i).is_some_and(|b| b & 192 == 128) {
+            i -= 1;
+        }
+        i
+    };
+    if bytes.len() < prefix {
+        return Err("文件已变化，请重新打开".into());
+    }
+    let end = edge(bytes.len().min(prefix + BLOCK as usize));
+    let mut result = text(&bytes[edge(prefix)..end])?;
+    result.truncated = end < bytes.len();
+    Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn reading_utf8_pages() {
+    let source = "山河🌙".repeat(1500);
+    let pages = (0..4)
+        .map(|p| {
+            reading_page(std::io::Cursor::new(source.as_bytes()), p)
+                .unwrap()
+                .content
+        })
+        .collect::<String>();
+    assert_eq!(pages, source);
+}
+
 pub fn text(reader: impl Read) -> Result<Text, String> {
     const LIMIT: usize = 32 * 1024;
     let mut bytes = Vec::new();

@@ -264,3 +264,86 @@ impl FolderReplica {
         Ok(index(&cat.member_view()?).remove(path).map(|e| e.tag))
     }
 }
+/// Read only local metadata. The signed revision guards the subsequent write.
+impl FolderReplica {
+    pub fn media_record(
+        &self,
+        path: &str,
+        expected: Option<&str>,
+        patch: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        use serde_json::{Value, json};
+        use std::io::{Read, Seek, Write};
+        crate::catalog::validate_path(path)?;
+        let name = path.rsplit('/').next().unwrap();
+        ensure!(
+            name == "media.json" || name.ends_with(".media.json"),
+            "资料文件名无效"
+        );
+        let entry = self.resource_index()?.remove(path);
+        let tag = entry.as_ref().map(|e| e.tag.as_str());
+        let mut data = if let Some(e) = entry.as_ref() {
+            ensure!(e.size <= 262144, "资料过大");
+            let mut bytes = Vec::new();
+            self.open_download(path)?
+                .take(262145)
+                .read_to_end(&mut bytes)?;
+            ensure!(
+                Some(blake3::hash(&bytes).to_string()) == e.hash,
+                "本机版本不一致"
+            );
+            let value: Value = serde_json::from_slice(&bytes)?;
+            ensure!(
+                value["schemaVersion"] == 1 && value["id"].as_str().is_some_and(|s| !s.is_empty()),
+                "未知资料格式，保留原文件"
+            );
+            value
+        } else {
+            Value::Null
+        };
+        let Some(patch) = patch else {
+            return Ok(json!({"data":data,"version":tag}));
+        };
+        ensure!(tag == expected, "版本冲突，已保留本机草稿与仓库版本");
+        if data.is_null() {
+            let id = patch["id"].as_str().context("缺少 ID")?;
+            ensure!(id.len() == 36, "无效 ID");
+            data = json!({"schemaVersion":1,"id":id});
+        }
+        ensure!(data["id"] == patch["id"], "作品 ID 已变化");
+        for (key, v) in patch.as_object().context("资料无效")? {
+            match key.as_str() {
+                "id" => continue,
+                "title" | "type" | "summary" => ensure!(v.is_string(), "无效文本"),
+                "aliases" | "authors" | "tags" | "relatedIds" => ensure!(
+                    v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+                    "无效列表"
+                ),
+                "cover" | "illustration" | "chapterFile" => {
+                    let p = v.as_str().context("无效路径")?;
+                    if !p.is_empty() {
+                        crate::catalog::validate_path(p)?;
+                        ensure!(!p.contains([':', '\\']), "仅支持相对路径");
+                    }
+                }
+                _ => anyhow::bail!("不支持的资料字段"),
+            }
+            if data[key] != *v {
+                ensure!(
+                    !data["lockedFields"]
+                        .as_array()
+                        .is_some_and(|fields| fields.iter().any(|f| f == key)),
+                    "字段已锁定"
+                );
+                data[key] = v.clone();
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&data)?;
+        ensure!(bytes.len() <= 262144, "资料过大");
+        let mut file = self.resource_temp()?;
+        file.write_all(&bytes)?;
+        file.rewind()?;
+        let version = self.resource_commit(path, expected, Mutation::Put(file))?;
+        Ok(json!({"data":data,"version":version}))
+    }
+}

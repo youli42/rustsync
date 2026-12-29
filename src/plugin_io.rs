@@ -220,6 +220,29 @@ fn extract(file: &mut File, format: Format, item: &Entry) -> Result<Vec<u8>> {
     Ok(output)
 }
 
+/// Read one small metadata member without extracting paths or modifying the archive.
+pub fn comic_info(mut file: File, path: &str) -> Result<String> {
+    let kind = match extension(path).as_str() {
+        "cbz" => Format::Zip,
+        "cbr" => Format::Rar,
+        _ => anyhow::bail!("仅支持 CBZ 或 CBR"),
+    };
+    let mut matches = list(&mut file, kind, false)?.into_iter().filter(|item| {
+        item.name
+            .rsplit('/')
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case("ComicInfo.xml"))
+    });
+    let item = matches
+        .next()
+        .ok_or_else(|| anyhow!("没有 ComicInfo.xml"))?;
+    ensure!(
+        matches.next().is_none() && item.size <= 131072,
+        "存在多个或过大的 ComicInfo.xml"
+    );
+    Ok(String::from_utf8(extract(&mut file, kind, &item)?)?)
+}
+
 fn read_range(f: &mut File, offset: u64, len: u64) -> Result<Vec<u8>> {
     let mut data = vec![0; len as usize];
     f.seek(SeekFrom::Start(offset))?;

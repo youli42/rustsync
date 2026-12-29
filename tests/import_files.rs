@@ -43,3 +43,112 @@ async fn importing_is_create_only_in_both_storage_layouts() -> Result<()> {
     assert_eq!(content, b"second");
     Ok(())
 }
+
+#[tokio::test]
+async fn media_move_rebuild() -> Result<()> {
+    use serde_json::json;
+    let tmp = tempfile::tempdir()?;
+    let mut version = None;
+    let path = "作品/media.json";
+    for n in 0..2 {
+        let root = tmp.path().join(format!("work{n}"));
+        fs::create_dir_all(root.join("作品"))?;
+        if n == 0 {
+            fs::write(root.join("作品/1.txt"), "正文")?;
+            fs::write(root.join("作品/cover.jpg"), b"cover")?;
+            fs::write(
+                root.join(path),
+                r#"{"schemaVersion":1,"id":"stable","unknown":{"future":42}}"#,
+            )?;
+        } else {
+            for name in ["media.json", "1.txt", "cover.jpg"] {
+                fs::rename(
+                    tmp.path().join("work0/作品").join(name),
+                    root.join("作品").join(name),
+                )?;
+            }
+        }
+        let device = Receiver::open_device(&tmp.path().join(format!("state{n}")))?;
+        let folder = FolderReplica::open(&device, &root)?;
+        folder.initialize_files()?;
+        folder.create_repository().await?;
+        let before = folder.media_record(path, None, None)?;
+        if n == 0 {
+            let patch = json!({"id":"stable","title":"海风","tags":["旅行"],"cover":"cover.jpg","chapterFile":"1.txt","illustration":"cover.jpg"});
+            let old = before["version"].as_str();
+            let result = folder.media_record(path, old, Some(patch.clone()))?;
+            assert!(folder.media_record(path, old, Some(patch)).is_err());
+            version = Some(result["version"].clone());
+            assert_eq!(
+                version.as_ref().unwrap(),
+                &folder.media_record(path, None, None)?["version"]
+            );
+            for bad in [
+                json!({"id":"stable","cover":"../x"}),
+                json!({"id":"stable","star":true}),
+            ] {
+                assert!(
+                    folder
+                        .media_record(path, result["version"].as_str(), Some(bad))
+                        .is_err()
+                );
+            }
+        } else {
+            let data = &before["data"];
+            assert_eq!(data["title"], "海风");
+            assert_eq!(data["tags"][0], "旅行");
+            assert_eq!(data["unknown"]["future"], 42);
+            assert_eq!(data["cover"], "cover.jpg");
+            assert_eq!(data["id"], "stable");
+            assert!(data.get("star").is_none());
+            assert_eq!(fs::read(root.join("作品/1.txt"))?, "正文".as_bytes());
+            assert!(version.is_some());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn portable_create_and_archive_read() -> Result<()> {
+    use serde_json::json;
+    use std::io::Write;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("mixed");
+    fs::create_dir(&root)?;
+    fs::write(root.join("海风.txt"), "原文")?;
+    let archive = root.join("海风.cbz");
+    let mut zip = zip::ZipWriter::new(File::create(&archive)?);
+    zip.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default())?;
+    let xml = "<ComicInfo><Title>海风</Title></ComicInfo>";
+    zip.write_all(xml.as_bytes())?;
+    zip.finish()?;
+    let original = fs::read(&archive)?;
+    assert_eq!(
+        rustsync::plugin_io::comic_info(File::open(&archive)?, "海风.cbz")?,
+        xml
+    );
+    let device = Receiver::open_device(&temp.path().join("device"))?;
+    let folder = FolderReplica::open(&device, &root)?;
+    folder.initialize_files()?;
+    folder.create_repository().await?;
+    for (name, id) in [
+        ("海风.txt", "55c846ee-28c0-4871-a69c-4f4d3bce215f"),
+        ("海风.cbz", "c2abc746-f1ac-459f-8671-d9d98c08ed87"),
+    ] {
+        let path = format!("{name}.media.json");
+        let patch = json!({"id":id,"title":name});
+        assert!(
+            folder
+                .media_record(name, None, Some(patch.clone()))
+                .is_err()
+        );
+        folder.media_record(&path, None, Some(patch.clone()))?;
+        assert!(folder.media_record(&path, None, Some(patch)).is_err());
+        let saved = folder.media_record(&path, None, None)?;
+        assert_eq!(saved["data"]["id"], id);
+        assert_eq!(saved["data"]["schemaVersion"], 1);
+    }
+    assert_eq!(original, fs::read(archive)?);
+    assert_eq!(fs::read_to_string(root.join("海风.txt"))?, "原文");
+    Ok(())
+}

@@ -17,6 +17,71 @@ mod startup;
 mod tray;
 
 #[tauri::command]
+async fn comic_info(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+) -> Result<String, String> {
+    let repo = desktop.repository(&id).await?;
+    let permit = rustsync::plugin_io::DECODERS
+        .acquire()
+        .await
+        .map_err(message)?;
+    async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        rustsync::plugin_io::comic_info(repo.folder.open_download(&path).map_err(message)?, &path)
+            .map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn media_record(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    expected: Option<String>,
+    patch: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let repo = desktop.repository(&id).await?;
+    if patch.is_some() {
+        repo.require_running()?;
+    }
+    async_runtime::spawn_blocking(move || {
+        repo.folder
+            .media_record(&path, expected.as_deref(), patch)
+            .map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn reading_page(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    page: u32,
+) -> Result<preview::Text, String> {
+    if !matches!(
+        path.rsplit_once('.')
+            .map(|(_, s)| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("txt" | "md")
+    ) {
+        return Err("仅支持 TXT 和 Markdown".into());
+    }
+    let repo = desktop.repository(&id).await?;
+    async_runtime::spawn_blocking(move || {
+        let local = repo.folder.local_path(&path).map_err(message)?;
+        preview::reading_page(fs::File::open(local).map_err(message)?, page)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
 fn login_start(enabled: Option<bool>) -> Result<bool, String> {
     #[cfg(windows)]
     return startup::login(enabled);
@@ -376,6 +441,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            comic_info,
+            media_record,
+            reading_page,
             login_start,
             is_android,
             #[cfg(windows)]
