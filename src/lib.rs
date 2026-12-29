@@ -78,6 +78,18 @@ pub struct PeerNode {
     subscriptions: tokio::task::JoinHandle<()>,
 }
 
+// abort() only requests cancellation. A task inside synchronous SQLite
+// work can still own a Windows handle until its future has been dropped.
+async fn wait_cancelled(task: &mut tokio::task::JoinHandle<()>, label: &'static str) -> Result<()> {
+    match tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .with_context(|| format!("timed out stopping {label}"))?
+    {
+        Err(e) if !e.is_cancelled() => Err(e).context(label),
+        _ => Ok(()),
+    }
+}
+
 impl PeerNode {
     pub fn pairing(&self) -> String {
         self.peer.to_string()
@@ -88,11 +100,16 @@ impl PeerNode {
     }
 
     pub async fn stop(mut self) -> Result<()> {
-        if let Some(task) = self.announcements.take() {
+        if let Some(task) = &self.announcements {
             task.abort();
         }
         self.subscriptions.abort();
-        self.running.take().expect("running peer node").stop().await
+        let result = self.running.take().expect("running peer node").stop().await;
+        wait_cancelled(&mut self.subscriptions, "peer subscriptions").await?;
+        if let Some(task) = &mut self.announcements {
+            wait_cancelled(task, "peer announcements").await?;
+        }
+        result
     }
 }
 
@@ -281,6 +298,7 @@ impl PublishedShare {
 }
 
 pub struct ReplicaRegistration {
+    registered: bool,
     peers: network::DirectPeers,
     router: network::Router,
     state: PathBuf,
@@ -288,12 +306,29 @@ pub struct ReplicaRegistration {
     announcements: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for ReplicaRegistration {
-    fn drop(&mut self) {
+impl ReplicaRegistration {
+    /// Unregister and wait for the two local workers before removing storage.
+    /// Inbound sessions are owned by the node, which must also be stopped.
+    pub async fn stop(mut self) -> Result<()> {
+        self.cancel();
+        wait_cancelled(&mut self.subscriptions, "folder subscriptions").await?;
+        wait_cancelled(&mut self.announcements, "folder announcements").await
+    }
+
+    fn cancel(&mut self) {
+        if !std::mem::take(&mut self.registered) {
+            return;
+        }
         self.router.replicas.write().unwrap().remove(&self.state);
         self.subscriptions.abort();
         self.announcements.abort();
         self.peers.polls.clear();
+    }
+}
+
+impl Drop for ReplicaRegistration {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -949,6 +984,7 @@ impl Receiver {
             }
         });
         ReplicaRegistration {
+            registered: true,
             peers: self.direct_peers.clone(),
             router: self.router.clone(),
             state: self.state.clone(),
@@ -1599,7 +1635,7 @@ impl Receiver {
 
         let _file = crate::measure::start("file").bytes(entry.size);
         let (body, received) = if catalog.storage_config()?.kind == Some(StorageKind::Files)
-            && let Some(local) = catalog.stage_matching_body(entry)?
+            && let Some(local) = catalog.stage_download_body(entry)?
         {
             (local, 0)
         } else {

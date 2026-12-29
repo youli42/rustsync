@@ -480,11 +480,12 @@ async fn independent_members_survive_loss_of_first_device() -> anyhow::Result<()
     let _cs = fc.serve();
     assert_eq!(fs::read(fb.directory.join("one"))?, b"first");
     assert_eq!(fs::read(fc.directory.join("one"))?, b"first");
-    drop(served);
+    use anyhow::Context;
+    served.stop().await?;
     node.stop().await?;
     drop((a, fa));
-    fs::remove_dir_all(root.join("a"))?;
-    fs::remove_dir_all(root.join("a-files"))?;
+    fs::remove_dir_all(root.join("a")).context("remove first device state after shutdown")?;
+    fs::remove_dir_all(root.join("a-files")).context("remove first working tree after shutdown")?;
 
     fs::write(fb.directory.join("one"), "second")?;
     fb.sync(&pairing, true, true).await?;
