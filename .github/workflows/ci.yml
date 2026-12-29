@@ -8,6 +8,9 @@ jobs:
   windows:
     runs-on: windows-latest
     env:
+      # Keep independent Windows fixtures from competing for loopback discovery
+      # and disk during the 14s join assertions. Each fixture still runs real peers.
+      RUST_TEST_THREADS: "1"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
