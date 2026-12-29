@@ -73,8 +73,10 @@ async fn review_redownload_history() -> Result<()> {
     history(&dst, "doc", &["v1"])?;
     let db = rusqlite::Connection::open(dst.directory.join(".RustSync/blocks.sqlite3"))?;
     db.execute_batch("CREATE TRIGGER interrupt BEFORE DELETE ON versions WHEN OLD.current=1 BEGIN SELECT RAISE(ABORT,'after catalog commit'); END;")?;
+    let error = dst.release("doc").await.unwrap_err();
     assert!(
-        format!("{:#}", dst.release("doc").await.unwrap_err()).contains("after catalog commit")
+        format!("{error:#}").contains("after catalog commit"),
+        "release did not reach injected interruption: {error:#}"
     );
     assert!(!p.exists());
     db.execute_batch("DROP TRIGGER interrupt")?;

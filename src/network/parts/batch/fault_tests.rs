@@ -122,6 +122,11 @@ async fn run_faults(full: bool, kinds: &[Fault]) -> Result<()> {
         replica.set_storage_options(opts)?;
         replica.sync(&code, true, true).await?;
         let _serve = replica.serve();
+        // Do not race the registration worker's first announcement. A
+        // publisher-only download would never exercise the injected fault.
+        if !full {
+            b.in_folder(&copy)?.announce_peer(0).await?;
+        }
         let target = FolderReplica::open(&c, &dst)?;
         target.rebuild_storage(StorageKind::Blocks)?;
         let state = copy.canonicalize()?.join(".RustSync");
