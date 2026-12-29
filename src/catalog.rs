@@ -2172,15 +2172,30 @@ impl Catalog {
         Ok(None)
     }
 
+    // get_with_stats promises a cache path. A plain installation can retire
+    // that path while the exact revision remains resident in the working tree.
+    pub(crate) fn stage_download_body(&self, entry: &FileEntry) -> Result<Option<NamedTempFile>> {
+        if self.is_resident(entry)?
+            && let Ok(Some(file)) = working_body(&self.1, &entry.path, &entry.hash, entry.size)
+        {
+            return self.stage_verified_copy(entry, file).map(Some);
+        }
+        self.stage_matching_body(entry)
+    }
+
     pub(crate) fn stage_matching_body(&self, entry: &FileEntry) -> Result<Option<NamedTempFile>> {
         let Some(file) = self.matching_working_body(entry)? else {
             return crate::blocks::online::stage_archive(&self.1, entry);
         };
+        self.stage_verified_copy(entry, file).map(Some)
+    }
+
+    fn stage_verified_copy(&self, entry: &FileEntry, file: File) -> Result<NamedTempFile> {
         let cache = self.1.join("cache");
         std::fs::create_dir_all(&cache)?;
         let mut staged = NamedTempFile::new_in(cache)?;
         crate::blocks::copy_checked(file, staged.as_file_mut(), &entry.hash, entry.size)?;
-        Ok(Some(staged))
+        Ok(staged)
     }
 
     // Under the replication lock. Commit the idempotent head change first,

@@ -2823,17 +2823,34 @@ pub(crate) async fn fetch_file(
     let cache = state.join("cache");
     fs::create_dir_all(&cache)?;
     let basis = prepare_basis(entry, basis_path).await?;
-    let endpoint = endpoint(identity, None).await?;
+    let catalog = Catalog::open(state)?;
+    let scope = catalog.replica(peer)?.map(|r| r.ticket.share);
+    // A stale offline flag must not suppress a real reconnection. Only
+    // bound the initial direct dial when no other routes are configured.
+    let offline_direct = scope.is_none()
+        && peer.share.is_none()
+        && predefined_hosts.is_empty()
+        && catalog.member_view()?.offline;
+    drop(catalog);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let setup = endpoint(identity, None);
+    let endpoint = if offline_direct {
+        tokio::time::timeout_at(deadline, setup)
+            .await
+            .context("本地无可用正文，离线连接初始化超时")??
+    } else {
+        setup.await?
+    };
     let mut downloaded = 0;
     let result = async {
-        let (conn, _tracked) = connect(
-            &endpoint,
-            peer,
-            predefined_hosts,
-            direct_peers,
-            Catalog::open(state)?.replica(peer)?.map(|r| r.ticket.share),
-        )
-        .await?;
+        let dial = connect(&endpoint, peer, predefined_hosts, direct_peers, scope);
+        let (conn, _tracked) = if offline_direct {
+            tokio::time::timeout_at(deadline, dial)
+                .await
+                .context("本地无可用正文，离线发布端连接超时")??
+        } else {
+            dial.await?
+        };
         match transfer_file(
             &conn,
             &peer.folder_id(),
@@ -2871,7 +2888,13 @@ pub(crate) async fn fetch_file(
         }
     }
     .await;
-    endpoint.close().await;
+    if offline_direct && result.is_err() {
+        // An unanswered QUIC handshake can also stall graceful shutdown.
+        // This endpoint belongs to this single request, not the peer listener.
+        let _ = timeout(Duration::from_secs(1), endpoint.close()).await;
+    } else {
+        endpoint.close().await;
+    }
     Ok((result?, downloaded))
 }
 
@@ -3124,6 +3147,56 @@ mod tests {
             times: None,
             scan: None,
         }
+    }
+
+    #[tokio::test]
+    async fn retired_cache_reuses_only_verified_resident_and_reconnects() -> Result<()> {
+        let tmp = tempdir()?;
+        let dir = tmp.path().join("files");
+        fs::create_dir(&dir)?;
+        let receiver = crate::Receiver::open_device(&tmp.path().join("device"))?.in_folder(&dir)?;
+        let server = endpoint(SecretKey::generate(), Some("127.0.0.1:0".parse()?)).await?;
+        let peer = Peer {
+            id: server.id(),
+            addr: server.bound_sockets()[0],
+            share: None,
+        };
+        let body = b"resident";
+        let mut entry = sample_entry(1, 2);
+        entry.size = body.len() as u64;
+        entry.hash = blake3::hash(body).to_string();
+        let path = dir.join(&entry.path);
+        fs::write(&path, body)?;
+        let mut cat = Catalog::open(&receiver.state)?;
+        cat.update_storage(|s| s.kind = Some(crate::StorageKind::Files))?;
+        cat.save_index(peer, std::slice::from_ref(&entry), None, None, vec![], true)?;
+        assert!(cat.stage_download_body(&entry)?.is_none());
+        cat.mark_materialized(&entry)?;
+        let (cache, n) = receiver.get_with_stats(&entry.path).await?;
+        assert_eq!(n, 0);
+        assert_eq!(fs::read(&cache)?, body);
+        fs::remove_file(cache)?;
+        fs::write(&path, b"modified")?;
+        let publisher = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            assert!(matches!(
+                read_frame(&mut recv, REQUEST_LIMIT).await.unwrap(),
+                Request::File { .. }
+            ));
+            write_frame(&mut send, &encode(&Response::File, RESPONSE_LIMIT).unwrap())
+                .await
+                .unwrap();
+            send.write_all(body).await.unwrap();
+            send.finish().unwrap();
+            conn.closed().await;
+        });
+        let (cache, n) = receiver.get_with_stats(&entry.path).await?;
+        assert_eq!(n, entry.size);
+        assert_eq!(fs::read(cache)?, body);
+        assert_eq!(fs::read(path)?, b"modified");
+        publisher.await?;
+        Ok(())
     }
 
     #[test]
