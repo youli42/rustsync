@@ -5,6 +5,27 @@ on:
   pull_request:
 
 jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: rustfmt --edition 2024 --check src/control.rs
+      - run: cargo clippy --locked --workspace --all-targets -j 2 -- -D warnings
+      - run: python scripts/test-baseline.py --workspace
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-tests
+          path: target/test-reports
+
   rust:
     runs-on: ubuntu-latest
     steps:
@@ -15,10 +36,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all-targets
+      - run: python3 scripts/test-baseline.py
         env:
           # Keep the daemon's 3 GiB free-space reserve after linking the test binaries.
           CARGO_PROFILE_TEST_DEBUG: "0"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-tests
+          path: target/test-reports
       - name: Debian CLI and HTTPS smoke test
         run: |
           df -h target
