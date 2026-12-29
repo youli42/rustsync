@@ -268,24 +268,29 @@ async fn restart_offline_rename_and_edit_then_reuse_the_old_name() -> Result<()>
 async fn selective_and_online_only_missing_files_cannot_delete_remote_data() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let (_a, f) = device(tmp.path(), "a")?;
+    let nested = f.directory.join("资料/sub/deep");
+    fs::create_dir_all(nested.parent().unwrap())?;
+    fs::write(&nested, "also safe")?;
     let path = f.directory.join("local");
     fs::write(&path, "safe")?;
     let key = f.create_repository().await?;
     let _peer = keep_replica(tmp.path(), &_a, &f).await?;
     f.set_sync_mode(SyncMode::Selective)?;
     fs::remove_file(&path)?;
+    fs::remove_file(&nested)?;
     sync(&f, &key).await?;
-    assert_eq!(f.index()?.unwrap().files.len(), 1);
+    assert_eq!(f.index()?.unwrap().files.len(), 2);
     f.set_sync_mode(SyncMode::Full)?;
     sync(&f, &key).await?;
     assert_eq!(fs::read(&path)?, b"safe");
+    assert_eq!(fs::read(nested)?, b"also safe");
     f.download_for_user("local", true).await?;
     assert_eq!(fs::read(&path)?, b"safe");
     f.set_sync_mode(SyncMode::Selective)?;
     f.set_policy("local", Availability::Online)?;
     fs::remove_file(&path)?;
     sync(&f, &key).await?;
-    assert_eq!(f.index()?.unwrap().files.len(), 1);
+    assert_eq!(f.index()?.unwrap().files.len(), 2);
     Ok(())
 }
 
@@ -517,5 +522,75 @@ async fn explorer_removal_stays_online_until_requested() -> Result<()> {
     fs::write(&path, "updated")?;
     sync(&reopened, &key).await?;
     assert_eq!(fs::read(&path)?, b"updated");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_deletion_keeps_parents_and_propagates_at_every_depth() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, fa) = device(tmp.path(), "a")?;
+    let (b, fb) = device(tmp.path(), "b")?;
+    fa.set_sync_mode(SyncMode::Full)?;
+    fb.set_sync_mode(SyncMode::Full)?;
+    let addr = "127.0.0.1:0".parse()?;
+    let _an = a.start_peer(addr).await?;
+    let _bn = b.start_peer(addr).await?;
+    let paths = [
+        "root.txt",
+        "dir/shallow.txt",
+        "dir/sub/deep.txt",
+        "dir/sub/two/deeper.txt",
+    ];
+    fs::create_dir_all(fa.directory.join("dir/sub/two"))?;
+    for path in paths {
+        fs::write(fa.directory.join(path), path)?;
+    }
+    let key = Box::pin(fa.create_repository()).await?;
+    let _sa = fa.serve();
+    sync(&fb, &fa.share_code(ShareCodeKind::Temporary).await?).await?;
+    let _sb = fb.serve();
+    sync(&fa, &key).await?;
+    #[cfg(windows)]
+    {
+        // A pre-upgrade record cannot prove when a nested file disappeared.
+        let old = paths[3];
+        let db = rusqlite::Connection::open(fa.directory.join(".RustSync/index.sqlite3"))?;
+        assert_eq!(
+            db.execute(
+                "UPDATE working_copy SET payload=json_remove(payload,'$.nested_verified')",
+                []
+            )?,
+            1
+        );
+        drop(db);
+        fs::remove_file(fa.directory.join(old))?;
+        sync(&fa, &key).await?;
+        sync(&fb, &key).await?;
+        for f in [&fa, &fb] {
+            assert_eq!(fs::read(f.directory.join(old))?, old.as_bytes());
+        }
+        sync(&fa, &key).await?;
+    }
+    for path in paths {
+        assert_eq!(fs::read(fb.directory.join(path))?, path.as_bytes());
+        fs::remove_file(fa.directory.join(path))?;
+    }
+    for _ in 0..2 {
+        sync(&fa, &key).await?;
+        sync(&fb, &key).await?;
+    }
+    let mut unexpected = Vec::new();
+    for (label, folder) in [("a", &fa), ("b", &fb)] {
+        assert!(folder.directory.join("dir/sub/two").is_dir());
+        let index = folder.index()?.expect("repository index");
+        for path in paths {
+            if folder.directory.join(path).try_exists()?
+                || index.files.iter().any(|f| f.path == path)
+            {
+                unexpected.push(format!("{label}/{path}"));
+            }
+        }
+    }
+    assert!(unexpected.is_empty(), "still present: {unexpected:?}");
     Ok(())
 }

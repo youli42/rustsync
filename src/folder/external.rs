@@ -12,15 +12,29 @@ struct Observed {
 
 #[derive(Serialize, Deserialize)]
 struct Baseline {
+    #[cfg(windows)]
+    #[serde(default)]
+    nested_verified: bool,
     root: String,
     paths: BTreeMap<String, Observed>,
 }
 
 fn baseline(cat: &Catalog) -> Result<Option<Baseline>> {
-    Ok(cat
+    let saved: Option<Baseline> = cat
         .working_copy()?
         .map(|s| serde_json::from_str(&s))
-        .transpose()?)
+        .transpose()?;
+    #[cfg(windows)]
+    let saved = saved.map(|mut prior| {
+        // Older Windows scans could retain stale deep paths indefinitely.
+        // Discard their evidence, including on incremental refreshes.
+        if !prior.nested_verified {
+            prior.paths.retain(|path, _| path.matches('/').count() < 2);
+            prior.nested_verified = true;
+        }
+        prior
+    });
+    Ok(saved)
 }
 
 // Commit this before the filesystem removal. A crash inside release_checked
@@ -127,6 +141,8 @@ pub(super) fn remember(cat: &Catalog, root: &Dir, entries: &[FileEntry], scan: b
     let saved = cat.load_storage()?;
     let resident = cat.resident_files()?;
     let mut next = Baseline {
+        #[cfg(windows)]
+        nested_verified: true,
         root: id,
         paths: BTreeMap::new(),
     };
@@ -200,8 +216,10 @@ pub(super) fn remember(cat: &Catalog, root: &Dir, entries: &[FileEntry], scan: b
 fn absent(root: &Dir, path: &str, prior: &Baseline) -> Result<bool> {
     crate::catalog::validate_path(path)?;
     let mut part = PathBuf::new();
+    let mut end = 0;
     for name in path.split('/') {
         part.push(name);
+        end += name.len() + 1;
         match root.symlink_metadata(&part) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
             Err(e) => return Err(e.into()),
@@ -211,7 +229,7 @@ fn absent(root: &Dir, path: &str, prior: &Baseline) -> Result<bool> {
             Ok(_) => {
                 // A mount can disappear and expose an empty directory at
                 // the same path. Its children weren't individually deleted.
-                let parent = part.to_str().context("无效父目录")?;
+                let parent = &path[..end - 1];
                 if prior.paths.get(parent).is_none_or(|observed| {
                     observed.family.is_some()
                         || object(root, parent, true).as_ref() != Some(&observed.object)
