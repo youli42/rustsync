@@ -72,11 +72,19 @@ def post(hwnd, message, first=0, second=0):
         raise c.WinError()
 
 
-def check_tray(app):
+def check_tray(app, binary, root, env):
     main, = wait(lambda: windows(app.pid)[0], "启动主窗口")
     tray, = wait(lambda: windows(app.pid)[1], "创建托盘")
     icon, = wait(lambda: registered(tray), "向系统注册图标")
-    wait(lambda: user.IsWindowVisible(main), "显示主窗口")
+    if user.IsWindowVisible(main):
+        raise RuntimeError("静默启动时主窗口可见")
+    subprocess.run([binary, "--background"], cwd=root, env=env, timeout=10, check=True)
+    if user.IsWindowVisible(main):
+        raise RuntimeError("重复静默启动恢复了窗口")
+    subprocess.run([binary], cwd=root, env=env, timeout=10, check=True)
+    wait(lambda: user.IsWindowVisible(main), "重复手动启动应恢复原窗口")
+    if windows(app.pid) != ([main], [tray], []) or registered(tray) != [icon]:
+        raise RuntimeError("重复启动替换了窗口或托盘")
 
     def menu(index, label):
         # 向测试进程发送 tray-icon 0.27 的右键回调，只操作其原生菜单，不抢占键鼠。
@@ -126,9 +134,9 @@ def run(exe):
         (state / "desktop.json").write_text(json.dumps({"bind": "127.0.0.1:0", "relay": False}))
         env = dict(os.environ, RUSTSYNC_STATE_DIR=str(state),
                    WEBVIEW2_USER_DATA_FOLDER=str(root / "Data/WebView2"))
-        with subprocess.Popen([binary], cwd=root, env=env) as app:
+        with subprocess.Popen([binary, '--background'], cwd=root, env=env) as app:
             try:
-                check_tray(app)
+                check_tray(app, binary, root, env)
             finally:
                 if app.poll() is None:
                     app.terminate()

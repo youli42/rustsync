@@ -12,7 +12,20 @@ mod cloud;
 mod imports;
 mod preview;
 #[cfg(windows)]
+mod startup;
+#[cfg(windows)]
 mod tray;
+
+#[tauri::command]
+fn login_start(enabled: Option<bool>) -> Result<bool, String> {
+    #[cfg(windows)]
+    return startup::login(enabled);
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Ok(false)
+    }
+}
 #[cfg(windows)]
 mod working_tree;
 
@@ -280,6 +293,11 @@ async fn run_scheduler(handle: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    #[cfg(windows)]
+    let Some((context, event)) = startup::start(context) else {
+        return;
+    };
     let builder = tauri::Builder::default();
     #[cfg(windows)]
     let builder = builder.on_window_event(tray::on_window_event);
@@ -298,7 +316,7 @@ pub fn run() {
         .manage(DirectFeed::default())
         .manage(SharedFeed::default())
         .manage(async_runtime::Mutex::new(ComparisonCache::default()))
-        .setup(|app| {
+        .setup(move |app| {
             let state = match std::env::var_os("RUSTSYNC_STATE_DIR") {
                 Some(path) => path.into(),
                 None => app.path().app_local_data_dir()?,
@@ -331,7 +349,10 @@ pub fn run() {
                 startup: tokio::sync::watch::channel(None).0,
             });
             #[cfg(windows)]
+            startup::listen(app.handle().clone(), event);
+            #[cfg(windows)]
             if let Err(error) = tray::install(app.handle()) {
+                tray::restore(app.handle());
                 eprintln!("无法创建托盘，关闭窗口将退出 RustSync：{error}");
             }
             let handle = app.handle().clone();
@@ -355,6 +376,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            login_start,
             is_android,
             #[cfg(windows)]
             cloud::explorer_view,
@@ -437,7 +459,7 @@ pub fn run() {
             delete_repository,
             stop_share
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("start RustSync");
 }
 

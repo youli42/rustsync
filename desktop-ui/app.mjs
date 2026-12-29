@@ -1584,7 +1584,24 @@ function askDeleteRepository(repoId = state.activeRepoId) {
 }
 
 let navigationWrites = Promise.resolve();
+async function loginSetting(enabled) {
+  const input = byId('loginStart');
+  input.disabled = true;
+  try {
+    input.checked = await invoke('login_start', {enabled:enabled ?? null});
+    input.disabled = false;
+    input.onchange = () => loginSetting(input.checked);
+    byId('loginHint').textContent = '静默进入托盘，按原设置同步。单击托盘图标恢复窗口。';
+  } catch (error) {
+    if (enabled != null) input.checked = !enabled;
+    byId('loginHint').textContent = String(error);
+  }
+}
 async function loadNavigation(view = null) {
+  if (!view) {
+    byId('loginSection').hidden = false;
+    void loginSetting();
+  }
   const request = ++navigationRequest;
   const current = () => request === navigationRequest &&
     (view ? storageView === view && state.settingsScope === 'repo' : state.settingsScope === 'app');

@@ -7,7 +7,7 @@ use tauri::{
 const TRAY: &str = "rustsync";
 const MAIN: &str = "main";
 
-fn restore(app: &AppHandle) {
+pub fn restore(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN)
         && let Err(error) = window
             .show()
