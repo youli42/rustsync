@@ -98,6 +98,28 @@ fn absent(root: &Dir, path: &str) -> Result<bool> {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn move_new_windows(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |path: &Path| {
+        let mut name = path.as_os_str().encode_wide().collect::<Vec<_>>();
+        if name.contains(&0) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        name.push(0);
+        Ok(name)
+    };
+    let old = wide(source)?;
+    let new = wide(destination)?;
+    // SAFETY: both buffers are NUL-terminated and live through the call.
+    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(old.as_ptr(), new.as_ptr()) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 // Keep both sides if another program creates the target after our checks.
 // std::fs::rename may silently replace that file.
 pub(crate) fn move_new(
@@ -124,24 +146,7 @@ pub(crate) fn move_new(
     let target = open_parent(destination)?;
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        let wide = |path: &str| {
-            directory
-                .join(path)
-                .as_os_str()
-                .encode_wide()
-                .chain(Some(0))
-                .collect::<Vec<_>>()
-        };
-        let old = wide(source);
-        let new = wide(destination);
-        // SAFETY: validated paths have no embedded NUL. Both buffers are
-        // NUL-terminated and live until the synchronous call returns.
-        if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(old.as_ptr(), new.as_ptr()) }
-            == 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
+        move_new_windows(&directory.join(source), &directory.join(destination))?;
         // Keep the parent handle open until after MoveFileW.
         drop((parent, target));
     }

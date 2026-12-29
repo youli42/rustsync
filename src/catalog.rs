@@ -676,9 +676,13 @@ impl Catalog {
 
     // A simultaneous attempt to release both copies must fail, not deadlock.
     pub fn try_lock_replication(state: &Path) -> Result<CatalogLock> {
+        Self::try_lock_file(state, "replication.lock")
+    }
+
+    fn try_lock_file(state: &Path, name: &str) -> Result<CatalogLock> {
         #[cfg(target_os = "android")]
         {
-            let key = state.canonicalize()?.join("replication.lock");
+            let key = state.canonicalize()?.join(name);
             Ok(process_locks::for_path(&key).try_lock_owned()?)
         }
         #[cfg(not(target_os = "android"))]
@@ -688,7 +692,7 @@ impl Catalog {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(state.join("replication.lock"))?;
+                .open(state.join(name))?;
             file.try_lock()?;
             Ok(file)
         }
@@ -1230,6 +1234,7 @@ impl Catalog {
             [],
         )?;
         tx.commit()?;
+        self.recover_staged();
         Ok(merged)
     }
 

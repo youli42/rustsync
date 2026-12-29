@@ -1393,7 +1393,7 @@ impl Receiver {
         // 串行化同一状态目录的索引同步，包括其他进程。缩略图从检查缓存到
         // 提交索引之间，不能被另一轮同步的垃圾回收删除。
         let state = self.state.clone();
-        let _sync_lock = tokio::task::spawn_blocking(move || Catalog::lock_sync(&state)).await??;
+        let sync_lock = tokio::task::spawn_blocking(move || Catalog::lock_sync(&state)).await??;
         let mut catalog = Catalog::open(&self.state)?;
         if only_current {
             ensure!(
@@ -1426,7 +1426,7 @@ impl Receiver {
                 },
             ))
             .await?;
-            if let Err(error) = Catalog::collect_in_background(&self.state).await {
+            if let Err(error) = Catalog::collect_in_background(&self.state, Some(sync_lock)).await {
                 eprintln!("Cache cleanup skipped: {error:#}");
             }
             return Ok((entries, peers));
@@ -1547,7 +1547,7 @@ impl Receiver {
             offline,
         )?;
         fetched.finish_images(&self.state, directory_only).await;
-        if let Err(error) = Catalog::collect_in_background(&self.state).await {
+        if let Err(error) = Catalog::collect_in_background(&self.state, Some(sync_lock)).await {
             eprintln!("Cache cleanup skipped: {error:#}");
         }
         Ok((fetched.entries, peers))

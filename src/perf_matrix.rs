@@ -65,6 +65,17 @@ fn check(dst: &Path, hashes: &[blake3::Hash]) -> Result<(i64, i64)> {
     Ok(db.query_row("SELECT (SELECT count(*) FROM parts),page_count*page_size/1024 FROM pragma_page_count,pragma_page_size",[],|r|Ok((r.get(0)?,r.get(1)?)))?)
 }
 
+// A sync can finish a competing sweep while the benchmark is rescanning.
+static OBSERVED: std::sync::Mutex<Option<(std::path::PathBuf, u64)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn record_sweep(key: &Path, bytes: u64) {
+    if let Some((state, total)) = OBSERVED.lock().unwrap().as_mut()
+        && state == key
+    {
+        *total += bytes;
+    }
+}
+
 fn concurrent_gc(state: &Path) -> Result<thread::JoinHandle<Result<()>>> {
     let state = state.to_owned();
     let cache = state.join("cache");
@@ -78,6 +89,7 @@ fn concurrent_gc(state: &Path) -> Result<thread::JoinHandle<Result<()>>> {
         f.set_modified(SystemTime::now() - Duration::from_secs(1800))?;
         paths.push(p);
     }
+    *OBSERVED.lock().unwrap() = Some((state.canonicalize()?, 0));
     let mut cat = Catalog::open(&state)?;
     let db = rusqlite::Connection::open(state.join("index.sqlite3"))?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -97,7 +109,7 @@ fn concurrent_gc(state: &Path) -> Result<thread::JoinHandle<Result<()>>> {
     });
     Ok(thread::spawn(move || {
         let start = Instant::now();
-        cat.collect_garbage(&state)?;
+        let mut freed = cat.collect_garbage(&state)?;
         let first = start.elapsed().as_micros();
         let remaining = || -> Result<usize> {
             let mut n = 0;
@@ -111,11 +123,48 @@ fn concurrent_gc(state: &Path) -> Result<thread::JoinHandle<Result<()>>> {
         while remaining()? > 0 {
             retries += 1;
             ensure!(retries <= 20);
-            cat.collect_garbage(&state)?;
+            freed += cat.collect_garbage(&state)?;
         }
+        // A concurrent collector can finish detaching before it commits.
+        // Include its post-commit cleanup in the measured interval too.
+        let expected = paths.len() as u64 * 4;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let total = loop {
+            let bytes = OBSERVED.lock().unwrap().as_ref().unwrap().1;
+            if bytes >= expected {
+                break bytes;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "only {bytes} of {expected} bytes reclaimed"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
+        ensure!(total == expected);
         let full = start.elapsed().as_micros();
         tx.send(())?;
         let mut waits = probe.join().unwrap()?;
+        // A successful sweep must also finish deletion outside the locks.
+        for entry in fs::read_dir(&cache)? {
+            let entry = entry?;
+            ensure!(
+                !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".rustsync-gc-"),
+                "detached garbage remains in {}",
+                entry.path().display()
+            );
+        }
+        eprintln!(
+            "SWEEP_CHECK candidates={} remaining={} staged=0 samples={}",
+            paths.len(),
+            remaining()?,
+            waits.len()
+        );
+        eprintln!("SWEEP_RAW_US {waits:?}");
+        eprintln!("SWEEP_FREED bytes={total} foreground={freed}");
+        ensure!(remaining()? == 0);
         waits.sort_unstable();
         eprintln!(
             "SWEEP {first} {full} {left} {retries} {} {}",

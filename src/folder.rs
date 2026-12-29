@@ -807,7 +807,7 @@ impl FolderReplica {
         }
         drop(_guard);
         if packed {
-            Catalog::collect_in_background(&self.receiver.state).await?;
+            Catalog::collect_in_background(&self.receiver.state, None).await?;
         }
         self.index_local(std::slice::from_ref(&entry)).await?;
         Ok(received)
@@ -1668,7 +1668,7 @@ impl FolderReplica {
             external::remember(&catalog, &root, &entries, discover)?;
         }
         if packed {
-            Catalog::collect_in_background(&self.receiver.state).await?;
+            Catalog::collect_in_background(&self.receiver.state, None).await?;
         }
         self.index_local(&entries).await?;
         if policy.kind.is_some() && policy.options.history_days > 0 {
