@@ -28,7 +28,7 @@
   position:fixed;inset:var(--library-top) 0 0;z-index:6;
 }
 .library-shell.compact .library-sidebar {
-  height:auto;width:min(86vw,340px);padding-left:calc(14px + env(safe-area-inset-left));
+  height:calc(100dvh - var(--library-top));min-height:0;width:min(86vw,340px);padding-left:calc(14px + env(safe-area-inset-left));
   padding-bottom:calc(24px + env(safe-area-inset-bottom));box-shadow:4px 10px 32px #0b142433;
 }
 .library-shade {z-index:5;background:#0b142459;touch-action:none}
@@ -197,3 +197,11 @@
 #pluginDialog .cover-type strong {max-width:100%;white-space:normal;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .resume-tile .cover-type {gap:2px}
 .resume-tile .reading-progress small {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+
+.comic-settings {max-width:640px;margin:16px auto}
+.comic-settings h2 {font-size:22px;font-weight:650}
+.comic-settings p {margin:10px 0 20px;line-height:1.7;color:var(--muted)}
+.comic-settings>label {display:flex;align-items:center;gap:10px;font-weight:600;border-top:1px solid var(--border);padding-top:18px}
+.comic-settings>label select {margin-left:auto}
+.comic-settings .plugin-options {margin:10px 0 20px;background:var(--paper);border-radius:10px;padding:10px 14px}
+.comic-settings summary {color:var(--accent)}

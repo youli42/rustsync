@@ -4,7 +4,7 @@ const leaf=path=>path.split('/').pop();
 
 // One controller per mounted repository. Layout changes leave the current
 // selection, search, scroll position and open reader untouched.
-export function libraryShell({body,menu,pick,folders,collections,el,btn,row,navigate,openCollection,removeCollection}){
+export function libraryShell({body,menu,pick,folders,collections,el,btn,row,navigate,openSettings,openCollection,removeCollection}){
   const compact=body.ownerDocument.defaultView.matchMedia('(max-width: 800px), (max-height: 480px) and (pointer: coarse)');
   const expanded=new Set(['']);
   let view,navY=0,collapsed=false,overlay=false;
@@ -95,6 +95,7 @@ export function libraryShell({body,menu,pick,folders,collections,el,btn,row,navi
       remove.title='移除虚拟合集 '+c.name;
       nav.append(row(link('◇ '+c.name,q.collection===c.name,()=>openCollection(c)),remove));
     }
+    if(openSettings)nav.append(el('h4','阅读设置'),btn('漫画阅读',openSettings));
     nav.onscroll=()=>{if(!nav.hidden)navY=nav.scrollTop;};
     body.append(shell);
     shell.append(shade,nav,main);

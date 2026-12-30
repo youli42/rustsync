@@ -46,14 +46,6 @@ async fn open_reading_window(
     }
     let contexts = app.state::<ReaderContexts>();
     if let Some(window) = app.get_webview_window(&label) {
-        if label.starts_with("reader-wall-") {
-            contexts
-                .0
-                .lock()
-                .map_err(message)?
-                .insert(label.clone(), context);
-            window.reload().map_err(message)?;
-        }
         window.unminimize().map_err(message)?;
         window.set_title(&title).map_err(message)?;
         window.show().map_err(message)?;

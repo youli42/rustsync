@@ -30,7 +30,7 @@ export function readingState(book,mark){
   const index=Math.max(0,found),{file,archive}=pages[index];
   const valid=found>=0&&!!mark.hash&&mark.hash===file.contentHash;
   const start={index,page:valid?mark.page||0:0,y:valid?mark.y||0:0,offset:valid?mark.offset:undefined};
-  const action=valid?'继续阅读':archive?'墨页打开':book.kind==='图片'?'查看图片':'开始阅读';
+  const action=valid?'继续阅读':archive?'打开漫画':book.kind==='图片'?'查看图片':'开始阅读';
   if(!valid)return {start,action,label:mark.path?'原位置已变化，将从当前章节或作品开头打开':'未读'};
   const status=mark.done?'已读':'在读';
   if(archive)return {start,action,label:status+' · '+(mark.member||file.name)};

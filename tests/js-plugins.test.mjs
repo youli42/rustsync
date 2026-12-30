@@ -455,3 +455,21 @@ test('personal positions survive a move and reject ambiguous IDs and mismatched 
   assert.equal(resolvePosition({...book,duplicate:true},pos),-1);
   assert.throws(()=>exportPosition(book,mark,'device'));
 });
+
+test('原生端只保留媒体库入口，Web 端与用户安装的同 ID 脚本仍可用',async()=>{
+  const reader=parseScript(source);
+  for(const [native,custom,expected] of [[true,false,[]],[false,false,[reader.name]],[true,true,['自定义阅读器']]]){
+    const nodes=new Map();
+    const doc={createElement:()=>({
+      children:[],addEventListener(){},replaceChildren(...items){this.children=items;}
+    })};
+    const byId=id=>{if(!nodes.has(id))nodes.set(id,doc.createElement());return nodes.get(id);};
+    const installed=custom?{[reader.id]:{...reader,name:'自定义阅读器'}}:{};
+    const manager=pluginManager({native,byId,document:doc,state:{repos:[]},panels:[],
+      invoke:async()=>({bundled:[reader],services:[],warnings:[],
+        registry:{installed,enabled_builtins:[reader.id],disabled:[]}})});
+    await manager.refresh();
+    assert.deepEqual(byId('pluginShortcuts').children.map(n=>n.textContent),expected);
+    if(native)assert.equal(byId('shelfNav').hidden,false);
+  }
+});

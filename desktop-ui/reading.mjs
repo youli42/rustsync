@@ -199,11 +199,10 @@ export function minimalReadingContext({repo,book,index=0,page=0,y=0,offset,mode=
   return JSON.parse(JSON.stringify(result));
 }
 export async function openReadingWindow(invoke,context){
-  const wall=context?.mode==='wall';
-  if(typeof invoke!=='function'||!context?.repo?.backendId||(!wall&&!context?.book?.pages?.length))return false;
+  if(typeof invoke!=='function'||!context?.repo?.backendId||!context?.book?.pages?.length)return false;
   const label=readingWindowLabel(context.repo,context.book);
   try{
-    await invoke('open_reading_window',{label:wall?label.replace('reader-','reader-wall-'):label,
+    await invoke('open_reading_window',{label,
       title:context.title,context:JSON.stringify(context)});
     return true;
   } catch(error){console.warn('无法打开独立阅读窗口',error);return false;}

@@ -27,7 +27,7 @@ npm run android:build -- --debug
 ```
 
 APK 在 `src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk`。
-若 Kotlin 跨盘缓存报错，检查 Gradle 回退编译结果及最终 APK 签名。
+调试 APK 默认剥离原生调试符号，Cargo 构建目录仍保留符号。需要 JNI 调试时先设置 `$env:RUSTSYNC_ANDROID_NATIVE_DEBUG = '1'`。若 Kotlin 跨盘缓存报错，检查 Gradle 回退编译结果及最终 APK 签名。
 
 ## Debian 服务与管理
 

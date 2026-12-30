@@ -11,8 +11,10 @@ export function shelfBooks(files,archiveFormats=[],rules={},show=false) {
   const groups = new Map(), books = new Map();
   for (const f of files.filter(f=>f.type==='file').sort((a,b)=>order.compare(a.path,b.path))) {
     const folder=dir(f.path);
-    if(rule(folder,rules)==="排除")continue;
-    if (archiveFormats.includes(f.ext) && ['cbz','cbr'].includes(f.ext) && f.availability==='local') {
+    const mode=rule(folder,rules);
+    if(mode==='排除')continue;
+    const comic=['cbz','cbr'].includes(f.ext)||(mode==='漫画'&&['zip','rar'].includes(f.ext));
+    if (comic && archiveFormats.includes(f.ext) && f.availability==='local') {
       add('漫画',f.path,[{file:f,archive:true}]);
       continue;
     }
@@ -72,13 +74,19 @@ export function shelfBooks(files,archiveFormats=[],rules={},show=false) {
     const alone=images.filter(i=>isCover(i)&&!represented.has(i));
     if (alone.length) add('图片',folder,alone.map(file=>({file})),alone[0]);
   }
+  // Reuse a sibling image folder without opening the archive while browsing.
+  for(const book of books.values()){
+    if(!book.pages[0].archive)continue;
+    const path=book.path.slice(0,book.path.lastIndexOf('.'));
+    book.cover=books.get(JSON.stringify(['漫画',path]))?.cover||books.get(JSON.stringify(['图片',path]))?.cover;
+  }
   return [...books.values()].sort((a,b)=>order.compare(a.path,b.path));
 }
 
 export function queryShelf(books,marks,q,filter){
   const hidden=new Set();
   for(const book of books){
-    if(book.kind!=='图片'&&book.cover&&(!q.show||!book.pages.some(p=>p.art===book.cover)))hidden.add(book.cover);
+    if(!book.pages[0].archive&&book.kind!=='图片'&&book.cover&&(!q.show||!book.pages.some(p=>p.art===book.cover)))hidden.add(book.cover);
     if(!q.show)for(const page of book.pages)for(const art of page.arts)hidden.add(art);
   }
   for(const book of books.filter(b=>b.kind==='图片')){

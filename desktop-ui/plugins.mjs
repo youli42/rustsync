@@ -1,5 +1,5 @@
 import { mountShelf } from './shelf.mjs';
-import { accessLabels, parseScript, checkScript, launchScript, forgetScript } from './js-plugin.mjs';
+import { cachedInkCover, accessLabels, parseScript, checkScript, launchScript, forgetScript } from './js-plugin.mjs';
 import { openReadingWindow, minimalReadingContext } from './reading.mjs';
 export function matchFiles(files, view) {
   const types = new Set(view.extensions);
@@ -102,8 +102,16 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
     if (onChange) select.addEventListener('change', onChange);
     return select;
   }
+  // Keep the original registry ID for saved permissions and reader preferences.
+  // A user-installed fork with the same ID remains an ordinary application.
+  const readerId='example.ink-reader';
+  function libraryReader(){
+    if(!native||!data||Object.hasOwn(data.registry.installed,readerId))return;
+    const reader=data.bundled?.find(p=>p.id===readerId);
+    if(reader)return {...reader,builtin:true,enabled:data.registry.enabled_builtins.includes(readerId)&&!data.registry.disabled.includes(readerId)};
+  }
   function installed() {
-    const bundled=(data.bundled||[]).filter(p=>!Object.hasOwn(data.registry.installed,p.id));
+    const bundled=(data.bundled||[]).filter(p=>(!native||p.id!==readerId)&&!Object.hasOwn(data.registry.installed,p.id));
     return [...data.services.map(service => ({...service.descriptor,service,enabled:service.enabled})),
       ...bundled.map(p=>({...p,builtin:true,enabled:data.registry.enabled_builtins.includes(p.id) && !data.registry.disabled.includes(p.id)})),
       ...Object.values(data.registry.installed).map(p => ({...p,enabled:p.scope!=='repository' && !data.registry.disabled.includes(p.id)}))];
@@ -120,7 +128,7 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
     const key=draftKey(p.id,r?.backendId);
     if(drafts.has(key)) return drafts.get(key);
     const box=el('details',null,'plugin-options'), fields=[];
-    const summary=el('summary','设置');
+    const summary=el('summary',native&&p.id===readerId&&p.builtin?(r?'当前仓库的阅读选项':'默认阅读选项'):'设置');
     box.append(summary);
     function dirty(){
       drafts.set(key,box);
@@ -212,7 +220,7 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
     const side = byId('pluginShortcuts');
     const apps = list.filter(p => !p.service && effective(p,active()));
     side.hidden = !apps.length;
-    side.replaceChildren(...apps.map(p => button(p.name, () => native && !state.android && p.builtin && p.id==='example.ink-reader' ? run(p) : open(p.id), 'plugin-nav')));
+    side.replaceChildren(...apps.map(p => button(p.name, () => open(p.id), 'plugin-nav')));
   }
   async function load(request = {action:'list'}, launch) {
     if (busy) return;
@@ -230,12 +238,25 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
         if(request.action==='remove') forgetScript(request.plugin);
       }
       if(request.action==='set' && request.values) drafts.delete(draftKey(request.plugin,request.repo));
+      const firstLoad=!data;
       if(result.patch) {Object.assign(data.registry,result.patch);data.warnings=[];}
       else data = result;
       if(changing && data.services.some(s=>s.descriptor.id===request.plugin)) serviceChanged?.();
       if(request.action==='set') byId('repoPluginNotice').textContent=data.warnings.join(' · ')||'已保存';
       shortcuts();
-      if (!dialog.open || page==='library') return;
+      if (!dialog.open) return;
+      if(page==='library'){
+        if(request.action==='set'&&request.plugin===readerId){
+          const repo=repos().find(r=>r.id===activePicker?.value);
+          const panel=body.querySelector('.comic-settings');
+          if(repo&&panel){
+            panel.replaceWith(comicSettings(libraryReader(),repo));
+            body.scrollTop=scroll;
+            message('漫画阅读设置已保存');
+          }else redraw?.();
+        }else if(firstLoad&&libraryReader()&&body.querySelector('.library-shell'))redraw?.();
+        return;
+      }
       const app = launch && installed().find(p => p.id === launch && effective(p,active()) && !p.service);
       if (app) return run(app);
       if (changing && !['toggle','set'].includes(request.action)) {tab = 'all'; search.value = '';}
@@ -279,6 +300,7 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
     body.append(section);
   }
   function install(manifest) {
+    if(manifest?.id===readerId&&libraryReader())return message('漫画阅读已并入媒体库，请在媒体库中打开漫画设置。',true);
     if ((data.bundled||[]).some(p=>p.id===manifest?.id) && !Object.hasOwn(data.registry.installed,manifest.id)) {
       return message('此插件已内置，请直接使用插件列表中的开关。',true);
     }
@@ -489,21 +511,6 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
     return true;
   }
   function run(app) {
-    if(native && !state.android && app.builtin && app.id==='example.ink-reader'){
-      const repo=active()||available(app)[0];
-      if(repo && effective(app,repo)){
-        const settings=values(app,repo);
-        const pages=files(repo.files).filter(file=>file.type==='file' &&
-          (settings.formats.includes(file.ext) || ['txt','md','jpg','jpeg','png','webp','gif','bmp','avif','ico'].includes(file.ext)))
-          .map(file=>({file}));
-        return openWindow({mode:'wall',repo,book:{key:'comic-wall',title:'墨页 · '+repo.name,pages},
-          plugin:{...app,settings,configured:Object.keys({...data.registry.defaults?.[app.id],...override(app,repo)?.values})}
-        }).then(ok=>{
-          if(ok)dialog.close();
-          else { if(!dialog.open)dialog.showModal(); render(); message('无法打开漫画窗口，请重试。',true); }
-        });
-      }
-    }
     screen('app',app.name);
     const allowed=available(app);
     byId('pluginRefresh').hidden=!allowed.length;
@@ -615,6 +622,28 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
     byId('shelfNav').hidden=false;
     byId('shelfNav').addEventListener('click',()=>showLibrary());
   }
+  function comicSettings(reader,repo){
+    const panel=el('section',null,'comic-settings');
+    panel.append(el('h2','漫画阅读'),el('p','启用后可以在媒体库直接打开本机漫画包。普通 ZIP 和 RAR 仅在识别方式设为「漫画」的目录中显示。'));
+    const set=(enabled,id)=>load({action:'set',plugin:reader.id,repo:id,enabled});
+    const global=el('input');
+    global.type='checkbox';
+    global.checked=reader.enabled;
+    global.onchange=()=>set(global.checked);
+    const label=el('label','默认启用漫画包与双页阅读');
+    label.prepend(global);
+    const select=el('select');
+    select.setAttribute('aria-label','当前仓库漫画阅读');
+    for(const [value,title] of [['inherit','继承默认'],['true','启用'],['false','停用']]){
+      const option=el('option',title);option.value=value;select.append(option);
+    }
+    select.value=String(override(reader,repo)?.enabled??'inherit');
+    select.onchange=()=>set(select.value==='inherit'?null:select.value==='true',repo.backendId);
+    const local=el('label',repo.name+' · '+(effective(reader,repo)?'已启用':'已停用'));
+    local.append(select);
+    panel.append(label,options(reader),local,options(reader,repo));
+    return panel;
+  }
   function showLibrary(initialFolder,repoId){
       closeDrawers();
       if (!dialog.open) dialog.showModal();
@@ -624,22 +653,27 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
       trackSelection();
       redraw=()=>{
         release();
+        message();
         const repo=repos().find(r=>r.id===pick.value);
         if (!repo) return message('请先创建或加入仓库。');
-        const ink=data && installed().find(p=>p.builtin && p.id==='example.ink-reader' && effective(p,repo));
-        const archiveFormats=ink ? values(ink,repo).formats : [];
+        const reader=libraryReader();
+        const ink=reader&&effective(reader,repo)?reader:null;
         const inkSettings=ink&&values(ink,repo);
+        const archiveFormats=inkSettings?.formats||[];
+        const configured=()=>Object.keys({...data.registry.defaults?.[readerId],...override(reader,repo)?.values});
         function openArchive(file,subset=[file]) {
           const selected=repoSelect(null,[repo]);
           selected.disabled=true;
-          const stop=launchScript({cardBlob,app:{...ink,resolveSettings:r=>values(ink,r),
+          const stop=launchScript({cardBlob,singleWork:true,app:{...ink,configured,resolveSettings:r=>values(ink,r),
             authorize:r=>invoke('plugin_manager',{request:{action:'resolve',plugin:ink.id,repo:r.backendId,version:ink.version}})},
             body,repos:()=>[repo],pick:selected,files:()=>subset,invoke,message});
           return ()=>{stop();message();};
         }
         shelf=mountShelf({createFolder,body,pick,repo,files:files(repo.files),invoke,cardBlob,el,button,archiveFormats,
           menu:byId('libraryMenu'),openArchive,openWindow:state.android?null:openWindow,
-          inkPlugin:ink&&{...ink,settings:inkSettings},initialFolder,remount:redraw,
+          comicSettings:reader?()=>comicSettings(reader,repo):null,
+          cachedCover:cachedInkCover,
+          inkPlugin:ink&&{...ink,settings:inkSettings,configured:configured()},initialFolder,remount:redraw,
           bridgeInk:!!ink&&inkSettings.remember!==false,
           inkFolders:!!ink&&inkSettings.formats?.includes('图片目录'),
           otherRepos:()=>repos().filter(r=>r.backendId!==repo.backendId&&!r.paused).map(r=>({id:r.backendId,name:r.name,files:files(r.files)})),

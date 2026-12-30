@@ -30,13 +30,15 @@ android {
             if (System.getenv("RUSTSYNC_ISOLATED_TEST") == "1") applicationIdSuffix = ".test"
             manifestPlaceholders["usesCleartextTraffic"] = "true"
             isDebuggable = true
-            isJniDebuggable = true
+            // Keep native symbols in Cargo's build output. Only ship them for
+            // an explicit JNI debugging session.
+            val nativeDebug = System.getenv("RUSTSYNC_ANDROID_NATIVE_DEBUG") == "1"
+            isJniDebuggable = nativeDebug
             isMinifyEnabled = false
-            packaging {
-                jniLibs.keepDebugSymbols.add("*/arm64-v8a/*.so")
-                jniLibs.keepDebugSymbols.add("*/armeabi-v7a/*.so")
-                jniLibs.keepDebugSymbols.add("*/x86/*.so")
-                jniLibs.keepDebugSymbols.add("*/x86_64/*.so")
+            if (nativeDebug) {
+                packaging {
+                    jniLibs.keepDebugSymbols.add("**/*.so")
+                }
             }
         }
         getByName("release") {

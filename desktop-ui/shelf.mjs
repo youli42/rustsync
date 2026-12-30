@@ -8,7 +8,7 @@ export {shelfBooks};
 const order = new Intl.Collator('zh-CN',{numeric:true});
 const leaf = path => path.split('/').pop();
 
-export function mountShelf({menu,createFolder,body,pick,repo,files,invoke,cardBlob,el,button,archiveFormats,openArchive,openWindow,inkPlugin,initialFolder,remount,locate,otherRepos=()=>[],bridgeInk=false,inkFolders=false}) {
+export function mountShelf({menu,comicSettings,cachedCover,createFolder,body,pick,repo,files,invoke,cardBlob,el,button,archiveFormats,openArchive,openWindow,inkPlugin,initialFolder,remount,locate,otherRepos=()=>[],bridgeInk=false,inkFolders=false}) {
   const prefix='rustsync.shelf.1.'+JSON.stringify(repo.backendId)+'.';
   const storage=prefix+'library';
   let settings={};
@@ -282,7 +282,7 @@ export function mountShelf({menu,createFolder,body,pick,repo,files,invoke,cardBl
     try{
       const update=inkPosition(records,repo.backendId,book,marks.get(book));
       if(update)save(book,{...update,received:false,offset:undefined});
-    }catch{warning.textContent='墨页进度暂不可用';}
+    }catch{warning.textContent='漫画进度暂不可用';}
   }
   async function launchInk(book,file){
     const subset=book.pages.filter(p=>parent(p.file.path)===parent(file.path)).map(p=>p.file);
@@ -295,7 +295,9 @@ export function mountShelf({menu,createFolder,body,pick,repo,files,invoke,cardBl
   }
   async function posterImage(book,target){
     target.dataset.kind=book.kind;
-    await image(book.cover,target);
+    const archive=book.pages[0];
+    const cached=bridgeInk&&archive.archive&&!book.meta.cover&&!book.meta.coverHidden&&cachedCover?.(repo.backendId,archive.file);
+    await image(book.cover,target,false,cached);
     if(!target.querySelector('img')){
       const fallback=el('span',null,'cover-type');
       fallback.append(el('small',book.kind),el('strong',book.title));
@@ -354,7 +356,7 @@ export function mountShelf({menu,createFolder,body,pick,repo,files,invoke,cardBl
       }
       info.append(directory);
       for(const other of books.filter(o=>o!==b&&o.pages.length&&o.meta.id&&words(m.relatedIds).includes(o.meta.id)))info.append(btn('关联 · '+other.title,()=>detail(other)));
-      if(inkFolders&&b.kind!=='小说'&&!b.pages[0].archive)info.append(btn('用墨页阅读',()=>launchInk(b,b.pages[resume].file)));
+      if(inkFolders&&b.kind!=='小说'&&!b.pages[0].archive)info.append(btn('漫画模式',()=>launchInk(b,b.pages[resume].file)));
       info.append(devicePanel(b));
       panel.classList.add('media-overview');
       const chapters=el('div',null,'media-chapters');
@@ -562,6 +564,12 @@ export function mountShelf({menu,createFolder,body,pick,repo,files,invoke,cardBl
   const row=(...nodes)=>{const r=el('div',null,'plugin-config'); r.append(...nodes);return r;};
   const btn=(label,fn,off=false)=>{const b=button(label,fn);b.disabled=off;return b;};
   const shell=libraryShell({body,menu,pick,folders,collections,el,btn,row,navigate,
+    openSettings:comicSettings?()=>{
+      wallY=body.scrollTop;
+      clear();
+      back=remount;
+      body.append(btn('返回媒体库',back),comicSettings());
+    }:null,
     openCollection(c){
       q={...defaults,...c.query,scope:'合集',collection:c.name};
       filter=c.filter;persist();remount();
@@ -572,19 +580,19 @@ export function mountShelf({menu,createFolder,body,pick,repo,files,invoke,cardBl
     }
   });
   const args=f=>({id:repo.backendId,path:f.path});
-  async function image(f,target,full=false) {
+  async function image(f,target,full=false,cached=null) {
     const ticket=generation;
     target.textContent='暂无封面';
-    if (!f || !f.previewType) {
+    if (!cached && !f?.previewType) {
       if (full) target.textContent='暂无预览，请先下载原件或检查图片大小';
       return;
     }
     try {
       const original=full && f.availability==='local' && !(f.size>64*1024*1024);
-      const blob=original ? new Blob([new Uint8Array(await invoke('preview_file',args(f)))],{type:f.previewType}) : await cardBlob(repo,f);
+      const blob=cached||(original ? new Blob([new Uint8Array(await invoke('preview_file',args(f)))],{type:f.previewType}) : await cardBlob(repo,f));
       if (ticket!==generation) return;
       const img=el('img');
-      img.alt=f.name;
+      img.alt=f?.name||'漫画封面';
       img.onerror=()=>{target.textContent=full?'图片不可用，请检查本机原件':'暂无封面';};
       img.src=URL.createObjectURL(blob);
       urls.push(img.src);
@@ -691,7 +699,7 @@ export function mountShelf({menu,createFolder,body,pick,repo,files,invoke,cardBl
         poster.append(cover,star,play);
         const title=button(book.title,more,'poster-title');
         title.title=book.path;
-        const caption=book.pages[0].archive?'漫画 · 墨页':book.kind+' · '+book.pages.length+(book.kind==='小说'?' 章':' 张');
+        const caption=book.pages[0].archive?'漫画 · '+book.pages[0].file.ext.toUpperCase():book.kind+' · '+book.pages.length+(book.kind==='小说'?' 章':' 张');
         card.append(poster,title,el('small',caption+(mark.done?' · 已读':'')));
         if(mark.path&&!mark.done)card.append(progress(book));
         if(book.hit>=0)card.append(btn('直达 '+book.pages[book.hit].file.name,()=>{wallY=body.scrollTop;returnDetail=()=>detail(book);read(book,book.hit);}));
@@ -749,7 +757,7 @@ export function mountShelf({menu,createFolder,body,pick,repo,files,invoke,cardBl
           publish(book);
         }
         if(bridgeInk&&inkFolders&&!novel){
-          try{writeInk(localStorage,repo.backendId,item,marks.get(book));}catch{warning.textContent='无法更新墨页进度';}
+          try{writeInk(localStorage,repo.backendId,item,marks.get(book));}catch{warning.textContent='无法更新漫画进度';}
         }
       }
     });

@@ -1,7 +1,6 @@
 import { readerFor, bindComicTaps, putPosition, textAnchor } from './reading.mjs';
 import { launchScript } from './js-plugin.mjs';
 
-import { mountComicWall } from './comic-wall.mjs';
 let context;
 const doc = document;
 const root = doc.querySelector('#readerRoot');
@@ -243,7 +242,6 @@ async function mountPlugin() {
 async function boot(){
   context=JSON.parse(await invoke('reader_context'));
   title.textContent=context.title;
-  if(context.mode==='wall')return mountComicWall({context,root,invoke,el,button,message});
   if(!context.book?.pages?.length)throw Error('没有可阅读的内容');
   return context.mode==='ink'?mountPlugin():mountBook();
 }

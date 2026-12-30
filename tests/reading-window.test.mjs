@@ -30,25 +30,24 @@ test('reader window keeps the existing novel marker and page command', async () 
   assert.match(source, /invoke\('reading_page'/);
 });
 
-import { comicBooks } from '../desktop-ui/comic-wall.mjs';
+import { shelfBooks } from '../desktop-ui/library-index.mjs';
 
-test('comic wall groups folders, honors exclusions and keeps archives distinct', () => {
-  const files=['A/10.jpg','A/2.png','A/cover.jpg','A.cbz','B.zip','C/1.webp','C/private.zip','text.txt']
+test('library retains matching covers and only treats generic archives in explicit comic folders as comics',()=>{
+  const files=['A/10.jpg','A/2.png','A/cover.jpg','A.cbz','B.zip','C/1.webp','C/private.zip','D/book.zip','D/2.rar']
     .map(path=>({path,name:path.split('/').at(-1),ext:path.split('.').at(-1),type:'file',availability:'local'}));
-  const books=comicBooks(files,['图片目录','cbz','zip'],{'C':'排除'});
-  assert.deepEqual(books.map(b=>b.path).sort(),['A','A.cbz','B.zip']);
+  const rules={'C':'排除','D':'漫画'};
+  const books=shelfBooks(files,['cbz','zip','rar'],rules);
+  assert.deepEqual(books.map(b=>b.path).sort(),['A','A.cbz','D/2.rar','D/book.zip']);
   assert.deepEqual(books.find(b=>b.path==='A').pages.map(p=>p.file.name),['2.png','10.jpg']);
   assert.equal(books.find(b=>b.path==='A.cbz').cover.name,'cover.jpg');
-  assert.deepEqual(comicBooks(files,['cbz'],{}).map(b=>b.path),['A.cbz']);
+  assert.deepEqual(shelfBooks(files,[],rules).map(b=>b.path),['A']);
 });
 
-test('empty walls can open independently of individual works, without manifest URLs',async()=>{
-  const context=minimalReadingContext({mode:'wall',repo:{backendId:'repo'},book:{key:'comic-wall',pages:[]}});
-  assert.equal(await openReadingWindow(async(_,args)=>{
-    assert.match(args.label,/^reader-wall-/);
-    assert.equal(args.url,undefined);
-    assert.equal(JSON.parse(args.context).mode,'wall');
-  },context),true);
+test('reader windows require a selected work',async()=>{
+  const context=minimalReadingContext({repo:{backendId:'repo'},book:{pages:[]}});
+  const calls=[];
+  assert.equal(await openReadingWindow(async(...args)=>calls.push(args),context),false);
+  assert.equal(calls.length,0);
 });
 
 import { bindComicTaps } from '../desktop-ui/reading.mjs';

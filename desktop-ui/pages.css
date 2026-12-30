@@ -49,3 +49,12 @@ body:has(.page-reader) > .reader-header { display:none; }
 .page-reader .reader-stage img[title],.page-reader .reader-stage.wide img[title]{cursor:pointer;user-select:none}
 body:has(.ink-reader .js-stage.immersive)>.reader-header{display:none}
 #readerRoot.ink-reader:has(.js-stage.immersive){height:100dvh}
+
+#readerNotice:empty {display:none}
+body:has(.ink-reader){background:#111619;color:#edf4f1;font:14px "Microsoft YaHei UI",sans-serif;color-scheme:dark}
+button,input{font:inherit;color:inherit;border:0;background:#283237;border-radius:8px;padding:8px 13px}
+button{cursor:pointer}
+button:disabled{opacity:.45}
+button:hover,button[aria-pressed=true]{background:#344740;color:#97e9c0}
+#readerRoot.ink-reader{height:calc(100dvh - 60px);min-height:0}
+body:has(.ink-reader)>.reader-header{height:60px;box-sizing:border-box;border-color:#29343a;gap:18px}

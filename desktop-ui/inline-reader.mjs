@@ -119,7 +119,7 @@ export function inlineReader({body,el,btn,button,row,warning,image,readPage,read
       await image(file,zoom,true);
       if(signal.aborted) return;
     }
-    if(!novel&&launchInk)bar.prepend(btn('墨页',()=>launchInk(book,file)));
+    if(!novel&&launchInk)bar.prepend(btn('漫画模式',()=>launchInk(book,file)));
     const forward=more?()=>read(book,index,page+1):next;
     const disabled=!more&&index===book.pages.length-1;
     viewport.flip=right=>{
