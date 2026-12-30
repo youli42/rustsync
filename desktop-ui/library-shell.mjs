@@ -88,8 +88,8 @@ export function libraryShell({body,menu,pick,folders,collections,el,btn,row,navi
       if(expanded.has(path))for(const child of children)group.append(branch(child));
       return group;
     }
-    nav.append(branch(''),el('h4','虚拟合集 · 仅本机'));
-    if(!collections.length)nav.append(el('small','在筛选中保存当前条件'));
+    nav.append(branch(''));
+    if(collections.length)nav.append(el('h4','虚拟合集 · 仅本机'));
     for(const [i,c] of collections.entries()){
       const remove=btn('×',()=>removeCollection(i));
       remove.title='移除虚拟合集 '+c.name;

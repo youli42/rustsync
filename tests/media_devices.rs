@@ -89,3 +89,102 @@ async fn two_devices_keep_separate_positions_and_detect_metadata_conflicts() -> 
     bn.stop().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn preparing_reading_preserves_metadata_and_requires_a_current_duplicate() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let device = Receiver::open_device(&tmp.path().join("device"))?;
+    let root = tmp.path().join("works");
+    fs::create_dir(&root)?;
+    let old = "563bcda0-0000-4000-8000-000000000001";
+    let new = "563bcda0-0000-4000-8000-000000000002";
+    let first = "a.txt.media.json";
+    let copy = "b.txt.media.json";
+    let data = json!({"schemaVersion":1,"id":old,"title":"海风","unknown":{"keep":true},"lockedFields":["title"]});
+    let original = serde_json::to_vec(&data)?;
+    for path in [first, copy] {
+        fs::write(root.join(path), &original)?;
+    }
+    fs::write(root.join("a.txt"), "正文")?;
+    fs::write(
+        root.join("missing.media.json"),
+        r#"{"schemaVersion":1,"title":"旧书"}"#,
+    )?;
+    fs::write(
+        root.join("locked.media.json"),
+        r#"{"schemaVersion":1,"id":"old","lockedFields":["id"]}"#,
+    )?;
+    fs::write(root.join("broken.media.json"), b"oops")?;
+    let f = FolderReplica::open(&device, &root)?;
+    f.initialize_files()?;
+    f.create_repository().await?;
+    let created = f.prepare_reading(
+        "media.json",
+        None,
+        "图片",
+        "563bcda0-0000-4000-8000-000000000003",
+        None,
+    )?;
+    assert_eq!(created["data"]["type"], "图片");
+    assert!(
+        f.prepare_reading("media.json", None, "图片", new, None)
+            .is_err()
+    );
+    assert!(
+        f.prepare_reading("broken.media.json", None, "漫画", new, None)
+            .is_err()
+    );
+    let locked = f.media_record("locked.media.json", None, None)?;
+    assert!(
+        f.prepare_reading(
+            "locked.media.json",
+            locked["version"].as_str(),
+            "漫画",
+            new,
+            None
+        )
+        .is_err()
+    );
+    let before = f.media_record(copy, None, None)?;
+    let tag = before["version"].as_str();
+    for witness in [None, Some(copy), Some("media.json")] {
+        assert!(f.prepare_reading(copy, tag, "小说", new, witness).is_err());
+    }
+    assert!(f.media_record(copy, tag, Some(json!({"id":new}))).is_err());
+    let updated = f.prepare_reading(copy, tag, "小说", new, Some(first))?;
+    let mut expected = data.clone();
+    expected["id"] = json!(new);
+    assert_eq!(updated["data"], expected);
+    assert_eq!(fs::read(root.join(first))?, original);
+    assert_eq!(fs::read_to_string(root.join("a.txt"))?, "正文");
+    assert!(
+        f.prepare_reading(
+            first,
+            f.media_record(first, None, None)?["version"].as_str(),
+            "小说",
+            new,
+            Some(copy)
+        )
+        .is_err()
+    );
+    let missing = f.media_record("missing.media.json", None, None)?;
+    let fixed = f.prepare_reading(
+        "missing.media.json",
+        missing["version"].as_str(),
+        "小说",
+        "563bcda0-0000-4000-8000-000000000004",
+        None,
+    )?;
+    assert_eq!(fixed["data"]["title"], "旧书");
+    assert!(
+        f.prepare_reading(
+            "missing.media.json",
+            missing["version"].as_str(),
+            "小说",
+            new,
+            None
+        )
+        .is_err()
+    );
+    Ok(())
+}

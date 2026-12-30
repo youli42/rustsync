@@ -276,6 +276,17 @@ impl FolderReplica {
         Ok(index(&cat.member_view()?).remove(path).map(|e| e.tag))
     }
 }
+fn reading_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
 /// Read only local metadata. The signed revision guards the subsequent write.
 impl FolderReplica {
     pub fn media_record(
@@ -285,7 +296,7 @@ impl FolderReplica {
         patch: Option<serde_json::Value>,
     ) -> Result<serde_json::Value> {
         use serde_json::{Value, json};
-        use std::io::{Read, Seek, Write};
+        use std::io::Read;
         crate::catalog::validate_path(path)?;
         let name = path.rsplit('/').next().unwrap();
         ensure!(
@@ -306,7 +317,7 @@ impl FolderReplica {
             );
             let value: Value = serde_json::from_slice(&bytes)?;
             ensure!(
-                value["schemaVersion"] == 1 && value["id"].as_str().is_some_and(|s| !s.is_empty()),
+                value["schemaVersion"] == 1 && (value["id"].is_null() || value["id"].is_string()),
                 "未知资料格式，保留原文件"
             );
             value
@@ -322,10 +333,14 @@ impl FolderReplica {
             ensure!(id.len() == 36, "无效 ID");
             data = json!({"schemaVersion":1,"id":id});
         }
-        ensure!(data["id"] == patch["id"], "作品 ID 已变化");
+        if data["id"].as_str().unwrap_or_default().is_empty() {
+            ensure!(patch["id"].as_str().is_some_and(reading_id), "作品资料无效");
+        } else {
+            ensure!(data["id"] == patch["id"], "作品资料已变化，请刷新");
+        }
         for (key, v) in patch.as_object().context("资料无效")? {
             match key.as_str() {
-                "id" => continue,
+                "id" => {}
                 "title" | "type" | "summary" => ensure!(v.is_string(), "无效文本"),
                 "aliases" | "authors" | "tags" | "relatedIds" => ensure!(
                     v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
@@ -362,6 +377,63 @@ impl FolderReplica {
                 data[key] = v.clone();
             }
         }
+        self.save_media(path, expected, data)
+    }
+
+    // Only this operation can re-key an existing work. A valid identity needs
+    // evidence of a second record, even if the caller has a stale library index.
+    pub fn prepare_reading(
+        &self,
+        path: &str,
+        expected: Option<&str>,
+        kind: &str,
+        new_id: &str,
+        duplicate: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        ensure!(matches!(kind, "漫画" | "图片" | "小说"), "不支持的作品类型");
+        ensure!(reading_id(new_id), "续读标识无效");
+        let mut current = self.media_record(path, None, None)?;
+        ensure!(
+            current["version"].as_str() == expected,
+            "作品资料已变化，请刷新后重试"
+        );
+        let data = &mut current["data"];
+        if data.is_null() {
+            *data = json!({"schemaVersion":1,"type":kind});
+        }
+        ensure!(
+            !data["lockedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|f| f == "id")),
+            "作品资料已锁定"
+        );
+        if let Some(old) = data["id"].as_str().filter(|id| reading_id(id)) {
+            let other = duplicate.context("作品已有续读资料，请刷新")?;
+            ensure!(
+                !path.eq_ignore_ascii_case(other) && !old.eq_ignore_ascii_case(new_id),
+                "请刷新作品资料"
+            );
+            let witness = self.media_record(other, None, None)?;
+            ensure!(
+                witness["data"]["id"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(old)),
+                "作品资料已变化，请刷新后重试"
+            );
+        }
+        data["id"] = json!(new_id);
+        self.save_media(path, expected, current["data"].take())
+    }
+
+    fn save_media(
+        &self,
+        path: &str,
+        expected: Option<&str>,
+        data: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        use std::io::{Seek, Write};
         let bytes = serde_json::to_vec_pretty(&data)?;
         ensure!(bytes.len() <= 262144, "资料过大");
         let mut file = self.resource_temp()?;
@@ -399,18 +471,7 @@ impl FolderReplica {
         use serde_json::json;
         use std::io::{Read, Seek, Write};
         for id in [work, device] {
-            ensure!(
-                id.len() == 36
-                    && id
-                        .bytes()
-                        .enumerate()
-                        .all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) {
-                            b == b'-'
-                        } else {
-                            b.is_ascii_hexdigit()
-                        }),
-                "无效的续读标识"
-            );
+            ensure!(reading_id(id), "无效的续读标识");
         }
         let path = format!("rs-read-{work}-{device}.json");
         let validate = |p: &ReadingPosition| -> Result<()> {

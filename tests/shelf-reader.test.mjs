@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { prepareWork, refreshIdentities } from '../desktop-ui/continuation.mjs';
 import { exportPosition, pluginProgress, pluginResume, resolvePosition } from '../desktop-ui/reading.mjs';
 
 const novelFile = { path: 'book/chapter.txt', size: 12000, contentHash: 'novel-v1' };
@@ -166,4 +167,55 @@ test('leaving an inline chapter before it loads cannot overwrite progress',async
   resolvePage({content:'旧章节',start:0,truncated:false});
   await pending;
   assert.deepEqual(calls,[]);
+});
+
+const workId='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+const freshId='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+const repoForSync={backendId:'media'};
+
+test('enabling continuation creates minimal metadata without publishing a draft',async()=>{
+  const book={kind:'小说',side:'a.txt.media.json',meta:{id:workId}};
+  const mark={draft:{id:workId,title:'private'},basePath:book.side,baseVersion:null,privateTags:['secret']};
+  const ids=[workId.toUpperCase(),freshId];
+  const patch=await prepareWork({book,books:[book],mark,repo:repoForSync,generate:()=>ids.shift(),
+    invoke:async(command,args)=>{
+      assert.equal(command,'prepare_reading');
+      assert.deepEqual(args,{id:'media',path:book.side,kind:'小说',expected:null,newId:freshId,duplicate:null});
+      return {version:'1',data:{id:freshId}};
+    }});
+  assert.deepEqual(patch,{draft:{title:'private',id:freshId},baseVersion:'1',sent:null});
+  assert.equal(mark.draft.id,workId);
+});
+
+test('split only the selected duplicate and keep stale drafts stale',async()=>{
+  const books=['a','b','c'].map((p,i)=>({side:p+'/media.json',version:'v',kind:'图片',
+    shared:{id:i?workId:workId.toUpperCase()},meta:{id:p}}));
+  refreshIdentities(books);
+  assert.ok(books.every(b=>b.duplicate));
+  const book=books[1];
+  const patch=await prepareWork({book,books,repo:repoForSync,generate:()=>freshId,
+    mark:{draft:{title:'draft'},baseVersion:'old',basePath:book.side},
+    invoke:async(command,args)=>{
+      assert.equal(command,'prepare_reading');
+      assert.equal(args.duplicate,books[0].side);
+      assert.equal(args.expected,'v');
+      return {version:'new',data:{id:freshId}};
+    }});
+  assert.deepEqual(patch,{sent:null});
+  assert.deepEqual(books.map(b=>b.duplicate),[true,false,true]);
+  assert.deepEqual(books.map(b=>b.shared.id),[workId.toUpperCase(),freshId,workId]);
+});
+
+test('existing identity is read only and changes block activation',async()=>{
+  const book={side:'media.json',version:'v',shared:{id:workId}};
+  const args={book,books:[book],mark:{},repo:repoForSync,invoke:async command=>{
+    assert.equal(command,'media_record');
+    return {version:'v',data:{id:workId}};
+  }};
+  assert.equal(await prepareWork(args),null);
+  book.version='old';
+  await assert.rejects(prepareWork(args),/刷新/);
+  book.shared={id:'legacy'};
+  await assert.rejects(prepareWork({...args,generate:()=>freshId,invoke:async()=>{throw Error('locked')}}),/locked/);
+  assert.deepEqual(book.shared,{id:'legacy'});
 });

@@ -174,7 +174,7 @@ export function queuePosition(key,invoke,args,update,allowed,report,delay=750){
 // Desktop reader windows receive a bounded, work-scoped context. The label is
 // stable for one repository/work pair, so reopening a work focuses its window.
 export function readingWindowLabel(repo, book){
-  const input=`${repo?.backendId||repo?.id||''}\u0000${book?.shared?.id||book?.key||book?.path||''}`;
+  const input=`${repo?.backendId||repo?.id||''}\u0000${(!book?.duplicate&&book?.shared?.id)||book?.key||book?.path||''}`;
   let hash=2166136261;
   for(let i=0;i<input.length;i++){hash^=input.charCodeAt(i);hash=Math.imul(hash,16777619)>>>0;}
   return `reader-${hash.toString(36)}`;
@@ -190,7 +190,7 @@ export function minimalReadingContext({repo,book,index=0,page=0,y=0,offset,mode=
   const result={mode,title:String(book?.title||book?.base||book?.path||'RustSync'),
     repo:{id:repo?.id,backendId:repo?.backendId,name:repo?.name},
     book:{key:book?.key||book?.path,kind:book?.kind,path:book?.path,root:book?.root,
-      shared:book?.shared?.id?{id:book.shared.id}:undefined,pages},
+      shared:!book?.duplicate&&book?.shared?.id?{id:book.shared.id}:undefined,pages},
     start:{index,page,y:Math.max(0,Number(y)||0),...(offset==null?{}:{offset})},
     storageKey:repo?.backendId&&book?.key?`rustsync.shelf.1.${JSON.stringify(repo.backendId)}.${book.key}`:undefined,
     plugin:plugin?{id:plugin.id,name:plugin.name,version:plugin.version,api_version:plugin.api_version,

@@ -670,6 +670,7 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
           return ()=>{stop();message();};
         }
         shelf=mountShelf({createFolder,body,pick,repo,files:files(repo.files),invoke,cardBlob,el,button,archiveFormats,
+          addRepo:()=>{dialog.close();window.openAddRepoModal();},
           menu:byId('libraryMenu'),openArchive,openWindow:state.android?null:openWindow,
           comicSettings:reader?()=>comicSettings(reader,repo):null,
           cachedCover:cachedInkCover,

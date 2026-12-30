@@ -173,8 +173,22 @@
  .media-overview {padding:16px}
  .library-heading {margin-top:14px}
 }
+#pluginDialog button.library-icon {display:inline-grid;place-items:center;width:44px;height:44px;padding:0;border-radius:50%}
+.library-icon svg {width:18px;height:18px}
+.library-icon[aria-pressed=true] svg {color:var(--accent);fill:currentColor}
 .reading-devices,.illustration-editor {margin-top:16px;border:1px solid var(--border);border-radius:12px;background:var(--paper);padding:12px}
 .reading-devices summary {cursor:pointer;font-weight:650;color:var(--accent)}
+.reading-devices>summary {display:flex;gap:9px;align-items:center;min-height:30px;list-style:none}
+.reading-devices>summary::-webkit-details-marker {display:none}
+.reading-devices>summary svg {width:19px;height:19px}
+.reading-devices>summary::after {content:"";margin-inline: auto 5px;width:7px;height:7px;border:solid currentColor;border-width:0 1.6px 1.6px 0;transform:rotate(45deg)}
+.reading-devices[open]>summary::after {transform:rotate(225deg)}
+.sync-badge {border-radius:20px;background:var(--tint);font-size:12px;padding:3px 9px}
+.sync-status:empty {display:none}
+.reading-devices small {display:block;overflow-wrap:anywhere}
+.reading-devices .sync-privacy summary {font-size:12px;font-weight:400;color:var(--muted);margin-top:6px}
+.sync-history {border-top:1px solid var(--border);padding-top:10px;margin-top:10px}
+.reading-devices select,.reading-devices strong {min-width:0;max-width:100%;flex:1 1 120px;overflow-wrap:anywhere}
 .reading-devices .plugin-config,.illustration-editor .plugin-config {margin:9px 0;gap:8px}
 .reading-devices .plugin-config>span,.illustration-editor .plugin-config>span:not(.art-mini){flex:1;overflow-wrap:anywhere}
 .art-mini {width:52px;height:52px;border-radius:7px;overflow:hidden}

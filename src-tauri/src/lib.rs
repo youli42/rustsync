@@ -194,6 +194,33 @@ async fn import_cover(
 }
 
 #[tauri::command]
+async fn prepare_reading(
+    desktop: State<'_, Desktop>,
+    id: String,
+    path: String,
+    expected: Option<String>,
+    kind: String,
+    new_id: String,
+    duplicate: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let repo = desktop.repository(&id).await?;
+    repo.require_running()?;
+    async_runtime::spawn_blocking(move || {
+        repo.folder
+            .prepare_reading(
+                &path,
+                expected.as_deref(),
+                &kind,
+                &new_id,
+                duplicate.as_deref(),
+            )
+            .map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
 async fn media_record(
     desktop: State<'_, Desktop>,
     id: String,
@@ -607,6 +634,7 @@ pub fn run() {
             reading_position,
             import_cover,
             create_repo_directory,
+            prepare_reading,
             media_record,
             reading_page,
             login_start,
