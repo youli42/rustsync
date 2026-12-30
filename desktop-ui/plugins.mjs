@@ -9,7 +9,7 @@ export function matchFiles(files, view) {
       || natural.compare(a.path,b.path));
 }
 
-export function pluginManager({native,cardBlob,byId, document, invoke, state, panels, serviceChanged, configure, files, formatBytes, closeDrawers}) {
+export function pluginManager({native,createFolder,cardBlob,byId, document, invoke, state, panels, serviceChanged, configure, files, formatBytes, closeDrawers}) {
   const dialog = byId('pluginDialog'), body = byId('pluginBody'), notice = byId('pluginNotice');
   const search = byId('pluginSearch'), picker = byId('pluginFile');
   let data, tab = 'all', busy = false, revision = 0, urls = [], page = 'manager', serial = 0;
@@ -638,7 +638,7 @@ export function pluginManager({native,cardBlob,byId, document, invoke, state, pa
             body,repos:()=>[repo],pick:selected,files:()=>subset,invoke,message});
           return ()=>{stop();message();};
         }
-        shelf=mountShelf({body,pick,repo,files:files(repo.files),invoke,cardBlob,el,button,archiveFormats,openArchive,openWindow,inkPlugin:ink&&{...ink,settings:inkSettings},initialFolder,remount:redraw,
+        shelf=mountShelf({createFolder,body,pick,repo,files:files(repo.files),invoke,cardBlob,el,button,archiveFormats,openArchive,openWindow,inkPlugin:ink&&{...ink,settings:inkSettings},initialFolder,remount:redraw,
           bridgeInk:!!ink&&inkSettings.remember!==false,
           inkFolders:!!ink&&inkSettings.formats?.includes('图片目录'),
           otherRepos:()=>repos().filter(r=>r.backendId!==repo.backendId&&!r.paused).map(r=>({id:r.backendId,name:r.name,files:files(r.files)})),

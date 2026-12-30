@@ -1,3 +1,10 @@
+// Shelf recognition decides which files belong together. Both reader surfaces
+// use the same format routing, including the optional Ink archive adapter.
+export function readerFor(page){
+  if(page.archive)return 'ink';
+  return ['txt','md'].includes(page.file.ext)?'text':'image';
+}
+
 import {parent,join,safe} from './media.mjs';
 
 const inkKey='rustsync-js-v2:example.ink-reader';

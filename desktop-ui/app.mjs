@@ -2004,6 +2004,10 @@ function openFileHistory(id, compare = false) {
 
 const servicePanels = [webdavPanel({ byId, document, navigator, notices, toasts, copySetting }), sftpPanel({byId, notices})];
 const plugins = pluginManager({
+  async createFolder(id,directory,name) {
+    await invoke('create_repo_directory',{id,directory,name});
+    await loadFolders();
+  },
   cardBlob, native: !bridge.server,
   byId, document, invoke, state, panels: servicePanels, closeDrawers, files: collectAllFiles, formatBytes,
   serviceChanged() {

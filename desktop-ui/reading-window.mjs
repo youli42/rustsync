@@ -1,4 +1,4 @@
-import { bindComicTaps, putPosition, textAnchor } from './reading.mjs';
+import { readerFor, bindComicTaps, putPosition, textAnchor } from './reading.mjs';
 import { launchScript } from './js-plugin.mjs';
 
 import { mountComicWall } from './comic-wall.mjs';
@@ -34,7 +34,7 @@ function fileArgs(file) { return {id: context.repo.backendId, path: file.path}; 
 async function mountBook() {
   const {book, start = {}} = context;
   const {pages} = book;
-  const novel = book.kind === '小说';
+  const novel = pages[0].file.ext ? readerFor(pages[0]) === 'text' : book.kind === '小说';
   const key = 'rustsync.reader.layout.1.' + (novel ? 'novel' : 'comic');
   let prefs = {};
   try { prefs = JSON.parse(localStorage.getItem(key)) || {}; } catch {}

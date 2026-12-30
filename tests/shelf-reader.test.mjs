@@ -51,3 +51,39 @@ test('Android shelf reader owns a full-screen mode and rotation recovery hook', 
   assert.match(source, /returnDetail=\(\)=>detail\(b\)/);
   assert.match(source, /readerAnchor\?\.restore/);
 });
+
+import {directoryTree, homeShelves, readingState} from '../desktop-ui/library.mjs';
+import {readerFor} from '../desktop-ui/reading.mjs';
+
+test('folder tree includes empty directories, inferred parents and no duplicate nodes', () => {
+  const tree = directoryTree([{type:'folder',path:'库/空'}, {type:'file',path:'库/书/a.txt'},
+    {type:'file',path:'库/书/b.jpg'}, {type:'folder',path:'库/书'}]);
+  assert.deepEqual(tree.get(''), ['库']);
+  assert.deepEqual(tree.get('库'), ['库/书','库/空']);
+  assert.deepEqual(tree.get('库/空'), []);
+});
+
+test('home excludes finished works from resume, orders additions by first sight and keeps favorites', () => {
+  const a={},b={},c={};
+  const marks=new Map([[a,{seen:1,path:'a',star:true,time:9,done:true}],
+    [b,{seen:3,path:'b',time:1}],[c,{seen:2,path:'c',time:2}]]);
+  assert.deepEqual(homeShelves([a,b,c],marks),[
+    ['继续阅读',[c,b]],['最近添加',[b,c,a]],['收藏',[a]]
+  ]);
+});
+
+test('details and home use the same version-aware position and format units', () => {
+  const mark={path:novelFile.path,hash:novelFile.contentHash,page:1,y:30,offset:4321};
+  const state=readingState(novelBook,mark);
+  assert.deepEqual(state.start,{index:0,page:1,y:30,offset:4321});
+  assert.match(state.label,/第 2 \/ 3 页/);
+  assert.deepEqual(readingState(novelBook,{...mark,hash:'old'}).start,{index:0,page:0,y:0,offset:undefined});
+  const archive={kind:'漫画',pages:[{file:comicFile,archive:true}]};
+  const position={path:comicFile.path,hash:comicFile.contentHash,member:'p002.png'};
+  assert.match(readingState(archive,position).label,/p002.png/);
+  assert.equal(readingState(archive,position).value,undefined);
+  assert.equal(readingState(comicBook,{...position,done:true}).value,1);
+  assert.equal(readerFor(archive.pages[0]),'ink');
+  for(const ext of ['txt','md'])assert.equal(readerFor({file:{ext}}),'text');
+  assert.equal(readerFor({file:{ext:'jpg'}}),'image');
+});

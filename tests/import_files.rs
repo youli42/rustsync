@@ -3,6 +3,40 @@ use rustsync::{FolderReplica, Receiver, StorageKind};
 use std::fs::{self, File};
 
 #[tokio::test]
+async fn create_only_directories_in_both_layouts() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let device = Receiver::open_device(&temp.path().join("device"))?;
+    let root = temp.path().join("work");
+    fs::create_dir_all(root.join("docs"))?;
+    fs::write(root.join("docs/original"), b"keep")?;
+    let folder = FolderReplica::open(&device, &root)?;
+    folder.initialize_files()?;
+    folder.create_repository().await?;
+    for name in ["", "..", ".RustSync", "a/b", "a\\b", "original"] {
+        assert!(folder.create_directory("docs", name).is_err());
+    }
+    assert!(folder.create_directory("../outside", "bad").is_err());
+    assert!(folder.create_directory("missing", "bad").is_err());
+    folder.create_directory("docs", "书")?;
+    assert!(root.join("docs/书").is_dir());
+    assert!(folder.create_directory("docs", "书").is_err());
+    assert_eq!(fs::read(root.join("docs/original"))?, b"keep");
+    folder.rebuild_storage(StorageKind::Blocks)?;
+    folder.create_directory("", "漫画")?;
+    folder.create_directory("漫画", "第一卷")?;
+    assert!(folder.create_directory("", "漫画").is_err());
+    assert!(
+        folder
+            .index()?
+            .unwrap()
+            .directories
+            .iter()
+            .any(|p| p == "漫画/第一卷")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn importing_is_create_only_in_both_storage_layouts() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let device = Receiver::open_device(&temp.path().join("device"))?;

@@ -82,10 +82,10 @@ async fn open_reading_window(
     })?;
     let handle = app.clone();
     window.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::Destroyed) {
-            if let Ok(mut map) = handle.state::<ReaderContexts>().0.lock() {
-                map.remove(&label);
-            }
+        if matches!(event, tauri::WindowEvent::Destroyed)
+            && let Ok(mut map) = handle.state::<ReaderContexts>().0.lock()
+        {
+            map.remove(&label);
         }
     });
     window.set_focus().map_err(message)
@@ -138,6 +138,24 @@ async fn reading_position(
     async_runtime::spawn_blocking(move || {
         repo.folder
             .reading_position(&work, &device, expected.as_deref(), update)
+            .map_err(message)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn create_repo_directory(
+    desktop: State<'_, Desktop>,
+    id: String,
+    directory: String,
+    name: String,
+) -> Result<(), String> {
+    let repo = desktop.repository(&id).await?;
+    repo.require_running()?;
+    async_runtime::spawn_blocking(move || {
+        repo.folder
+            .create_directory(&directory, &name)
             .map_err(message)
     })
     .await
@@ -596,6 +614,7 @@ pub fn run() {
             comic_info,
             reading_position,
             import_cover,
+            create_repo_directory,
             media_record,
             reading_page,
             login_start,

@@ -104,6 +104,18 @@ impl FolderReplica {
         Ok(())
     }
 
+    pub fn create_directory(&self, directory: &str, name: &str) -> Result<()> {
+        ensure!(!name.contains(['/', '\\']), "文件夹名不能包含路径");
+        let path = if directory.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{directory}/{name}")
+        };
+        crate::catalog::validate_path(&path)?;
+        self.resource_commit(&path, None, Mutation::Mkdir)?;
+        Ok(())
+    }
+
     pub(crate) fn resource_index(&self) -> Result<BTreeMap<String, Entry>> {
         let cat = Catalog::open(&self.receiver.state)?;
         ensure!(
