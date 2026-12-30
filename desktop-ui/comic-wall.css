@@ -1,0 +1,25 @@
+body:has(.comic-wall)>.reader-header,#readerNotice:empty {display:none}
+body:has(.comic-wall,.ink-reader){background:#111619;color:#edf4f1;font:14px "Microsoft YaHei UI",sans-serif;color-scheme:dark}
+button,input{font:inherit;color:inherit;border:0;background:#283237;border-radius:8px;padding:8px 13px}
+button{cursor:pointer}
+button:disabled{opacity:.45}
+button:hover,button[aria-pressed=true]{background:#344740;color:#97e9c0}
+#readerRoot.ink-reader{height:calc(100dvh - 60px);min-height:0}
+body:has(.ink-reader)>.reader-header{height:60px;box-sizing:border-box;border-color:#29343a;gap:18px}
+.comic-wall{padding:0 4vw 30px;box-sizing:border-box}
+.comic-wall header,.comic-wall nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.comic-wall header{padding:26px 0 20px}
+.comic-wall h1{font-size:26px;letter-spacing:.12em;margin:0;color:#a2edc9}
+.comic-wall input,.comic-wall nav small{margin-left:auto}
+.comic-wall nav{border-bottom:1px solid #30393d;padding-bottom:18px}
+.comic-wall section{display:grid;grid-template-columns:repeat(auto-fill,minmax(162px,1fr));gap:26px 20px;margin-top:25px}
+.comic-wall article{position:relative;min-width:0}
+.comic-wall article button:first-child{width:100%;text-align:left;padding:0;background:none}
+.comic-wall article div{border-radius:12px;overflow:hidden;aspect-ratio:3/4;background:linear-gradient(145deg,#316465,#202635);display:grid;place-items:center;font:bold 32px system-ui}
+.comic-wall img{width:100%;height:100%;object-fit:cover;min-height:0;transition:transform .2s}
+.comic-wall article:hover img{transform:scale(1.04)}
+.comic-wall article strong,.comic-wall article span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:10px}
+.comic-wall article span{font-size:12px;color:#a3cbbc;margin-top:5px}
+.comic-wall article small,.comic-wall article button+button{position:absolute;top:9px;background:#0a1014da;padding:5px 8px;border-radius:7px}
+.comic-wall article small{left:9px;top:auto;bottom:70px}
+.comic-wall article button+button{right:9px;color:#ffe295;font-size:18px;line-height:20px}

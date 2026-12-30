@@ -6,12 +6,31 @@ use tauri::{
 };
 
 #[cfg(desktop)]
+#[derive(Default)]
+struct ReaderContexts(std::sync::Mutex<std::collections::HashMap<String, String>>);
+
+#[cfg(desktop)]
 #[tauri::command]
-fn open_reading_window(
+fn reader_context(
+    window: tauri::WebviewWindow,
+    contexts: State<ReaderContexts>,
+) -> Result<String, String> {
+    contexts
+        .0
+        .lock()
+        .map_err(message)?
+        .get(window.label())
+        .cloned()
+        .ok_or_else(|| "阅读数据不可用".into())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn open_reading_window(
     app: tauri::AppHandle,
     label: String,
     title: String,
-    url: String,
+    context: String,
 ) -> Result<(), String> {
     if !matches!(
         label.as_bytes().first(),
@@ -20,23 +39,55 @@ fn open_reading_window(
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
         || label.len() > 64
-        || !url.starts_with("reading.html?context=")
-        || url.len() > 1_000_000
+        || !label.starts_with("reader-")
+        || context.len() > 32_000_000
     {
         return Err("invalid reader window request".into());
     }
+    let contexts = app.state::<ReaderContexts>();
     if let Some(window) = app.get_webview_window(&label) {
+        if label.starts_with("reader-wall-") {
+            contexts
+                .0
+                .lock()
+                .map_err(message)?
+                .insert(label.clone(), context);
+            window.reload().map_err(message)?;
+        }
+        window.unminimize().map_err(message)?;
         window.set_title(&title).map_err(message)?;
         window.show().map_err(message)?;
         window.set_focus().map_err(message)?;
         return Ok(());
     }
-    let window = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(url.into()))
-        .title(title)
-        .inner_size(1040.0, 760.0)
-        .min_inner_size(640.0, 480.0)
-        .build()
-        .map_err(message)?;
+    contexts
+        .0
+        .lock()
+        .map_err(message)?
+        .insert(label.clone(), context);
+    let window = tauri::WebviewWindowBuilder::new(
+        &app,
+        &label,
+        tauri::WebviewUrl::App("reading.html".into()),
+    )
+    .title(title)
+    .inner_size(1040.0, 760.0)
+    .min_inner_size(640.0, 480.0)
+    .build()
+    .map_err(|err| {
+        if let Ok(mut map) = contexts.0.lock() {
+            map.remove(&label);
+        }
+        message(err)
+    })?;
+    let handle = app.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            if let Ok(mut map) = handle.state::<ReaderContexts>().0.lock() {
+                map.remove(&label);
+            }
+        }
+    });
     window.set_focus().map_err(message)
 }
 
@@ -459,6 +510,8 @@ pub fn run() {
         return;
     };
     let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.manage(ReaderContexts::default());
     #[cfg(windows)]
     let builder = builder.on_window_event(tray::on_window_event);
     #[cfg(target_os = "android")]
@@ -538,6 +591,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             #[cfg(desktop)]
             open_reading_window,
+            #[cfg(desktop)]
+            reader_context,
             comic_info,
             reading_position,
             import_cover,

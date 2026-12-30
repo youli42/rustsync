@@ -173,11 +173,6 @@ export function readingWindowLabel(repo, book){
   return `reader-${hash.toString(36)}`;
 }
 
-function base64Url(bytes){
-  let binary='';
-  for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));
-  return btoa(binary).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
-}
 function minimalFile(file){
   return Object.fromEntries(['path','name','ext','type','size','availability','contentHash','previewType','contentPreview','modifiedMs']
     .filter(key=>file?.[key]!=null).map(key=>[key,file[key]]));
@@ -196,12 +191,34 @@ export function minimalReadingContext({repo,book,index=0,page=0,y=0,offset,mode=
       configured:plugin.configured||[]}:undefined};
   return JSON.parse(JSON.stringify(result));
 }
-export function readingWindowURL(context){
-  const bytes=new TextEncoder().encode(JSON.stringify(context));
-  return `reading.html?context=${encodeURIComponent(base64Url(bytes))}`;
-}
 export async function openReadingWindow(invoke,context){
-  if(typeof invoke!=='function'||!context?.repo?.backendId||!context?.book?.pages?.length)return false;
-  try{await invoke('open_reading_window',{label:readingWindowLabel(context.repo,context.book),title:context.title,url:readingWindowURL(context)});return true;}
-  catch{return false;}
+  const wall=context?.mode==='wall';
+  if(typeof invoke!=='function'||!context?.repo?.backendId||(!wall&&!context?.book?.pages?.length))return false;
+  const label=readingWindowLabel(context.repo,context.book);
+  try{
+    await invoke('open_reading_window',{label:wall?label.replace('reader-','reader-wall-'):label,
+      title:context.title,context:JSON.stringify(context)});
+    return true;
+  } catch(error){console.warn('无法打开独立阅读窗口',error);return false;}
+}
+
+// Use the visible reading viewport, including letterboxing, even for a zoomed page.
+export function bindComicTaps(stage, action, enabled=()=>true) {
+  let down;
+  stage.addEventListener('pointerdown', e=>{
+    down=e.isPrimary===false ? false : {x:e.clientX,y:e.clientY};
+  });
+  stage.addEventListener('pointercancel',()=>{down=false;});
+  stage.addEventListener('click', e=>{
+    if(!enabled() || e.button!==0 || e.target.closest('button,input,select,a,textarea'))return;
+    // Capture the old image's click before the plug-in can advance a second time.
+    e.stopPropagation();
+    const start=down;
+    down=undefined;
+    if(start===false || (start && Math.hypot(e.clientX-start.x,e.clientY-start.y)>10))return;
+    const x=e.clientX-stage.getBoundingClientRect().left-stage.clientLeft;
+    const width=stage.clientWidth;
+    if(x<0 || x>=width)return;
+    action(x<width/3?'left':x>=width*2/3?'right':'menu');
+  },true);
 }

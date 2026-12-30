@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
-import {readChunk,parseScript,drawTree,checkScript,launchScript} from '../desktop-ui/js-plugin.mjs';
+import {readChunk,parseScript,drawTree,checkScript,launchScript,cachedInkCover} from '../desktop-ui/js-plugin.mjs';
 import {pluginManager} from '../desktop-ui/plugins.mjs';
 
 const bundle = readFileSync(new URL('../desktop-ui/assets/plugin-worker.js',import.meta.url),'utf8');
@@ -167,6 +167,58 @@ test('脚本安装检查和读图桥使用真实引擎，切换页面只读取�
   await expectPage(3,0);
   close();
   assert.deepEqual(archiveCalls[3],{cmd:'plugin_close',token:'private'});
+});
+
+test('独立墨页窗口仅为单本授权，跨窗口恢复进度和版式，按仓库与版本缓存首图',async t=>{
+  const oldWorker=globalThis.Worker, oldStorage=globalThis.localStorage;
+  t.after(()=>{globalThis.Worker=oldWorker;globalThis.localStorage=oldStorage;});
+  const records=new Map(), calls=[], errors=[], contexts=[];
+  globalThis.localStorage={getItem:k=>records.get(k),setItem:(k,v)=>records.set(k,v)};
+  globalThis.Worker=class {
+    postMessage({context}){
+      contexts.push(context);
+      this.onmessage({data:{frame:{ui:{tag:'div'},progress:{index:0},save:{name:'10.png',wide:true}}}});
+    }
+    terminate(){}
+  };
+  const doc={createElement:tag=>({
+    tag,ownerDocument:doc,style:{},value:'',children:[],setAttribute(){},focus(){},
+    append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=nodes;},addEventListener(){},
+  })};
+  const file={type:'file',ext:'cbz',path:'星港.cbz',availability:'local',contentHash:'v1'};
+  const app={...parseScript(source),builtin:true,authorize:async()=>{calls.push('resolve');return {remember:true};}};
+  const opts={singleWork:true,app,pick:{...doc.createElement('select'),value:'r'},
+    repos:()=>[{id:'r',backendId:'repo',files:[file]}],files:f=>f,message:m=>{if(m)errors.push(m);},
+    invoke:async(cmd,args)=>{
+      calls.push([cmd,args]);
+      if(cmd==='plugin_open')return {token:'grant',entries:[{name:'10.png'},{name:'2.png'}]};
+      if(cmd==='plugin_read')return new Uint8Array([255,216,255,217]);
+    }};
+  assert.equal(cachedInkCover('repo',file),null);
+  for(let i=0;i<2;i++){
+    const body=doc.createElement('div');
+    const stop=launchScript({...opts,body});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(body.children.map(n=>n.tag),['button','div']);
+    assert.equal(body.children[0].hidden,true);
+    stop();
+  }
+  const open=['plugin_open',{id:'repo',path:file.path,plugin:app.id}], close=['plugin_close',{token:'grant'}];
+  assert.deepEqual(calls,['resolve',open,['plugin_read',{token:'grant',request:{kind:'page',index:1,thumbnail:true}}],close,'resolve',open,close]);
+  assert.deepEqual(errors,[]);
+  assert.equal(contexts[1].progress.index,0);
+  assert.equal(contexts[1].saved.wide,true);
+  assert.equal(cachedInkCover('repo',file).type,'image/jpeg');
+  assert.equal(cachedInkCover('other',file),null);
+  assert.equal(cachedInkCover('repo',{...file,contentHash:'v2'}),null);
+  launchScript({...opts,body:doc.createElement('div'),files:()=>[file,{...file,path:'2.cbz'}]})();
+  assert.equal(calls.length,7);
+  assert.equal(errors.length,1);
+  const deny=launchScript({...opts,body:doc.createElement('div'),app:{...app,authorize:async()=>{throw Error('denied');}}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(errors[1],/denied/);
+  assert.equal(calls.length,7);
+  deny();
 });
 
 test('管理页导入 JS 包，验证后才提交脚本，停用时从侧栏移除',async t=>{

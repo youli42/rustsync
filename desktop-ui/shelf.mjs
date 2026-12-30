@@ -1,4 +1,4 @@
-import {readerDevice,deviceKeys,remoteMark,queuePosition,positions,putPosition,pluginMark,textAnchor,loadInk,writeInk,inkPosition,exportPosition,resolvePosition,uuid} from './reading.mjs';
+import {bindComicTaps,readerDevice,deviceKeys,remoteMark,queuePosition,positions,putPosition,pluginMark,textAnchor,loadInk,writeInk,inkPosition,exportPosition,resolvePosition,uuid} from './reading.mjs';
 import {parent,inside,join,safe,split,words,rule,identify,matchBook} from './media.mjs';
 const order = new Intl.Collator('zh-CN',{numeric:true});
 const dir = path => path.slice(0,Math.max(0,path.lastIndexOf('/')));
@@ -350,7 +350,7 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
         plugin:inkPlugin}).then(opened=>{
           if(opened)return;
           clear();back=returnDetail||wall;
-          body.append(btn('�������',()=>wall()));stopArchive=openArchive(file,subset);
+          body.append(btn('返回书架',()=>wall()));stopArchive=openArchive(file,subset);
         });
       return;
     }
@@ -550,6 +550,7 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
   identify(books,index);
   let filter=initialFolder==null?settings.filter||'全部':'全部', start=0, wallY=0, generation=0, urls=[], back, stopArchive;
   const marks=new Map();
+  let menuHidden=true,widePage=false;
   let currentBook,select,flip,touch,readerResize,readerAnchor;
   function onKey(event) {
     if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){
@@ -694,11 +695,6 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
       returnDetail=()=>detail(b);
       const m=marks.get(b),i=b.pages.findIndex(p=>p.file.path===m.path);
       const same=i>=0&&m.hash===b.pages[i].file.contentHash;
-      const archive=b.pages[0]?.archive;
-      const windowBook=archive?{...b,mark:m,pages:[b.pages[0]]}:{...b,mark:m};
-      const windowContext={repo,book:windowBook,index:Math.max(0,i),page:same?m.page||0:0,y:same?m.y||0:0,offset:same?m.offset:undefined,
-        ...(archive?{mode:'ink',plugin:inkPlugin}:{})};
-      if(openWindow&&(!archive||b.pages[0].file.availability==='local')&&await openWindow(windowContext))return;
       read(b,Math.max(0,i),same?m.page||0:0,same?m.y||0:0,same?m.offset:undefined);
     };
     const home=filter==='全部'&&!start&&!q.folder&&!q.search&&!q.tags&&!q.status&&!q.direct&&!drawer;
@@ -774,6 +770,8 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
     body.scrollTop=wallY;
   }
   async function read(book,index,page=0,y=0,offset) {
+    const archive=book.pages[index]?.archive;
+    if(openWindow && await openWindow({repo,book,index,page,y,offset,...(archive?{mode:'ink',plugin:inkPlugin}:{})}))return;
     clear();
     const ticket=generation;
     back=returnDetail||wall;
@@ -841,8 +839,18 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
         readerAnchor=anchor;
       } catch(error) {stage.textContent='无法阅读，请检查本机 UTF-8 原件。'+error;return;}
     } else {
-      const zoom=button('',()=>zoom.classList.toggle('expanded'),'shelf-page');
-      zoom.title='切换整页 / 适宽';
+      const zoom=el('div',null,'shelf-page');
+      const layout=()=>{
+        zoom.classList.toggle('expanded',widePage);
+        zoom.classList.toggle('immersive',menuHidden);
+        bar.classList.toggle('immersive-bar',menuHidden);
+      };
+      bar.prepend(btn('整页 / 适宽',()=>{widePage=!widePage;layout();}));
+      layout();
+      bindComicTaps(zoom,zone=>{
+        if(zone==='menu'){menuHidden=!menuHidden;layout();}
+        else flip?.(zone==='right');
+      });
       stage.append(zoom);
       await image(file,zoom,true);
       if(ticket!==generation) return;
@@ -935,10 +943,19 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
     }
     wall();
   }
+  function refreshMarks(event){
+    if(!event.key?.startsWith(prefix) || event.key===storage)return;
+    const book=books.find(b=>prefix+b.key===event.key);
+    if(!book)return;
+    try{Object.assign(marks.get(book),JSON.parse(event.newValue));}catch{return;}
+    if(body.querySelector('.shelf-grid'))wall();
+  }
+  window.addEventListener('storage',refreshMarks);
   void rebuild();
   return {
     back(){if(!back)return false;back();return true;},
     stop(){
+      window.removeEventListener('storage',refreshMarks);
       dialog.removeEventListener('keydown',onKey);
       body.ontouchstart=body.ontouchend=body.onscroll=null;
       clear();

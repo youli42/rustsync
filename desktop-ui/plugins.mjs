@@ -211,7 +211,7 @@ export function pluginManager({native,cardBlob,byId, document, invoke, state, pa
     const side = byId('pluginShortcuts');
     const apps = list.filter(p => !p.service && effective(p,active()));
     side.hidden = !apps.length;
-    side.replaceChildren(...apps.map(p => button(p.name, () => open(p.id), 'plugin-nav')));
+    side.replaceChildren(...apps.map(p => button(p.name, () => native && !state.android && p.builtin && p.id==='example.ink-reader' ? run(p) : open(p.id), 'plugin-nav')));
   }
   async function load(request = {action:'list'}, launch) {
     if (busy) return;
@@ -488,6 +488,21 @@ export function pluginManager({native,cardBlob,byId, document, invoke, state, pa
     return true;
   }
   function run(app) {
+    if(native && !state.android && app.builtin && app.id==='example.ink-reader'){
+      const repo=active()||available(app)[0];
+      if(repo && effective(app,repo)){
+        const settings=values(app,repo);
+        const pages=files(repo.files).filter(file=>file.type==='file' &&
+          (settings.formats.includes(file.ext) || ['txt','md','jpg','jpeg','png','webp','gif','bmp','avif','ico'].includes(file.ext)))
+          .map(file=>({file}));
+        return openWindow({mode:'wall',repo,book:{key:'comic-wall',title:'墨页 · '+repo.name,pages},
+          plugin:{...app,settings,configured:Object.keys({...data.registry.defaults?.[app.id],...override(app,repo)?.values})}
+        }).then(ok=>{
+          if(ok)dialog.close();
+          else { if(!dialog.open)dialog.showModal(); render(); message('无法打开漫画窗口，请重试。',true); }
+        });
+      }
+    }
     screen('app',app.name);
     const allowed=available(app);
     byId('pluginRefresh').hidden=!allowed.length;

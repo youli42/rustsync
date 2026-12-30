@@ -1,0 +1,51 @@
+body:has(.page-reader) { margin:0; overflow:hidden; }
+body:has(.page-reader) > .reader-header { display:none; }
+#readerRoot.page-reader {
+  --paper:#f6f3eb; --ink:#292927; --bar:#fffdf9; --hover:#e8e6e1; --accent:#086c64;
+  background:var(--paper); color:var(--ink); height:100dvh; min-height:0;
+  display:flex; flex-direction:column; font:14px "Microsoft YaHei UI",system-ui,sans-serif;
+}
+#readerRoot.page-reader.night {
+  --paper:#101216; --ink:#e1e6ed; --bar:#1c2027; --hover:#303743; --accent:#71daca;
+  color-scheme:dark;
+}
+.page-reader .page-controls {
+  display:flex; align-items:center; gap:4px; padding:9px 14px; background:var(--bar);
+  flex-wrap:wrap; justify-content:space-between;
+}
+.page-reader #readerTitle {
+  flex:1; min-width:60px; margin:0 10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  font-size:14px;
+}
+.page-reader button {
+  font:inherit; color:inherit; background:transparent; border:1px solid transparent;
+  padding:7px 10px; border-radius:7px; cursor:pointer;
+}
+.page-reader button:disabled { opacity:.4; cursor:default; }
+.page-reader button:enabled:hover { background:var(--hover); }
+.page-reader button:is([aria-pressed=true],[aria-current=true]) { color:var(--accent); border-color:currentColor; }
+.page-reader #readerNotice:empty { display:none; }
+.page-reader #readerNotice { padding:.4em 1em; }
+.page-reader input[type=range] { flex:1; margin:0 12px; accent-color:var(--accent); cursor:pointer; }
+.page-reader output { font-variant-numeric:tabular-nums; }
+.page-reader .reader-stage {
+  flex:1; min-height:0; padding:0; text-align:center; overflow:auto; overflow-anchor:none;
+}
+.page-reader .reader-stage img { display:block; width:auto; max-width:100%; max-height:100%; margin:auto; object-fit:contain; }
+.page-reader .reader-stage img[title] { cursor:zoom-in; height:var(--page-width); width:var(--page-width); max-width:none; max-height:none; }
+.page-reader .reader-stage.wide img[title] { cursor:zoom-out; height:auto; }
+.page-reader .reader-stage p {
+  margin:2em auto; padding:0 2em; max-width:35em; line-height:1.95; text-align:left; white-space:pre-wrap;
+  overflow-wrap:anywhere; user-select:text; font-family:"Source Han Serif SC",SimSun,serif;
+}
+.page-directory { background:var(--bar); color:inherit; border:none; border-radius:14px; width:min(760px,85vw); padding:0; }
+.page-directory::backdrop { background:#0009; }
+.page-directory :is(.thumbnails,.chapters) { display:grid; padding:12px; gap:8px; max-height:68vh; overflow:auto; }
+.page-directory .thumbnails { grid-template-columns:repeat(auto-fill,minmax(132px,1fr)); }
+.page-directory button { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:left; }
+.page-directory .thumbnails button { height:188px; background:var(--paper); text-align:center; }
+.page-directory img { display:block; width:100%; height:140px; object-fit:contain; margin-bottom:8px; }
+#readerRoot.page-reader.immersive .page-controls:not(.page-directory *) {display:none}
+.page-reader .reader-stage img[title],.page-reader .reader-stage.wide img[title]{cursor:pointer;user-select:none}
+body:has(.ink-reader .js-stage.immersive)>.reader-header{display:none}
+#readerRoot.ink-reader:has(.js-stage.immersive){height:100dvh}

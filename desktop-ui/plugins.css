@@ -317,3 +317,8 @@
 #pluginDialog .illustration-editor select {flex:1;min-width:100px}
 .media-detail:has(.illustration-editor) .shelf-cover {position:sticky;top:0;align-self:start}
 @media(max-width:700px){.media-detail:has(.illustration-editor) .shelf-cover {position:static}}
+.js-stage.immersive > div > :not(.ink-pages){display:none!important}
+.js-stage.immersive > div{box-sizing:border-box;min-height:100%;padding:0!important}
+.js-stage .ink-pages img{user-select:none;-webkit-user-drag:none}
+#pluginDialog:has(.shelf-page.immersive) header,#pluginBody .immersive-bar{display:none!important}
+#pluginDialog .shelf-page.immersive:not(.expanded) img{height:calc(100dvh - 42px)}
