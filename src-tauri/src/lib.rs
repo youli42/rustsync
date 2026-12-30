@@ -5,6 +5,41 @@ use tauri::{
     ipc::{Channel, Response},
 };
 
+#[cfg(desktop)]
+#[tauri::command]
+fn open_reading_window(
+    app: tauri::AppHandle,
+    label: String,
+    title: String,
+    url: String,
+) -> Result<(), String> {
+    if !matches!(
+        label.as_bytes().first(),
+        Some(b'a'..=b'z') | Some(b'A'..=b'Z')
+    ) || !label
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        || label.len() > 64
+        || !url.starts_with("reading.html?context=")
+        || url.len() > 1_000_000
+    {
+        return Err("invalid reader window request".into());
+    }
+    if let Some(window) = app.get_webview_window(&label) {
+        window.set_title(&title).map_err(message)?;
+        window.show().map_err(message)?;
+        window.set_focus().map_err(message)?;
+        return Ok(());
+    }
+    let window = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(url.into()))
+        .title(title)
+        .inner_size(1040.0, 760.0)
+        .min_inner_size(640.0, 480.0)
+        .build()
+        .map_err(message)?;
+    window.set_focus().map_err(message)
+}
+
 #[cfg(any(target_os = "android", test))]
 mod android;
 #[cfg(windows)]
@@ -501,6 +536,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(desktop)]
+            open_reading_window,
             comic_info,
             reading_position,
             import_cover,

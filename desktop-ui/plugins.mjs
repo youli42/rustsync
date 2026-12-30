@@ -1,5 +1,6 @@
 import { mountShelf } from './shelf.mjs';
 import { accessLabels, parseScript, checkScript, launchScript, forgetScript } from './js-plugin.mjs';
+import { openReadingWindow, minimalReadingContext } from './reading.mjs';
 export function matchFiles(files, view) {
   const types = new Set(view.extensions);
   const natural = new Intl.Collator('zh-CN', {numeric:true});
@@ -43,6 +44,7 @@ export function pluginManager({native,cardBlob,byId, document, invoke, state, pa
   const drafts = new Map();
   const draftKey = (id,repo) => JSON.stringify([id,repo]);
   const available = app => repos().filter(r=>effective(app,r));
+  const openWindow = context => native ? openReadingWindow(invoke, minimalReadingContext(context)) : Promise.resolve(false);
   function trackSelection(){
     currentFiles=repos().find(r=>r.id===activePicker.value)?.files;
     byId('pluginRefresh').textContent='刷新';
@@ -621,7 +623,7 @@ export function pluginManager({native,cardBlob,byId, document, invoke, state, pa
             body,repos:()=>[repo],pick:selected,files:()=>subset,invoke,message});
           return ()=>{stop();message();};
         }
-        shelf=mountShelf({body,pick,repo,files:files(repo.files),invoke,cardBlob,el,button,archiveFormats,openArchive,initialFolder,remount:redraw,
+        shelf=mountShelf({body,pick,repo,files:files(repo.files),invoke,cardBlob,el,button,archiveFormats,openArchive,openWindow,inkPlugin:ink&&{...ink,settings:inkSettings},initialFolder,remount:redraw,
           bridgeInk:!!ink&&inkSettings.remember!==false,
           inkFolders:!!ink&&inkSettings.formats?.includes('图片目录'),
           otherRepos:()=>repos().filter(r=>r.backendId!==repo.backendId&&!r.paused).map(r=>({id:r.backendId,name:r.name,files:files(r.files)})),

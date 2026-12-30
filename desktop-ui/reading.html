@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RustSync Reader</title>
+  <link rel="stylesheet" href="plugins.css">
+  <style>
+    :root { color-scheme: light dark; font-family: Inter, system-ui, sans-serif; }
+    body { margin: 0; min-height: 100vh; background: #f8fafc; color: #0f172a; }
+    @media (prefers-color-scheme: dark) { body { background: #020617; color: #e2e8f0; } }
+    #readerRoot { min-height: 100vh; display: flex; flex-direction: column; }
+    #readerTitle { font-size: 1rem; font-weight: 600; }
+    .reader-header, .reader-toolbar { display: flex; align-items: center; gap: .5rem; padding: .65rem .9rem; border-bottom: 1px solid #cbd5e1; }
+    .reader-toolbar { position: sticky; top: 0; z-index: 1; background: inherit; }
+    .reader-toolbar select { min-width: 12rem; }
+    .reader-stage { flex: 1; overflow: auto; padding: 1rem; text-align: center; }
+    .reader-stage p { max-width: 48rem; margin: 1rem auto; text-align: left; white-space: pre-wrap; line-height: 1.7; user-select: text; }
+    .reader-stage img { max-width: min(100%, 72rem); max-height: calc(100vh - 8rem); object-fit: contain; }
+    #readerNotice { min-height: 1.25rem; padding: 0 .9rem; }
+    .reader-error { color: #dc2626; }
+  </style>
+</head>
+<body>
+  <header class="reader-header"><span id="readerTitle">Reader</span></header>
+  <div id="readerRoot"><small id="readerNotice"></small></div>
+  <script type="module" src="reading-window.mjs"></script>
+</body>
+</html>

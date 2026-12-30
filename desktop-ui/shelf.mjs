@@ -75,7 +75,7 @@ export function shelfBooks(files,archiveFormats=[],rules={},show=false) {
   return [...books.values()].sort((a,b)=>order.compare(a.path,b.path));
 }
 
-export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archiveFormats,openArchive,initialFolder,remount,locate,otherRepos=()=>[],bridgeInk=false,inkFolders=false}) {
+export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archiveFormats,openArchive,openWindow,inkPlugin,initialFolder,remount,locate,otherRepos=()=>[],bridgeInk=false,inkFolders=false}) {
   const prefix='rustsync.shelf.1.'+JSON.stringify(repo.backendId)+'.';
   const storage=prefix+'library';
   let settings={};
@@ -344,11 +344,21 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
     }catch{warning.textContent='墨页进度暂不可用';}
   }
   function launchInk(book,file){
+    const subset=book.pages.filter(p=>parent(p.file.path)===parent(file.path)).map(p=>p.file);
+    if(openWindow){
+      void openWindow({mode:'ink',repo,book:{...book,pages:subset.map(file=>({file}))},index:0,
+        plugin:inkPlugin}).then(opened=>{
+          if(opened)return;
+          clear();back=returnDetail||wall;
+          body.append(btn('�������',()=>wall()));stopArchive=openArchive(file,subset);
+        });
+      return;
+    }
     clear();
     back=returnDetail||wall;
     const leave=()=>wall();
+    enterReader();
     body.append(btn('返回书架',leave));
-    const subset=book.pages.filter(p=>parent(p.file.path)===parent(file.path)).map(p=>p.file);
     stopArchive=openArchive(file,subset);
   }
   function detail(b,edit=false){
@@ -540,7 +550,7 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
   identify(books,index);
   let filter=initialFolder==null?settings.filter||'全部':'全部', start=0, wallY=0, generation=0, urls=[], back, stopArchive;
   const marks=new Map();
-  let currentBook,select,flip,touch;
+  let currentBook,select,flip,touch,readerResize,readerAnchor;
   function onKey(event) {
     if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){
       const search=body.querySelector('input[type=search]');
@@ -580,6 +590,14 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
   function clear() {
     clearTimeout(searchTimer);
     flip=touch=null;
+    if(readerResize){
+      window.removeEventListener('resize',readerResize);
+      window.removeEventListener('orientationchange',readerResize);
+      window.visualViewport?.removeEventListener('resize',readerResize);
+      readerResize=null;
+    }
+    readerAnchor=null;
+    dialog.classList.remove('shelf-reader');
     stopArchive?.();
     stopArchive=null;
     generation++;
@@ -587,6 +605,24 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
     urls=[];
     body.replaceChildren();
     body.scrollTop=0;
+  }
+  function enterReader() {
+    dialog.classList.add('shelf-reader');
+    const updateViewport=()=>{
+      const height=window.visualViewport?.height||window.innerHeight;
+      if(height)dialog.style.setProperty('--reader-vh',`${Math.round(height)}px`);
+      const y=body.scrollTop, offset=readerAnchor?.capture();
+      requestAnimationFrame(()=>{
+        if(!body.isConnected)return;
+        body.scrollTop=y;
+        if(offset!=null)readerAnchor?.restore(offset);
+      });
+    };
+    readerResize=updateViewport;
+    window.addEventListener('resize',readerResize,{passive:true});
+    window.addEventListener('orientationchange',readerResize,{passive:true});
+    window.visualViewport?.addEventListener('resize',readerResize,{passive:true});
+    updateViewport();
   }
   const row=(...nodes)=>{const r=el('div',null,'plugin-config'); r.append(...nodes);return r;};
   const btn=(label,fn,off=false)=>{const b=button(label,fn);b.disabled=off;return b;};
@@ -653,10 +689,16 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
     });
     const {main,tools,panels}=controls(filters);
     const queue=[];
-    const resumeBook=b=>{
+    const resumeBook=async b=>{
       wallY=body.scrollTop;
+      returnDetail=()=>detail(b);
       const m=marks.get(b),i=b.pages.findIndex(p=>p.file.path===m.path);
       const same=i>=0&&m.hash===b.pages[i].file.contentHash;
+      const archive=b.pages[0]?.archive;
+      const windowBook=archive?{...b,mark:m,pages:[b.pages[0]]}:{...b,mark:m};
+      const windowContext={repo,book:windowBook,index:Math.max(0,i),page:same?m.page||0:0,y:same?m.y||0:0,offset:same?m.offset:undefined,
+        ...(archive?{mode:'ink',plugin:inkPlugin}:{})};
+      if(openWindow&&(!archive||b.pages[0].file.availability==='local')&&await openWindow(windowContext))return;
       read(b,Math.max(0,i),same?m.page||0:0,same?m.y||0:0,same?m.offset:undefined);
     };
     const home=filter==='全部'&&!start&&!q.folder&&!q.search&&!q.tags&&!q.status&&!q.direct&&!drawer;
@@ -723,7 +765,7 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
       title.title=book.path;
       const caption=book.pages[0].archive?'漫画 · 墨页':book.kind+' · '+book.pages.length+(book.kind==='小说'?' 章':' 张');
       card.append(poster,title,el('small',caption+(mark.done?' · 已读':'')));
-      if(book.hit>=0)card.append(btn('直达 '+book.pages[book.hit].file.name,()=>{wallY=body.scrollTop;read(book,book.hit);}));
+      if(book.hit>=0)card.append(btn('直达 '+book.pages[book.hit].file.name,()=>{wallY=body.scrollTop;returnDetail=()=>detail(book);read(book,book.hit);}));
       if(book.duplicate)card.append(el('small','重复 ID'));
       grid.append(card);
     }
@@ -735,10 +777,12 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
     clear();
     const ticket=generation;
     back=returnDetail||wall;
+    const leave=returnDetail||wall;
+    enterReader();
     const {file}=book.pages[index], novel=book.kind==='小说';
     if (novel && file.size!=null && page*4096>=file.size) page=0;
     if (book.pages[index].archive) {
-      body.append(btn('返回书架',wall));
+      body.append(btn(returnDetail?'返回详情':'返回书架',leave));
       stopArchive=openArchive(file);
       return;
     }
@@ -758,7 +802,7 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
       novel?Math.max(0,Math.ceil((book.pages[index-1]?.file.size||0)/4096)-1):0);
     const next=()=>read(book,index+1);
     const stage=el('div',null,'shelf-stage');
-    const bar=row(btn('返回书架',wall),select,btn('上一页',prev,!index&&!page),btn('下一页',next,true));
+    const bar=row(btn(returnDetail?'返回详情':'返回书架',leave),select,btn('上一页',prev,!index&&!page),btn('下一页',next,true));
     if(returnDetail)bar.prepend(btn('返回详情',returnDetail));
     body.append(bar,warning,stage);
     let more=false,anchor;
@@ -775,8 +819,16 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
           const thumb=button('',()=>{
             const scroll=body.scrollTop;
             clear();
+            enterReader();
             back=()=>read(book,index,page,scroll);
             const large=el('div',null,'shelf-stage shelf-large');
+            large.tabIndex=0;
+            large.title='双击切换放大';
+            const toggleLarge=()=>large.classList.toggle('expanded');
+            large.addEventListener('dblclick',toggleLarge);
+            large.addEventListener('keydown',event=>{
+              if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleLarge();}
+            });
             body.append(btn('返回正文',back),large);
             void image(art,large,true);
           },'shelf-art');
@@ -786,6 +838,7 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
         const paragraph=el('p',result.content);
         stage.append(el('small',file.name+' · 第 '+(page+1)+' 页'),paragraph);
         anchor=textAnchor(body,paragraph,result.start);
+        readerAnchor=anchor;
       } catch(error) {stage.textContent='无法阅读，请检查本机 UTF-8 原件。'+error;return;}
     } else {
       const zoom=button('',()=>zoom.classList.toggle('expanded'),'shelf-page');
@@ -802,7 +855,7 @@ export function mountShelf({body,pick,repo,files,invoke,cardBlob,el,button,archi
       if (!right && (index || page)) prev();
     };
     bar.lastChild.replaceWith(btn('下一页',forward,disabled));
-    if(novel) stage.append(row(btn('上一页',prev,!index&&!page),btn('下一页',forward,disabled),btn('返回书架',wall)));
+    if(novel) stage.append(row(btn('上一页',prev,!index&&!page),btn('下一页',forward,disabled),btn(returnDetail?'返回详情':'返回书架',leave)));
     body.scrollTop=y;
     if(anchor&&offset!=null)anchor.restore(offset);
     const initialY=body.scrollTop;

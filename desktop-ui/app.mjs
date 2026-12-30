@@ -1584,17 +1584,26 @@ function askDeleteRepository(repoId = state.activeRepoId) {
 }
 
 let navigationWrites = Promise.resolve();
+let loginRequest = 0;
 async function loginSetting(enabled) {
+  const request = ++loginRequest;
   const input = byId('loginStart');
   input.disabled = true;
   try {
-    input.checked = await invoke('login_start', {enabled:enabled ?? null});
-    input.disabled = false;
-    input.onchange = () => loginSetting(input.checked);
+    const value = await invoke('login_start', {enabled:enabled ?? null});
+    if (request !== loginRequest) return;
+    input.checked = value;
     byId('loginHint').textContent = '静默进入托盘，按原设置同步。单击托盘图标恢复窗口。';
   } catch (error) {
+    if (request !== loginRequest) return;
     if (enabled != null) input.checked = !enabled;
     byId('loginHint').textContent = String(error);
+  } finally {
+    if (request !== loginRequest) return;
+    // Keep the setting recoverable when registry access is denied or a stale
+    // RustSync Run entry points at another installation.
+    input.disabled = false;
+    input.onchange = () => loginSetting(input.checked);
   }
 }
 async function loadNavigation(view = null) {

@@ -2703,3 +2703,35 @@ test('Web 仓库停用画廊时保留原文件下载并提示', async () => {
   assert.equal(ui.calls.at(-1).command,'open_file');
   assert.match(ui.messages.at(-1),/浏览器下载.*2.jpg/);
 });
+test('Windows login setting can be retried after failure', async () => {
+  const elements = {
+    loginStart: {disabled:false, checked:false, onchange:null},
+    loginHint: {textContent:''},
+  };
+  let attempts = 0;
+  const context = {
+    byId: id => elements[id],
+    async invoke(command, args) {
+      assert.equal(command, 'login_start');
+      attempts++;
+      if (attempts === 1) throw new Error('unable to write Windows Run entry');
+      assert.equal(args.enabled, true);
+      return true;
+    },
+  };
+  const start = appSource.indexOf('async function loginSetting');
+  const end = appSource.indexOf('async function loadNavigation');
+  runInNewContext('let loginRequest = 0;\n' + appSource.slice(start, end), context);
+
+  await context.loginSetting(true);
+  assert.equal(elements.loginStart.checked, false);
+  assert.equal(elements.loginStart.disabled, false);
+  assert.equal(typeof elements.loginStart.onchange, 'function');
+  assert.match(elements.loginHint.textContent, /unable to write/);
+
+  elements.loginStart.checked = true;
+  await context.loginSetting(true);
+  assert.equal(elements.loginStart.checked, true);
+  assert.equal(elements.loginStart.disabled, false);
+  assert.doesNotMatch(elements.loginHint.textContent, /unable to write/);
+});

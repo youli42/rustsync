@@ -163,3 +163,45 @@ export function queuePosition(key,invoke,args,update,allowed,report,delay=750){
     if(active===state.chain&&timer===state.timer)sending.delete(key);
   },delay);
 }
+
+// Desktop reader windows receive a bounded, work-scoped context. The label is
+// stable for one repository/work pair, so reopening a work focuses its window.
+export function readingWindowLabel(repo, book){
+  const input=`${repo?.backendId||repo?.id||''}\u0000${book?.shared?.id||book?.key||book?.path||''}`;
+  let hash=2166136261;
+  for(let i=0;i<input.length;i++){hash^=input.charCodeAt(i);hash=Math.imul(hash,16777619)>>>0;}
+  return `reader-${hash.toString(36)}`;
+}
+
+function base64Url(bytes){
+  let binary='';
+  for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));
+  return btoa(binary).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+}
+function minimalFile(file){
+  return Object.fromEntries(['path','name','ext','type','size','availability','contentHash','previewType','contentPreview','modifiedMs']
+    .filter(key=>file?.[key]!=null).map(key=>[key,file[key]]));
+}
+export function minimalReadingContext({repo,book,index=0,page=0,y=0,offset,mode='book',plugin}){
+  const pages=(book?.pages||[]).map(item=>({file:minimalFile(item.file||item),archive:!!item.archive,
+    arts:(item.arts||[]).map(art=>minimalFile(art))}));
+  const result={mode,title:String(book?.title||book?.base||book?.path||'RustSync'),
+    repo:{id:repo?.id,backendId:repo?.backendId,name:repo?.name},
+    book:{key:book?.key||book?.path,kind:book?.kind,path:book?.path,root:book?.root,
+      shared:book?.shared?.id?{id:book.shared.id}:undefined,pages},
+    start:{index,page,y:Math.max(0,Number(y)||0),...(offset==null?{}:{offset})},
+    storageKey:repo?.backendId&&book?.key?`rustsync.shelf.1.${JSON.stringify(repo.backendId)}.${book.key}`:undefined,
+    plugin:plugin?{id:plugin.id,name:plugin.name,version:plugin.version,api_version:plugin.api_version,
+      access:plugin.access,extensions:plugin.extensions,javascript:plugin.javascript,settings:plugin.settings||{},
+      configured:plugin.configured||[]}:undefined};
+  return JSON.parse(JSON.stringify(result));
+}
+export function readingWindowURL(context){
+  const bytes=new TextEncoder().encode(JSON.stringify(context));
+  return `reading.html?context=${encodeURIComponent(base64Url(bytes))}`;
+}
+export async function openReadingWindow(invoke,context){
+  if(typeof invoke!=='function'||!context?.repo?.backendId||!context?.book?.pages?.length)return false;
+  try{await invoke('open_reading_window',{label:readingWindowLabel(context.repo,context.book),title:context.title,url:readingWindowURL(context)});return true;}
+  catch{return false;}
+}
