@@ -1,5 +1,5 @@
 // @rustsync {"api_version":3,"id":"example.ink-reader","name":"墨页 · 漫画阅读器","version":"3.0.0","access":"comic","extensions":["cbz","cbr","zip","rar"],"description":"打开 CBZ、CBR 或图片目录，支持双页、右起、缩略图目录与自动续读。","settings":{"rtl":{"label":"从右向左","kind":"switch","default":false},"spread":{"label":"双页布局","kind":"switch","default":false},"wide":{"label":"适应宽度","kind":"switch","default":false},"background":{"label":"背景颜色","kind":"color","default":"#101721"},"remember":{"label":"自动续读","kind":"switch","default":true},"directory":{"label":"默认阅读目录","kind":"directory","default":""},"formats":{"label":"显示格式","kind":"multi","choices":["cbz","cbr","zip","rar","图片目录"],"default":["cbz","cbr","zip","rar","图片目录"]},"swipe":{"label":"滑动翻页","kind":"switch","default":true}}}
-function createPlugin({files, saved, folder, settings={}, configured=Object.keys(settings)}, sdk) {
+function createPlugin({files, saved, progress, folder, settings={}, configured=Object.keys(settings)}, sdk) {
   // All reader behavior and layout live in this file. No DOM or native commands.
   if(settings.remember===false) saved=null;
   const pages = files.slice().sort((a,b) => {
@@ -12,6 +12,7 @@ function createPlugin({files, saved, folder, settings={}, configured=Object.keys
     }
     return x.length-y.length;
   });
+  if(settings.remember!==false&&progress&&files[progress.index])saved={...saved,name:files[progress.index].name};
   let page=Math.max(0,pages.findIndex(f=>f.name===saved?.name));
   const preference=k=>configured.includes(k)?settings[k]:(saved?.[k]??settings[k]??false);
   let spread=preference('spread'), rtl=preference('rtl'), wide=preference('wide');
@@ -80,7 +81,7 @@ function createPlugin({files, saved, folder, settings={}, configured=Object.keys
         action:count===1||i===1?'next':'prev',style:{width:count===2?'49.5%':'100%',height:wide?'auto':'100%',minHeight:'0',objectFit:'contain',cursor:'pointer'}})),
         {flexDirection:rtl?'row-reverse':'row',gap:'2px',flexWrap:'nowrap',flex:wide?'none':'1 1 0%',minHeight:'80px',backgroundColor:settings.background||'#080d14',alignItems:'flex-start'});
     }
-    return {save:settings.remember===false?undefined:{name:pages[page].name,spread,rtl,wide},ui:h('div',{style:{...outer,height:grid||wide?'auto':'100%'}},[
+    return {progress:settings.remember===false?undefined:{index:pages[page].index},save:settings.remember===false?undefined:{name:pages[page].name,spread,rtl,wide},ui:h('div',{style:{...outer,height:grid||wide?'auto':'100%'}},[
       title, nav, content,
       row([label(grid?'选择缩略图跳转':pages[page].name,{flex:'1',whiteSpace:'nowrap',overflow:'hidden',textAlign:'left'}),label(settings.remember===false?'本次不保存进度':'进度自动保存',{color:ink})],{justifyContent:'space-between'})
     ])};

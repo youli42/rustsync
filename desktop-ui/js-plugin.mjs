@@ -1,3 +1,4 @@
+import {positions,putPosition,pluginProgress,pluginResume} from './reading.mjs';
 // API 2 and 3. The package never runs in this realm. Its only outputs are UI data
 // and a small JSON record scoped to the selected folder and installed ID.
 export const accessLabels = {
@@ -142,6 +143,15 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
   body.append(bar,stage);
   let worker, revision=0, urls=[], groups, touch, currentRepo, grant, player;
   const access=app.api_version===3?app.access:'images';
+  const sharing=doc.createElement('input');
+  sharing.type='checkbox';
+  sharing.checked=!!app.builtin;
+  if(!app.builtin&&['images','comic','file'].includes(access)){
+    const label=doc.createElement('label');
+    label.textContent='与书架共享进度（仅本次）';
+    label.append(sharing);body.append(label);
+    sharing.onchange=()=>start();
+  }
   const closeGrant=g=>invoke('plugin_close',{token:g.token}).catch(()=>{});
   const openButton=doc.createElement('button');
   openButton.textContent=access==='media'?'打开播放':access==='comic'?'打开漫画':'授权读取';
@@ -202,6 +212,9 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
     try { records=JSON.parse(localStorage.getItem(key)||'{}'); } catch {}
     const context={configured:app.configured?.(repo),settings:settings??app.resolveSettings?.(repo)??{},access,folder:dir.split('/').pop() || repo.name, saved:records[scope]??null,
       files:items.map((f,index)=>({index,name:f.name,size:f.size,modified:f.modifiedMs}))};
+    const shareProgress=sharing.checked&&context.settings.remember!==false&&
+      (['comic','images'].includes(access)||(access==='file'&&/\.(txt|md)$/i.test(file?.path)));
+    if(shareProgress)context.progress=pluginResume({file,items},positions(localStorage,repo.backendId));
     if (JSON.stringify(context).length > 2000000) return error('目录过大，请选择较小的文件夹。');
     stage.textContent='正在启动插件…';
     const dispatch=e=>worker?.dispatch(e);
@@ -254,6 +267,11 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message}
       stage.append(tree);
       stage.scrollTop=0;
       stage.focus({preventScroll:true});
+      if(shareProgress&&frame.progress){
+        const mark=pluginProgress({file,items},frame.progress);
+        if(mark)try{putPosition(localStorage,repo.backendId,mark);}
+        catch{message('无法保存共享进度',true);}
+      }
       if (frame.save !== undefined) {
         if (JSON.stringify(frame.save).length>8192) throw Error('插件保存记录超过 8 KiB。');
         delete records[scope];

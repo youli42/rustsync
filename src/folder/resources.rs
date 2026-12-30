@@ -370,6 +370,8 @@ pub struct ReadingPosition {
     pub hash: String,
     pub page: u32,
     pub scroll: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
     pub member: Option<String>,
     pub time: u64,
 }
@@ -404,6 +406,13 @@ impl FolderReplica {
                 p.work == work && p.device == device && p.time < 9007199254740991,
                 "续读标识不一致"
             );
+            if let Some(offset) = p.offset {
+                let start = u64::from(p.page) * 4096;
+                ensure!(
+                    offset >= start.saturating_sub(3) && offset < start + 4096,
+                    "无效的正文位置"
+                );
+            }
             crate::catalog::validate_path(&p.chapter)?;
             crate::catalog::validate_hash(&p.hash)?;
             if let Some(name) = &p.member {

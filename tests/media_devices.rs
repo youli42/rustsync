@@ -41,11 +41,18 @@ async fn two_devices_keep_separate_positions_and_detect_metadata_conflicts() -> 
         hash: "a".repeat(64),
         page,
         scroll: 70,
+        offset: Some(u64::from(page) * 4096 + 20),
         member: None,
         time: 1000,
     };
     fa.reading_position(work, left, None, Some(pos(left, 2)))?;
     fb.reading_position(work, right, None, Some(pos(right, 7)))?;
+    let mut invalid = pos(left, 2);
+    invalid.offset = Some(1);
+    assert!(
+        fa.reading_position(work, left, None, Some(invalid))
+            .is_err()
+    );
     let first = fa.media_record(path, None, None)?;
     fa.media_record(
         path,

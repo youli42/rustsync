@@ -6,6 +6,8 @@ use std::io::{Read, Seek, SeekFrom};
 pub struct Text {
     content: String,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<u64>,
 }
 
 // Align both edges to the same UTF-8 boundary for forward and backward paging.
@@ -33,6 +35,7 @@ pub fn reading_page(mut reader: impl Read + Seek, page: u32) -> Result<Text, Str
     }
     let end = edge(bytes.len().min(prefix + BLOCK as usize));
     let mut result = text(&bytes[edge(prefix)..end])?;
+    result.start = Some(start - prefix as u64 + (end - result.content.len()) as u64);
     result.truncated = end < bytes.len();
     Ok(result)
 }
@@ -76,6 +79,7 @@ pub fn text(reader: impl Read) -> Result<Text, String> {
     Ok(Text {
         content: utf8.trim_start_matches('\u{feff}').into(),
         truncated,
+        start: None,
     })
 }
 
