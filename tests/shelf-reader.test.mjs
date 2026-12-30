@@ -43,17 +43,16 @@ test('plugin resume accepts a validated UTF-8 offset and rejects an invalid one'
   assert.equal(pluginProgress({ file, items }, { index: 0, offset: file.size }), undefined);
 });
 
-test('Android shelf reader owns a full-screen mode and rotation recovery hook', async () => {
+test('shelf reader can return to details or the library', async () => {
   const source = await readFile(new URL('../desktop-ui/shelf.mjs', import.meta.url), 'utf8');
-  assert.match(source, /dialog\.classList\.add\('shelf-reader'\)/);
-  assert.match(source, /orientationchange/);
   assert.match(source, /returnDetail\|\|wall/);
   assert.match(source, /returnDetail=\(\)=>detail\(b\)/);
-  assert.match(source, /readerAnchor\?\.restore/);
 });
 
 import {directoryTree, homeShelves, readingState} from '../desktop-ui/library.mjs';
 import {readerFor} from '../desktop-ui/reading.mjs';
+import {inlineReader,readerViewport} from '../desktop-ui/inline-reader.mjs';
+import {libraryShell} from '../desktop-ui/library-shell.mjs';
 
 test('folder tree includes empty directories, inferred parents and no duplicate nodes', () => {
   const tree = directoryTree([{type:'folder',path:'库/空'}, {type:'file',path:'库/书/a.txt'},
@@ -86,4 +85,85 @@ test('details and home use the same version-aware position and format units', ()
   assert.equal(readerFor(archive.pages[0]),'ink');
   for(const ext of ['txt','md'])assert.equal(readerFor({file:{ext}}),'text');
   assert.equal(readerFor({file:{ext:'jpg'}}),'image');
+});
+
+function element(){
+  const classes=new Set();
+  return Object.assign(new EventTarget(),{
+    children:[],append(...items){this.children.push(...items);},
+    focus(){this.focused=true;},setAttribute(name,value){this[name]=value;},
+    classList:{add:name=>classes.add(name),remove:name=>classes.delete(name),
+      contains:name=>classes.has(name),toggle:(name,active)=>active?classes.add(name):classes.delete(name)},
+    style:{setProperty(name,value){this[name]=value;},removeProperty(name){delete this[name];}}
+  });
+}
+
+test('library layout retains the view on rotation and consumes back only for an overlay',()=>{
+  const media=Object.assign(new EventTarget(),{matches:false});
+  const body=element(),menu=element(),pick=element();
+  body.ownerDocument={defaultView:{matchMedia:()=>media}};
+  const shell=libraryShell({body,menu,pick,folders:new Map([['',[]]]),collections:[],el:element,btn:element});
+  const main=shell.render({folder:''},'首页');
+  const [,nav]=body.children[0].children;
+  assert.equal(nav.hidden,false);
+  menu.dispatchEvent(new Event('click'));
+  assert.equal(nav.hidden,true);
+  media.matches=true;
+  media.dispatchEvent(new Event('change'));
+  menu.dispatchEvent(new Event('click'));
+  assert.equal(main.inert,true);
+  assert.equal(pick.focused,true);
+  assert.equal(shell.dismiss(),true);
+  assert.equal(main.inert,false);
+  assert.equal(shell.dismiss(),false);
+  menu.dispatchEvent(new Event('click'));
+  media.matches=false;
+  media.dispatchEvent(new Event('change'));
+  assert.equal(main.inert,false);
+  assert.equal(nav.hidden,true);
+  assert.equal(body.children[0].children[2],main);
+  shell.stop();
+  assert.equal(menu.hidden,true);
+});
+
+test('mobile viewport restores the text anchor and cancels pending work when leaving',()=>{
+  const dialog=element(),body=element(),win=new EventTarget();
+  let frame,restored;
+  Object.assign(win,{innerHeight:840,requestAnimationFrame(fn){frame=fn;return 1;},cancelAnimationFrame(){frame=null;}});
+  body.ownerDocument={defaultView:win};
+  body.closest=()=>dialog;
+  body.isConnected=true;
+  const viewport=readerViewport(body);
+  viewport.anchor={capture:()=>4321,restore:value=>{restored=value;}};
+  assert.equal(dialog.classList.contains('shelf-reader'),true);
+  win.innerHeight=390;
+  win.dispatchEvent(new Event('orientationchange'));
+  frame();
+  assert.equal(restored,4321);
+  assert.equal(dialog.style['--reader-vh'],'390px');
+  win.dispatchEvent(new Event('resize'));
+  viewport.stop();
+  assert.equal(frame,null);
+  assert.equal(viewport.signal.aborted,true);
+  assert.equal(dialog.classList.contains('shelf-reader'),false);
+  win.dispatchEvent(new Event('resize'));
+  assert.equal(frame,null);
+});
+
+test('leaving an inline chapter before it loads cannot overwrite progress',async()=>{
+  const controller=new AbortController();
+  const body=element(),calls=[];
+  let resolvePage;
+  const show=inlineReader({
+    body,el:element,btn:element,row:element,
+    readPage:()=>new Promise(resolve=>{resolvePage=resolve;})
+  });
+  const pending=show({
+    viewport:{signal:controller.signal},book:novelBook,index:0,page:0,novel:true,
+    onPosition:p=>calls.push(p)
+  });
+  controller.abort();
+  resolvePage({content:'旧章节',start:0,truncated:false});
+  await pending;
+  assert.deepEqual(calls,[]);
 });

@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="notifications.css">
   <link rel="stylesheet" href="review.css">
   <link rel="stylesheet" href="plugins.css">
+  <link rel="stylesheet" href="library.css">
   <script defer src="assets/diff.min.js"></script>
   <script defer src="assets/lucide.min.js"></script>
   <script defer src="coverage.js"></script>
@@ -795,6 +796,7 @@
 
   <dialog id="pluginDialog" aria-labelledby="pluginTitle">
     <header>
+      <button id="libraryMenu" hidden aria-label="媒体库导航" aria-controls="libraryNavigation" aria-expanded="false"><i data-lucide="panel-left"></i></button>
       <button id="pluginBack" hidden aria-label="返回插件管理">‹ 返回</button>
       <h2 id="pluginTitle">插件管理</h2>
       <button id="pluginRefresh" hidden>刷新</button>

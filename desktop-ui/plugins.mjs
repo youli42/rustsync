@@ -79,13 +79,14 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
   function screen(mode, title) {
     activePicker = redraw = currentFiles = null;
     browsing=false;
-    byId('pluginRefresh').hidden = mode !== 'app';
+    byId('pluginRefresh').hidden = !['app','library'].includes(mode);
+    byId('pluginClose').setAttribute('aria-label',mode==='library'?'退出媒体库':'关闭插件管理');
     page = mode;
     release();
     message();
     byId('pluginTitle').textContent = title;
     byId('pluginTabs').hidden = byId('pluginInstall').hidden = mode !== 'manager';
-    byId('pluginBack').hidden = mode === 'manager';
+    byId('pluginBack').hidden = mode === 'manager'||mode==='library';
     dialog.dataset.page = mode;
   }
   const repos = () => state.repos.filter(r => !r.pending);
@@ -617,9 +618,7 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
   function showLibrary(initialFolder,repoId){
       closeDrawers();
       if (!dialog.open) dialog.showModal();
-      screen('app','媒体库');
-      page='library';
-      byId('pluginBack').hidden=true;
+      screen('library','媒体库');
       const pick=activePicker=repoSelect(()=>{trackSelection();redraw();});
       if(repoId)pick.value=repoId;
       trackSelection();
@@ -638,7 +637,9 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
             body,repos:()=>[repo],pick:selected,files:()=>subset,invoke,message});
           return ()=>{stop();message();};
         }
-        shelf=mountShelf({createFolder,body,pick,repo,files:files(repo.files),invoke,cardBlob,el,button,archiveFormats,openArchive,openWindow,inkPlugin:ink&&{...ink,settings:inkSettings},initialFolder,remount:redraw,
+        shelf=mountShelf({createFolder,body,pick,repo,files:files(repo.files),invoke,cardBlob,el,button,archiveFormats,
+          menu:byId('libraryMenu'),openArchive,openWindow:state.android?null:openWindow,
+          inkPlugin:ink&&{...ink,settings:inkSettings},initialFolder,remount:redraw,
           bridgeInk:!!ink&&inkSettings.remember!==false,
           inkFolders:!!ink&&inkSettings.formats?.includes('图片目录'),
           otherRepos:()=>repos().filter(r=>r.backendId!==repo.backendId&&!r.paused).map(r=>({id:r.backendId,name:r.name,files:files(r.files)})),

@@ -1,82 +1,14 @@
-import {readerFor,bindComicTaps,readerDevice,deviceKeys,remoteMark,queuePosition,positions,putPosition,pluginMark,textAnchor,loadInk,writeInk,inkPosition,exportPosition,resolvePosition,uuid} from './reading.mjs';
-import {parent,inside,join,safe,split,words,rule,identify,matchBook} from './media.mjs';
+import {readerFor,readerDevice,deviceKeys,remoteMark,queuePosition,positions,putPosition,pluginMark,loadInk,writeInk,inkPosition,exportPosition,resolvePosition,uuid} from './reading.mjs';
+import {parent,inside,join,safe,split,words,identify} from './media.mjs';
 import {directoryTree,homeShelves,readingState} from './library.mjs';
+import {shelfBooks,queryShelf} from './library-index.mjs';
+import {libraryShell} from './library-shell.mjs';
+import {inlineReader,readerViewport} from './inline-reader.mjs';
+export {shelfBooks};
 const order = new Intl.Collator('zh-CN',{numeric:true});
-const dir = path => path.slice(0,Math.max(0,path.lastIndexOf('/')));
 const leaf = path => path.split('/').pop();
-const stem = file => file.name.slice(0,file.name.lastIndexOf('.'));
-const isCover = file => /^(cover|封面)$/i.test(stem(file));
-const chapter = /^(?:第\s*[0-9一二三四五六七八九十百千零〇]+\s*[话話章节卷回]|(?:ch(?:apter)?[ _.-]*)?\d+(?:$|[ ._-]))/i;
 
-export function shelfBooks(files,archiveFormats=[],rules={},show=false) {
-  const groups = new Map(), books = new Map();
-  for (const f of files.filter(f=>f.type==='file').sort((a,b)=>order.compare(a.path,b.path))) {
-    const folder=dir(f.path);
-    if(rule(folder,rules)==="排除")continue;
-    if (archiveFormats.includes(f.ext) && ['cbz','cbr'].includes(f.ext) && f.availability==='local') {
-      add('漫画',f.path,[{file:f,archive:true}]);
-      continue;
-    }
-    if(/^rs-cover-[a-f0-9-]{36}\.jpg$/i.test(f.name))continue;
-    const text=['txt','md'].includes(f.ext);
-    if (!text && !/^(jpg|jpeg|png|webp|gif|bmp|avif|ico)$/.test(f.ext)) continue;
-    if (!groups.has(folder)) groups.set(folder,{texts:[],images:[]});
-    groups.get(folder)[text?'texts':'images'].push(f);
-  }
-  function add(kind,path,pages,cover) {
-    const key=JSON.stringify([kind,path]);
-    if (!books.has(key)) books.set(key,{key,kind,path,title:leaf(path)||'根目录',pages:[],cover});
-    const book=books.get(key);
-    for (const page of pages) book.pages.push(page);
-    book.cover ||= cover;
-  }
-  const used=new Set();
-  for (const [folder,{texts,images}] of groups) {
-    if (!texts.length) continue;
-    const covers=images.filter(isCover);
-    const cover=folder && covers.length===1 && (texts.length===1 || texts.every(t=>chapter.test(stem(t)))) ? covers[0] : null;
-    const unique=new Map();
-    for (const item of images) {
-      if (!isCover(item)) unique.set(stem(item),unique.has(stem(item))?null:item);
-    }
-    const titles=new Set();
-    for (const item of texts) {
-      if (titles.has(stem(item))) unique.delete(stem(item));
-      titles.add(stem(item));
-    }
-    if (cover) used.add(cover);
-    for (const file of texts) {
-      const title=stem(file);
-      const separate=!folder || (rule(folder,rules)!=='小说'&&!chapter.test(title));
-      const art=unique.get(title);
-      if (art&&!show) used.add(art);
-      add('小说',separate?file.path:folder,[{file,art}],separate?art||cover:cover);
-    }
-  }
-  for (const [folder,{images}] of groups) {
-    const parent=dir(folder);
-    const mode=rule(folder,rules);
-    const numbered=parent && chapter.test(leaf(folder)) && !/^(19|20)\d\d$/.test(leaf(folder));
-    const comic=mode==='漫画'||(mode==='自动'&&numbered&&!groups.get(folder)?.texts.length);
-    const path=comic&&numbered?parent:folder;
-    const covers=groups.get(path)?.images.filter(i=>isCover(i)&&!used.has(i))||[];
-    const cover=covers.length===1?covers[0]:null;
-    const pages=images.filter(i=>!used.has(i) && i!==cover);
-    if (pages.length) add(comic?'漫画':'图片',path,pages.map(file=>({file})),cover||pages[0]);
-  }
-  const represented=new Set(used);
-  for (const book of books.values()) {
-    represented.add(book.cover);
-    for (const page of book.pages) represented.add(page.file);
-  }
-  for (const [folder,{images}] of groups) {
-    const alone=images.filter(i=>isCover(i)&&!represented.has(i));
-    if (alone.length) add('图片',folder,alone.map(file=>({file})),alone[0]);
-  }
-  return [...books.values()].sort((a,b)=>order.compare(a.path,b.path));
-}
-
-export function mountShelf({createFolder,body,pick,repo,files,invoke,cardBlob,el,button,archiveFormats,openArchive,openWindow,inkPlugin,initialFolder,remount,locate,otherRepos=()=>[],bridgeInk=false,inkFolders=false}) {
+export function mountShelf({menu,createFolder,body,pick,repo,files,invoke,cardBlob,el,button,archiveFormats,openArchive,openWindow,inkPlugin,initialFolder,remount,locate,otherRepos=()=>[],bridgeInk=false,inkFolders=false}) {
   const prefix='rustsync.shelf.1.'+JSON.stringify(repo.backendId)+'.';
   const storage=prefix+'library';
   let settings={};
@@ -108,8 +40,6 @@ export function mountShelf({createFolder,body,pick,repo,files,invoke,cardBlob,el
   const pairs=items=>items.map(t=>[t,t]);
   function reset(){start=wallY=0;wall();}
   let drawer='',searchTimer,returnDetail;
-  const expanded=new Set(['']);
-  let navY=0;
   function navigate(next,folder=''){
     drawer='';
     filter=next;
@@ -118,59 +48,8 @@ export function mountShelf({createFolder,body,pick,repo,files,invoke,cardBlob,el
     reset();
   }
   function controls(){
-    const shell=el('div',null,'library-shell');
-    const main=el('div',null,'media-main');
-    const nav=el('nav',null,'library-sidebar');
-    nav.setAttribute('aria-label','媒体库导航');
-    const menu=btn('浏览类型、目录与合集',()=>{nav.classList.toggle('visible');menu.setAttribute('aria-expanded',String(nav.classList.contains('visible')));});
-    menu.className='library-menu';
-    menu.setAttribute('aria-expanded','false');
-    const link=(label,active,action)=>{
-      const node=btn(label,action);
-      if(active)node.setAttribute('aria-current','page');
-      return node;
-    };
-    nav.append(pick);
-    for(const label of ['首页','全部','最近阅读','收藏','漫画','小说','图片']){
-      if(label==='漫画')nav.append(el('h4','媒体类型'));
-      nav.append(link(label==='全部'?'全部作品':label,!q.scope&&filter===label,()=>navigate(label)));
-    }
-    nav.append(el('h4','真实文件夹'));
+    const main=shell.render(q,filter);
     const go=folder=>navigate('目录',folder);
-    for(let p=q.folder;p;p=parent(p))expanded.add(parent(p));
-    function branch(path){
-      const group=el('div',null,'folder-branch');
-      const line=el('div',null,'folder-line');
-      const children=folders.get(path);
-      const label=leaf(path)||'根目录';
-      if(children.length){
-        const toggle=btn(expanded.has(path)?'▾':'▸',()=>{
-          if(expanded.has(path))expanded.delete(path);else expanded.add(path);
-          group.replaceWith(branch(path));
-        });
-        toggle.setAttribute('aria-label','展开或折叠 '+label);
-        toggle.setAttribute('aria-expanded',String(expanded.has(path)));
-        line.append(toggle);
-      }else line.append(el('span'));
-      const open=link(label,q.scope==='目录'&&q.folder===path,()=>{expanded.add(path);go(path);});
-      open.title=path||label;
-      line.append(open);group.append(line);
-      if(expanded.has(path))for(const child of children)group.append(branch(child));
-      return group;
-    }
-    nav.append(branch(''),el('h4','虚拟合集 · 仅本机'));
-    if(!collections.length)nav.append(el('small','在筛选中保存当前条件'));
-    for(const [i,c] of collections.entries()){
-      const remove=btn('×',()=>{collections.splice(i,1);if(q.collection===c.name)navigate('全部');else wall();});
-      remove.title='移除虚拟合集 '+c.name;
-      nav.append(row(link('◇ '+c.name,q.collection===c.name,()=>{
-        q={...defaults,...c.query,scope:'合集',collection:c.name};
-        filter=c.filter;persist();remount();
-      }),remove));
-    }
-    nav.onscroll=()=>{navY=nav.scrollTop;};
-    body.append(shell);shell.append(menu,nav,main);
-    nav.scrollTop=navY;
     const mode=choice([['','继承上级'],...pairs(['自动','漫画','小说','相册','排除'])],Object.hasOwn(rules,q.folder)?rules[q.folder]:'',v=>{
       if(v)Object.defineProperty(rules,q.folder,{value:v,enumerable:true,configurable:true,writable:true});else delete rules[q.folder];
       persist();remount();
@@ -405,22 +284,13 @@ export function mountShelf({createFolder,body,pick,repo,files,invoke,cardBlob,el
       if(update)save(book,{...update,received:false,offset:undefined});
     }catch{warning.textContent='墨页进度暂不可用';}
   }
-  function launchInk(book,file){
+  async function launchInk(book,file){
     const subset=book.pages.filter(p=>parent(p.file.path)===parent(file.path)).map(p=>p.file);
-    if(openWindow){
-      void openWindow({mode:'ink',repo,book:{...book,pages:subset.map(file=>({file}))},index:0,
-        plugin:inkPlugin}).then(opened=>{
-          if(opened)return;
-          clear();back=returnDetail||wall;
-          body.append(btn('返回书架',()=>wall()));stopArchive=openArchive(file,subset);
-        });
-      return;
-    }
-    clear();
-    back=returnDetail||wall;
-    const leave=()=>wall();
-    enterReader();
-    body.append(btn('返回书架',leave));
+    const ticket=generation;
+    if(openWindow&&await openWindow({mode:'ink',repo,book:{...book,pages:subset.map(file=>({file}))},index:0,plugin:inkPlugin}))return;
+    if(ticket!==generation)return;
+    beginReader();
+    body.append(btn(returnDetail?'返回详情':'返回书架',back));
     stopArchive=openArchive(file,subset);
   }
   async function posterImage(book,target){
@@ -646,30 +516,16 @@ export function mountShelf({createFolder,body,pick,repo,files,invoke,cardBlob,el
   identify(books,index);
   let filter=initialFolder==null?settings.filter||'首页':'全部', start=0, wallY=0, generation=0, urls=[], back, stopArchive;
   const marks=new Map();
-  let menuHidden=true,widePage=false;
-  let currentBook,select,flip,touch,readerResize,readerAnchor;
+  let viewport;
   function onKey(event) {
     if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){
       const search=body.querySelector('input[type=search]');
       if(search){event.preventDefault();search.focus();search.select();}
       return;
     }
-    if (!flip || event.target.tagName==='SELECT' || event.altKey || event.ctrlKey || event.metaKey) return;
-    if (event.key==='ArrowRight' || event.key==='ArrowLeft') {
-      event.preventDefault();
-      flip(event.key==='ArrowRight');
-    }
   }
   const dialog=body.closest('dialog');
   dialog.addEventListener('keydown',onKey);
-  body.ontouchstart=e=>{touch=e.touches.length===1?e.touches[0]:null;};
-  body.ontouchend=e=>{
-    if (!touch || !flip || e.target.tagName==='SELECT') return;
-    const dx=e.changedTouches[0].clientX-touch.clientX;
-    const dy=e.changedTouches[0].clientY-touch.clientY;
-    if (Math.abs(dx)>60 && Math.abs(dx)>Math.abs(dy)*2) flip(dx<0);
-    touch=null;
-  };
   const warning=el('small');
   const indexedAt=Date.now();
   for (const book of books) {
@@ -687,15 +543,9 @@ export function mountShelf({createFolder,body,pick,repo,files,invoke,cardBlob,el
   }
   function clear() {
     clearTimeout(searchTimer);
-    flip=touch=null;
-    if(readerResize){
-      window.removeEventListener('resize',readerResize);
-      window.removeEventListener('orientationchange',readerResize);
-      window.visualViewport?.removeEventListener('resize',readerResize);
-      readerResize=null;
-    }
-    readerAnchor=null;
-    dialog.classList.remove('shelf-reader');
+    shell.clear();
+    viewport?.stop();
+    viewport=null;
     stopArchive?.();
     stopArchive=null;
     generation++;
@@ -704,26 +554,23 @@ export function mountShelf({createFolder,body,pick,repo,files,invoke,cardBlob,el
     body.replaceChildren();
     body.scrollTop=0;
   }
-  function enterReader() {
-    dialog.classList.add('shelf-reader');
-    const updateViewport=()=>{
-      const height=window.visualViewport?.height||window.innerHeight;
-      if(height)dialog.style.setProperty('--reader-vh',`${Math.round(height)}px`);
-      const y=body.scrollTop, offset=readerAnchor?.capture();
-      requestAnimationFrame(()=>{
-        if(!body.isConnected)return;
-        body.scrollTop=y;
-        if(offset!=null)readerAnchor?.restore(offset);
-      });
-    };
-    readerResize=updateViewport;
-    window.addEventListener('resize',readerResize,{passive:true});
-    window.addEventListener('orientationchange',readerResize,{passive:true});
-    window.visualViewport?.addEventListener('resize',readerResize,{passive:true});
-    updateViewport();
+  function beginReader(){
+    clear();
+    back=returnDetail||wall;
+    viewport=readerViewport(body);
   }
   const row=(...nodes)=>{const r=el('div',null,'plugin-config'); r.append(...nodes);return r;};
   const btn=(label,fn,off=false)=>{const b=button(label,fn);b.disabled=off;return b;};
+  const shell=libraryShell({body,menu,pick,folders,collections,el,btn,row,navigate,
+    openCollection(c){
+      q={...defaults,...c.query,scope:'合集',collection:c.name};
+      filter=c.filter;persist();remount();
+    },
+    removeCollection(i){
+      const [removed]=collections.splice(i,1);
+      if(q.collection===removed.name)navigate('全部');else wall();
+    }
+  });
   const args=f=>({id:repo.backendId,path:f.path});
   async function image(f,target,full=false) {
     const ticket=generation;
@@ -757,29 +604,19 @@ export function mountShelf({createFolder,body,pick,repo,files,invoke,cardBlob,el
   }
   function wall() {
     clear();
-    currentBook=select=returnDetail=null;
-    back=drawer?()=>{drawer='';wall();}:null;
+    returnDetail=null;
+    back=()=>{
+      if(drawer){drawer='';wall();return;}
+      if(q.search){q.search='';reset();return;}
+      if(q.scope==='目录'&&q.folder){navigate('目录',parent(q.folder));return;}
+      navigate('首页');
+    };
+    if(!drawer&&!q.search&&filter==='首页'&&!q.status&&!q.direct&&!q.tags)back=null;
     const ticket=generation;
     persist();
 
     mergeProgress();
-    const hidden=new Set();
-    for(const book of books){
-      if(book.kind!=='图片'&&book.cover&&(!q.show||!book.pages.some(p=>p.art===book.cover)))hidden.add(book.cover);
-      if(!q.show)for(const page of book.pages)for(const art of page.arts)hidden.add(art);
-    }
-    for(const book of books.filter(b=>b.kind==='图片')){
-      book.allPages ||= book.pages;
-      book.pages=book.allPages.filter(p=>!hidden.has(p.file));
-      if(hidden.has(book.cover))book.cover=book.pages[0]?.file;
-    }
-    const list=books.filter(b=>b.pages.length&&matchBook(b,q,marks.get(b))&&(['全部','首页','最近添加'].includes(filter)||b.kind===filter||
-      (filter==='继续阅读'&&marks.get(b).path&&!marks.get(b).done)||
-      (filter==='收藏'&&marks.get(b).star)||(filter==='最近阅读'&&marks.get(b).time)));
-    if(q.sort==='最近加入')list.sort((a,b)=>marks.get(b).seen-marks.get(a).seen||b.modified-a.modified);
-    else if(q.sort==='最近修改')list.sort((a,b)=>b.modified-a.modified);
-    else list.sort((a,b)=>order.compare(a.title,b.title));
-    if(q.sort==='阅读时间')list.sort((a,b)=>(marks.get(b).time||0)-(marks.get(a).time||0));
+    const list=queryShelf(books,marks,q,filter);
     if (start>=list.length) start=Math.max(0,Math.floor((list.length-1)/18)*18);
     const {main,tools,filters}=controls();
     const queue=[];
@@ -866,125 +703,56 @@ export function mountShelf({createFolder,body,pick,repo,files,invoke,cardBlob,el
     for(let i=0;i<3;i++) void worker();
     body.scrollTop=wallY;
   }
+  const showPage=inlineReader({
+    body,el,btn,button,row,warning,image,read,
+    launchInk:inkFolders?launchInk:null,
+    readPage:(file,page)=>invoke('reading_page',{...args(file),page}),
+    showArt(art,leave){
+      beginReader();
+      back=leave;
+      const large=el('div',null,'shelf-stage shelf-large');
+      large.tabIndex=0;
+      large.title='双击切换放大';
+      const toggleLarge=()=>large.classList.toggle('expanded');
+      large.addEventListener('dblclick',toggleLarge);
+      large.addEventListener('keydown',event=>{
+        if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleLarge();}
+      });
+      body.append(btn('返回正文',back),large);
+      void image(art,large,true);
+    }
+  });
   async function read(book,index,page=0,y=0,offset) {
-    const reader=readerFor(book.pages[index]);
-    const archive=reader==='ink';
-    if(openWindow && await openWindow({repo,book,index,page,y,offset,...(archive?{mode:'ink',plugin:inkPlugin}:{})}))return;
-    clear();
     const ticket=generation;
-    back=returnDetail||wall;
-    const leave=returnDetail||wall;
-    enterReader();
-    const {file}=book.pages[index], novel=reader==='text';
-    if (novel && file.size!=null && page*4096>=file.size) page=0;
-    if (archive) {
-      body.append(btn(returnDetail?'返回详情':'返回书架',leave));
+    const item=book.pages[index],{file}=item;
+    const reader=readerFor(item),archive=reader==='ink',novel=reader==='text';
+    if(novel&&file.size!=null&&page*4096>=file.size)page=0;
+    if(openWindow&&await openWindow({repo,book,index,page,y,offset,...(archive?{mode:'ink',plugin:inkPlugin}:{})}))return;
+    if(ticket!==generation)return;
+    beginReader();
+    const leaveLabel=returnDetail?'返回详情':'返回书架';
+    if(archive){
+      body.append(btn(leaveLabel,back));
       stopArchive=openArchive(file);
       return;
     }
-    if (currentBook!==book) {
-      currentBook=book;
-      select=el('select');
-      select.setAttribute('aria-label',novel?'章节':'页码');
-      book.pages.forEach(({file:f},i)=>{
-        const opt=el('option',f.path.slice(book.path && f.path.startsWith(book.path+'/')?book.path.length+1:0));
-        opt.value=i;
-        select.append(opt);
-      });
-    }
-    select.value=String(index);
-    select.onchange=()=>read(book,Number(select.value));
-    const prev=()=>page?read(book,index,page-1):read(book,index-1,
-      novel?Math.max(0,Math.ceil((book.pages[index-1]?.file.size||0)/4096)-1):0);
-    const next=()=>read(book,index+1);
-    const stage=el('div',null,'shelf-stage');
-    const bar=row(btn(returnDetail?'返回详情':'返回书架',leave),select,btn('上一页',prev,!index&&!page),btn('下一页',next,true));
-
-    body.append(bar,warning,stage);
-    let more=false,anchor;
-    if (!novel && file.availability!=='local') stage.append(el('small','云端图片 · 仅预览'));
-    if (!novel && file.size>64*1024*1024) stage.append(el('small','超过 64 MiB · 仅预览'));
-    if (novel) {
-      stage.textContent='正在读取…';
-      try {
-        const result=await invoke('reading_page',{...args(file),page});
-        if(ticket!==generation) return;
-        more=result.truncated;
-        stage.replaceChildren();
-        if(!page)for(const art of book.pages[index].arts){
-          const thumb=button('',()=>{
-            const scroll=body.scrollTop;
-            clear();
-            enterReader();
-            back=()=>read(book,index,page,scroll);
-            const large=el('div',null,'shelf-stage shelf-large');
-            large.tabIndex=0;
-            large.title='双击切换放大';
-            const toggleLarge=()=>large.classList.toggle('expanded');
-            large.addEventListener('dblclick',toggleLarge);
-            large.addEventListener('keydown',event=>{
-              if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleLarge();}
-            });
-            body.append(btn('返回正文',back),large);
-            void image(art,large,true);
-          },'shelf-art');
-          stage.append(thumb);
-          void image(art,thumb);
-        }
-        const paragraph=el('p',result.content);
-        stage.append(el('small',file.name+' · 第 '+(page+1)+' 页'),paragraph);
-        anchor=textAnchor(body,paragraph,result.start);
-        readerAnchor=anchor;
-      } catch(error) {stage.textContent='无法阅读，请检查本机 UTF-8 原件。'+error;return;}
-    } else {
-      const zoom=el('div',null,'shelf-page');
-      const layout=()=>{
-        zoom.classList.toggle('expanded',widePage);
-        zoom.classList.toggle('immersive',menuHidden);
-        bar.classList.toggle('immersive-bar',menuHidden);
-      };
-      bar.prepend(btn('整页 / 适宽',()=>{widePage=!widePage;layout();}));
-      layout();
-      bindComicTaps(zoom,zone=>{
-        if(zone==='menu'){menuHidden=!menuHidden;layout();}
-        else flip?.(zone==='right');
-      });
-      stage.append(zoom);
-      await image(file,zoom,true);
-      if(ticket!==generation) return;
-    }
-    if(!novel&&inkFolders)bar.prepend(btn('墨页',()=>launchInk(book,file)));
-    const forward=more?()=>read(book,index,page+1):next;
-    const disabled=!more&&index===book.pages.length-1;
-    flip=right=>{
-      if (right && !disabled) forward();
-      if (!right && (index || page)) prev();
-    };
-    bar.lastChild.replaceWith(btn('下一页',forward,disabled));
-    if(novel) stage.append(row(btn('上一页',prev,!index&&!page),btn('下一页',forward,disabled),btn(returnDetail?'返回详情':'返回书架',leave)));
-    body.scrollTop=y;
-    if(anchor&&offset!=null)anchor.restore(offset);
-    const initialY=body.scrollTop;
     const last=marks.get(book);
-    const restoring=last.received&&last.path===file.path&&last.hash===file.contentHash&&last.page===page;
-    function record(){
-      save(book,{path:file.path,page,offset:anchor?.capture(),member:null,received:false,
-        done:disabled&&body.scrollTop+body.clientHeight>=body.scrollHeight-10,
-        y:body.scrollTop,hash:file.contentHash,time:Date.now()});
-      try{putPosition(localStorage,repo.backendId,marks.get(book));}catch{warning.textContent='无法保存插件进度';}
-      publish(book);
-    }
-    if(!restoring)record();
-    else warning.textContent='已恢复其他设备的进度';
-    if(bridgeInk&&inkFolders&&!novel){
-      try{writeInk(localStorage,repo.backendId,book.pages[index],marks.get(book));}catch{warning.textContent='无法更新墨页进度';}
-    }
-    let previous=initialY;
-    body.onscroll=()=>{
-      if(ticket!==generation||body.scrollTop===previous)return;
-      previous=body.scrollTop;
-      record();
-    };
+    let restoring=last.received&&last.path===file.path&&last.hash===file.contentHash&&last.page===page;
+    return showPage({viewport,book,index,page,y,offset,novel,leave:back,leaveLabel,
+      onPosition(position){
+        if(restoring){
+          warning.textContent='已恢复其他设备的进度';
+          restoring=false;
+        }else{
+          save(book,{...position,member:null,received:false,time:Date.now()});
+          try{putPosition(localStorage,repo.backendId,marks.get(book));}catch{warning.textContent='无法保存插件进度';}
+          publish(book);
+        }
+        if(bridgeInk&&inkFolders&&!novel){
+          try{writeInk(localStorage,repo.backendId,item,marks.get(book));}catch{warning.textContent='无法更新墨页进度';}
+        }
+      }
+    });
   }
   async function rebuild(){
     const ticket=generation;
@@ -1058,11 +826,17 @@ export function mountShelf({createFolder,body,pick,repo,files,invoke,cardBlob,el
   window.addEventListener('storage',refreshMarks);
   void rebuild();
   return {
-    back(){if(!back)return false;back();return true;},
+    back(){
+      if(shell.dismiss())return true;
+      const settings=body.querySelector('.folder-manage[open]');
+      if(settings){settings.open=false;return true;}
+      if(!back)return false;
+      back();return true;
+    },
     stop(){
+      shell.stop();
       window.removeEventListener('storage',refreshMarks);
       dialog.removeEventListener('keydown',onKey);
-      body.ontouchstart=body.ontouchend=body.onscroll=null;
       clear();
     }
   };

@@ -461,7 +461,7 @@ body.android {
 .android #ipConnectModal :is(button, input, select) { min-height: 2.75rem; font-size: .875rem; }
 .android #ipConnectModal textarea { font-size: .875rem; }
 .android #ipConnectModal > div { max-height: 100%; overflow-y: auto; }
-.android dialog:not(#review) { max-width: calc(100vw - 1.5rem); max-height: calc(100dvh - 2rem); overflow-y: auto; }
+.android dialog:not(#review, [data-page="library"]) { max-width: calc(100vw - 1.5rem); max-height: calc(100dvh - 2rem); overflow-y: auto; }
 .android dialog:not(#review) :is(button, input:not([type=checkbox]), select) { min-height: 2.75rem; font-size: .875rem; }
 .android #fileScrollArea { scrollbar-gutter: auto; overscroll-behavior: contain; }
 .android #fileListView td { height: 3rem; }
