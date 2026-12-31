@@ -429,6 +429,7 @@ fn service_plugins(desktop: State<'_, Desktop>, id: Option<String>) -> Vec<servi
 // Save before touching listeners. No preferences lock is held across await.
 #[cfg_attr(any(desktop, mobile), tauri::command)]
 async fn plugin_manager(
+    #[cfg(any(desktop, mobile))] _app: tauri::AppHandle,
     desktop: State<'_, Desktop>,
     request: rustsync::plugins::Request,
 ) -> Result<serde_json::Value, String> {
@@ -496,6 +497,8 @@ async fn plugin_manager(
     }
     if changing {
         desktop.save(|prefs| prefs.plugins = registry.clone())?;
+        #[cfg(all(desktop, feature = "media-library"))]
+        library::reader::close_revoked(&_app, &registry);
         if let Some(id) = revoke {
             rustsync::plugin_io::revoke_plugin(&id);
         }
@@ -550,8 +553,12 @@ async fn plugin_manager(
         }
         services.push(serde_json::json!({"descriptor":desc,"enabled":enabled,"configured":configured,"running":running}));
     }
+    let bundled: Vec<_> = rustsync::plugins::bundled()
+        .iter()
+        .filter(|app| cfg!(all(any(desktop, mobile), feature = "media-library")) || app.api_version != 4)
+        .collect();
     Ok(
-        serde_json::json!({"services":services,"registry":registry,"bundled":rustsync::plugins::bundled(),"warnings":warnings}),
+        serde_json::json!({"services":services,"registry":registry,"bundled":bundled,"warnings":warnings}),
     )
 }
 
@@ -2031,15 +2038,21 @@ async fn get_share_code(
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
 async fn stop_share(
+    #[cfg(any(desktop, mobile))] _app: tauri::AppHandle,
     desktop: State<'_, Desktop>,
     id: String,
     pending_only: Option<bool>,
 ) -> Result<(), String> {
-    remove_share(&desktop, id, pending_only.unwrap_or(false)).await
+    remove_local(&desktop, id, pending_only.unwrap_or(false), None, |_id| {
+        #[cfg(all(desktop, feature = "media-library"))]
+        library::reader::close_repo(&_app, _id);
+    })
+    .await
 }
 
 #[cfg_attr(any(desktop, mobile), tauri::command)]
 async fn delete_repository(
+    #[cfg(any(desktop, mobile))] _app: tauri::AppHandle,
     desktop: State<'_, Desktop>,
     id: String,
     directory: PathBuf,
@@ -2048,11 +2061,16 @@ async fn delete_repository(
     if !confirmed {
         return Err("请确认删除本机仓库".into());
     }
-    remove_local(&desktop, id, false, Some(directory)).await
+    remove_local(&desktop, id, false, Some(directory), |_id| {
+        #[cfg(all(desktop, feature = "media-library"))]
+        library::reader::close_repo(&_app, _id);
+    })
+    .await
 }
 
+#[cfg(all(test, desktop))]
 async fn remove_share(desktop: &Desktop, id: String, pending_only: bool) -> Result<(), String> {
-    remove_local(desktop, id, pending_only, None).await
+    remove_local(desktop, id, pending_only, None, |_| {}).await
 }
 
 async fn remove_local(
@@ -2060,6 +2078,7 @@ async fn remove_local(
     id: String,
     pending_only: bool,
     delete: Option<PathBuf>,
+    on_unregister: impl Fn(&str),
 ) -> Result<(), String> {
     let _guard = desktop.folder_changes.lock().await;
     let pending = desktop
@@ -2141,6 +2160,10 @@ async fn remove_local(
                 prefs.mount_cleanup.remove(&id);
             }
         })?;
+        // A confirmed repository deletion has crossed the point where its
+        // reader windows are useful. Close them before staging can touch the
+        // working tree, including when staging later fails and is rolled back.
+        on_unregister(&id);
         rustsync::plugin_io::revoke_repo(&id);
         repo.registration.lock().unwrap().take();
         repo.services.lock().unwrap().stop();
@@ -2182,6 +2205,11 @@ async fn remove_local(
             })?;
         }
         return Err(error);
+    }
+    // The unregister commit succeeded. Invalidate dependents before another
+    // registration can reuse the ID, even if final journal cleanup fails.
+    if staged.is_none() {
+        on_unregister(&id);
     }
     rustsync::plugin_io::revoke_repo(&id);
     if let Some(repo) = desktop.repositories.lock().await.remove(&id) {

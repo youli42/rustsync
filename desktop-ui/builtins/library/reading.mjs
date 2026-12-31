@@ -1,3 +1,5 @@
+export {bindComicTaps} from '../ink-reader.mjs';
+export {positions,putPosition} from '../../plugin-progress.mjs';
 // Shelf recognition decides which files belong together. Both reader surfaces
 // use the same format routing, including the optional Ink archive adapter.
 export function readerFor(page){
@@ -51,41 +53,6 @@ export function resolvePosition(book,position){
     (book.kind==='小说'?position.page*4096<Math.max(1,p.file.size):!position.page));
 }
 
-// Store only validated positions. Never expose repository paths or device IDs to a script.
-const progressKey=repo=>'rustsync.progress.1.'+JSON.stringify(repo);
-export function positions(storage,repo){
-  try{
-    const entries=JSON.parse(storage.getItem(progressKey(repo))||'[]');
-    return Array.isArray(entries)?entries.filter(x=>x&&typeof x.path==='string'):[];
-  }catch{return [];}
-}
-export function putPosition(storage,repo,mark){
-  const {path,hash,time,member,offset,page}=mark;
-  if(!path||!hash)return;
-  const list=positions(storage,repo).filter(p=>p.path!==path);
-  list.unshift({path,hash,time,member,offset,page});
-  storage.setItem(progressKey(repo),JSON.stringify(list.slice(0,200)));
-}
-export function pluginProgress({file,items},value){
-  const i=value?.index,entry=items[i],source=file||entry;
-  if(!Number.isInteger(i)||!entry||!source.contentHash)return;
-  const text=file&&/\.(txt|md)$/i.test(file.path);
-  const offset=value.offset??0;
-  if(text?(i!==0||!Number.isSafeInteger(offset)||offset<0||offset>=Math.max(1,file.size)):offset!==0)return;
-  if(file&&!text&&!safe(entry.name))return;
-  return {path:source.path,hash:source.contentHash,time:Date.now(),member:file&&!text?entry.name:null,
-    page:Math.floor(offset/4096),offset:text?offset:undefined};
-}
-export function pluginResume({file,items},list){
-  const byPath=new Map(items.map((item,i)=>[file?item.name:item.path,i]));
-  for(const p of list){
-    if(file&&p.path!==file.path)continue;
-    const index=file?(p.member?byPath.get(p.member):0):byPath.get(p.path);
-    const value={index,offset:p.offset??0};
-    const match=pluginProgress({file,items},value);
-    if(match&&match.hash===p.hash&&match.member===(p.member||null))return value;
-  }
-}
 export function pluginMark(book,list,mark){
   const files=new Map(book.pages.map(p=>[p.file.path,p]));
   for(const p of list){
@@ -149,82 +116,82 @@ export function remoteMark(book,data){
     offset:data.offset,y:data.scroll,time:data.time,done:false,received:true};
 }
 
-// Serialize writes for a single work, coalesce scrolling and recheck consent after reads.
+// A second mount may supersede a pending read. Keep writes serialized across mounts.
 const sending=new Map();
 export function queuePosition(key,invoke,args,update,allowed,report,delay=750){
-  let state=sending.get(key);
-  if(!state){state={};sending.set(key,state);}
-  clearTimeout(state.timer);
-  state.timer=setTimeout(async()=>{
-    state.chain=(state.chain||Promise.resolve()).then(async()=>{
-      if(!allowed())return;
+  const state=sending.get(key) || {chain:Promise.resolve()};
+  sending.set(key,state);
+  state.current?.cancel();
+  let cancelled=false,started=false;
+  const valid=()=>!cancelled && allowed();
+  const task={cancel,flush};
+  state.current=task;
+  const timer=setTimeout(flush,delay);
+  function cleanup(){
+    if(state.current===task)sending.delete(key);
+  }
+  function cancel(){
+    cancelled=true;
+    clearTimeout(timer);
+    if(!started)void state.chain.then(cleanup);
+  }
+  function flush(){
+    if(started||cancelled)return state.chain;
+    started=true;
+    clearTimeout(timer);
+    state.chain=state.chain.then(async()=>{
+      if(!valid())return;
       const {version,data}=await invoke('reading_position',args);
-      if(!allowed())return;
+      if(!valid())return;
       if(data&&data.time>=update.time){
         if(data.time>update.time)throw Error('本设备已有较新记录，请重新读取');
       }else await invoke('reading_position',{...args,expected:version,update});
-      report(null);
-    }).catch(report);
-    const active=state.chain,timer=state.timer;
-    await active;
-    if(active===state.chain&&timer===state.timer)sending.delete(key);
-  },delay);
+      if(valid())report(null);
+    }).catch(error=>{if(valid())report(error);}).finally(cleanup);
+    return state.chain;
+  }
+  return task;
 }
 
-// Desktop reader windows receive a bounded, work-scoped context. The label is
-// stable for one repository/work pair, so reopening a work focuses its window.
-export function readingWindowLabel(repo, book){
-  const input=`${repo?.backendId||repo?.id||''}\u0000${(!book?.duplicate&&book?.shared?.id)||book?.key||book?.path||''}`;
+// Ink opens one image directory or one archive, even when the shelf groups
+// several chapters into the same work. A page number is not a window identity.
+function inkTarget(page){
+  const path=page?.file?.path||page?.path||'';
+  return page?.archive||/\.(cbz|cbr|zip|rar)$/i.test(path)?{archive:path}:{directory:parent(path)};
+}
+
+export function readingWindowLabel(repo, book, mode='book'){
+  const work=(!book?.duplicate&&book?.shared?.id)||book?.key||book?.path||'';
+  const selection=mode==='ink'?(book?.inkTarget||inkTarget(book?.pages?.[0])):null;
+  const input=JSON.stringify([repo?.backendId||repo?.id||'',work,selection]);
   let hash=2166136261;
   for(let i=0;i<input.length;i++){hash^=input.charCodeAt(i);hash=Math.imul(hash,16777619)>>>0;}
-  return `reader-${hash.toString(36)}`;
+  return `reader-${mode}-${hash.toString(36)}`;
 }
 
 function minimalFile(file){
   return Object.fromEntries(['path','name','ext','type','size','availability','contentHash','previewType','contentPreview','modifiedMs']
     .filter(key=>file?.[key]!=null).map(key=>[key,file[key]]));
 }
-export function minimalReadingContext({repo,book,index=0,page=0,y=0,offset,mode='book',plugin}){
+export function minimalReadingContext({repo,book,index=0,page=0,y=0,offset,mode='book'}){
   const pages=(book?.pages||[]).map(item=>({file:minimalFile(item.file||item),archive:!!item.archive,
     arts:(item.arts||[]).map(art=>minimalFile(art))}));
   const result={mode,title:String(book?.title||book?.base||book?.path||'RustSync'),
     repo:{id:repo?.id,backendId:repo?.backendId,name:repo?.name},
     book:{key:book?.key||book?.path,kind:book?.kind,path:book?.path,root:book?.root,
+      inkTarget:mode==='ink'?inkTarget(pages[index]||pages[0]):undefined,
       shared:!book?.duplicate&&book?.shared?.id?{id:book.shared.id}:undefined,pages},
     start:{index,page,y:Math.max(0,Number(y)||0),...(offset==null?{}:{offset})},
     storageKey:repo?.backendId&&book?.key?`rustsync.shelf.1.${JSON.stringify(repo.backendId)}.${book.key}`:undefined,
-    plugin:plugin?{id:plugin.id,name:plugin.name,version:plugin.version,api_version:plugin.api_version,
-      access:plugin.access,extensions:plugin.extensions,javascript:plugin.javascript,settings:plugin.settings||{},
-      configured:plugin.configured||[]}:undefined};
+  };
   return JSON.parse(JSON.stringify(result));
 }
 export async function openReadingWindow(invoke,context){
   if(typeof invoke!=='function'||!context?.repo?.backendId||!context?.book?.pages?.length)return false;
-  const label=readingWindowLabel(context.repo,context.book);
+  const label=readingWindowLabel(context.repo,context.book,context.mode);
   try{
     await invoke('open_reading_window',{label,
       title:context.title,context:JSON.stringify(context)});
     return true;
   } catch(error){console.warn('无法打开独立阅读窗口',error);return false;}
-}
-
-// Use the visible reading viewport, including letterboxing, even for a zoomed page.
-export function bindComicTaps(stage, action, enabled=()=>true) {
-  let down;
-  stage.addEventListener('pointerdown', e=>{
-    down=e.isPrimary===false ? false : {x:e.clientX,y:e.clientY};
-  });
-  stage.addEventListener('pointercancel',()=>{down=false;});
-  stage.addEventListener('click', e=>{
-    if(!enabled() || e.button!==0 || e.target.closest('button,input,select,a,textarea'))return;
-    // Capture the old image's click before the plug-in can advance a second time.
-    e.stopPropagation();
-    const start=down;
-    down=undefined;
-    if(start===false || (start && Math.hypot(e.clientX-start.x,e.clientY-start.y)>10))return;
-    const x=e.clientX-stage.getBoundingClientRect().left-stage.clientLeft;
-    const width=stage.clientWidth;
-    if(x<0 || x>=width)return;
-    action(x<width/3?'left':x>=width*2/3?'right':'menu');
-  },true);
 }

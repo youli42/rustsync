@@ -1,12 +1,18 @@
 import { readerFor, bindComicTaps, putPosition, textAnchor } from './reading.mjs';
-import { launchScript } from './js-plugin.mjs';
+import { launchScript } from '../../js-plugin.mjs';
 
-let context;
+let context, retired = false;
+window.addEventListener('rustsync-reader-retire', () => { retired = true; }, {once:true});
 const doc = document;
 const root = doc.querySelector('#readerRoot');
 const title = doc.querySelector('#readerTitle');
 const notice = doc.querySelector('#readerNotice');
-const invoke = (command, args) => window.__TAURI__?.core?.invoke(command, args);
+async function invoke(command, args) {
+  if (retired) throw Error('正在更新阅读窗口');
+  const result = await window.__TAURI__.core.invoke(command, args);
+  if (retired) throw Error('正在更新阅读窗口');
+  return result;
+}
 const el = (tag, text, className) => {
   const node = doc.createElement(tag);
   if (text != null) node.textContent = text;
@@ -144,22 +150,30 @@ async function mountBook() {
     list.children[index].scrollIntoView({block:'center'});
   }
 
-  function record() {
-    if (!ready || !context.storageKey) return;
+  let lastWrittenTime=0;
+  function record(force=false) {
+    if (retired || !ready || !context.storageKey) return;
     const {file} = pages[index];
     try {
       const previousMark = JSON.parse(localStorage.getItem(context.storageKey) || '{}');
+      if (force !== true && Number(previousMark.time||0)>lastWrittenTime) return;
+      const time=Math.max(Date.now(),Number(previousMark.time||0)+1);
       const mark = {...previousMark, path:file.path, hash:file.contentHash, page, y:stage.scrollTop,
-        offset:anchor?.capture(), member:null, received:false, time:Date.now(),
+        offset:anchor?.capture(), member:null, received:false, time,
         done:next.disabled && stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 10};
       localStorage.setItem(context.storageKey, JSON.stringify(mark));
       putPosition(localStorage, context.repo.backendId, mark);
+      lastWrittenTime=time;
     } catch { message('无法保存阅读进度', true); }
   }
   stage.onscroll = record;
   window.addEventListener('pagehide', record);
+  window.addEventListener('rustsync-reader-retire', () => {
+    ++ticket;
+    ready = false;
+  }, {once:true});
   async function show(i, p = 0, y = 0, offset) {
-    if (!pages[i] || p < 0) return;
+    if (retired || !pages[i] || p < 0) return;
     const current = ++ticket;
     const {file, arts = []} = pages[i];
     ready = more = false;
@@ -174,9 +188,15 @@ async function mountBook() {
     stage.replaceChildren();
     message('正在读取…');
     try {
-      if (novel) {
-        const result = await invoke('reading_page', {...fileArgs(file), page:p});
+      const result = novel
+        ? await invoke('reading_page', {...fileArgs(file), page:p})
+        : await loadImage(file);
+      if (current !== ticket) return;
+      if (file.contentHash) {
+        await invoke('reader_verify', {...fileArgs(file), expected:file.contentHash});
         if (current !== ticket) return;
+      }
+      if (novel) {
         more = result.truncated;
         next.disabled = !more && i === pages.length - 1;
         if (!p) for (const art of arts) {
@@ -188,8 +208,7 @@ async function mountBook() {
         stage.append(paragraph);
         anchor = textAnchor(stage, paragraph, result.start);
       } else {
-        const image = await loadImage(file);
-        if (current !== ticket) return;
+        const image = result;
         image.draggable=false;
         image.title = '点击两侧翻页，中间显示或隐藏菜单';
         stage.append(image);
@@ -198,7 +217,7 @@ async function mountBook() {
       stage.scrollTop = y;
       if (offset != null) anchor?.restore(offset);
       ready = true;
-      record();
+      record(true);
     } catch (error) {
       if (current !== ticket) return;
       next.disabled = i === pages.length - 1;
@@ -221,7 +240,7 @@ async function mountBook() {
 }
 
 async function mountPlugin() {
-  const plugin = context.plugin;
+  const plugin = await invoke('reader_plugin');
   if (!plugin?.javascript) throw Error('Reader plugin is unavailable');
   const pick = el('select');
   const repo = {id:context.repo.id, backendId:context.repo.backendId, name:context.repo.name, files:context.book.pages.map(p=>p.file)};
@@ -232,11 +251,13 @@ async function mountPlugin() {
   root.className='ink-reader';
   title.before(button('返回书架',closeWindow));
   const app = {...plugin, builtin:true,
-    authorize:r=>invoke('plugin_manager',{request:{action:'resolve',plugin:plugin.id,repo:r.backendId,version:plugin.version}}), resolveSettings:() => plugin.settings || {}, configured:() => plugin.configured || []};
+    authorize:async()=> (await invoke('reader_plugin')).settings,
+    resolveSettings:()=>plugin.settings,configured:()=>plugin.configured};
   const stop = launchScript({app, singleWork:true, body:root, repos:() => [repo], pick, files:() => repo.files,
     cardBlob:async (r, file) => new Blob([await invoke('card_thumbnail', {id:r.backendId, path:file.path})], {type:'image/jpeg'}),
     invoke, message});
   window.addEventListener('beforeunload', stop);
+  window.addEventListener('rustsync-reader-retire', stop, {once:true});
 }
 
 async function boot(){

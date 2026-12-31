@@ -52,7 +52,7 @@ Windows、Android 和 Linux Web 都可从 **软件设置 → 同步登记 → �
 ## 设置与媒体库
 
 - **软件设置** 管理设备、网络和插件。同步主页的 **查看详情 → 文件夹设置** 管理同步方式、高级存储、历史版本、共享设备和插件服务。WebDAV 和 SFTP 需由当前平台和已启用的服务插件提供。
-- Windows 和 Android 的 **媒体库** 仍从侧栏进入，详见[媒体库与阅读](docs/daily-reading.md)。
+- Windows 和 Android 随附可选的 **媒体库** 插件，默认关闭。在「软件设置 → 插件管理 → 管理插件」中启用后从侧栏进入。墨页漫画阅读器可单独启用。详见[媒体库与阅读](docs/daily-reading.md)。
 
 ## 备份与升级
 
@@ -81,5 +81,8 @@ rustsync --state ./device audit ./repository --repair-peers
 | 目标 | 命令 |
 | --- | --- |
 | Windows 桌面端 | `cargo build --locked --release -j 2 -p rustsync-desktop` |
+| Windows 桌面端（不含媒体库） | `cargo build --locked --release -j 2 -p rustsync-desktop --no-default-features` |
 | Linux CLI 和 Web | `cargo build --locked --release -p rustsync --bin rustsync` |
 | Android ARM64 | 配置 JDK、Android SDK、NDK 和 Rust 目标 `aarch64-linux-android` 后运行 `npm run android:build` |
+
+默认构建包含 `media-library`，在插件管理中手动启用。精简构建不嵌入媒体库页面、资料命令和独立阅读窗口，仍可单独使用墨页。两种构建共用原有设置格式，切换构建不会删除阅读进度。Linux Web 不提供媒体库页面。

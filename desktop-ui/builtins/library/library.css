@@ -1,6 +1,6 @@
 /* The library owns the viewport. The manager, gallery and scripts retain
    their normal plugin window sizes. Keep a single scroll root for readers. */
-#pluginDialog[data-page=library] {
+#pluginDialog[data-page=extension] {
   --bar-height:56px;
   --library-top:calc(var(--bar-height) + env(safe-area-inset-top));
   --library-height:calc(100dvh - var(--library-top) - env(safe-area-inset-bottom));
@@ -9,13 +9,13 @@
   border:0;border-radius:0;box-shadow:none;
   padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
-#pluginDialog[data-page=library]::backdrop {background:var(--surface);backdrop-filter:none}
-#pluginDialog[data-page=library]>header {padding:0 16px;height:var(--bar-height);flex-wrap:nowrap}
-#pluginDialog[data-page=library] #pluginBody {flex:1;min-height:0;background:var(--surface)}
-#pluginDialog #libraryMenu {display:grid;place-items:center;min-width:40px;min-height:40px;border:0;background:var(--paper)}
-#libraryMenu svg {width:19px;height:19px}
-.android #pluginDialog[data-page=library] .poster :is(.poster-star,.poster-play) {width:44px;height:44px}
-#pluginDialog[data-page=library] #pluginBody:has(.library-shell) {padding:0}
+#pluginDialog[data-page=extension]::backdrop {background:var(--surface);backdrop-filter:none}
+#pluginDialog[data-page=extension]>header {padding:0 16px;height:var(--bar-height);flex-wrap:nowrap}
+#pluginDialog[data-page=extension] #pluginBody {flex:1;min-height:0;background:var(--surface)}
+#pluginDialog #pluginPageMenu {display:grid;place-items:center;min-width:40px;min-height:40px;border:0;background:var(--paper)}
+#pluginPageMenu svg {width:19px;height:19px}
+.android #pluginDialog[data-page=extension] .poster :is(.poster-star,.poster-play) {width:44px;height:44px}
+#pluginDialog[data-page=extension] #pluginBody:has(.library-shell) {padding:0}
 .library-shell {display:grid;grid-template-columns:clamp(210px,19vw,280px) minmax(0,1fr);min-height:100%}
 .library-shell:is(.collapsed,.compact) {display:block}
 .library-sidebar {
@@ -34,9 +34,9 @@
 .library-shade {z-index:5;background:#0b142459;touch-action:none}
 #pluginBody:has(.library-shade:not([hidden])) {overflow:hidden}
 .library-shell.compact .media-main {padding-inline:14px}
-#pluginDialog .compact .library-sidebar :is(button,select),.android #pluginDialog[data-page=library] .library-tools>* {min-height:44px}
+#pluginDialog .compact .library-sidebar :is(button,select),.android #pluginDialog[data-page=extension] .library-tools>* {min-height:44px}
 @media(max-height:480px){
-  #pluginDialog[data-page=library] {--bar-height:46px}
+  #pluginDialog[data-page=extension] {--bar-height:46px}
 }
 
 .shelf-grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(158px,1fr));gap:18px 14px}

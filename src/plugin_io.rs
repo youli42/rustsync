@@ -221,6 +221,7 @@ fn extract(file: &mut File, format: Format, item: &Entry) -> Result<Vec<u8>> {
 }
 
 /// Read one small metadata member without extracting paths or modifying the archive.
+#[cfg(feature = "media-library")]
 pub fn comic_info(mut file: File, path: &str) -> Result<String> {
     let kind = match extension(path).as_str() {
         "cbz" => Format::Zip,

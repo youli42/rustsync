@@ -5,136 +5,18 @@ use tauri::{
     ipc::{Channel, Response},
 };
 
-#[cfg(desktop)]
-#[derive(Default)]
-struct ReaderContexts(std::sync::Mutex<std::collections::HashMap<String, String>>);
-
-#[cfg(desktop)]
-#[tauri::command]
-fn reader_context(
-    window: tauri::WebviewWindow,
-    contexts: State<ReaderContexts>,
-) -> Result<String, String> {
-    contexts
-        .0
-        .lock()
-        .map_err(message)?
-        .get(window.label())
-        .cloned()
-        .ok_or_else(|| "阅读数据不可用".into())
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-async fn open_reading_window(
-    app: tauri::AppHandle,
-    label: String,
-    title: String,
-    context: String,
-) -> Result<(), String> {
-    if !matches!(
-        label.as_bytes().first(),
-        Some(b'a'..=b'z') | Some(b'A'..=b'Z')
-    ) || !label
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        || label.len() > 64
-        || !label.starts_with("reader-")
-        || context.len() > 32_000_000
-    {
-        return Err("invalid reader window request".into());
-    }
-    let contexts = app.state::<ReaderContexts>();
-    if let Some(window) = app.get_webview_window(&label) {
-        window.unminimize().map_err(message)?;
-        window.set_title(&title).map_err(message)?;
-        window.show().map_err(message)?;
-        window.set_focus().map_err(message)?;
-        return Ok(());
-    }
-    contexts
-        .0
-        .lock()
-        .map_err(message)?
-        .insert(label.clone(), context);
-    let window = tauri::WebviewWindowBuilder::new(
-        &app,
-        &label,
-        tauri::WebviewUrl::App("reading.html".into()),
-    )
-    .title(title)
-    .inner_size(1040.0, 760.0)
-    .min_inner_size(640.0, 480.0)
-    .build()
-    .map_err(|err| {
-        if let Ok(mut map) = contexts.0.lock() {
-            map.remove(&label);
-        }
-        message(err)
-    })?;
-    let handle = app.clone();
-    window.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::Destroyed)
-            && let Ok(mut map) = handle.state::<ReaderContexts>().0.lock()
-        {
-            map.remove(&label);
-        }
-    });
-    window.set_focus().map_err(message)
-}
-
 #[cfg(any(target_os = "android", test))]
 mod android;
 #[cfg(windows)]
 mod cloud;
 mod imports;
+#[cfg(feature = "media-library")]
+mod library;
 mod preview;
 #[cfg(windows)]
 mod startup;
 #[cfg(windows)]
 mod tray;
-
-#[tauri::command]
-async fn comic_info(
-    desktop: State<'_, Desktop>,
-    id: String,
-    path: String,
-) -> Result<String, String> {
-    let repo = desktop.repository(&id).await?;
-    let permit = rustsync::plugin_io::DECODERS
-        .acquire()
-        .await
-        .map_err(message)?;
-    async_runtime::spawn_blocking(move || {
-        let _permit = permit;
-        rustsync::plugin_io::comic_info(repo.folder.open_download(&path).map_err(message)?, &path)
-            .map_err(message)
-    })
-    .await
-    .map_err(message)?
-}
-
-#[tauri::command]
-async fn reading_position(
-    desktop: State<'_, Desktop>,
-    id: String,
-    work: String,
-    device: String,
-    expected: Option<String>,
-    update: Option<rustsync::ReadingPosition>,
-) -> Result<serde_json::Value, String> {
-    let repo = desktop.repository(&id).await?;
-    if update.is_some() {
-        repo.require_running()?;
-    }
-    async_runtime::spawn_blocking(move || {
-        repo.folder
-            .reading_position(&work, &device, expected.as_deref(), update)
-            .map_err(message)
-    })
-    .await
-    .map_err(message)?
-}
 
 #[tauri::command]
 async fn create_repo_directory(
@@ -149,116 +31,6 @@ async fn create_repo_directory(
         repo.folder
             .create_directory(&directory, &name)
             .map_err(message)
-    })
-    .await
-    .map_err(message)?
-}
-
-#[tauri::command]
-async fn import_cover(
-    desktop: State<'_, Desktop>,
-    id: String,
-    directory: String,
-    name: String,
-    bytes: Vec<u8>,
-) -> Result<(), String> {
-    let repo = desktop.repository(&id).await?;
-    repo.require_running()?;
-    let suffix = name
-        .strip_prefix("rs-cover-")
-        .and_then(|s| s.strip_suffix(".jpg"))
-        .ok_or("封面文件名无效")?;
-    if suffix.len() != 36
-        || !suffix.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
-        || bytes.len() > 4194304
-    {
-        return Err("封面无效或超过 4 MiB".into());
-    }
-    let permit = rustsync::plugin_io::DECODERS
-        .acquire()
-        .await
-        .map_err(message)?;
-    async_runtime::spawn_blocking(move || {
-        use std::io::{Seek, Write};
-        let _permit = permit;
-        let jpeg = rustsync::normalize_cover(&bytes).ok_or("无法解码封面")?;
-        let mut tmp = tempfile::tempfile().map_err(message)?;
-        tmp.write_all(&jpeg).map_err(message)?;
-        tmp.rewind().map_err(message)?;
-        repo.folder
-            .import_file(&directory, &name, tmp)
-            .map_err(message)
-    })
-    .await
-    .map_err(message)?
-}
-
-#[tauri::command]
-async fn prepare_reading(
-    desktop: State<'_, Desktop>,
-    id: String,
-    path: String,
-    expected: Option<String>,
-    kind: String,
-    new_id: String,
-    duplicate: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let repo = desktop.repository(&id).await?;
-    repo.require_running()?;
-    async_runtime::spawn_blocking(move || {
-        repo.folder
-            .prepare_reading(
-                &path,
-                expected.as_deref(),
-                &kind,
-                &new_id,
-                duplicate.as_deref(),
-            )
-            .map_err(message)
-    })
-    .await
-    .map_err(message)?
-}
-
-#[tauri::command]
-async fn media_record(
-    desktop: State<'_, Desktop>,
-    id: String,
-    path: String,
-    expected: Option<String>,
-    patch: Option<serde_json::Value>,
-) -> Result<serde_json::Value, String> {
-    let repo = desktop.repository(&id).await?;
-    if patch.is_some() {
-        repo.require_running()?;
-    }
-    async_runtime::spawn_blocking(move || {
-        repo.folder
-            .media_record(&path, expected.as_deref(), patch)
-            .map_err(message)
-    })
-    .await
-    .map_err(message)?
-}
-
-#[tauri::command]
-async fn reading_page(
-    desktop: State<'_, Desktop>,
-    id: String,
-    path: String,
-    page: u32,
-) -> Result<preview::Text, String> {
-    if !matches!(
-        path.rsplit_once('.')
-            .map(|(_, s)| s.to_ascii_lowercase())
-            .as_deref(),
-        Some("txt" | "md")
-    ) {
-        return Err("仅支持 TXT 和 Markdown".into());
-    }
-    let repo = desktop.repository(&id).await?;
-    async_runtime::spawn_blocking(move || {
-        preview::reading_page(repo.folder.open_download(&path).map_err(message)?, page)
     })
     .await
     .map_err(message)?
@@ -554,16 +326,20 @@ async fn run_scheduler(handle: tauri::AppHandle) {
     schedule(&handle.state::<Desktop>(), &handle.state::<Receiver>()).await;
 }
 
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let context = tauri::generate_context!();
+    let context = app_context();
     #[cfg(windows)]
     let Some((context, event)) = startup::start(context) else {
         return;
     };
     let builder = tauri::Builder::default();
-    #[cfg(desktop)]
-    let builder = builder.manage(ReaderContexts::default());
+    #[cfg(all(desktop, feature = "media-library"))]
+    let builder = builder.manage(library::reader::ReaderContexts::default());
     #[cfg(windows)]
     let builder = builder.on_window_event(tray::on_window_event);
     #[cfg(target_os = "android")]
@@ -640,113 +416,163 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            #[cfg(desktop)]
-            open_reading_window,
-            #[cfg(desktop)]
-            reader_context,
-            comic_info,
-            reading_position,
-            import_cover,
-            create_repo_directory,
-            prepare_reading,
-            media_record,
-            reading_page,
-            login_start,
-            is_android,
-            #[cfg(windows)]
-            cloud::explorer_view,
-            #[cfg(windows)]
-            cloud::navigation::navigation_entries,
-            #[cfg(windows)]
-            cloud::navigation::set_navigation,
-            #[cfg(windows)]
-            cloud::navigation::set_other_navigation,
-            #[cfg(windows)]
-            cloud::navigation::unregister_navigation,
-            #[cfg(windows)]
-            cloud::resolve_explorer_deletes,
-            device_id,
-            watch_direct_peers,
-            watch_shared_connections,
-            network_settings,
-            configure_listener,
-            save_device,
-            list_folders,
-            forget_peer,
-            startup_issues,
-            stale_folders,
-            forget_stale,
-            transfer_status,
-            invitation_mode,
-            invitation_preview,
-            set_sync_mode,
-            set_sync_paused,
-            sync_folder,
-            join_share,
-            set_backup_deleted,
-            preview_file,
-            preview_text,
-            preview_wav,
-            preview_video,
-            card_thumbnail,
-            download_file,
-            cancel_download,
-            set_availability,
-            pin_paths,
-            refresh_index_only,
-            storage_options,
-            plugin_manager,
-            plugin_open,
-            plugin_read,
-            plugin_close,
-            service_plugins,
-            service_command,
-            version_timeline,
-            version_document,
-            #[cfg(desktop)]
-            export_version,
-            local_versions,
-            local_snapshots,
-            change_snapshot,
-            snapshot_entries,
-            compare_snapshots,
-            comparison_page,
-            #[cfg(desktop)]
-            export_snapshot,
-            verify_local_blocks,
-            save_storage_options,
-            rebuild_storage,
-            delete_everywhere,
-            rename_entry,
-            #[cfg(desktop)]
-            reveal_entry,
-            #[cfg(any(desktop, target_os = "android"))]
-            open_file,
-            index_sizes,
-            #[cfg(target_os = "android")]
-            storage_permission,
-            #[cfg(target_os = "android")]
-            network_permission,
-            #[cfg(target_os = "android")]
-            scan_invitation,
-            #[cfg(any(desktop, target_os = "android"))]
-            choose_folder,
-            imports::import_files,
-            #[cfg(target_os = "android")]
-            imports::incoming_files,
-            get_share_code,
-            start_share,
-            delete_repository,
-            stop_share
-        ])
+        .invoke_handler(handle_invoke)
         .run(context)
         .expect("start RustSync");
+}
+
+fn handle_invoke(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
+    #[cfg(all(desktop, feature = "media-library"))]
+    if invoke.message.webview_ref().label().starts_with("reader-") {
+        return library::reader::handle(invoke);
+    }
+    let dispatch: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        #[cfg(all(desktop, feature = "media-library"))]
+        library::reader::open_reading_window,
+        #[cfg(feature = "media-library")]
+        library::comic_info,
+        #[cfg(feature = "media-library")]
+        library::reading_position,
+        #[cfg(feature = "media-library")]
+        library::import_cover,
+        create_repo_directory,
+        #[cfg(feature = "media-library")]
+        library::prepare_reading,
+        #[cfg(feature = "media-library")]
+        library::media_record,
+        #[cfg(feature = "media-library")]
+        library::reading_page,
+        login_start,
+        is_android,
+        #[cfg(windows)]
+        cloud::explorer_view,
+        #[cfg(windows)]
+        cloud::navigation::navigation_entries,
+        #[cfg(windows)]
+        cloud::navigation::set_navigation,
+        #[cfg(windows)]
+        cloud::navigation::set_other_navigation,
+        #[cfg(windows)]
+        cloud::navigation::unregister_navigation,
+        #[cfg(windows)]
+        cloud::resolve_explorer_deletes,
+        device_id,
+        watch_direct_peers,
+        watch_shared_connections,
+        network_settings,
+        configure_listener,
+        save_device,
+        list_folders,
+        forget_peer,
+        startup_issues,
+        stale_folders,
+        forget_stale,
+        transfer_status,
+        invitation_mode,
+        invitation_preview,
+        set_sync_mode,
+        set_sync_paused,
+        sync_folder,
+        join_share,
+        set_backup_deleted,
+        preview_file,
+        preview_text,
+        preview_wav,
+        preview_video,
+        card_thumbnail,
+        download_file,
+        cancel_download,
+        set_availability,
+        pin_paths,
+        refresh_index_only,
+        storage_options,
+        plugin_manager,
+        plugin_open,
+        plugin_read,
+        plugin_close,
+        service_plugins,
+        service_command,
+        version_timeline,
+        version_document,
+        #[cfg(desktop)]
+        export_version,
+        local_versions,
+        local_snapshots,
+        change_snapshot,
+        snapshot_entries,
+        compare_snapshots,
+        comparison_page,
+        #[cfg(desktop)]
+        export_snapshot,
+        verify_local_blocks,
+        save_storage_options,
+        rebuild_storage,
+        delete_everywhere,
+        rename_entry,
+        #[cfg(desktop)]
+        reveal_entry,
+        #[cfg(any(desktop, target_os = "android"))]
+        open_file,
+        index_sizes,
+        #[cfg(target_os = "android")]
+        storage_permission,
+        #[cfg(target_os = "android")]
+        network_permission,
+        #[cfg(target_os = "android")]
+        scan_invitation,
+        #[cfg(any(desktop, target_os = "android"))]
+        choose_folder,
+        imports::import_files,
+        #[cfg(target_os = "android")]
+        imports::incoming_files,
+        get_share_code,
+        start_share,
+        delete_repository,
+        stop_share
+    ];
+    dispatch(invoke)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_assets_match_feature_selection() {
+        let context = app_context();
+        let assets = context.assets();
+        for path in [
+            "index.html",
+            "app.mjs",
+            "plugins.mjs",
+            "builtins/ink-reader.mjs",
+            "assets/plugin-worker.js",
+        ] {
+            assert!(assets.get(&path.into()).is_some(), "missing {path}");
+        }
+        let library = cfg!(feature = "media-library");
+        let pages = assets.get(&"builtin-pages.mjs".into()).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&pages)
+                .unwrap()
+                .contains("org.rustsync.library"),
+            library
+        );
+        assert_eq!(
+            assets
+                .iter()
+                .any(|(path, _)| path.starts_with("/builtins/library/")),
+            library
+        );
+        for path in [
+            "builtins/library/page.mjs",
+            "builtins/library/adapter.mjs",
+            "builtins/library/reading.html",
+            "builtins/library/library.css",
+        ] {
+            assert_eq!(assets.get(&path.into()).is_some(), library, "{path}");
+        }
+    }
 
     #[cfg(desktop)]
     #[test]

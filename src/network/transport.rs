@@ -222,22 +222,34 @@ async fn accept_requests(
     let mut mesh = JoinSet::new();
     mesh.spawn(probe_members(service.clone(), direct_peers.clone()));
     let mut cleanup = tokio::time::interval(Duration::from_millis(300));
+    let (bind_tx, mut bind_rx) = mpsc::unbounded_channel();
+    let mut binding = false;
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
-            _ = cleanup.tick() => {
+            _ = cleanup.tick(), if !binding => {
                 direct_peers.presence.maintain();
                 #[cfg(test)]
                 if direct_peers.defer_mesh.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
                 }
-                match direct_peers.presence.bind_mesh().await {
-                    Ok(ready) => for (share, ep) in ready {
+                binding = true;
+                let presence = direct_peers.presence.clone();
+                let tx = bind_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(presence.bind_mesh().await);
+                });
+            },
+            result = bind_rx.recv(), if binding => {
+                binding = false;
+                match result {
+                    Some(Ok(ready)) => for (share, ep) in ready {
                         mesh.spawn(mesh_service(
                             ep, share, service.clone(), direct_peers.clone(), identity.clone(),
                         ));
                     },
-                    Err(err) => eprintln!("Mesh endpoint: {err:#}"),
+                    Some(Err(err)) => eprintln!("Mesh endpoint: {err:#}"),
+                    None => break,
                 }
             },
             _ = requests.join_next(), if !requests.is_empty() => {}

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { prepareWork, refreshIdentities } from '../desktop-ui/continuation.mjs';
-import { exportPosition, pluginProgress, pluginResume, resolvePosition } from '../desktop-ui/reading.mjs';
+import { prepareWork, refreshIdentities } from '../desktop-ui/builtins/library/continuation.mjs';
+import {pluginProgress,pluginResume} from '../desktop-ui/plugin-progress.mjs';
+import { exportPosition, resolvePosition } from '../desktop-ui/builtins/library/reading.mjs';
 
 const novelFile = { path: 'book/chapter.txt', size: 12000, contentHash: 'novel-v1' };
 const comicFile = { path: 'comic/001.jpg', contentHash: 'comic-v1' };
@@ -45,15 +46,15 @@ test('plugin resume accepts a validated UTF-8 offset and rejects an invalid one'
 });
 
 test('shelf reader can return to details or the library', async () => {
-  const source = await readFile(new URL('../desktop-ui/shelf.mjs', import.meta.url), 'utf8');
+  const source = await readFile(new URL('../desktop-ui/builtins/library/shelf.mjs', import.meta.url), 'utf8');
   assert.match(source, /returnDetail\|\|wall/);
   assert.match(source, /returnDetail=\(\)=>detail\(b\)/);
 });
 
-import {directoryTree, homeShelves, readingState} from '../desktop-ui/library.mjs';
-import {readerFor} from '../desktop-ui/reading.mjs';
-import {inlineReader,readerViewport} from '../desktop-ui/inline-reader.mjs';
-import {libraryShell} from '../desktop-ui/library-shell.mjs';
+import {directoryTree, homeShelves, readingState} from '../desktop-ui/builtins/library/library.mjs';
+import {readerFor} from '../desktop-ui/builtins/library/reading.mjs';
+import {inlineReader,readerViewport} from '../desktop-ui/builtins/library/inline-reader.mjs';
+import {libraryShell} from '../desktop-ui/builtins/library/library-shell.mjs';
 
 test('folder tree includes empty directories, inferred parents and no duplicate nodes', () => {
   const tree = directoryTree([{type:'folder',path:'库/空'}, {type:'file',path:'库/书/a.txt'},

@@ -1,7 +1,5 @@
-export const parent=p=>p.slice(0,Math.max(0,p.lastIndexOf('/')));
-export const inside=(p,root)=>!root||p===root||p.startsWith(root+'/');
-export const join=(root,name)=>root?root+'/'+name:name;
-export const safe=p=>typeof p==='string'&&p&&!/[:\\\0]/.test(p)&&p.split('/').every(x=>x&&x!=='.'&&x!=='..');
+import {parent,inside,join} from '../../plugin-paths.mjs';
+export {parent,inside,join,safe} from '../../plugin-paths.mjs';
 export const split=s=>s.split(/[,，、]/).map(x=>x.trim()).filter(Boolean);
 export const words=a=>Array.isArray(a)?a.filter(s=>typeof s==='string'):[];
 export const lower=s=>String(s).toLocaleLowerCase();
@@ -23,8 +21,9 @@ export function identify(books,files){
     b.modified=b.pages.reduce((time,p)=>Math.max(time,p.file.modifiedMs||0),0);
   }
   const counts=new Map();
-  for(const b of books) counts.set(b.root,(counts.get(b.root)||0)+1);
+  for(const b of books) if(!b.single)counts.set(b.root,(counts.get(b.root)||0)+1);
   for(const b of books){
+    delete b.fallback;
     const mixed=counts.get(b.root)>1;
     const directoryFile=join(b.root,'media.json');
     const typedFile=join(b.root,b.kind+'.media.json');

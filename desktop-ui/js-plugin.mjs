@@ -1,4 +1,5 @@
-import {bindComicTaps,positions,putPosition,pluginProgress,pluginResume} from './reading.mjs';
+import {scriptAdapter} from './builtin-plugins.mjs';
+import {positions,putPosition,pluginProgress,pluginResume} from './plugin-progress.mjs';
 // API 2 and 3. The package never runs in this realm. Its only outputs are UI data
 // and a small JSON record scoped to the selected folder and installed ID.
 export const accessLabels = {
@@ -53,42 +54,9 @@ export function checkScript(source) {
 }
 
 const storageKey = id => 'rustsync-js-v2:' + id;
-const coversKey='rustsync.ink.covers.1';
-const coverKey=(repoId,file)=>JSON.stringify([repoId,file.path,file.contentHash]);
-function inkCovers(){
-  const entries=JSON.parse(localStorage.getItem(coversKey)||'[]');
-  return Array.isArray(entries)?entries:[];
-}
-export function cachedInkCover(repoId,file){
-  if(!file?.contentHash)return null;
-  try {
-    const key=coverKey(repoId,file);
-    const encoded=inkCovers().find(entry=>entry.key===key)?.jpeg;
-    if(encoded)return new Blob([Uint8Array.from(atob(encoded),ch=>ch.charCodeAt(0))],{type:'image/jpeg'});
-  } catch {}
-  return null;
-}
-// The shelf itself never opens an archive. Reuse the reader's active grant
-// and request only a host-generated JPEG of the first naturally sorted page.
-async function cacheInkCover(invoke,repoId,file,opened,isCurrent){
-  try {
-    const key=coverKey(repoId,file);
-    if(!file.contentHash||!opened.entries.length||inkCovers().some(entry=>entry.key===key))return;
-    const order=new Intl.Collator('zh-CN',{numeric:true});
-    const index=opened.entries.reduce((best,item,i,all)=>order.compare(item.name,all[best].name)<0?i:best,0);
-    const bytes=new Uint8Array(await invoke('plugin_read',{token:opened.token,request:{kind:'page',index,thumbnail:true}}));
-    if(!isCurrent()||bytes.length>256*1024||bytes[0]!==255||bytes[1]!==216||bytes[2]!==255)return;
-    let binary='';
-    for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
-    const entries=inkCovers().filter(entry=>entry.key!==key);
-    entries.unshift({key,jpeg:btoa(binary)});
-    while(entries.length>12||JSON.stringify(entries).length>1024*1024)entries.pop();
-    localStorage.setItem(coversKey,JSON.stringify(entries));
-  } catch {} // Thumbnail failures must not interrupt reading.
-}
 export function forgetScript(id) {
   try { localStorage.removeItem(storageKey(id)); } catch {}
-  if(id==='example.ink-reader')try{localStorage.removeItem(coversKey);}catch{}
+  scriptAdapter(id)?.forget();
 }
 
 const allowed = new Set(('display flex flexDirection flexWrap alignItems justifyContent gap gridTemplateColumns '+
@@ -167,10 +135,9 @@ export async function readChunk(invoke,grant,access,query) {
 
 export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,singleWork=false}) {
   const doc = body.ownerDocument;
-  // Only the built-in reader receives a work explicitly opened from the shelf.
-  // Third-party scripts still require the normal file picker and confirmation.
-  const direct=singleWork && app.builtin && app.id==='example.ink-reader' &&
-    app.api_version===3 && app.access==='comic' && typeof app.authorize==='function';
+  // Never bypass the picker or attach host hooks for user-installed scripts.
+  const adapter=app.builtin ? scriptAdapter(app.id) : null;
+  const direct=singleWork && adapter?.acceptsSelection?.(app) && typeof app.authorize==='function';
   const bar=doc.createElement('div'), folder=doc.createElement('select'), stage=doc.createElement('div');
   bar.className='plugin-config js-tools';
   stage.className='js-stage';
@@ -179,22 +146,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,
   folder.setAttribute('aria-label','选择目录或文件');
   if(!direct) {bar.append(pick,folder);body.append(bar,stage);}
   let worker, revision=0, urls=[], groups, touch, currentRepo, grant, player;
-  const ink=app.builtin && app.id==='example.ink-reader';
-  let menuHidden=true, readingPages=false;
-  if(ink){
-    bindComicTaps(stage,zone=>{
-      if(zone==='menu'){
-        menuHidden=!menuHidden;
-        stage.classList.toggle('immersive',menuHidden);
-      }else worker?.dispatch({type:'action',id:zone});
-    },()=>readingPages);
-    stage.addEventListener('keydown',e=>{
-      if(e.key==='Escape' && readingPages){
-        menuHidden=false;
-        stage.classList.remove('immersive');
-      }
-    });
-  }
+  const view=adapter?.mount(stage,event=>worker?.dispatch(event));
   const access=app.api_version===3?app.access:'images';
   const sharing=doc.createElement('input');
   sharing.type='checkbox';
@@ -219,8 +171,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,
     stage.replaceChildren();
   }
   function stop() {
-    readingPages=false;
-    stage.classList?.remove('immersive');
+    view?.reset();
     worker?.dispose(); worker=null;
     if (player) {player.pause();player.removeAttribute('src');player.load();player=null;}
     if (grant) {void closeGrant(grant);grant=null;}
@@ -279,7 +230,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,
     if (JSON.stringify(context).length > 2000000) return error('目录过大，请选择较小的文件夹。');
     if(direct&&file&&shareProgress){
       const opened=grant;
-      void cacheInkCover(invoke,repo.backendId,file,opened,()=>grant===opened);
+      void adapter.cacheCover?.(invoke,repo.backendId,file,opened,()=>grant===opened);
     }
     stage.textContent='正在启动插件…';
     const dispatch=e=>worker?.dispatch(e);
@@ -302,6 +253,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,
       clear();
       const ticket=revision;
       const queue=[];
+      const loaded=new Set();
       let originals=0;
       const tree=drawTree(doc,frame.ui,dispatch,(node,index,thumb)=>{
         if (!['images','comic','gallery'].includes(access)||!Number.isInteger(index)||!items[index]||queue.length>=30||(!thumb && ++originals>2)) {
@@ -316,6 +268,8 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,
             const url=URL.createObjectURL(bytes instanceof Blob ? bytes : new Blob([bytes],{type:thumb||access==='gallery'?'image/jpeg':item.previewType||''}));
             urls.push(url);
             node.src=url;
+            loaded.add(index);
+            commit();
           } catch (e) {
             if (ticket===revision) {
               node.alt=item.availability==='local'||grant?'无法读取图片，请检查格式或文件大小。':'暂时无法预览，请先下载原件。';
@@ -329,33 +283,36 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,
           if(ticket===revision) dispatch(event);
         }).catch(e=>{if(ticket===revision) error(e);});
       }
-      if(ink){
-        // Ink's third row is either the page spread or the thumbnail grid.
-        readingPages=frame.ui.children?.[2]?.children?.[0]?.tag==='img';
-        if(readingPages && tree.children?.[2])tree.children[2].className='ink-pages';
-        stage.classList?.toggle('immersive',readingPages && menuHidden);
-      }
+      view?.paint(frame.ui,tree);
       stage.append(tree);
       stage.scrollTop=0;
       stage.focus({preventScroll:true});
-      if(shareProgress&&frame.progress){
-        const mark=pluginProgress({file,items},frame.progress);
-        if(mark)try{putPosition(localStorage,repo.backendId,mark);}
-        catch{message('无法保存共享进度',true);}
-      }
-      if (frame.save !== undefined) {
-        if (JSON.stringify(frame.save).length>8192) throw Error('插件保存记录超过 8 KiB。');
-        // Other reader windows may have saved different works since launch.
-        const records=loadRecords();
-        delete records[scope];
-        records[scope]=frame.save;
-        if(app.builtin&&app.id==='example.ink-reader'&&frame.save?.name&&context.settings.remember!==false){
-          const source=file||items.find(f=>f.name===frame.save.name);
-          if(source)records[scope]={...frame.save,readAt:Date.now(),revision:source.contentHash};
+      const progressIndex=Number.isInteger(frame.progress?.index)?frame.progress.index:null;
+      const savedIndex=frame.save?.name==null?null:items.findIndex(item=>item.name===frame.save.name);
+      const needsImage=access==='images'||access==='comic'||access==='gallery';
+      const hasQueuedImages=queue.length>0;
+      let committed=false;
+      function commit(){
+        if(committed||ticket!==revision)return;
+        const targetIndex=progressIndex??(savedIndex>=0?savedIndex:null);
+        if(needsImage&&hasQueuedImages&&(targetIndex==null||!loaded.has(targetIndex)))return;
+        committed=true;
+        if(shareProgress&&frame.progress){
+          const mark=pluginProgress({file,items},frame.progress);
+          if(mark)try{putPosition(localStorage,repo.backendId,mark);}
+          catch{message('无法保存共享进度',true);}
         }
-        while (Object.keys(records).length>100 || JSON.stringify(records).length>131072) delete records[Object.keys(records)[0]];
-        try {localStorage.setItem(key,JSON.stringify(records));} catch {message('本机存储不可用，无法保存进度。',true);}
+        if (frame.save !== undefined) {
+          if (JSON.stringify(frame.save).length>8192) throw Error('插件保存记录超过 8 KiB。');
+          // Other reader windows may have saved different works since launch.
+          const records=loadRecords();
+          delete records[scope];
+          records[scope]=adapter?.record(frame.save,context.settings,file,items) ?? frame.save;
+          while (Object.keys(records).length>100 || JSON.stringify(records).length>131072) delete records[Object.keys(records)[0]];
+          try {localStorage.setItem(key,JSON.stringify(records));} catch {message('本机存储不可用，无法保存进度。',true);}
+        }
       }
+      if(!queue.length)commit();
       async function pump() {while (queue.length && ticket===revision) await queue.shift()();}
       void pump(); void pump(); void pump();
     }
@@ -387,7 +344,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,
         groups=[];
         stop();
         openButton.hidden=true;
-        message('请返回书架，选择一个可用的本机漫画包或图片目录。',true);
+        message('请选择一个可用的本机文件或目录。',true);
         return;
       }
       start(true);

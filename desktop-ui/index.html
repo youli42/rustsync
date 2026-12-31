@@ -9,7 +9,6 @@
   <link rel="stylesheet" href="notifications.css">
   <link rel="stylesheet" href="review.css">
   <link rel="stylesheet" href="plugins.css">
-  <link rel="stylesheet" href="library.css">
   <script defer src="assets/qrcode.js"></script>
   <script defer src="assets/diff.min.js"></script>
   <script defer src="assets/lucide.min.js"></script>
@@ -110,7 +109,6 @@
       <div id="pluginShortcuts" hidden></div>
       <!-- 底部设置入口 -->
       <div class="p-2 border-t border-slate-200/80 dark:border-slate-800">
-        <button id="shelfNav" class="plugin-nav" hidden><i data-lucide="library"></i>媒体库</button>
         <button
           id="settingsNavBtn"
           data-on-click="openAppSettings()"
@@ -843,7 +841,7 @@
 
   <dialog id="pluginDialog" aria-labelledby="pluginTitle">
     <header>
-      <button id="libraryMenu" hidden aria-label="媒体库导航" aria-controls="libraryNavigation" aria-expanded="false"><i data-lucide="panel-left"></i></button>
+      <button id="pluginPageMenu" hidden aria-label="页面导航" aria-expanded="false"><i data-lucide="panel-left"></i></button>
       <button id="pluginBack" hidden aria-label="返回插件管理">‹ 返回</button>
       <h2 id="pluginTitle">插件管理</h2>
       <button id="pluginRefresh" hidden>刷新</button>

@@ -62,7 +62,7 @@ async fn authorize(App(server): App<Arc<Server>>, req: Request, next: Next) -> H
     next.run(req).await
 }
 
-static UI: include_dir::Dir<'_> = include_dir::include_dir!("$CARGO_MANIFEST_DIR/desktop-ui");
+static UI: include_dir::Dir<'_> = include_dir::include_dir!("$OUT_DIR/web-ui");
 async fn asset(uri: axum::http::Uri) -> Http {
     let path = match uri.path() {
         "/" => "index.html",

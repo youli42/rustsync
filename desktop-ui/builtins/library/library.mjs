@@ -23,6 +23,16 @@ export function homeShelves(books,marks){
   ];
 }
 
+// Index membership must not depend on downloads or the current reader settings.
+export function archiveBlock(book,reader,formats){
+  const first=book.pages[0];
+  if(!first?.archive)return '';
+  if(first.file.availability!=='local')return '请先下载漫画包';
+  if(!reader)return '请先启用墨页漫画阅读器';
+  if(!formats.includes(first.file.ext))return '请在漫画阅读设置中启用 '+first.file.ext.toUpperCase();
+  return '';
+}
+
 // Keep format-specific units separate. Ink reports a member name, not a page count.
 export function readingState(book,mark){
   const pages=book.pages;

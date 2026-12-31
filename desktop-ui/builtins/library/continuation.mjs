@@ -66,7 +66,7 @@ export function continuationPanel({book,mark,repo,otherRepos,invoke,el,btn,row,c
       panel.append(row(el('strong',options.find(r=>r.id===bound)?.name||'个人仓库不可用'),btn('关闭续读',()=>stop())));
     }
     if(!options.length){
-      panel.append(row(el('small','需要另一个仅自己使用的同步仓库'),btn('添加仓库',addRepo)));
+      panel.append(row(el('small','需要另一个已启用媒体库、仅自己使用的同步仓库'),btn('添加仓库',addRepo)));
       return;
     }
     const targetFor=id=>otherRepos().find(r=>r.id===id&&r.id!==repo.backendId);
@@ -81,7 +81,7 @@ export function continuationPanel({book,mark,repo,otherRepos,invoke,el,btn,row,c
       try{
         const device=readerDevice(localStorage),work=book.shared.id;
         const devices=new Set([device,...deviceKeys(target,work)]);
-        const args={id,work};
+        const args={sourceId:repo.backendId,id,work};
         for(const key of devices){
           if(ticket!==request||!panel.isConnected||!history.open)return;
           try{

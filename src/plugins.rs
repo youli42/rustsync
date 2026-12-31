@@ -1,4 +1,6 @@
 //! Persisted package metadata. Only the isolated frontend runtime evaluates JavaScript.
+#[cfg(feature = "media-library")]
+pub mod library;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,6 +124,12 @@ impl Field {
 }
 impl Manifest {
     pub fn validate(&self) -> Result<()> {
+        self.validate_source(false)
+    }
+
+    fn validate_source(&self, bundled: bool) -> Result<()> {
+        // Only compiled-in pages may use the host UI. Installed files never supply a module URL.
+        let page = bundled && self.api_version == 4 && self.id.starts_with("org.rustsync.");
         ensure!(
             self.settings.len() <= 32
                 && self.settings.iter().all(|(k, f)| !k.is_empty()
@@ -152,6 +160,7 @@ impl Manifest {
             );
         }
         match (self.api_version, &self.javascript) {
+            (4, None) if page => ensure!(self.views.is_empty(), "内置页面不能声明普通视图"),
             (1, None) => ensure!(
                 (1..=8).contains(&self.views.len()),
                 "每个插件需提供 1–8 个视图"
@@ -165,7 +174,7 @@ impl Manifest {
         ensure!(
             self.id.len() <= 96
                 && self.id.contains('.')
-                && !self.id.starts_with("org.rustsync.")
+                && (page || !self.id.starts_with("org.rustsync."))
                 && self.id.split('.').all(|part| !part.is_empty()
                     && part
                         .bytes()
@@ -239,8 +248,13 @@ pub fn bundled() -> &'static [Manifest] {
         .unwrap();
         reader.javascript = Some(source.replace("\r\n", "\n"));
         apps.push(reader);
+        #[cfg(feature = "media-library")]
+        apps.push(
+            serde_json::from_str(include_str!("../desktop-ui/builtins/library/manifest.json"))
+                .unwrap(),
+        );
         for app in &apps {
-            app.validate().expect("invalid bundled plugin");
+            app.validate_source(true).expect("invalid bundled plugin");
         }
         apps
     });
@@ -463,6 +477,47 @@ impl Registry {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(not(feature = "media-library"))]
+    #[test]
+    fn without_library_only_ink_is_available_for_comics() -> Result<()> {
+        let mut registry = Registry::default();
+        assert!(registry.manifest("org.rustsync.library").is_none());
+        let toggle = |id: &str| Request::Toggle {
+            plugin: id.into(),
+            enabled: true,
+        };
+        assert!(registry.apply(toggle("org.rustsync.library"), &[]).is_err());
+        registry.apply(toggle("example.ink-reader"), &[])?;
+        let reader = registry.manifest("example.ink-reader").unwrap();
+        assert!(reader.javascript.is_some());
+        registry.resolve(&reader.id, "A", &reader.version)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "media-library")]
+    #[test]
+    fn native_page_is_reserved_and_independent_from_the_reader() -> Result<()> {
+        let mut registry = Registry::default();
+        let id = "org.rustsync.library";
+        let manifest = registry.manifest(id).unwrap().clone();
+        assert!(manifest.validate().is_err());
+        assert!(registry.apply(Request::Install { manifest }, &[]).is_err());
+        registry.apply(
+            Request::Set {
+                plugin: id.into(),
+                repo: Some("A".into()),
+                enabled: Some(true),
+                values: None,
+            },
+            &[],
+        )?;
+        let registry: Registry = serde_json::from_value(serde_json::to_value(registry)?)?;
+        assert!(registry.effective(id, "A"));
+        assert!(!registry.effective(id, "B"));
+        assert!(!registry.effective("example.ink-reader", "A"));
+        Ok(())
+    }
+
     #[test]
     fn scoped_options_survive_restart() -> Result<()> {
         let mut r = Registry::default();

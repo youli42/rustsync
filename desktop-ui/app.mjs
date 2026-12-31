@@ -2135,6 +2135,17 @@ function openFileHistory(id, compare = false) {
 
 const servicePanels = [webdavPanel({ byId, document, navigator, notices, toasts, copySetting }), sftpPanel({byId, notices})];
 const plugins = pluginManager({
+  async downloadFile(repo,file) {
+    const current=()=>findItemAcrossRepos(file.id);
+    const found=current();
+    if(!found || found.repo.backendId!==repo.backendId || found.item.contentHash!==file.contentHash)
+      throw Error('文件已变化，请刷新列表');
+    if(found.repo.paused)throw Error('请先恢复仓库同步');
+    if(found.item.availability!=='local')await enqueueDownloads([found]);
+    if(current()?.item.availability==='local')return true;
+    if(state.activeDownloads[file.id])return false;
+    throw Error('暂时无法下载，请检查文件副本和传输记录');
+  },
   async createFolder(id,directory,name) {
     await invoke('create_repo_directory',{id,directory,name});
     await loadFolders();
@@ -3013,7 +3024,11 @@ byId('stopActivePeer').addEventListener('click', () => {
 });
 
 const actions = {
-  openMediaFolder(id){const found=findItemAcrossRepos(id);if(found)plugins.showLibrary(found.item.path,found.repo.id);},
+  pluginFolderActions:plugins.folderActions,
+  openPluginFolder(plugin,id){
+    const found=findItemAcrossRepos(id);
+    if(found?.item.type==='folder')return plugins.openFolder(plugin,found.repo,found.item);
+  },
   showTransfers, connectionSettings, manageNetwork, retryStatus, startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, openFileHistory, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
   openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, toggleSyncPause, removePending, askForgetPeer, askDeleteRepository,
   cancelDownload, stopFolderDownloads,

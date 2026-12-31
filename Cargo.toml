@@ -8,6 +8,10 @@ rust-version = "1.91"
 members = ["src-tauri"]
 default-members = ["."]
 
+[features]
+default = ["media-library"]
+media-library = []
+
 [dependencies]
 anyhow = "1"
 postcard = { version = "1", default-features = false, features = ["alloc"] }

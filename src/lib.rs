@@ -41,9 +41,10 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use catalog::{Catalog, Share};
-pub use folder::resources::ReadingPosition;
 pub use folder::{FolderReplica, SyncMode};
 use iroh::EndpointId;
+#[cfg(feature = "media-library")]
+pub use plugins::library::ReadingPosition;
 pub use presence::mesh::{NetworkRoute, NetworkStatus};
 pub use presence::{SharedConnection, SharedConnectionEvent};
 use serde::Serialize;

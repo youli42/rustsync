@@ -2,18 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
-import {readChunk,parseScript,drawTree,checkScript,launchScript,cachedInkCover} from '../desktop-ui/js-plugin.mjs';
+import {pathToFileURL} from 'node:url';
+import {readChunk,parseScript,drawTree,checkScript,launchScript} from '../desktop-ui/js-plugin.mjs';
+import {cachedInkCover} from '../desktop-ui/builtins/ink-reader.mjs';
 import {pluginManager} from '../desktop-ui/plugins.mjs';
 
 const bundle = readFileSync(new URL('../desktop-ui/assets/plugin-worker.js',import.meta.url),'utf8');
 const source = readFileSync(new URL('../examples/ink-reader.js',import.meta.url),'utf8');
 
 // Run the shipping browser bundle, including QuickJS WASM, with no Node globals.
-function worker() {
+function worker(engine=bundle) {
   let response;
   const self={postMessage:data=>{response=structuredClone(data);},location:{href:'https://localhost/assets/plugin-worker.js'}};
   Object.assign(self,{self,location:self.location,importScripts(){},performance,TextDecoder,TextEncoder,atob,console,crypto:globalThis.crypto,setTimeout,clearTimeout});
-  runInNewContext(bundle,self,{codeGeneration:{strings:false,wasm:true}});
+  runInNewContext(engine,self,{codeGeneration:{strings:false,wasm:true}});
   return async data=>{
     response=null;
     await self.onmessage({data});
@@ -353,7 +355,7 @@ test('画廊同步后更新子目录，超大原图保留缩略图，仓库移�
   assert.match(byId('pluginNotice').textContent,/移除/);
 });
 
-import {shelfBooks} from '../desktop-ui/shelf.mjs';
+import {shelfBooks} from '../desktop-ui/builtins/library/shelf.mjs';
 
 function shelfFiles(...paths) {
   return paths.map(path=>({path,type:'file',name:path.split('/').at(-1),ext:path.split('.').at(-1),availability:'local'}));
@@ -380,19 +382,43 @@ test('书架仅关联同目录唯一同名插图，不把歧义图片藏起来',
   assert.ok(!books.find(b=>b.path==='独立.txt').cover);
 });
 
-test('仅将墨页已启用格式的本机漫画压缩包列入书架',()=>{
-  const files=shelfFiles('书.cbz','书.cbr','备份.zip','照片.rar');
-  files[1].availability='cloud';
-  assert.equal(shelfBooks(files).length,0);
-  assert.deepEqual(shelfBooks(files,['cbz','cbr','zip','rar']).map(b=>b.path),['书.cbz']);
+import {queryShelf} from '../desktop-ui/builtins/library/library-index.mjs';
+
+test('图片全部用作插图后可以重复筛选并再次显示',()=>{
+  const file=shelfFiles('插图.png')[0];
+  const pic={kind:'图片',path:'',title:'相册',meta:{},cover:file,pages:[{file,arts:[]}]};
+  const text={kind:'小说',path:'书',title:'书',meta:{},pages:[{file:shelfFiles('书/1.txt')[0],arts:[file]}]};
+  const marks=new Map([[pic,{}],[text,{}]]);
+  const list=show=>queryShelf([pic,text],marks,{folder:'',tags:'',search:'',show},'图片');
+  assert.deepEqual(list(false),[]);
+  assert.deepEqual(list(false),[]);
+  assert.deepEqual(list(true),[pic]);
+  assert.equal(pic.cover,file);
+  pic.cover=null;pic.meta.coverHidden=true;
+  list(true);
+  assert.equal(pic.cover,null);
 });
 
-import {identify,matchBook,rule,safe,providers} from '../desktop-ui/media.mjs';
+import {archiveBlock} from '../desktop-ui/builtins/library/library.mjs';
+
+test('漫画包独立入库，阅读前检查本机原件、阅读器和格式开关',()=>{
+  const files=shelfFiles('书.cbz','书.cbr','备份.zip','照片.rar');
+  files[1].availability='cloud';
+  const books=shelfBooks(files);
+  assert.deepEqual(books.map(b=>b.path).sort(),['书.cbr','书.cbz']);
+  const local=books.find(b=>b.path==='书.cbz'), cloud=books.find(b=>b.path==='书.cbr');
+  assert.match(archiveBlock(cloud,{},['cbr']),/下载/);
+  assert.match(archiveBlock(local,null,[]),/启用墨页/);
+  assert.match(archiveBlock(local,{},[]),/CBZ/);
+  assert.equal(archiveBlock(local,{},['cbz']),'');
+});
+
+import {identify,matchBook,rule,safe,providers} from '../desktop-ui/builtins/library/media.mjs';
 
 test('媒体目录按路径分层覆盖，年份相册不并入漫画，排除项不出现',()=>{
   const files=shelfFiles('旅行/2025/01.jpg','库/02/01.jpg','库/不显示/01.jpg','库/相册/02/01.jpg');
   const rules={'库':'漫画','库/不显示':'排除','库/相册':'相册'};
-  const books=shelfBooks(files,[],rules);
+  const books=shelfBooks(files,rules);
   assert.equal(rule('库/相册/02',rules),'相册');
   assert.equal(books.length,3);
   assert.equal(books.find(b=>b.path==='旅行/2025').kind,'图片');
@@ -418,7 +444,7 @@ test('章节搜索叠加目录、状态、共享及私密标签；合集在新�
 });
 
 test('同名异构文件的资料隔离且不接受外链或越界路径',()=>{
-  const books=shelfBooks(shelfFiles('书/海风.txt','书/海风.cbz'),['cbz']);
+  const books=shelfBooks(shelfFiles('书/海风.txt','书/海风.cbz'));
   identify(books,new Map());
   assert.deepEqual(books.map(b=>b.side).sort(),['书/海风.cbz.media.json','书/海风.txt.media.json']);
   for(const path of ['../a','/a','x/../b','https://example.invalid','C:\\a','x//y'])assert.ok(!safe(path));
@@ -426,7 +452,7 @@ test('同名异构文件的资料隔离且不接受外链或越界路径',()=>{
   assert.equal(providers.length,0);
 });
 
-import {loadInk,writeInk,inkPosition,exportPosition,resolvePosition} from '../desktop-ui/reading.mjs';
+import {loadInk,writeInk,inkPosition,exportPosition,resolvePosition} from '../desktop-ui/builtins/library/reading.mjs';
 
 test('Ink and shelf share the newest page in one repository without losing layout',()=>{
   let value=JSON.stringify({'["r","卷"]':{rtl:true,name:'1.jpg'}});
@@ -456,9 +482,9 @@ test('personal positions survive a move and reject ambiguous IDs and mismatched 
   assert.throws(()=>exportPosition(book,mark,'device'));
 });
 
-test('原生端只保留媒体库入口，Web 端与用户安装的同 ID 脚本仍可用',async()=>{
+test('原生端和 Web 均保留独立阅读器，用户安装的同 ID 脚本仍可用',async()=>{
   const reader=parseScript(source);
-  for(const [native,custom,expected] of [[true,false,[]],[false,false,[reader.name]],[true,true,['自定义阅读器']]]){
+  for(const [native,custom,expected] of [[true,false,[reader.name]],[false,false,[reader.name]],[true,true,['自定义阅读器']]]){
     const nodes=new Map();
     const doc={createElement:()=>({
       children:[],addEventListener(){},replaceChildren(...items){this.children=items;}
@@ -470,6 +496,326 @@ test('原生端只保留媒体库入口，Web 端与用户安装的同 ID 脚本
         registry:{installed,enabled_builtins:[reader.id],disabled:[]}})});
     await manager.refresh();
     assert.deepEqual(byId('pluginShortcuts').children.map(n=>n.textContent),expected);
-    if(native)assert.equal(byId('shelfNav').hidden,false);
+    assert.deepEqual(manager.folderActions({backendId:'A'}),[]);
   }
+});
+
+const library=JSON.parse(readFileSync(new URL('../desktop-ui/builtins/library/manifest.json',import.meta.url),'utf8'));
+
+function nativeHost(t){
+  const oldWindow=globalThis.window,oldStorage=globalThis.localStorage;
+  t.after(()=>{globalThis.window=oldWindow;globalThis.localStorage=oldStorage;});
+  const storage=new Map(),nodes=new Map();
+  globalThis.window=new EventTarget();
+  globalThis.localStorage={getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)};
+  const doc={defaultView:{matchMedia:()=>new EventTarget()},createElement:tag=>({
+    tag,ownerDocument:doc,dataset:{},events:{},children:[],value:'',style:{},focus(){},
+    classList:{toggle(){},add(){},remove(){}},setAttribute(k,v){this[k]=v;},
+    append(...items){
+      this.children.push(...items);
+      if(tag==='select')for(const option of items)if(!this.value||option.selected)this.value=option.value;
+    },
+    replaceChildren(...items){this.children=items;},remove(){this.removed=true;},
+    addEventListener(k,fn){this.events[k]=fn;},removeEventListener(k){delete this.events[k];},
+    showModal(){this.open=true;},close(){this.open=false;this.events.close();},
+    closest:()=>byId('pluginDialog'),querySelector(){},
+  })};
+  doc.head=doc.createElement('head');
+  const byId=id=>{if(!nodes.has(id))nodes.set(id,doc.createElement('div'));return nodes.get(id);};
+  return {doc,byId,storage};
+}
+
+test('图片读取失败时不保存墨页进度',async t=>{
+  const {doc,byId,storage}=nativeHost(t);
+  const oldWorker=globalThis.Worker;
+  t.after(()=>{globalThis.Worker=oldWorker;});
+  globalThis.Worker=class {
+    postMessage(){
+      this.onmessage({data:{frame:{ui:{tag:'div',children:[{tag:'img',file:1,title:'2.png'}]},
+        progress:{index:1},save:{name:'2.png'}}}});
+    }
+    terminate(){}
+  };
+  const files=['1.png','2.png'].map((name,i)=>({type:'file',path:'书/'+name,name,ext:'png',
+    previewType:'image/png',availability:'local',contentHash:'hash'+i,size:123}));
+  const repo={id:'one',backendId:'A',name:'作品',files};
+  const app={...parseScript(source),builtin:true,authorize:async()=>({formats:['图片目录'],remember:true})};
+  const stop=launchScript({app,body:byId('pluginBody'),pick:Object.assign(doc.createElement('select'),{value:'one'}),
+    singleWork:true,repos:()=>[repo],files:items=>items,invoke:async cmd=>{
+      if(cmd==='preview_file')throw Error('读取失败');
+      throw Error(cmd);
+    },message:()=>{}});
+  await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(storage.get('rustsync.progress.1."A"'),undefined);
+  assert.equal(storage.get('rustsync-js-v2:example.ink-reader'),undefined);
+  stop();
+});
+
+test('媒体库按仓库挂载，停用后撤销入口与样式并保留个人资料',async t=>{
+  const {doc,byId,storage}=nativeHost(t);
+  const scanned=[];
+  const a={id:'one',backendId:'A',name:'甲',files:[{type:'folder',path:'书'},...shelfFiles('书/故事.cbz')]};
+  const b={id:'two',backendId:'B',name:'乙',files:[]};
+  a.files[1].availability='cloud';
+  const downloads=[];
+  const state={repos:[a,b],activeRepoId:a.id};
+  const registry={installed:{},enabled_builtins:[],disabled:[],overrides:{B:{[library.id]:{enabled:false}}}};
+  const manager=pluginManager({native:true,document:doc,byId,state,panels:[],closeDrawers(){},
+    files:items=>{scanned.push(items);return items;},
+    downloadFile:async(repo,file)=>{downloads.push([repo.id,file.path]);return false;},
+    invoke:async(cmd,{request})=>{
+      assert.equal(cmd,'plugin_manager');
+      if(request.action==='set'){
+        assert.equal(request.plugin,library.id);
+        registry.enabled_builtins=request.enabled?[library.id]:[];
+        return {patch:{enabled_builtins:registry.enabled_builtins}};
+      }
+      return {bundled:[library],registry,services:[],warnings:[]};
+    }});
+  await manager.open();
+  const toggle=()=>byId('pluginBody').children.find(n=>n.className==='plugin-card').children[0].children[2].events.click();
+  const side=byId('pluginShortcuts'),dialog=byId('pluginDialog');
+  assert.equal(side.hidden,true);
+  assert.deepEqual(manager.folderActions(a),[]);
+  await toggle();
+  assert.deepEqual(side.children.map(n=>n.textContent),['媒体库']);
+  assert.deepEqual(manager.folderActions(a).map(a=>a.label),['作为媒体库浏览']);
+  assert.deepEqual(manager.folderActions(b),[]);
+  assert.deepEqual(scanned,[]);
+  dialog.close();
+  await manager.openFolder(library.id,a,a.files[0]);
+  assert.equal(dialog.dataset.page,'extension');
+  assert.equal(byId('pluginNotice').textContent,'');
+  assert.equal(byId('pluginPageMenu').hidden,false);
+  assert.deepEqual(scanned,[a.files]);
+  const key='rustsync.shelf.1."A".library';
+  assert.equal(JSON.parse(storage.get(key)).query.folder,'书');
+  function find(node,predicate){
+    if(predicate(node))return node;
+    for(const child of node.children||[]){
+      const found=find(child,predicate);
+      if(found)return found;
+    }
+  }
+  const body=byId('pluginBody');
+  await find(body,n=>n.className==='poster-play').events.click();
+  assert.deepEqual(downloads,[]);
+  const button=find(body,n=>n.textContent==='下载到本机');
+  button.isConnected=true;
+  await button.events.click();
+  assert.deepEqual(downloads,[[a.id,'书/故事.cbz']]);
+  assert.ok(find(body,n=>n.textContent==='已加入下载队列，完成后请刷新列表'));
+  dialog.close();
+  assert.equal(doc.head.children[0].removed,true);
+  assert.equal(byId('pluginPageMenu').hidden,true);
+  await side.children[0].events.click();
+  assert.equal(dialog.dataset.page,'extension');
+  assert.deepEqual(scanned,[a.files,a.files]);
+  dialog.close();
+  const before=[...storage];
+  await manager.open();
+  await toggle();
+  dialog.close();
+  await manager.openFolder(library.id,a,a.files[0]);
+  assert.equal(side.hidden,true);
+  assert.deepEqual(manager.folderActions(a),[]);
+  assert.equal(dialog.open,false);
+  assert.deepEqual([...storage],before);
+});
+
+test('Web 和同名本地插件不能激活原生页面',async()=>{
+  for(const native of [false,true]){
+    const doc={createElement:()=>({addEventListener(){},replaceChildren(...items){this.children=items;}})};
+    const nodes=new Map();
+    const byId=id=>{if(!nodes.has(id))nodes.set(id,doc.createElement());return nodes.get(id);};
+    const installed=native?{[library.id]:{...parseScript(source),id:library.id,name:'本地脚本'}}:{};
+    const manager=pluginManager({native,document:doc,byId,state:{repos:[]},panels:[],
+      invoke:async()=>({bundled:[library],services:[],warnings:[],
+        registry:{installed,enabled_builtins:[library.id],disabled:[]}})});
+    await manager.refresh();
+    assert.deepEqual(manager.folderActions({backendId:'A'}),[]);
+    assert.deepEqual(byId('pluginShortcuts').children.map(n=>n.textContent),native?['本地脚本']:[]);
+  }
+});
+
+test('目录资料只在多部目录作品共用路径时分流，保留已存在的分类资料',()=>{
+  for(const archive of [null,'cloud','local',null]){
+    const files=shelfFiles('书/第1章.txt','书/media.json','书/说明.txt');
+    if(archive)files.push({...shelfFiles('书/附录.cbz')[0],availability:archive});
+    for(const typed of [false,true]){
+      const index=new Map(files.map(f=>[f.path,f]));
+      if(typed)index.set('书/小说.media.json',{});
+      const books=shelfBooks(files);
+      identify(books,index);
+      const novel=books.find(b=>b.path==='书');
+      assert.equal(novel.side,typed?'书/小说.media.json':'书/media.json');
+      assert.equal(novel.fallback,undefined);
+      if(archive)assert.equal(books.find(b=>b.kind==='漫画').side,'书/附录.cbz.media.json');
+    }
+  }
+  const files=shelfFiles('书/第1章.txt','书/照片.png','书/media.json');
+  const books=shelfBooks(files);
+  identify(books,new Map(files.map(f=>[f.path,f])));
+  assert.deepEqual(books.map(b=>b.side).sort(),['书/图片.media.json','书/小说.media.json'].sort());
+  assert.ok(books.every(b=>b.fallback==='书/media.json'));
+});
+
+test('切换墨页、下载或移除漫画包时读取原有无 type 的小说资料，不进行写入',async t=>{
+  const {doc,byId}=nativeHost(t);
+  const reader=parseScript(source);
+  const repo={id:'one',backendId:'A',name:'甲',files:[]};
+  const registry={installed:{},enabled_builtins:[],disabled:[],overrides:{}};
+  const calls=[];
+  const manager=pluginManager({native:true,document:doc,byId,state:{repos:[repo],activeRepoId:repo.id},
+    panels:[],closeDrawers(){},files:items=>items,
+    invoke:async(cmd,args)=>{
+      if(cmd==='plugin_manager')return {bundled:[library,reader],registry,services:[],warnings:[]};
+      calls.push([cmd,args]);
+      return {data:{schemaVersion:1,title:'已有小说'},version:'v1'};
+    }});
+  for(const archive of [null,'cloud','local',null])for(const enabled of [false,true]){
+    repo.files=shelfFiles('书/第1章.txt','书/media.json');
+    if(archive)repo.files.push({...shelfFiles('书/附录.cbz')[0],availability:archive});
+    registry.enabled_builtins=enabled?[library.id,reader.id]:[library.id];
+    await manager.open(library.id);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(calls.splice(0),[['media_record',{id:'A',path:'书/media.json'}]]);
+    assert.match(JSON.stringify(byId('pluginBody').children,(key,value)=>key==='ownerDocument'?undefined:value),/已有小说/);
+    byId('pluginDialog').close();
+  }
+});
+
+test('续读排队、关闭页面、异步读取期间撤销任一仓库权限都不会新写入，普通退出发送最后位置',async t=>{
+  const {doc,byId,storage}=nativeHost(t);
+  const repo={id:'one',backendId:'A',name:'作品',files:shelfFiles('书/第1章.txt','书/media.json')};
+  repo.files[0].contentHash='hash';
+  const personal={id:'two',backendId:'B',name:'个人',files:[]};
+  const work='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',prefix='rustsync.shelf.1."A".';
+  const key=prefix+JSON.stringify(['小说','书']);
+  storage.set(prefix+'auto.'+work,'B');
+  const registry={installed:{},enabled_builtins:[library.id],disabled:[],overrides:{}};
+  let unblock;
+  const calls=[];
+  const manager=pluginManager({native:true,document:doc,byId,state:{repos:[repo,personal],activeRepoId:repo.id},
+    panels:[],closeDrawers(){},files:items=>items,
+    invoke:async(cmd,args)=>{
+      if(cmd==='plugin_manager')return {bundled:[library],registry,services:[],warnings:[]};
+      if(cmd==='media_record')return {data:{id:work},version:'meta'};
+      assert.equal(cmd,'reading_position');
+      assert.equal(args.sourceId,'A');
+      assert.equal(args.id,'B');
+      calls.push(args);
+      if(!args.update)await new Promise(resolve=>{unblock=resolve;});
+      return {version:'old'};
+    }});
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  const dialog=byId('pluginDialog');
+  for(const phase of ['queued','reading','closed','normal'])for(const id of ['A','B']){
+    calls.length=0;
+    registry.overrides={};
+    storage.set(key,JSON.stringify({time:123,path:'书/第1章.txt',hash:'hash',page:7}));
+    await manager.open(library.id);
+    await tick();
+    assert.deepEqual(calls,[]);
+    if(phase==='reading')await new Promise(resolve=>setTimeout(resolve,810));
+    if(phase==='closed'||phase==='normal'){dialog.close();await tick();}
+    if(phase!=='normal'){
+      registry.overrides={[id]:{[library.id]:{enabled:false}}};
+      await manager.refresh();
+      if(dialog.open)dialog.close();
+      // Restoring access must not revive a request queued before revocation.
+      registry.overrides={};
+      await manager.refresh();
+    }
+    if(phase!=='queued'){
+      assert.equal(calls.length,1);
+      if(phase==='normal'&&id==='B')storage.set(key,JSON.stringify({time:456,page:9}));
+      unblock();
+    }
+    await tick();
+    assert.equal(calls.length,phase==='normal'?2:phase==='queued'?0:1);
+    if(phase==='normal'){
+      assert.equal(calls[1].update.page,7);
+      assert.equal(calls[1].expected,'old');
+    }
+    const latest=JSON.parse(storage.get(key));
+    if(phase==='normal'&&id==='B')assert.deepEqual(latest,{time:456,page:9});
+    else{
+      assert.equal(latest.time,123);
+      assert.equal(latest.sent,phase==='normal'?123:undefined);
+    }
+  }
+});
+
+import {builtinPage,pageCommands} from '../desktop-ui/builtin-pages.mjs';
+test('内置页面只能在授权仓库调用登记命令，不能管理其他插件或伪造续读来源',async()=>{
+  const entry=builtinPage({...library,builtin:true});
+  const calls=[];
+  let active=true;
+  const invoke=pageCommands(entry,'A',()=>active,id=>id==='B',async(name,args)=>calls.push([name,args]));
+  await invoke('media_record',{id:'A'});
+  await invoke('reading_position',{sourceId:'A',id:'B'});
+  for(const [cmd,args] of [
+    ['plugin_manager',{request:{action:'set',plugin:'other'}}],
+    ['plugin_open',{id:'A'}],['delete_repository',{id:'A'}],['media_record',{id:'B'}],
+    ['reading_position',{sourceId:'C',id:'B'}],['reading_position',{sourceId:'A',id:'C'}],
+    ['open_reading_window',{context:JSON.stringify({repo:{backendId:'B'}})}],
+  ])await assert.rejects(invoke(cmd,args));
+  active=false;
+  await assert.rejects(invoke('media_record',{id:'A'}));
+  assert.equal(calls.length,2);
+});
+
+test('独立墨页从已打包侧栏运行 QuickJS 并读取选中仓库图片',async t=>{
+  const {doc,byId}=nativeHost(t);
+  const old=globalThis.Worker;
+  t.after(()=>{globalThis.Worker=old;});
+  const base=process.env.RUSTSYNC_TEST_MINIMAL_UI
+    ?pathToFileURL(process.env.RUSTSYNC_TEST_MINIMAL_UI+'/'):new URL('../desktop-ui/',import.meta.url);
+  const {pluginManager}=await import(new URL('plugins.mjs',base));
+  const {builtinPage}=await import(new URL('builtin-pages.mjs',base));
+  if(process.env.RUSTSYNC_TEST_MINIMAL_UI)assert.equal(builtinPage({...library,builtin:true}),undefined);
+  globalThis.Worker=class {
+    constructor(url){
+      assert.equal(url.href,new URL('assets/plugin-worker.js',base).href);
+      this.handle=worker(readFileSync(url,'utf8'));
+    }
+    postMessage(m){this.handle(m).then(data=>this.onmessage({data}));}
+    terminate(){}
+  };
+  const app=parseScript(source),calls=[];
+  const repo={id:'one',backendId:'A',name:'甲',files:[{...shelfFiles('画集/1.png')[0],previewType:'image/png'}]};
+  const manager=pluginManager({native:true,document:doc,byId,state:{repos:[repo],activeRepoId:repo.id},
+    panels:[],closeDrawers(){},files:items=>items,invoke:async(cmd,args)=>{
+      if(cmd==='plugin_manager'){
+        if(args.request.action==='resolve')return {formats:['图片目录'],remember:false};
+        return {bundled:[app],services:[],warnings:[],registry:{installed:{},enabled_builtins:[app.id],disabled:[],overrides:{}}};
+      }
+      calls.push([cmd,args]);
+      return new Uint8Array([1]);
+    }});
+  await manager.refresh();
+  assert.deepEqual(manager.folderActions(repo),[]);
+  await byId('pluginShortcuts').children[0].events.click();
+  for(let i=0;i<150&&!calls.length;i++)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(byId('pluginNotice').textContent,'');
+  assert.deepEqual(calls,[['preview_file',{id:'A',path:'画集/1.png'}]]);
+  byId('pluginDialog').close();
+});
+
+test('页面获得的阅读器设置接口只可操作随包墨页及当前仓库',async()=>{
+  const entry=builtinPage({...library,builtin:true});
+  const repo={backendId:'A'},reader={...parseScript(source),builtin:true,enabled:true};
+  const requests=[];
+  const bridge=entry.bind({repo,active:()=>true,reader:()=>reader,
+    load:request=>requests.push(request),options:(script,r)=>[script.id,r?.backendId]});
+  assert.deepEqual(Object.keys(bridge).sort(),['invoke','reader']);
+  assert.deepEqual(bridge.reader.options(true),[reader.id,'A']);
+  bridge.reader.setEnabled(false,false);
+  bridge.reader.setEnabled(true,'B');
+  assert.deepEqual(requests,[
+    {action:'set',plugin:'example.ink-reader',repo:undefined,enabled:false},
+    {action:'set',plugin:'example.ink-reader',repo:'A',enabled:true},
+  ]);
+  assert.equal(entry.bind({repo,reader:()=>undefined}).reader,undefined);
 });

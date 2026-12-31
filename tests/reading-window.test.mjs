@@ -1,7 +1,7 @@
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
-import { minimalReadingContext, readingWindowLabel, openReadingWindow } from '../desktop-ui/reading.mjs';
+import { minimalReadingContext, readingWindowLabel, openReadingWindow } from '../desktop-ui/builtins/library/reading.mjs';
 
 test('reader window context is stable and scoped to one work', () => {
   const repo = {id:'repo-id', backendId:'repo-backend', name:'Library'};
@@ -25,22 +25,22 @@ test('reader window opener reports native creation failures for embedded fallbac
 });
 
 test('reader window keeps the existing novel marker and page command', async () => {
-  const source = await readFile(new URL('../desktop-ui/reading-window.mjs', import.meta.url), 'utf8');
+  const source = await readFile(new URL('../desktop-ui/builtins/library/reading-window.mjs', import.meta.url), 'utf8');
   assert.match(source, /book\.kind === '小说'/);
   assert.match(source, /invoke\('reading_page'/);
 });
 
-import { shelfBooks } from '../desktop-ui/library-index.mjs';
+import { shelfBooks } from '../desktop-ui/builtins/library/library-index.mjs';
 
 test('library retains matching covers and only treats generic archives in explicit comic folders as comics',()=>{
   const files=['A/10.jpg','A/2.png','A/cover.jpg','A.cbz','B.zip','C/1.webp','C/private.zip','D/book.zip','D/2.rar']
     .map(path=>({path,name:path.split('/').at(-1),ext:path.split('.').at(-1),type:'file',availability:'local'}));
   const rules={'C':'排除','D':'漫画'};
-  const books=shelfBooks(files,['cbz','zip','rar'],rules);
+  const books=shelfBooks(files,rules);
   assert.deepEqual(books.map(b=>b.path).sort(),['A','A.cbz','D/2.rar','D/book.zip']);
   assert.deepEqual(books.find(b=>b.path==='A').pages.map(p=>p.file.name),['2.png','10.jpg']);
   assert.equal(books.find(b=>b.path==='A.cbz').cover.name,'cover.jpg');
-  assert.deepEqual(shelfBooks(files,[],rules).map(b=>b.path),['A']);
+  assert.deepEqual(shelfBooks(files).map(b=>b.path).sort(),['A','A.cbz','C']);
 });
 
 test('reader windows require a selected work',async()=>{
@@ -50,7 +50,7 @@ test('reader windows require a selected work',async()=>{
   assert.equal(calls.length,0);
 });
 
-import { bindComicTaps } from '../desktop-ui/reading.mjs';
+import { bindComicTaps } from '../desktop-ui/builtins/library/reading.mjs';
 
 test('comic taps use viewport thirds, ignore controls, drags and cancelled gestures',()=>{
   const events={},actions=[];
@@ -70,4 +70,129 @@ test('comic taps use viewport thirds, ignore controls, drags and cancelled gestu
   enabled=false;
   tap(190);
   assert.deepEqual(actions,['left','left','menu','menu','right','right']);
+});
+
+test('阅读窗口上下文不接受页面提供的脚本或设置',()=>{
+  const context=minimalReadingContext({repo:{backendId:'A'},mode:'ink',book:{pages:[{file:{path:'a.cbz'}}]},
+    plugin:{id:'example.ink-reader',javascript:'untrusted',settings:{remember:true}}});
+  assert.equal(context.mode,'ink');
+  assert.equal(Object.hasOwn(context,'plugin'),false);
+});
+
+test('普通图片和墨页各自复用同仓库同作品的窗口',async()=>{
+  const labels=[], book={key:'test',pages:[{file:{path:'test/a.jpg'}}]};
+  for(const [backendId,mode] of [['A','book'],['A','ink'],['A','book'],['A','ink'],['B','ink']]){
+    const context=minimalReadingContext({repo:{backendId},book,mode});
+    assert.ok(await openReadingWindow(async(_,args)=>labels.push(args.label),context));
+  }
+  assert.notEqual(labels[0],labels[1]);
+  assert.equal(labels[0],labels[2]);
+  assert.equal(labels[1],labels[3]);
+  assert.notEqual(labels[1],labels[4]);
+});
+
+test('墨页按所选章节目录或漫画包复用窗口，保留作品标识和进度键',async()=>{
+  const open=async(path,mode='ink',archive=false)=>{
+    const book={key:'test',shared:{id:'shared-work'},pages:[{file:{path},archive}]};
+    const context=minimalReadingContext({repo:{backendId:'A'},book,mode});
+    let result;
+    assert.ok(await openReadingWindow(async(_,args)=>{result=args;},context));
+    assert.equal(result.label,readingWindowLabel(context.repo,book,mode));
+    assert.equal(JSON.parse(result.context).book.key,'test');
+    return {...context,label:result.label};
+  };
+  const first=await open('书/01/a.jpg'),second=await open('书/02/b.jpg');
+  assert.notEqual(first.label,second.label);
+  assert.deepEqual(first.book.inkTarget,{directory:'书/01'});
+  assert.equal(first.storageKey,second.storageKey);
+  assert.equal(first.label,(await open('书/01/c.jpg')).label);
+  assert.equal(first.label,(await open('书/01/a.jpg')).label);
+  assert.equal((await open('书/01/a.jpg','book')).label,(await open('书/02/b.jpg','book')).label);
+  const archive=await open('书/01.cbz','ink',true);
+  assert.deepEqual(archive.book.inkTarget,{archive:'书/01.cbz'});
+  assert.equal(archive.label,(await open('书/01.cbz')).label);
+  assert.notEqual(archive.label,(await open('书/02.cbz','ink',true)).label);
+  assert.notEqual(archive.label,(await open('书/01.cbz/page.jpg')).label);
+});
+
+test('同步更新时旧窗口不保存错版进度，重载前的 pagehide 不覆盖新记录',async t=>{
+  const saved=new Map(),nodes={};
+  const context=minimalReadingContext({repo:{backendId:'A'},book:{key:'test',kind:'小说',
+    pages:[{file:{path:'书/a.txt',name:'a.txt',ext:'txt',contentHash:'old'}}]}});
+  const createElement=tag=>nodes[tag]=Object.assign(new EventTarget(),{
+    append(){},replaceChildren(){},setAttribute(){},style:{setProperty(){}},
+    classList:{add(){},toggle(){},remove(){}},scrollTop:0,clientHeight:100,scrollHeight:500,
+  });
+  const win=new EventTarget();
+  let hash='old';
+  win.__TAURI__={core:{async invoke(command,args){
+    if(command==='reader_context')return JSON.stringify(context);
+    if(command==='reading_page')return {content:hash,truncated:false};
+    if(command==='reader_verify'){
+      assert.deepEqual(args,{id:'A',path:'书/a.txt',expected:'old'});
+      if(args.expected!==hash)throw Error('请刷新媒体库');
+      return;
+    }
+    throw Error(command);
+  }}};
+  for(const [key,value] of Object.entries({window:win,document:{createElement,querySelector:createElement},
+    localStorage:{getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)}})){
+    const previous=Object.getOwnPropertyDescriptor(globalThis,key);
+    t.after(()=>previous?Object.defineProperty(globalThis,key,previous):delete globalThis[key]);
+    Object.defineProperty(globalThis,key,{configurable:true,value});
+  }
+  await import('../desktop-ui/builtins/library/reading-window.mjs?refresh');
+  await new Promise(resolve=>setImmediate(resolve));
+  const mark=()=>JSON.parse(saved.get(context.storageKey));
+  assert.equal(mark().hash,'old');
+  nodes.main.scrollTop=55;
+  win.dispatchEvent(new Event('pagehide'));
+  assert.equal(mark().y,55);
+  hash='new';
+  const before=new Map(saved);
+  await nodes.input.onchange();
+  assert.match(nodes['#readerNotice'].textContent,/请刷新媒体库/);
+  assert.deepEqual(saved,before);
+
+  hash='old';
+  await nodes.input.onchange();
+  saved.set(context.storageKey,JSON.stringify({hash:'new',page:4,time:Date.now()+1000}));
+  const latest=new Map(saved);
+  nodes.main.onscroll();
+  win.dispatchEvent(new Event('pagehide'));
+  assert.deepEqual(saved,latest);
+  win.dispatchEvent(new Event('rustsync-reader-retire'));
+  nodes.main.onscroll();
+  win.dispatchEvent(new Event('pagehide'));
+  assert.deepEqual(saved,latest);
+});
+
+test('撤权事件先于 pagehide 阻止最终位置写入',async t=>{
+  const saved=new Map(),nodes={};
+  const context=minimalReadingContext({repo:{backendId:'A'},book:{key:'test',kind:'小说',
+    pages:[{file:{path:'书/a.txt',name:'a.txt',ext:'txt',contentHash:'old'}}]}});
+  const createElement=tag=>nodes[tag]=Object.assign(new EventTarget(),{
+    append(){},replaceChildren(){},setAttribute(){},style:{setProperty(){}},
+    classList:{add(){},toggle(){},remove(){}},scrollTop:0,clientHeight:100,scrollHeight:500,
+  });
+  const win=new EventTarget();
+  win.__TAURI__={core:{async invoke(command){
+    if(command==='reader_context')return JSON.stringify(context);
+    if(command==='reading_page')return {content:'old',truncated:false};
+    if(command==='reader_verify')return;
+    throw Error(command);
+  }}};
+  for(const [key,value] of Object.entries({window:win,document:{createElement,querySelector:createElement},
+    localStorage:{getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)}})){
+    const previous=Object.getOwnPropertyDescriptor(globalThis,key);
+    t.after(()=>previous?Object.defineProperty(globalThis,key,previous):delete globalThis[key]);
+    Object.defineProperty(globalThis,key,{configurable:true,value});
+  }
+  await import('../desktop-ui/builtins/library/reading-window.mjs?retire');
+  await new Promise(resolve=>setImmediate(resolve));
+  const before=new Map(saved);
+  win.dispatchEvent(new Event('rustsync-reader-retire'));
+  nodes.main.scrollTop=99;
+  win.dispatchEvent(new Event('pagehide'));
+  assert.deepEqual(saved,before);
 });

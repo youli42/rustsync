@@ -78,6 +78,7 @@ async fn importing_is_create_only_in_both_storage_layouts() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "media-library")]
 #[tokio::test]
 async fn media_move_rebuild() -> Result<()> {
     use serde_json::json;
@@ -142,6 +143,7 @@ async fn media_move_rebuild() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "media-library")]
 #[tokio::test]
 async fn portable_create_and_archive_read() -> Result<()> {
     use serde_json::json;

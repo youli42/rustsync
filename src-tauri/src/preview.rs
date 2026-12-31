@@ -11,7 +11,7 @@ pub struct Text {
 }
 
 // Align both edges to the same UTF-8 boundary for forward and backward paging.
-#[cfg(any(desktop, mobile, test))]
+#[cfg(all(feature = "media-library", any(desktop, mobile, test)))]
 pub fn reading_page(mut reader: impl Read + Seek, page: u32) -> Result<Text, String> {
     const BLOCK: u64 = 4096;
     let start = u64::from(page) * BLOCK;
@@ -40,7 +40,7 @@ pub fn reading_page(mut reader: impl Read + Seek, page: u32) -> Result<Text, Str
     Ok(result)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "media-library"))]
 #[test]
 fn reading_utf8_pages() {
     let source = "山河🌙".repeat(1500);

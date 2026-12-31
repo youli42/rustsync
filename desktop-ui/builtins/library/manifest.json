@@ -1,0 +1,8 @@
+{
+  "id": "org.rustsync.library",
+  "name": "媒体库",
+  "version": "1.0.0",
+  "api_version": 4,
+  "scope": "both",
+  "description": "按目录整理图片、漫画和小说，管理封面、收藏和阅读进度。阅读漫画包可另行启用墨页。"
+}

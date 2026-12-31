@@ -1,5 +1,5 @@
 module.exports = {
-  content: ['./desktop-ui/index.html', './desktop-ui/*.{js,mjs}'],
+  content: ['./desktop-ui/index.html', './desktop-ui/*.{js,mjs}', './desktop-ui/builtins/**/*.mjs'],
   darkMode: 'class',
   theme: {
     extend: {

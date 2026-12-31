@@ -1,3 +1,4 @@
+#![cfg(feature = "media-library")]
 use anyhow::Result;
 use rustsync::{FolderReplica, ReadingPosition, Receiver, ShareCodeKind};
 use serde_json::json;
@@ -33,6 +34,8 @@ async fn two_devices_keep_separate_positions_and_detect_metadata_conflicts() -> 
     fb.sync(&code, true, false).await?;
     let sb = fb.serve();
     let old = fb.media_record(path, None, None)?;
+    let old_hash = fb.indexed_hash(path)?;
+    assert_eq!(old_hash, fa.indexed_hash(path)?);
     assert_eq!(old["data"]["illustrations"]["01.txt"][1], "b.png");
     let pos = |id: &str, page| ReadingPosition {
         work: work.into(),
@@ -61,6 +64,8 @@ async fn two_devices_keep_separate_positions_and_detect_metadata_conflicts() -> 
     )?;
     fb.sync(&key, true, false).await?;
     fa.sync(&key, true, false).await?;
+    assert_ne!(old_hash, fb.indexed_hash(path)?);
+    assert_eq!(fb.indexed_hash(path)?, fa.indexed_hash(path)?);
     assert!(
         fb.media_record(path, old["version"].as_str(), Some(data))
             .is_err()

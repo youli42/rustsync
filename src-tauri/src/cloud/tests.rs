@@ -1447,9 +1447,15 @@ fn stop_blocks(mount: bool, delete: bool) {
             assert_eq!(fs::read(second.join("doc.txt")).unwrap(), b"intermediate");
             fs::write(second.join("doc.txt"), b"last edit").unwrap();
         }
-        crate::remove_local(&desktop, id.clone(), false, delete.then(|| work.clone()))
-            .await
-            .unwrap();
+        crate::remove_local(
+            &desktop,
+            id.clone(),
+            false,
+            delete.then(|| work.clone()),
+            |_| {},
+        )
+        .await
+        .unwrap();
         assert!(desktop.repository(&id).await.is_err());
         assert!(repo.paused());
         assert!(repo.cloud.connection.lock().unwrap().is_none());
@@ -1521,7 +1527,7 @@ fn remove_local_packed_repository_preserves_files_and_rejects_stale_targets() {
         crate::finish_creation(&desktop, &id, Some(StorageKind::Blocks))
             .await
             .unwrap();
-        let delete = |path| crate::remove_local(&desktop, id.clone(), false, Some(path));
+        let delete = |path| crate::remove_local(&desktop, id.clone(), false, Some(path), |_| {});
         assert!(delete(base.clone()).await.is_err());
         assert!(!desktop.repository(&id).await.unwrap().paused());
         fs::write(work.join("doc.txt"), b"conflict").unwrap();
@@ -1577,7 +1583,7 @@ fn delete_plain_repository_preserves_working_files() {
         navigation::update(&desktop, id.clone(), false)
             .await
             .unwrap();
-        crate::remove_local(&desktop, id.clone(), false, Some(work.clone()))
+        crate::remove_local(&desktop, id.clone(), false, Some(work.clone()), |_| {})
             .await
             .unwrap();
         assert!(desktop.preferences.lock().unwrap().hidden_roots.is_empty());
