@@ -7,7 +7,7 @@ RustSync 是一款支持 Windows、Android 和 Linux 的**分布式文件同步�
 
 [下载发布版](https://github.com/youli42/rustsync/releases) · [反馈问题](https://github.com/youli42/rustsync/issues) · [插件开发](docs/plugin-sdk.md)
 
-以下操作对应当前开发版界面。首次使用建议先用测试目录，两端安装相同版本。
+以下操作对应 v0.1.13 界面。首次使用建议先用测试目录，两端安装相同版本。
 
 > [!WARNING]
 > **删除前先确认同步模式。** 全量同步会把普通文件仓内经完整扫描和目录身份核实的文件、文件夹删除同步到所有设备，不允许释放本机副本。按需同步下，文件管理器删除只影响本机。要共享删除，请在 RustSync 内多选文件或文件夹，确认范围后选择“在所有设备中删除”。重要文件请另行备份。
@@ -72,7 +72,7 @@ rustsync --state ./device audit ./repository --repair-peers
 
 第一条只读，输出问题块、影响版本数和整库校验结果。修复选项互斥。第二条只读访问可信副本，按块校验并修复。第三条需要现有设备配置和已配对仓库，只请求当前共享文件，不从其他成员索取私有历史。缺少来源或尚有损坏时应保留报告和原件，检查 `repair.issues`、`repair.remaining` 与 `integrity`。修复不能重建不存在的历史清单。
 
-开发阶段的兼容范围和基准命令见[版本记录](docs/releases/v0.1.12.md)。
+开发阶段的兼容范围和基准命令见[版本记录](docs/releases/v0.1.13.md)。
 
 ## 从源码构建
 
