@@ -568,6 +568,7 @@ mod tests {
             "builtins/library/page.mjs",
             "builtins/library/adapter.mjs",
             "builtins/library/reading.html",
+            "builtins/library/pages.css",
             "builtins/library/library.css",
         ] {
             assert_eq!(assets.get(&path.into()).is_some(), library, "{path}");

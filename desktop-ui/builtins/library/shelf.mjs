@@ -175,17 +175,15 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
         ()=>canAccess(id)&&b.shared.id===work&&binding(b)===id&&mark.time===update.time&&!mark.received,
         error=>{
           if(b.shared.id!==work||binding(b)!==id||mark.time!==update.time)return;
-          if(stopped){
-            // A new mount or independent reader may have advanced in the meantime.
-            if(!error)try{
-              const key=prefix+b.key;
-              const latest=JSON.parse(localStorage.getItem(key));
-              if(latest?.time===update.time && latest.path===mark.path && latest.hash===mark.hash)
-                localStorage.setItem(key,JSON.stringify({...latest,sent:update.time}));
-            }catch{}
-            return;
-          }
-          if(!error)save(b,{sent:update.time});
+          // The reader can advance before its storage event reaches this page.
+          if(!error)try{
+            const latest=storedMark(b);
+            if(latest?.time===update.time && latest.path===mark.path && latest.hash===mark.hash){
+              localStorage.setItem(prefix+b.key,JSON.stringify({...latest,sent:update.time}));
+              mark.sent=update.time;
+            }
+          }catch{}
+          if(stopped)return;
           warning.textContent=error?'进度待同步 · '+error:'已写入个人仓库';
         });
       pending.set(b,{task,id});
@@ -247,13 +245,6 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
         }
       }
     });
-  }
-  function inkUpdate(book,records){
-    if(!bridgeInk)return;
-    try{
-      const update=inkPosition(records,repo.backendId,book,marks.get(book));
-      if(update)save(book,{...update,received:false,offset:undefined});
-    }catch{warning.textContent='漫画进度暂不可用';}
   }
   async function tryWindow(selection){
     if(!openWindow)return false;
@@ -540,10 +531,14 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
   dialog.addEventListener('keydown',onKey);
   const warning=el('small');
   const indexedAt=Date.now();
+  function storedMark(book){
+    try{
+      const value=JSON.parse(localStorage.getItem(prefix+book.key));
+      if(value && typeof value==='object' && !Array.isArray(value))return value;
+    }catch{}
+  }
   for (const book of books) {
-    let mark={};
-    try { mark=JSON.parse(localStorage.getItem(prefix+book.key))||{}; } catch {}
-    if(!mark || typeof mark!=='object'||Array.isArray(mark))mark={};
+    const mark=storedMark(book)||{};
     marks.set(book,mark);
     if(!mark.seen)save(book,{seen:indexedAt});
     apply(book);
@@ -610,14 +605,21 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
       target.replaceChildren(img);
     } catch {target.textContent=full?'无法打开图片，请检查本机原件或大小限制':'暂无封面';}
   }
-  function mergeProgress(changedOnly=false){
+  function mergeProgress({changedOnly=false,leaving=false}={}){
     const records=bridgeInk?loadInk(localStorage):null;
     const list=positions(localStorage,repo.backendId);
     for(const book of books){
       const mark=marks.get(book),previous=mark.time;
-      if(records)inkUpdate(book,records);
-      const update=pluginMark(book,list,mark);
-      if(update)save(book,update);
+      const ink=records&&inkPosition(records,repo.backendId,book,mark);
+      const shared=pluginMark(book,list,mark);
+      const update=ink&&(!shared||ink.time>=shared.time)?{...ink,offset:undefined}:shared;
+      // A full shelf mark is saved before its compact plugin copy. Storage
+      // events may still be queued when the shelf closes or redraws.
+      if(update || (leaving&&binding(book))){
+        const full=storedMark(book);
+        if(full?.time>(mark.time||0))Object.assign(mark,full);
+        if(update?.time>(mark.time||0))save(book,update);
+      }
       if(!changedOnly||mark.time!==previous)publish(book);
     }
   }
@@ -828,7 +830,7 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
   }
   function refreshMarks(event){
     if(event.key===progressStorage || (bridgeInk&&event.key===inkStorage)){
-      mergeProgress(true);
+      mergeProgress({changedOnly:true});
       if(body.querySelector('.media-main')){
         wallY=body.scrollTop;
         wall();
@@ -874,7 +876,7 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
     },
     stop(){
       // Same-window Ink saves do not dispatch storage events.
-      if(!stopped)mergeProgress(true);
+      if(!stopped)mergeProgress({changedOnly:true,leaving:true});
       stopped=true;
       // The local mark was saved synchronously. Flush on ordinary navigation only.
       const draining=[];

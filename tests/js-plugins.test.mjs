@@ -6,6 +6,7 @@ import {pathToFileURL} from 'node:url';
 import {readChunk,parseScript,drawTree,checkScript,launchScript} from '../desktop-ui/js-plugin.mjs';
 import {cachedInkCover} from '../desktop-ui/builtins/ink-reader.mjs';
 import {pluginManager} from '../desktop-ui/plugins.mjs';
+import {putPosition} from '../desktop-ui/plugin-progress.mjs';
 
 const bundle = readFileSync(new URL('../desktop-ui/assets/plugin-worker.js',import.meta.url),'utf8');
 const source = readFileSync(new URL('../examples/ink-reader.js',import.meta.url),'utf8');
@@ -753,6 +754,41 @@ test('停留作品详情收到独立窗口进度或退出前收到内嵌墨页�
     await tick();
   }
   assert.deepEqual(writes,[100,200]);
+});
+
+test('独立窗口先写完整进度，书架未收到事件就关闭或先收到精简记录时保留滚动和已读状态',async t=>{
+  const {doc,byId,storage}=nativeHost(t);
+  const path='书/第1章.txt',repo={id:'one',backendId:'A',name:'作品',files:shelfFiles(path,'书/media.json')};
+  Object.assign(repo.files[0],{contentHash:'hash',size:24000});
+  const personal={id:'two',backendId:'B',name:'个人',files:[]};
+  const work='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',prefix='rustsync.shelf.1."A".';
+  const key=prefix+JSON.stringify(['小说','书']);
+  storage.set(prefix+'auto.'+work,'B');
+  const registry={installed:{},enabled_builtins:[library.id],disabled:[],overrides:{}};
+  const writes=[];
+  const manager=pluginManager({native:true,document:doc,byId,state:{repos:[repo,personal],activeRepoId:repo.id},
+    panels:[],closeDrawers(){},files:items=>items,
+    invoke:async(cmd,args)=>{
+      if(cmd==='plugin_manager')return {bundled:[library],registry,services:[],warnings:[]};
+      if(cmd==='media_record')return {data:{id:work},version:'meta'};
+      if(cmd==='reading_position'){if(args.update)writes.push(args.update);return {version:'old'};}
+      throw Error(cmd);
+    }});
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  for(const time of [100,200,300]){
+    await manager.open(library.id);
+    await tick();
+    const full={time,path,hash:'hash',page:2,y:347+time,offset:8200,done:true,star:true,received:false};
+    storage.set(key,JSON.stringify(full));
+    if(time!==300)putPosition(localStorage,'A',full);
+    if(time===200)window.dispatchEvent(Object.assign(new Event('storage'),{key:'rustsync.progress.1."A"'}));
+    byId('pluginDialog').close();
+    await tick();
+    assert.deepEqual(JSON.parse(storage.get(key)),{...full,sent:time});
+    assert.equal(writes.at(-1).scroll,full.y);
+    assert.equal(writes.at(-1).offset,full.offset);
+  }
+  assert.deepEqual(writes.map(p=>p.time),[100,200,300]);
 });
 
 test('续读排队、关闭页面、异步读取期间撤销任一仓库权限都不会新写入，普通退出发送最后位置',async t=>{

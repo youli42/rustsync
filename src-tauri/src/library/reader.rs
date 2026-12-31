@@ -7,6 +7,7 @@ use tauri::{
     WebviewWindow,
     ipc::{Invoke, InvokeBody},
 };
+use tokio::sync::Notify;
 
 const INK: &str = "example.ink-reader";
 
@@ -21,7 +22,14 @@ struct ReaderContext {
     data: Arc<String>,
     files: HashMap<String, String>,
     session: Arc<()>,
+    closing: Option<Arc<Notify>>,
     tokens: HashSet<String>,
+}
+
+enum CloseAction {
+    Allow,
+    Pending,
+    Flush(Arc<Notify>),
 }
 
 impl Drop for ReaderContext {
@@ -138,6 +146,7 @@ impl ReaderContext {
             data: Arc::new(data),
             files,
             session: Arc::new(()),
+            closing: None,
             tokens: Default::default(),
         })
     }
@@ -153,6 +162,12 @@ impl ReaderContext {
     }
 
     fn permits(&self, command: &str, args: &serde_json::Value) -> bool {
+        if command == "reader_close_ready" {
+            return self.closing.is_some();
+        }
+        if self.closing.is_some() && command != "reader_verify" {
+            return false;
+        }
         let same_repo = args["id"].as_str() == Some(&self.target.repo.id);
         let revision = args["path"].as_str().and_then(|path| self.files.get(path));
         let in_context = revision.is_some();
@@ -280,7 +295,7 @@ impl ReaderContexts {
             .lock()
             .map_err(message)?
             .iter()
-            .find(|(_, context)| context.target.same_work(target))
+            .find(|(_, context)| context.closing.is_none() && context.target.same_work(target))
             .map(|(label, _)| label.clone()))
     }
 
@@ -288,6 +303,24 @@ impl ReaderContexts {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         format!("{logical}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn request_close(&self, label: &str) -> CloseAction {
+        let mut map = self.sessions.lock().unwrap();
+        let Some(entry) = map.get_mut(label) else {
+            return CloseAction::Allow;
+        };
+        if entry.target.mode == Mode::Ink {
+            // Ink has no pending scroll position.
+            map.remove(label);
+            return CloseAction::Allow;
+        }
+        if entry.closing.is_some() {
+            return CloseAction::Pending;
+        }
+        let ready = Arc::new(Notify::new());
+        entry.closing = Some(ready.clone());
+        CloseAction::Flush(ready)
     }
 
     fn remove_session(&self, label: &str, session: &Arc<()>) {
@@ -368,6 +401,7 @@ pub(crate) fn handle(invoke: Invoke<tauri::Wry>) -> bool {
     }
     let dispatch: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         reader_context,
+        reader_close_ready,
         reader_plugin,
         reader_verify,
         super::reading_page,
@@ -378,6 +412,19 @@ pub(crate) fn handle(invoke: Invoke<tauri::Wry>) -> bool {
         plugin_close_grant
     ];
     dispatch(invoke)
+}
+
+#[tauri::command]
+fn reader_close_ready(window: WebviewWindow, contexts: State<ReaderContexts>) {
+    if let Some(ready) = contexts
+        .sessions
+        .lock()
+        .unwrap()
+        .get(window.label())
+        .and_then(|entry| entry.closing.as_ref())
+    {
+        ready.notify_one();
+    }
 }
 
 #[tauri::command]
@@ -532,6 +579,7 @@ pub(crate) async fn open_reading_window(
         let mut map = contexts.sessions.lock().map_err(message)?;
         if let Some(window) = window
             && let Some(entry) = map.get_mut(window.label())
+            && entry.closing.is_none()
         {
             (
                 window.label().to_owned(),
@@ -540,7 +588,9 @@ pub(crate) async fn open_reading_window(
                 entry.refresh(next)?,
             )
         } else {
-            if let Some(id) = active {
+            if let Some(id) = active
+                && map.get(&id).is_some_and(|entry| entry.closing.is_none())
+            {
                 map.remove(&id);
             }
             let label = ReaderContexts::fresh_label(&label);
@@ -588,15 +638,45 @@ pub(crate) async fn open_reading_window(
     let handle = app.clone();
     let window_label = label.clone();
     let window_session = session.clone();
-    window.on_window_event(move |event| {
-        if matches!(
-            event,
-            tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-        ) {
-            handle
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            let action = handle
                 .state::<ReaderContexts>()
-                .remove_session(&window_label, &window_session);
+                .request_close(&window_label);
+            if matches!(action, CloseAction::Allow) {
+                return;
+            }
+            api.prevent_close();
+            let CloseAction::Flush(ready) = action else {
+                return;
+            };
+            let app = handle.clone();
+            let label = window_label.clone();
+            let session = window_session.clone();
+            async_runtime::spawn(async move {
+                // pagehide is too late for async IPC. Only a normal close waits.
+                // A crashed or still-loading webview must not trap the window.
+                if let Some(window) = app.get_webview_window(&label) {
+                    if window
+                        .eval("window.dispatchEvent(new Event('rustsync-reader-close'));")
+                        .is_ok()
+                    {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            ready.notified(),
+                        )
+                        .await;
+                    }
+                    app.state::<ReaderContexts>()
+                        .remove_session(&label, &session);
+                    let _ = window.destroy();
+                }
+            });
         }
+        tauri::WindowEvent::Destroyed => handle
+            .state::<ReaderContexts>()
+            .remove_session(&window_label, &window_session),
+        _ => {}
     });
     // Settings may have changed while the native window was being built.
     if !contexts
@@ -612,6 +692,9 @@ pub(crate) async fn open_reading_window(
     window.set_focus().map_err(message)?;
     Ok(true)
 }
+
+#[cfg(all(test, windows))]
+mod webview;
 
 #[cfg(test)]
 mod tests {
@@ -643,6 +726,49 @@ mod tests {
             data["book"]["inkTarget"] = json!({"directory":"test"});
         }
         ReaderContext::parse(data.to_string()).unwrap()
+    }
+
+    #[test]
+    fn closing_allows_one_final_verification_but_no_reuse_or_new_reads() {
+        let windows = ReaderContexts::default();
+        let book = context("A", "book");
+        let args = json!({"id":"A","path":"test/a.jpg","expected":"initial"});
+        assert!(!book.permits("reader_close_ready", &args));
+        windows.sessions.lock().unwrap().insert("book".into(), book);
+        assert!(matches!(
+            windows.request_close("book"),
+            CloseAction::Flush(_)
+        ));
+        assert!(matches!(
+            windows.request_close("book"),
+            CloseAction::Pending
+        ));
+        assert!(
+            windows
+                .active_label(&context("A", "book").target)
+                .unwrap()
+                .is_none()
+        );
+        {
+            let sessions = windows.sessions.lock().unwrap();
+            let closing = &sessions["book"];
+            assert!(closing.permits("reader_close_ready", &args));
+            assert!(closing.permits("reader_verify", &args));
+            assert!(!closing.permits("preview_file", &args));
+            assert!(!closing.permits(
+                "reader_verify",
+                &json!({"id":"A","path":"test/a.jpg","expected":"changed"})
+            ));
+        }
+        assert_eq!(windows.revoke(&Registry::default()), ["book"]);
+        assert!(matches!(windows.request_close("book"), CloseAction::Allow));
+        windows
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("ink".into(), context("A", "ink"));
+        assert!(matches!(windows.request_close("ink"), CloseAction::Allow));
+        assert!(windows.sessions.lock().unwrap().is_empty());
     }
 
     #[test]

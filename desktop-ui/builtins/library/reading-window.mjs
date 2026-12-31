@@ -200,6 +200,15 @@ async function mountBook() {
   }
   stage.onscroll = saveScroll;
   window.addEventListener('pagehide', saveScroll);
+  window.addEventListener('rustsync-reader-close', async () => {
+    await saveScroll();
+    if (retired) return;
+    ready = false;
+    ++ticket;
+    // The native window is still alive until this acknowledgement. Revocation
+    // can destroy it immediately, including during the final version check.
+    await invoke('reader_close_ready').catch(() => {});
+  }, {once:true});
   window.addEventListener('rustsync-reader-retire', () => {
     ++ticket;
     ready = false;

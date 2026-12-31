@@ -31,6 +31,66 @@ test('reader window keeps the existing novel marker and page command', async () 
   assert.match(source, /invoke\('reading_page'/);
 });
 
+test('独立阅读页引用的样式随页面一起打包，长正文由阅读区域滚动',async()=>{
+  const url=new URL('../desktop-ui/builtins/library/reading.html',import.meta.url);
+  const html=await readFile(url,'utf8');
+  const links=[...html.matchAll(/<link rel="stylesheet" href="([^"]+)"/g)];
+  const styles=await Promise.all(links.map(([,href])=>readFile(new URL(href,url),'utf8')));
+  assert.match(styles.join('\n'),/#readerRoot\.page-reader\s*\{[^}]*height:\s*100dvh/);
+  assert.match(styles.join('\n'),/\.page-reader \.reader-stage\s*\{[^}]*overflow:\s*auto/);
+});
+
+test('原生关闭等待在途校验，只确认一次，并保存最后的滚动位置',async t=>{
+  const saved=new Map(),nodes={};
+  const context=minimalReadingContext({repo:{backendId:'A'},book:{key:'test',kind:'小说',
+    pages:[{file:{path:'书/a.txt',name:'a.txt',ext:'txt',contentHash:'hash'}}]}});
+  const createElement=tag=>nodes[tag]=Object.assign(new EventTarget(),{
+    append(){},replaceChildren(){},setAttribute(){},style:{setProperty(){}},
+    classList:{add(){},toggle(){},remove(){}},scrollTop:0,clientHeight:100,scrollHeight:725,
+  });
+  const win=new EventTarget(),acknowledged=[];
+  let resume,checks=0;
+  win.__TAURI__={core:{async invoke(command){
+    if(command==='reader_context')return JSON.stringify(context);
+    if(command==='reading_page')return {content:'page',truncated:false};
+    if(command==='reader_verify'){
+      if(++checks>1)await new Promise(resolve=>{resume=resolve;});
+      return;
+    }
+    if(command==='reader_close_ready'){
+      acknowledged.push(JSON.parse(saved.get(context.storageKey)));
+      return;
+    }
+    throw Error(command);
+  }}};
+  for(const [key,value] of Object.entries({window:win,document:{createElement,querySelector:createElement},
+    localStorage:{getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)}})){
+    const previous=Object.getOwnPropertyDescriptor(globalThis,key);
+    t.after(()=>previous?Object.defineProperty(globalThis,key,previous):delete globalThis[key]);
+    Object.defineProperty(globalThis,key,{configurable:true,value});
+  }
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  await import('../desktop-ui/builtins/library/reading-window.mjs?close');
+  await tick();
+  nodes.main.scrollTop=347;
+  const saving=nodes.main.onscroll();
+  nodes.main.scrollTop=625;
+  win.dispatchEvent(new Event('rustsync-reader-close'));
+  win.dispatchEvent(new Event('rustsync-reader-close'));
+  await tick();
+  assert.equal(checks,2);
+  assert.deepEqual(acknowledged,[]);
+  resume();
+  await saving;
+  await tick();
+  assert.equal(acknowledged.length,1);
+  assert.equal(acknowledged[0].y,625);
+  assert.equal(acknowledged[0].done,true);
+  nodes.main.scrollTop=0;
+  win.dispatchEvent(new Event('pagehide'));
+  assert.equal(checks,2);
+});
+
 import { shelfBooks } from '../desktop-ui/builtins/library/library-index.mjs';
 
 test('library retains matching covers and only treats generic archives in explicit comic folders as comics',()=>{
