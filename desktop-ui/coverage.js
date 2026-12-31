@@ -235,6 +235,7 @@ function locateCopy(index) {
   if (!found) { refreshCoverage(); return; }
   const { item, repo, parent } = found;
   document.getElementById('coverageDialog').close();
+  setHome(false);
   selectRepo(repo.id);
   resetAllFilters();
   state.cardDirectory = parent?.path || '';

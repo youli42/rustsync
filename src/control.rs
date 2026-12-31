@@ -258,6 +258,17 @@ async fn attempt_join(
     Ok((folder, pairing))
 }
 
+// Session-only observations. A local scan (including a successful one)
+// cannot establish that another device has exchanged an index with us.
+#[derive(Clone, Serialize)]
+struct SyncOutcome {
+    peers: Option<rustsync::PeerSync>,
+    #[cfg(not(any(desktop, mobile)))]
+    finished_at: String,
+    last_exchange_ms: Option<u64>,
+    error: Option<String>,
+}
+
 struct Repository {
     services: Mutex<services::Services<Repository>>,
     #[cfg(windows)]
@@ -270,7 +281,6 @@ struct Repository {
     policy_changes: async_runtime::Mutex<()>,
     registration: Mutex<Option<ReplicaRegistration>>,
     backoff: Mutex<rustsync::SyncBackoff>,
-    #[cfg(not(any(desktop, mobile)))]
     last_run: Mutex<Option<SyncOutcome>>,
 }
 
@@ -293,7 +303,6 @@ impl Repository {
             policy_changes: async_runtime::Mutex::new(()),
             registration,
             backoff: Mutex::default(),
-            #[cfg(not(any(desktop, mobile)))]
             last_run: Mutex::default(),
         }
     }
@@ -325,14 +334,23 @@ impl Repository {
         self.require_running()?;
         let result = self.run_sync(force).await;
         self.backoff.lock().unwrap().record(result.as_ref().ok());
-        #[cfg(not(any(desktop, mobile)))]
-        {
-            *self.last_run.lock().unwrap() = Some(SyncOutcome {
-                peers: result.as_ref().ok().map(|report| report.peers),
-                finished_at: chrono::Utc::now().to_rfc3339(),
-                error: result.as_ref().err().cloned(),
-            });
-        }
+        let peers = result.as_ref().ok().map(|report| report.peers);
+        let mut last = self.last_run.lock().unwrap();
+        let last_exchange_ms = if peers.is_some_and(|p| p.succeeded > 0) {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|t| t.as_millis() as u64)
+        } else {
+            last.as_ref().and_then(|run| run.last_exchange_ms)
+        };
+        *last = Some(SyncOutcome {
+            peers,
+            #[cfg(not(any(desktop, mobile)))]
+            finished_at: chrono::Utc::now().to_rfc3339(),
+            last_exchange_ms,
+            error: result.as_ref().err().cloned(),
+        });
         result
     }
 
@@ -889,8 +907,16 @@ async fn invitation_mode(pairing: String) -> Result<Option<SyncMode>, String> {
     Receiver::invitation_mode(&pairing).map_err(message)
 }
 
+#[cfg_attr(any(desktop, mobile), tauri::command)]
+async fn invitation_preview(pairing: String) -> Result<(String, Option<SyncMode>), String> {
+    let mode = invitation_mode(pairing.clone()).await?;
+    let id = Receiver::repository_invitation_id(&pairing).map_err(message)?;
+    Ok((id, mode))
+}
+
 #[derive(Serialize)]
 struct RepositoryInfo {
+    last_run: Option<SyncOutcome>,
     #[cfg(windows)]
     view_deletes: BTreeMap<String, String>,
     #[cfg(windows)]
@@ -902,6 +928,7 @@ struct RepositoryInfo {
     paused: bool,
     pending: bool,
     join_error: Option<String>,
+    rejected: bool,
     index: Option<IndexSnapshot>,
 }
 
@@ -932,19 +959,24 @@ async fn folder_list(desktop: &Desktop) -> Result<Vec<RepositoryInfo>, String> {
         let pending = prefs
             .pending
             .iter()
-            .map(|(id, join)| RepositoryInfo {
-                #[cfg(windows)]
-                view_deletes: Default::default(),
-                #[cfg(windows)]
-                view_error: None,
-                id: id.clone(),
-                directory: join.directory.clone(),
-                backup_deleted: false,
-                sync_mode: join.mode,
-                paused: prefs.paused.contains(id),
-                pending: true,
-                join_error: join.progress.lock().unwrap().error.clone(),
-                index: None,
+            .map(|(id, join)| {
+                let progress = join.progress.lock().unwrap();
+                RepositoryInfo {
+                    last_run: None,
+                    #[cfg(windows)]
+                    view_deletes: Default::default(),
+                    #[cfg(windows)]
+                    view_error: None,
+                    id: id.clone(),
+                    directory: join.directory.clone(),
+                    backup_deleted: false,
+                    sync_mode: join.mode,
+                    paused: prefs.paused.contains(id),
+                    pending: true,
+                    join_error: progress.error.clone(),
+                    rejected: progress.rejected,
+                    index: None,
+                }
             })
             .collect::<Vec<_>>();
         (repositories.clone(), pending)
@@ -966,6 +998,7 @@ async fn folder_list(desktop: &Desktop) -> Result<Vec<RepositoryInfo>, String> {
                 .map_err(message)?;
             if let Some(index) = index {
                 result.push(RepositoryInfo {
+                    last_run: repo.last_run.lock().unwrap().clone(),
                     #[cfg(windows)]
                     view_deletes: repo.folder.view_deletes().map_err(message)?,
                     #[cfg(windows)]
@@ -977,6 +1010,7 @@ async fn folder_list(desktop: &Desktop) -> Result<Vec<RepositoryInfo>, String> {
                     paused: repo.paused(),
                     pending: false,
                     join_error: None,
+                    rejected: false,
                     index: Some(index),
                 });
             }
@@ -2619,6 +2653,10 @@ fn check_folder_release(partial: bool) {
         }
         for force in [false, true] {
             assert_eq!(repo.sync(force).await.unwrap().downloaded_bytes, 0);
+            let run = repo.last_run.lock().unwrap().clone().unwrap();
+            assert!(run.last_exchange_ms.is_some());
+            assert!(run.peers.unwrap().succeeded > 0);
+            assert!(run.error.is_none());
             assert!(!repo.folder.directory.join("docs/a").exists());
             assert_eq!(repo.folder.directory.join("docs/b").exists(), partial);
             assert!(!repo.folder.directory.join("docs/c").exists());

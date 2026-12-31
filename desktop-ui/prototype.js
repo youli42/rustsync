@@ -10,6 +10,7 @@
     };
 
     const state = {
+      home: true,
       activeRepoId: null,
       inspectedId: null,
       selectedIds: new Set(),
@@ -157,7 +158,7 @@
     function connectionLabel(device) {
       if (device?.local) return '本机';
       if (!device?.online) return '未连接';
-      return device.direct === false ? '共享内已连接' : 'P2P 直连';
+      return device.direct === false ? '间接连接' : '直接连接';
     }
 
     function downloadPhaseLabel(job) {
@@ -288,8 +289,7 @@
       if (dialog) {
         if (dialog.id === 'coverageDialog' && closeCoverageFiles(dialog)) return true;
         if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close();
-      } else if (!document.getElementById('ipConnectModal').classList.contains('hidden')) closeIpConnectModal();
-      else if (!document.getElementById('menuShade').hidden) closeContextMenu();
+      } else if (!document.getElementById('menuShade').hidden) closeContextMenu();
       else if (document.querySelector('.repo-menu[open]')) closeRepoMenus();
       else if (state.filterPopoverOpen) closeFilterPopover();
       else if (state.compact && (!state.leftCollapsed || !state.rightCollapsed)) closeDrawers();
@@ -301,7 +301,8 @@
       else if (state.deviceFilter !== 'all' || state.statusFilter !== 'all' || state.replicaOp !== 'all') resetAllFilters();
       else if (state.cardDirectory && state.fileView !== 'list') {
         openCardDirectory(cardTrail(getActiveRepo()).at(-2)?.id || '');
-      } else return false;
+      } else if (!state.home) showSyncHome();
+      else return false;
       return true;
     }
 
@@ -350,7 +351,7 @@
       const openMenu = container.querySelector('.repo-menu[open]')?.dataset.repoId;
 
       const markup = state.repos.map(repo => {
-        const isActive = repo.id === state.activeRepoId;
+        const isActive = !state.home && repo.id === state.activeRepoId;
         const onlineCount = repo.devices.filter(device => device.online).length;
         const status = repo.paused ? '已暂停' : repo.joinError ? '加入失败' : repo.pending ? '等待设备' : '在线 ' + onlineCount + '/' + repo.devices.length;
 
@@ -376,14 +377,14 @@
               </button>
               <button type="button" data-on-click="browseRepo('${repo.id}')" class="flex flex-1 items-center gap-1.5 min-w-0 text-left py-0.5">
                 <i data-lucide="folder-sync" class="w-3.5 h-3.5 ${isActive ? 'text-rust-500' : 'text-slate-400'} shrink-0"></i>
-                <span class="text-xs font-medium truncate">${escapeText(repo.name)}</span>
+                <span class="text-xs font-medium truncate" title="${escapeText(repo.name)}">${escapeText(repo.name)}</span>
               </button>
               <div class="flex items-center gap-1.5 shrink-0">
                 ${repo.blockStorage && repo.repoPassword ? '<i data-lucide="key-round" class="w-3 h-3 text-amber-500/80" title="已设仓库密码"></i>' : ''}
-                <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="${repo.pending ? escapeText(repo.joinError || repo.localPath) : '在线设备 / 全部设备（含本机）'}">${status}</span>
+                <span class="repo-badge text-[10px] px-1.5 py-0.5 rounded bg-slate-200/60 dark:bg-slate-900 text-slate-500 dark:text-slate-400" title="${repo.pending ? escapeText(repo.joinError || repo.localPath) : '在线设备 / 全部设备（含本机）'}">${status}</span>
               </div>
               <details class="repo-menu relative shrink-0" data-repo-id="${repo.id}" ${openMenu === repo.id ? 'open' : ''}>
-                <summary class="list-none cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-700" aria-label="${escapeText(repo.name)}的仓库菜单" title="仓库菜单">
+                <summary class="list-none cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-700" aria-label="${escapeText(repo.name)}的文件夹菜单" title="文件夹菜单">
                   <i data-lucide="ellipsis" class="w-4 h-4"></i>
                 </summary>
                 <div class="absolute right-0 top-full z-20 mt-1 w-32 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1 shadow-lg">
@@ -395,23 +396,20 @@
                     <i data-lucide="share-2" class="w-3.5 h-3.5"></i>分享
                   </button>
                   <button type="button" data-on-click="setRepoAvailability('${repo.id}', 'pinned')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
-                    <i data-lucide="pin" class="w-3.5 h-3.5"></i>始终离线
+                    <i data-lucide="pin" class="w-3.5 h-3.5"></i>始终保存在此设备
                   </button>
                   ${repo.syncMode === 'full' ? '' : `<button type="button" data-on-click="setRepoAvailability('${repo.id}', 'online')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
-                    <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>释放本地空间
+                    <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>节省本机空间
                   </button>`}`}
                   <button type="button" data-on-click="toggleSyncPause('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="${repo.paused ? 'play' : 'pause'}" class="w-3.5 h-3.5"></i>${repo.paused ? '恢复同步' : '暂停同步'}
                   </button>
                   ${repo.pending ? '' : `
                   <button type="button" ${repo.paused ? 'disabled' : ''} data-on-click="forceSync('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
-                    <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>强制同步
+                    <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>立即同步
                   </button>
                   <button type="button" data-on-click="openRepoSettings('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
-                    <i data-lucide="settings" class="w-3.5 h-3.5"></i>仓库设置
-                  </button>
-                  <button type="button" data-on-click="askDeleteRepository('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-rose-700 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-slate-800">
-                    <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>删除本机仓库
+                    <i data-lucide="settings" class="w-3.5 h-3.5"></i>文件夹设置
                   </button>`}
                 </div>
               </details>
@@ -427,7 +425,34 @@
       lucide.createIcons();
     }
 
+    function setHome(home) {
+      state.home = home;
+      document.body.classList.toggle('sync-home', home);
+      document.getElementById('syncNav').setAttribute('aria-current', home ? 'page' : 'false');
+      if (home) {
+        window.renderSyncHome?.();
+        window.stopFilePreview?.();
+      }
+    }
+
+    function showSyncHome() {
+      if (state.settingsScope) closeSettings();
+      closeDrawers();
+      setHome(true);
+      if (state.searchQuery) clearSearch();
+      clearSelection();
+      renderSidebar();
+    }
+
     function browseRepo(repoId) {
+      if (state.repos.find(repo => repo.id === repoId)?.pending) {
+        showSyncHome();
+        document.getElementById('syncFolders').querySelector('[data-folder="' + repoId + '"]')?.scrollIntoView({block:'nearest'});
+        return;
+      }
+      if (state.home) resetAllFilters();
+      setHome(false);
+      if (state.searchQuery) clearSearch();
       if (state.settingsScope) closeSettings();
       closeDrawers();
       selectRepo(repoId);
@@ -471,6 +496,7 @@
       document.getElementById('currentRepoDetails')?.classList.toggle('hidden', !repo.id);
       const summary = document.getElementById('coverageSummary');
       summary.hidden = !repo.id || Boolean(state.searchQuery.trim());
+      document.getElementById('fileDetails').hidden = summary.hidden || repo.pending;
       if (!repo.id) return;
 
       const pillEl = document.getElementById('currentRepoBackendPill');
@@ -597,9 +623,9 @@
           <i data-lucide="arrow-right" aria-hidden="true"></i>
         </button>` : '';
         const download = state.activeDownloads[item.id];
-        const cardStatus = folder ? item.filesCount + ' 个文件' + (item.alwaysOffline && fullyLocal(item) ? ' · 始终离线' : '') : download ? downloadPhaseLabel(download) || Math.round(download.progress) + '% 下载中' :
+        const cardStatus = folder ? item.filesCount + ' 个文件' + (item.alwaysOffline && fullyLocal(item) ? ' · 始终保存在此设备' : '') : download ? downloadPhaseLabel(download) || Math.round(download.progress) + '% 下载中' :
           item.availability === 'cloud' ? copyLabels[copyStatus(item, home)] :
-          item.alwaysOffline ? '始终离线' : '已下载';
+          item.alwaysOffline ? '始终保存在此设备' : '已下载';
         const info = folder
           ? [formatBytes(item.totalSize), item.localCount + ' 个已下载'].join(' · ')
           : [formatBytes(item.size), (item.devices?.length ?? 0) + ' 副本'].join(' · ');
@@ -644,7 +670,7 @@
     }
 
     function pinActionLabel(item) {
-      return item.alwaysOffline ? '取消始终离线' : '设为始终离线';
+      return item.alwaysOffline ? '取消始终保存在此设备' : '始终保存在此设备';
     }
 
     function listName(item) {
@@ -670,11 +696,11 @@
           <i data-lucide="download" class="w-3.5 h-3.5"></i>
         </button>`);
       }
-      buttons.push(`<button type="button" data-on-click="toggleAlwaysOffline('${item.id}', event)" class="pin-action" aria-pressed="${Boolean(item.alwaysOffline)}" aria-label="始终离线" title="${pinActionLabel(item)}">
+      buttons.push(`<button type="button" data-on-click="toggleAlwaysOffline('${item.id}', event)" class="pin-action" aria-pressed="${Boolean(item.alwaysOffline)}" aria-label="始终保存在此设备" title="${pinActionLabel(item)}">
         <i data-lucide="pin" class="w-3.5 h-3.5" aria-hidden="true"></i>
       </button>`);
       if (repo.syncMode !== 'full' && !item.alwaysOffline && (folder ? item.localCount > 0 : fullyLocal(item))) {
-        const label = folder ? '释放文件夹空间' : '释放空间';
+        const label = '节省本机空间';
         buttons.push(`<button type="button" data-on-click="freeLocalSpace('${item.id}', event)" class="col-start-3 rounded-md text-slate-400 hover:text-sky-500 hover:bg-slate-100 dark:hover:bg-slate-800" title="${label}" aria-label="${label}">
           <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>
         </button>`);
@@ -683,6 +709,7 @@
     }
 
     function renderFileTable() {
+      if (state.home) return;
       renderRepoHeader();
       const tbody = document.getElementById('fileTableBody');
       const emptyState = document.getElementById('emptyState');
@@ -762,7 +789,7 @@
         } else if (unavailable) {
           statusBadge = `<span class="entry-phase inline-flex items-center gap-1 px-1 rounded bg-amber-500/10 text-[10px] font-medium text-amber-600 dark:text-amber-400" title="${copyStatus(item, targetRepo) === 'waiting' ? '点击下载后，持有设备上线时将自动开始下载' : copyLabels[copyStatus(item, targetRepo)]}"><i data-lucide="alert-circle" class="w-3 h-3 shrink-0"></i><span class="truncate">${copyLabels[copyStatus(item, targetRepo)]}</span></span>`;
         } else if (fullyLocal(item)) {
-          statusBadge = `<span class="inline-flex items-center text-emerald-600 dark:text-emerald-400 shrink-0" title="${item.alwaysOffline ? '始终离线' : '本地可用'}"><i data-lucide="check-circle-2" class="w-3.5 h-3.5 ${item.alwaysOffline ? 'fill-emerald-500/15' : ''}"></i></span>`;
+          statusBadge = `<span class="inline-flex items-center text-emerald-600 dark:text-emerald-400 shrink-0" title="${item.alwaysOffline ? '始终保存在此设备' : '本地可用'}"><i data-lucide="check-circle-2" class="w-3.5 h-3.5 ${item.alwaysOffline ? 'fill-emerald-500/15' : ''}"></i></span>`;
         } else if (!folder) {
           statusBadge = `<span class="inline-flex items-center gap-0.5 text-[10px] text-sky-500 shrink-0" title="持有设备在线，可下载"><i data-lucide="cloud" class="w-3.5 h-3.5"></i></span>`;
         }
@@ -968,6 +995,7 @@
 
     function toggleTransferDrawer() {
       state.transferDrawerOpen = !state.transferDrawerOpen;
+      document.getElementById('transferBottomBar').classList.toggle('expanded', state.transferDrawerOpen);
       const body = document.getElementById('transferDrawerBody');
       const icon = document.getElementById('transferChevronIcon');
       body.classList.toggle('hidden', !state.transferDrawerOpen);
@@ -1000,22 +1028,23 @@
       const selected = item.alwaysOffline ? 'pinned' : local ? 'offline' :
         directory && item.localCount ? '' : 'online';
       const options = [
-        ['online', '在线', '释放本机正文，需要时从持有副本的设备下载。'],
-        ['offline', '离线', '保留本地正文，可按文件夹的闲置期限释放空间。'],
-        ['pinned', '始终离线', '保留本地正文，跳过自动释放。'],
+        ['online', '节省本机空间', '只移除本机副本，其他设备保留文件。再次下载需要持有文件的设备在线。'],
+        ['offline', '下载到本机', '可按文件夹的闲置期限自动释放空间。'],
+        ['pinned', '始终保存在此设备', '保留本机副本，不自动释放。'],
       ];
       const deadline = Number.isFinite(item.expiresMs)
         ? Math.max(0, Math.ceil((item.expiresMs - Date.now()) / 86400000)) : null;
       const retention = selected === 'offline' && deadline !== null
         ? '<p class="mt-2 text-[11px] text-slate-500">还有 ' + deadline + ' 天自动释放</p>' : '';
       return `<div class="rounded-xl border border-slate-200/80 dark:border-slate-800 p-3">
-        <div class="flex items-center justify-between gap-2">
-          <span class="text-xs text-slate-500">可用性</span>
-          <div class="inline-flex gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
+        <div>
+          <span class="text-xs text-slate-500">本机存储</span>
+          <div class="grid gap-1 mt-2 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
             ${options.map(([value, label, tooltip]) => `<button type="button" aria-pressed="${selected === value}"
               title="${tooltip}" data-on-click="setEntryAvailability('${item.id}', '${value}')"
               class="px-2 py-1 rounded-md text-[11px] whitespace-nowrap ${selected === value ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400' : 'text-slate-500 dark:text-slate-400'}">${label}</button>`).join('')}
           </div>
+          <p class="mt-2 text-[11px] text-slate-500">节省空间只移除本机副本，再次下载需要持有文件的设备在线。</p>
         </div>${retention}
       </div>`;
     }
@@ -1249,11 +1278,11 @@
           folderBusy ? action('停止文件夹下载', 'square', `stopFolderDownloads('${fileId}', event)`) : '',
           state.android && !folderBusy && !state.activeDownloads[fileId] && !fullyLocal(item) &&
             (item.type === 'file' || item.filesCount) && (!item.receiving || repo.received)
-            ? action('下载到本地', 'download', `startDownload('${fileId}', event)`) : '',
+            ? action('下载到本机', 'download', `startDownload('${fileId}', event)`) : '',
           state.activeDownloads[item.id] ? action('停止下载', 'square', `cancelDownload('${item.id}', event)`) : '',
-          item.alwaysOffline ? '' : action('离线', 'download', `setEntryAvailability('${item.id}', 'offline')`),
+          item.alwaysOffline ? '' : action('保留本机副本', 'download', `setEntryAvailability('${item.id}', 'offline')`),
           action(pinActionLabel(item), 'pin', `toggleAlwaysOffline('${item.id}')`),
-          repo.syncMode === 'full' ? '' : action('释放本地空间', 'cloud-off', `setEntryAvailability('${item.id}', 'online')`),
+          repo.syncMode === 'full' ? '' : action('节省本机空间', 'cloud-off', `setEntryAvailability('${item.id}', 'online')`),
         ].join(''),
         !item.receiving ?
           action('在所有设备中删除', 'trash-2',
@@ -1276,6 +1305,11 @@
     // 搜索与筛选
     // ==========================================
     function handleSearchInput(val) {
+      if (val.trim() && state.home) {
+        setHome(false);
+        renderSidebar();
+        renderInspector();
+      }
       state.searchQuery = val;
       state.searchExpanded.clear();
       renderFilterControls();
@@ -1448,6 +1482,63 @@
     // ==========================================
     // 独立设置视图控制
     // ==========================================
+    // Native clicks and Space toggle the switch. A horizontal drag chooses
+    // the end state explicitly, including a drag back to the starting side.
+    document.addEventListener('pointerdown', event => {
+      const input = event.target;
+      if (!event.isPrimary || event.button !== 0 || !input.matches('input.switch:enabled')) return;
+      const start = event.clientX;
+      const travel = input.offsetWidth - input.offsetHeight;
+      if (travel <= 0) return;
+      input.setPointerCapture(event.pointerId);
+      const move = e => {
+        const dx = e.clientX - start;
+        if (!input.hasAttribute('data-drag') && Math.abs(dx) < 5) return;
+        const offset = Math.max(0, Math.min(travel, (input.checked ? travel : 0) + dx));
+        input.dataset.drag = String(offset >= travel / 2);
+        input.style.setProperty('--offset', offset + 'px');
+      };
+      const finish = e => {
+        input.removeEventListener('pointermove', move);
+        input.removeEventListener('pointerup', finish);
+        input.removeEventListener('lostpointercapture', finish);
+        const drag = input.dataset.drag;
+        delete input.dataset.drag;
+        input.style.removeProperty('--offset');
+        if (e.type !== 'pointerup' || drag == null) return;
+        const cancel = click => click.preventDefault();
+        if (input.checked !== (drag === 'true')) input.click();
+        input.addEventListener('click', cancel, {once:true});
+        setTimeout(() => input.removeEventListener('click', cancel), 0);
+      };
+      input.addEventListener('pointermove', move);
+      input.addEventListener('pointerup', finish);
+      input.addEventListener('lostpointercapture', finish);
+    });
+
+    function highlightSettings() {
+      if (!state.settingsScope) return;
+      const pane = document.getElementById('settingsScrollContainer');
+      for (const nav of document.querySelectorAll('#settingsView nav')) {
+        if (!nav.clientWidth) continue;
+        const visible = [...nav.querySelectorAll('[data-section], a')].filter(tab => tab.offsetWidth);
+        const top = pane.getBoundingClientRect().top + 36;
+        const end = pane.scrollTop > 0 && pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 1;
+        const active = visible.filter(tab => {
+          const target = document.getElementById(tab.dataset.section || tab.hash.slice(1));
+          return target?.offsetHeight && (end || target.getBoundingClientRect().top <= top);
+        }).pop() || visible[0];
+        if (!active || active.hasAttribute('aria-current')) continue;
+        for (const tab of visible) tab.removeAttribute('aria-current');
+        active.setAttribute('aria-current', 'location');
+        if (nav.scrollWidth > nav.clientWidth) {
+          const rect = active.getBoundingClientRect();
+          const edge = nav.getBoundingClientRect();
+          nav.scrollLeft += Math.min(0, rect.left - edge.left) + Math.max(0, rect.right - edge.right);
+        }
+      }
+    }
+
     function jumpSettings(id) {
       document.getElementById(id).scrollIntoView({ block: 'start' });
     }
@@ -1460,11 +1551,14 @@
       document.getElementById('browserView').classList.add('hidden');
       document.getElementById('rightSidebar').classList.add('hidden');
       document.getElementById('settingsView').classList.remove('hidden');
-      document.getElementById('settingsTitle').textContent = scope === 'app' ? '软件设置' : '仓库设置';
+      document.getElementById('settingsTitle').textContent = scope === 'app' ? '软件设置' : '文件夹设置';
       document.querySelectorAll('[data-settings-scope]').forEach(panel => {
         panel.hidden = panel.dataset.settingsScope !== scope;
       });
-      document.getElementById('settingsScrollContainer').scrollTop = 0;
+      const pane = document.getElementById('settingsScrollContainer');
+      pane.scrollTop = 0;
+      pane.onscroll = highlightSettings;
+      highlightSettings();
     }
 
     function closeSettings() {
@@ -1487,12 +1581,12 @@
 
     function openIpConnectModal() {
       closeRepoMenus();
-      document.getElementById('ipConnectModal').classList.remove('hidden');
-      document.getElementById('ipAddressInput').focus();
+      document.getElementById('ipConnectModal').showModal();
+      document.getElementById(state.android ? 'scanInvitation' : 'ipAddressInput').focus();
     }
 
     function closeIpConnectModal() {
-      document.getElementById('ipConnectModal').classList.add('hidden');
+      document.getElementById('ipConnectModal').close();
     }
 
     document.addEventListener('toggle', ({ target }) => {
@@ -1532,7 +1626,7 @@
         closeFilterPopover();
         clearSelection();
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !state.settingsScope && !document.querySelector('dialog[open]') && !document.activeElement.matches('input, textarea, select, [contenteditable]')) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !state.home && !state.settingsScope && !document.querySelector('dialog[open]') && !document.activeElement.matches('input, textarea, select, [contenteditable]')) {
         e.preventDefault();
         getVisibleFiles().forEach(r => state.selectedIds.add(r.id));
         updateFloatingBar();

@@ -1,3 +1,4 @@
+import { folderStatus, summarizeFolder, syncRow } from './sync-home.mjs';
 import { pluginManager } from './plugins.mjs';
 import { webdavPanel } from './webdav.mjs';
 import { sftpPanel } from './sftp.mjs';
@@ -55,7 +56,7 @@ const speedWindowMs = 60_000;
 let downloadSpeed = 0;
 let uploadSpeed = 0;
 const peerRates = new Map();
-let receiveModeEdited = false;
+let reviewedCode = '';
 let readingTransfers = false;
 let invitationRequest = 0;
 const downloads = new Map();
@@ -150,14 +151,15 @@ function showExplorerActions() {
 
 function updateRepositories(preferred) {
   showExplorerActions();
-  state.repos = folders.map(({ id, directory, index, backup_deleted, sync_mode, paused, pending, join_error }) => {
+  state.repos = folders.map(({ id, directory, index, backup_deleted, sync_mode, paused, pending, join_error, rejected }) => {
     const repo = repository(id, directory, index?.files ?? [], {
       backupDeleted: backup_deleted, syncMode: sync_mode, paused, directories: index?.directories,
       pairing: index?.peer, shareId: id, inventoryTimes: index?.inventory_times,
       peers: pending ? [] : shareMembers(id, index.peers ?? [], index.member_names)
         .filter(peer => !index.forgotten?.includes(peer.peerId)),
     });
-    return { ...repo, pending, joinError: join_error, deleteRevision: index?.delete_revision };
+    const summary = summarizeFolder(repo.files, repo.syncMode, repo.devices);
+    return { ...repo, summary, pending, rejected, joinError: join_error, deleteRevision: index?.delete_revision };
   });
   const preferredId = repoIds.get(preferred);
   if (preferredId || !state.repos.some((repo) => repo.id === state.activeRepoId)) {
@@ -165,6 +167,8 @@ function updateRepositories(preferred) {
     if (state.settingsScope === 'repo' && nextRepoId !== state.activeRepoId) closeSettings();
     selectRepo(nextRepoId);
   }
+  if (!state.repos.length && !state.home) setHome(true);
+  renderSyncHome();
   plugins.repositoriesChanged();
   if (state.settingsScope === 'repo') {renderRepoSettings();renderNodes();}
   if (!findItemAcrossRepos(state.inspectedId)) state.inspectedId = null;
@@ -204,6 +208,8 @@ function updateDirectPeers(active) {
     }
   }
   if (!changed) return;
+  for (const repo of state.repos) repo.summary = summarizeFolder(repo.files, repo.syncMode, repo.devices);
+  renderSyncHome();
   renderNodes();
   renderSidebar();
   renderFileTable();
@@ -392,7 +398,12 @@ async function cardBlob(repo, item) {
   return new Blob([await invoke('card_thumbnail', args)], { type: 'image/jpeg' });
 }
 
+window.stopFilePreview = () => {
+  if (inspectedPreview !== null) revokePreviews();
+  inspectedPreview = null;
+};
 window.renderInspector = function renderInspector() {
+  if (state.home) return;
   const found = findItemAcrossRepos(state.inspectedId);
   const item = found?.item;
   const kind = item?.availability === 'local' && item.contentPreview;
@@ -623,7 +634,7 @@ async function batchPinSelected() {
     }
     if (failures.length) notices.error('部分仓库未能更新固定策略', failures.join('\n'));
     if (saved) {
-      toasts.success(`已为 ${saved} 项设置始终离线`);
+      toasts.success(`已为 ${saved} 项设置“始终保存在此设备”`);
       // Refresh policy badges even if all holders are offline.
       await loadFolders().catch(error => notices.error('刷新文件列表失败', error));
       return enqueuePolicyDownloads(downloadsToStart);
@@ -722,7 +733,7 @@ async function applyAvailability(repo, path, availability, id) {
       // the whole duration of the data transfer.
       void enqueuePolicyDownloads(new Set(files.map(item => item.id)));
     }
-    toasts.success(availability === 'online' ? '已释放本地空间' : '已更新可用性');
+    toasts.success(availability === 'online' ? '已节省本机空间，其他设备的文件不变' : '已更新可用性');
   } catch (error) {
     notices.error('更新可用性失败', error, { blocking: true });
   } finally {
@@ -732,6 +743,10 @@ async function applyAvailability(repo, path, availability, id) {
 }
 
 function showEntryProperties(id) {
+  if (state.home) {
+    const found = findItemAcrossRepos(id);
+    if (found) browseRepo(found.repo.id);
+  }
   state.inspectedId = id;
   if (state.rightCollapsed) toggleRightSidebar();
   renderInspector();
@@ -790,7 +805,7 @@ const reviewDialog = byId('viewDeleteDialog');
 byId('viewInspect').addEventListener('click', () => {
   const issue = folders.find(f => f.view_error);
   if (issue) notices.error('挂载操作未完成', issue.directory + '\n' + issue.view_error +
-    '\n请先保留本机修改，检查名称冲突、文件占用和设备连接，然后在仓库设置中刷新挂载目录。', {blocking:true});
+    '\n请先保留本机修改，检查名称冲突、文件占用和设备连接，然后在文件夹设置中刷新挂载目录。', {blocking:true});
 });
 byId('viewReview').addEventListener('click', () => {
   const target = folders.find(f => Object.keys(f.view_deletes ?? {}).length);
@@ -997,6 +1012,7 @@ function renderIndexProgress(tasks = indexTasks()) {
 }
 
 function renderTransferBar() {
+  renderSyncHome();
   const count = transfers.active.length;
   const pending = [...downloads.values()].filter(job => ['waiting', 'queued'].includes(job.phase));
   const waiting = pending.filter(job => job.phase === 'waiting').length;
@@ -1142,13 +1158,105 @@ async function sampleTransfers() {
   else renderTransferBar();
 }
 
+const lastRuns = new Map();
+let statusError = '';
+let loadingFolders = true;
+let transferError = '';
+function renderSyncHome() {
+  const empty = !state.repos.length;
+  document.body.classList.toggle('no-folders', empty);
+  const problem = statusError || transferError;
+  byId('syncLoading').hidden = !loadingFolders || !!problem;
+  byId('syncWelcome').hidden = loadingFolders || !empty || !!problem;
+  byId('syncDashboard').hidden = loadingFolders || empty || !!problem;
+  byId('syncProblem').hidden = !problem;
+  if (byId('syncProblemText').textContent !== problem) byId('syncProblemText').textContent = problem;
+  if (!state.home || problem || loadingFolders) return;
+  const jobs = [...downloads.values()];
+  const totals = new Map();
+  const list = byId('syncFolders');
+  const markup = state.repos.map(repo => {
+    const run = lastRuns.get(repo.backendId);
+    const status = folderStatus(repo, run, transfers.active, jobs, syncing.has(repo.id), networkRestricted);
+    totals.set(status.tone, (totals.get(status.tone) || 0) + 1);
+    return syncRow(repo, status, run, escapeText, deviceLabel);
+  }).join('');
+  if (list.panelMarkup === markup) return;
+  const expanded = [...list.querySelectorAll('details[open]')].map(el => el.parentElement.dataset.folder);
+  const focused = document.activeElement;
+  const restore = list.contains?.(focused) && focused.closest('[data-folder]');
+  list.innerHTML = list.panelMarkup = markup;
+  for (const id of expanded) {
+    const details = list.querySelector('[data-folder="' + id + '"] details');
+    if (details) details.open = true;
+  }
+  if (restore) {
+    const row = list.querySelector('[data-folder="' + restore.dataset.folder + '"]');
+    const action = focused.getAttribute('data-on-click');
+    row?.querySelector(action ? '[data-on-click="' + action + '"]' : 'summary')?.focus({preventScroll:true});
+  }
+  const labels = {issue:'待处理', working:'同步中', waiting:'等待中', paused:'已暂停', ok:'本机已同步'};
+  const overview = Object.entries(labels).filter(([key]) => totals.has(key))
+    .map(([key,label]) => totals.get(key) + ' 个文件夹' + label).join('  ·  ');
+  if (byId('syncOverview').textContent !== overview) byId('syncOverview').textContent = overview;
+}
+window.renderSyncHome = renderSyncHome;
+
+function showTransfers(id) {
+  browseRepo(id);
+  setTransferTab('nodes');
+}
+
+function connectionSettings() {
+  openAppSettings();
+  jumpSettings('deviceHeading');
+}
+
+async function pollTransfers() {
+  if (readingTransfers) return;
+  readingTransfers = true;
+  try {
+    await sampleTransfers();
+    if (transferError) {
+      transferError = '';
+      renderSyncHome();
+    }
+  } catch (error) {
+    transferError = '无法读取传输进度，请检查连接后重试。' + String(error);
+    renderSyncHome();
+  } finally {
+    readingTransfers = false;
+  }
+}
+
+async function retryStatus() {
+  await Promise.allSettled([loadFolders(), pollTransfers()]);
+}
+
 async function loadFolders(preferred) {
   const request = ++foldersRequest;
-  const result = await invoke('list_folders');
+  let result;
+  try {
+    result = await invoke('list_folders');
+  } catch (error) {
+    if (request < foldersApplied) return;
+    statusError = '无法读取同步文件夹，当前进度未知。请检查设备连接和目录权限。' + String(error);
+    renderSyncHome();
+    throw error;
+  }
   if (request < foldersApplied) return;
   foldersApplied = request;
-  const signature = JSON.stringify(result);
+  loadingFolders = false;
+  statusError = '';
+  // Clock ticks must not rebuild the file tree, previews or library.
+  lastRuns.clear();
+  const entries = result.map(({last_run, ...entry}) => {
+    lastRuns.set(entry.id, last_run);
+    return entry;
+  });
+  const signature = JSON.stringify(entries);
   if (signature === foldersSignature && !preferred) {
+    renderSyncHome();
     // Expiration can change the estimate even without a new topology event.
     if (state.repos.some(repo => repo.devices.some(device =>
       device.online && device.reported && device.reported + 60000 > lastInventoryCheck
@@ -1160,7 +1268,7 @@ async function loadFolders(preferred) {
     return;
   }
   lastInventoryCheck = Date.now();
-  folders = result;
+  folders = entries;
   foldersSignature = signature;
   updateRepositories(preferred);
 }
@@ -1168,35 +1276,35 @@ async function loadFolders(preferred) {
 async function submitIpConnect() {
   if (connecting) return;
   const pairing = byId('ipAddressInput').value.trim();
-  if (!pairing.startsWith('RS4-')) return notices.error('需要对等仓库共享码', '请粘贴任一成员生成的 RS4- 共享码。');
+  if (!pairing || pairing !== reviewedCode) return readInvitationMode();
   const target = byId('receivePath');
   if (!target.value.trim()) {
     if (state.android) return notices.error('需要文件夹名称', '请填写接收文件的文件夹名称。');
-    await browsePath(target, byId('receiveBrowse'), byId('connectSubmit'), true);
-    if (!target.value.trim()) return;
+    if (bridge.server && byId('receiveBrowse').hidden) return notices.error('请填写服务器存放位置', '请使用相对目录。');
+    return browsePath(target, byId('receiveBrowse'), byId('connectSubmit'), true);
   }
   const directory = target.value.trim();
   connecting = true;
+  byId('ipConnectModal').inert = true;
   byId('connectSubmit').disabled = true;
   byId('receiveBrowse').disabled = true;
   renderTransferBar();
   try {
-    const mode = receiveModeEdited ? byId('receiveMode').value :
-      (await invoke('invitation_mode', { pairing })) ?? byId('receiveMode').value;
+    const mode = byId('receiveMode').value;
     const choice = storageChoice('receive', directory);
     const id = await invoke('join_share', { pairing, directory, mode, ...choice });
     closeIpConnectModal();
     byId('ipAddressInput').value = '';
-    await loadFolders(id);
-    toasts.success('已添加文件夹，设备上线后将自动同步');
+    await returnToSync(id);
   } catch (error) {
     if (requestConversion('receive', directory, error)) return;
     if (await offerStaleRemoval(directory, error)) return;
-    if (String(error).includes('仓库已添加')) { closeIpConnectModal(); await loadFolders(); }
+    if (/仓库已添加|共享文件夹已添加/.test(String(error))) { closeIpConnectModal(); await returnToSync(); }
     notices.error('添加文件夹失败', error, { blocking: true });
   } finally {
     connecting = false;
-    byId('connectSubmit').disabled = false;
+    byId('ipConnectModal').inert = false;
+    byId('connectSubmit').disabled = !reviewedCode;
     byId('receiveBrowse').disabled = false;
     renderTransferBar();
   }
@@ -1220,7 +1328,7 @@ function renderNodes(){
   if(!repo) return;
   const list=byId('nodeList'), counts=nodeInventory(repo);
   const online=repo.devices.filter(d=>d.online).length;
-  byId('nodeCount').textContent=repo.devices.length+' 个节点 · '+online+' 在线 · '+(repo.devices.length-online)+' 离线';
+  byId('nodeCount').textContent=repo.devices.length+' 台设备 · '+online+' 在线 · '+(repo.devices.length-online)+' 离线';
   const expanded=new Set(Array.from(list.children||[]).filter(row=>row.firstChild?.open).map(row=>row.dataset.device));
   list.replaceChildren();
   for(const d of repo.devices){
@@ -1241,7 +1349,7 @@ function renderNodes(){
     detail.append(heading,info);row.append(detail);
     if(!d.local && !d.online && d.peerId){
       const remove=document.createElement('button');
-      remove.type='button';remove.className='settings-button';remove.textContent='移除节点';
+      remove.type='button';remove.className='settings-button';remove.textContent='移除设备';
       remove.addEventListener('click',()=>askForgetPeer(repo.id,d.peerId));
       row.append(remove);
     }
@@ -1333,10 +1441,10 @@ async function forceSync(id = state.activeRepoId) {
       return false;
     }
     toasts.success(repo.syncMode === 'selective' ? '已重新检查文件索引' :
-      '强制同步完成，共 ' + report.files + ' 个文件');
+      '已检查同步，共 ' + report.files + ' 个文件');
     return true;
   } catch (error) {
-    notices.error('强制同步失败', error, { blocking: true });
+    notices.error('同步失败', error, { blocking: true });
     return false;
   } finally {
     syncing.delete(id);
@@ -1353,16 +1461,32 @@ function clearConversion(scope) {
 }
 
 for (const scope of ['create', 'receive']) {
-  byId(scope + 'Storage').addEventListener('change', () => clearConversion(scope));
+  byId(scope + 'Mode').addEventListener('change', () => updateSetupHint(scope));
+  byId(scope + 'Storage').addEventListener('change', () => {
+    clearConversion(scope);
+    updateSetupHint(scope);
+  });
   byId(scope === 'create' ? 'newRepoPathInput' : 'receivePath').addEventListener('input', () => clearConversion(scope));
 }
 
+function updateSetupHint(scope) {
+  const blocks = byId(scope + 'Storage').value === 'blocks';
+  byId(scope + 'StorageLabel').textContent = blocks ? '分块存储' : '普通文件';
+  const selective = byId(scope + 'Mode').value === 'selective';
+  byId(scope + 'Warning').textContent = (selective
+    ? '先同步文件列表，需要时再下载。' + (blocks ? '' : '用文件管理器删除只影响本机。')
+    : '自动下载全部文件，请预留足够空间。' + (blocks ? '' : '在此文件夹中删除文件也会同步到其他设备。'))
+    + (selective || blocks ? '在 RustSync 中选择“在所有设备中删除”会同步删除。' : '');
+}
+
 function resetStorageChoice(scope) {
+  byId(scope + 'StorageRow').open = false;
   byId(scope + 'StorageRow').hidden = !windowsStorage && !bridge.server;
   if (bridge.server) {
     byId(scope + 'StorageInfo').textContent = '分块仓库可通过 WebDAV 访问，无需挂载目录。切换存储类型需要重建仓库。';
   }
   byId(scope + 'Storage').value = 'files';
+  updateSetupHint(scope);
   clearConversion(scope);
 }
 
@@ -1371,7 +1495,10 @@ function storageChoice(scope, directory) {
   if (byId(scope + 'Storage').value !== 'blocks') return { storage: 'files' };
   const notice = byId(scope + 'BlockNotice');
   if (notice.dataset.directory !== directory) return { storage: 'blocks' };
-  if (!byId(scope + 'BlockConsent').checked) throw new Error('请先阅读并确认原文件转换提示。');
+  if (!byId(scope + 'BlockConsent').checked) {
+    byId(scope + 'StorageRow').open = true;
+    throw new Error('请先阅读并确认原文件转换提示。');
+  }
   return { storage: 'blocks', confirmed: true };
 }
 
@@ -1380,6 +1507,7 @@ function requestConversion(scope, directory, error) {
   const input = byId(scope === 'create' ? 'newRepoPathInput' : 'receivePath');
   if (input.value.trim() !== directory || byId(scope + 'Storage').value !== 'blocks') return true;
   const notice = byId(scope + 'BlockNotice');
+  byId(scope + 'StorageRow').open = true;
   notice.dataset.directory = directory;
   notice.hidden = false;
   const consent = byId(scope + 'BlockConsent');
@@ -1608,7 +1736,7 @@ async function loginSetting(enabled) {
 }
 async function loadNavigation(view = null) {
   if (!view) {
-    byId('loginSection').hidden = false;
+    byId('loginJump').hidden = byId('loginSection').hidden = false;
     void loginSetting();
   }
   const request = ++navigationRequest;
@@ -1774,7 +1902,7 @@ function openAppSettings() {
   fillNetworkFields();
   renderListener();
   showSettings('app');
-  if (state.android) void refreshStoragePermission();
+  if (state.android) refreshPermissions();
   if (windowsStorage) void loadNavigation();
 }
 
@@ -1880,7 +2008,9 @@ function renderExplorerMode(options, explorer) {
       ? '可直接编辑、新建、改名或移动文件和文件夹。删除或移出后，请在 RustSync 核对。释放空间只清理挂载缓存。'
       : '未挂载也可同步。需要在资源管理器中访问文件时，请选择独立的本地空目录。'
     : automatic
-      ? '在资源管理器中删除已同步文件后，本机转为仅在线，其他设备保留文件。打开或预览云文件时按需读取，也可重新下载或固定。在 RustSync 内从共享目录删除会同步到其他设备。'
+      ? getActiveRepo().syncMode === 'full'
+        ? '全量同步已开启。在资源管理器中删除工作目录内的文件会同步到所有设备。请先备份重要文件。'
+        : '在资源管理器中删除已同步文件后，本机转为仅在线，其他设备保留文件。打开或预览云文件时按需读取，也可重新下载或固定。在 RustSync 内从共享目录删除会同步到其他设备。'
       : '关闭独立目录后，RustSync 会自动在原工作目录启用云文件。';
 }
 
@@ -1888,7 +2018,8 @@ function displayLayout(options) {
   const kind = layoutKind(options);
   const packed = kind === 'blocks';
   byId('repoPathAction').textContent = state.server || state.android || packed ? '复制路径' : '打开目录';
-  byId('layoutPanel').hidden = !options.supports_blocks;
+  byId('storageAdvanced').hidden = byId('layoutPanel').hidden = !options.supports_blocks;
+  if (options.rebuilding) byId('storageAdvanced').open = true;
   byId('repoStorageKind').value = options.rebuilding || kind;
   displayHistoryMethod(options);
   renderExplorerMode(options, storageView?.explorer);
@@ -1904,7 +2035,7 @@ function showLayoutWarning(options) {
   byId('layoutHeading').textContent = (options.rebuilding ? '重建尚未完成，继续转换为' : '从' + layoutNames[layoutKind(options)] + '切换为') + layoutNames[target];
   byId('layoutWarning').textContent = '大型仓库可能需要数小时。请先备份并完成同步，为文件、版本历史和临时副本预留足够空间，可能需要原数据的数倍。重建期间暂停同步，请勿编辑文件、移动目录或退出应用。已有历史也将转换，版本仍可恢复。' +
     (state.server ? (target === 'blocks' ? '转换后将移除已验证的工作文件，可通过 WebDAV 访问。' : '将还原本地文件。') :
-      target === 'blocks' ? '转换后将移除已验证的工作文件。可稍后在仓库设置中选择挂载目录。' :
+      target === 'blocks' ? '转换后将移除已验证的工作文件。可稍后在文件夹设置中选择挂载目录。' :
       '将还原本地文件并断开分块挂载，原挂载目录可能保留下载副本。');
 }
 byId('repoStorageKind').addEventListener('change', () => showLayoutWarning(storageView.options));
@@ -1936,7 +2067,7 @@ byId('layoutApply').addEventListener('click', async () => {
           }
         }
       } catch (error) {
-        if (storageView === view) notices.error('请重新打开仓库设置检查存储状态', error);
+        if (storageView === view) notices.error('请重新打开文件夹设置检查存储状态', error);
       } finally {
         if (storageView === view) setStorageBusy(false);
       }
@@ -2055,6 +2186,7 @@ async function openRepoSettings(repoId, historyPath = null) {
   if (!repo) return;
   closeRepoMenus();
   selectRepo(repoId);
+  byId('storageAdvanced').open = false;
   releaseComparison();
   const view = storageView = { id: repo.backendId, sizesRequest: 0, historyPath };
   window.clearServiceSettings();
@@ -2223,6 +2355,8 @@ function renderRepoSettings() {
   byId('settingsRepoPath').textContent = repo.localPath;
   byId('settingsPeerAddress').textContent = repo.pairing || '—';
   renderReleaseSettings();
+  if (storageView?.id === repo.backendId && storageView.options && windowsStorage)
+    renderExplorerMode(storageView.options, storageView.explorer);
   if (!byId('repoSyncMode').disabled) byId('repoSyncMode').value = repo.syncMode ?? 'full';
   if (!byId('backupDeleted').disabled) byId('backupDeleted').checked = repo.backupDeleted ?? false;
 }
@@ -2245,51 +2379,98 @@ byId('backupDeleted').addEventListener('change', async (event) => {
 byId('repoSyncMode').addEventListener('change', async event => {
   const input = event.target;
   const repo = getActiveRepo();
-  if (!repo.id) return;
-  input.disabled = true;
-  try {
-    await invoke('set_sync_mode', { id: repo.backendId, mode: input.value });
-    await loadFolders();
-  } catch (error) {
-    notices.error('保存同步类型失败', error);
-  } finally {
-    input.disabled = false;
-    renderRepoSettings();
+  const mode = input.value;
+  if (!repo.id || mode === repo.syncMode) return;
+  async function apply() {
+    if (getActiveRepo().backendId !== repo.backendId || getActiveRepo().directory !== repo.directory)
+      throw new Error('文件夹已变化，请重新选择。');
+    input.disabled = true;
+    try {
+      await invoke('set_sync_mode', { id: repo.backendId, mode });
+      await loadFolders();
+    } finally {
+      input.disabled = false;
+      renderRepoSettings();
+    }
   }
+  if (mode === 'full') {
+    input.value = repo.syncMode;
+    return confirmRemoval('改为全量同步？', [repo.localPath],
+      '将下载全部文件，不能单独释放本机副本。在普通文件夹中删除文件会同步到其他设备。请先检查空间并备份重要文件。',
+      '切换到全量同步', apply);
+  }
+  try { await apply(); }
+  catch (error) { notices.error('保存同步方式失败', error); }
 });
 
 function openReceiveDialog() {
-  resetStorageChoice('receive');
+  if (state.android) void refreshNetworkPermission();
+  const path = byId('receivePath');
+  path.value = '';
+  byId('ipAddressInput').value = '';
   if (bridge.server) {
-    const path = byId('receivePath');
-    path.value = '';
-    path.parentElement.previousElementSibling.selectedIndex = 0;
+    const disk = path.parentElement.previousElementSibling;
+    if (disk?.tagName === 'SELECT') disk.selectedIndex = 0;
     path.dispatchEvent(new Event('input'));
   }
-  if (state.android) {
-    byId('receivePath').value = '';
-    describeLocation(byId('receivePath'), true);
-  }
-  receiveModeEdited = false;
-  byId('receiveMode').value = 'full';
-  openIpConnectModal();
+  if (state.android) describeLocation(path, true);
   void readInvitationMode();
+  openIpConnectModal();
+  toasts.attachToModal(byId('ipConnectModal'));
+}
+
+function shareIdentity(id) {
+  return '共享标识 ' + id.slice(0, 6) + ' · ' + id.slice(-6);
 }
 
 async function readInvitationMode() {
   const request = ++invitationRequest;
   const pairing = byId('ipAddressInput').value.trim();
-  if (receiveModeEdited || !pairing.startsWith('RS4-')) return;
+  const info = byId('invitationInfo');
+  if (reviewedCode && pairing !== reviewedCode) {
+    const path = byId('receivePath');
+    path.value = '';
+    if (bridge.server) path.dispatchEvent(new Event('input'));
+    if (state.android) describeLocation(path, true);
+  }
+  reviewedCode = '';
+  byId('connectSubmit').disabled = true;
+  byId('receiveOptions').hidden = true;
+  byId('receiveMode').value = 'full';
+  resetStorageChoice('receive');
+  info.hidden = !pairing;
+  if (!pairing) return;
+  info.dataset.error = 'true';
+  if (!pairing.startsWith('RS4-')) {
+    info.textContent = '请重新复制以 RS4- 开头的完整共享码。';
+    return;
+  }
+  info.textContent = '正在核对共享码…';
   try {
-    const mode = await invoke('invitation_mode', { pairing });
-    if (mode && !receiveModeEdited && request === invitationRequest) byId('receiveMode').value = mode;
-  } catch {
-    // Incomplete codes are validated when the user connects.
+    const [id, mode] = await invoke('invitation_preview', { pairing });
+    if (request !== invitationRequest || pairing !== byId('ipAddressInput').value.trim()) return;
+    byId('receiveMode').value = mode ?? 'full';
+    updateSetupHint('receive');
+    info.dataset.error = 'false';
+    info.textContent = shareIdentity(id) + ' · ' + (mode === 'selective' ? '按需下载' : '全量同步')
+      + '。请核对两端标识，加入后仍需在线设备授权。';
+    reviewedCode = pairing;
+    byId('receiveOptions').hidden = false;
+    byId('connectSubmit').disabled = false;
+  } catch (error) {
+    if (request === invitationRequest) info.textContent = '无法核对共享码。' + (error?.message ?? error);
   }
 }
 
-byId('receiveMode').addEventListener('change', () => { receiveModeEdited = true; });
 byId('ipAddressInput').addEventListener('input', readInvitationMode);
+byId('ipConnectModal').addEventListener('cancel', event => {
+  if (connecting || byId('receiveBrowse').disabled) event.preventDefault();
+});
+byId('ipConnectModal').addEventListener('close', () => {
+  invitationRequest++;
+  reviewedCode = '';
+  byId('ipAddressInput').value = '';
+});
 
 async function refreshIndex(view = storageView) {
   if (!view?.options) return;
@@ -2723,13 +2904,25 @@ async function saveStorage(view, options) {
   await Promise.all([loadFolders().catch(error => notices.error('刷新文件列表失败', error)), readIndexSizes(view)]);
 }
 
-function openShareDialog(id = state.activeRepoId) {
+async function returnToSync(id) {
+  showSyncHome();
+  await loadFolders(id).catch(() => {}); // Registration already succeeded, don't submit it again.
+  if (!id) return;
+  const repo = state.repos.find(item => item.backendId === id);
+  if (repo) byId('syncFolders').querySelector('[data-folder="' + repo.id + '"]')?.scrollIntoView?.({block:'nearest'});
+  return repo;
+}
+
+function openShareDialog(id = state.activeRepoId, created = false) {
   const repo = state.repos.find(item => item.id === id);
   if (!repo) return;
   closeRepoMenus();
   sharingRepo = repo.backendId;
   const dialog = byId('share-options');
+  byId('share-options-title').textContent = created ? '已创建共享，邀请另一台设备' : '分享文件夹';
   byId('share-options-name').textContent = repo.name;
+  byId('permanentOptions').open = false;
+  byId('shareIdentity').textContent = shareIdentity(repo.backendId);
   dialog.showModal();
   toasts.attachToModal(dialog);
 }
@@ -2742,8 +2935,8 @@ for (const button of document.querySelectorAll('[data-share-code]')) {
     dialog.close();
     try {
       const code = await invoke('get_share_code', { id, kind });
-      const heading = kind === 'permanent' ? '永久共享码' : '临时共享码';
-      notices.dialog({ heading, message: code, tone: 'success', copy: code });
+      const heading = (kind === 'permanent' ? '永久共享码' : '临时共享码 · 15 分钟') + ' · ' + shareIdentity(id);
+      notices.dialog({ heading, message: code, qr: true, tone: 'success', copy: code, copyLabel: '复制共享码', button: '完成' });
     } catch (error) {
       notices.error('生成共享码失败', error, { blocking: true });
     }
@@ -2789,9 +2982,8 @@ byId('share-setup-form').addEventListener('submit', async (event) => {
     if (choice.storage === 'blocks') shareStart.textContent = '正在建立分块仓库…';
     const id = await invoke('start_share', { directory, mode: byId('createMode').value, ...choice });
     setup.close();
-    if (state.settingsScope) closeSettings();
-    await loadFolders(id);
-    toasts.success('已创建同步文件夹');
+    const repo = await returnToSync(id);
+    if (repo) openShareDialog(repo.id, true);
   } catch (error) {
     if (requestConversion('create', directory, error)) return;
     if (await offerStaleRemoval(directory, error)) return;
@@ -2799,7 +2991,7 @@ byId('share-setup-form').addEventListener('submit', async (event) => {
     notices.error('创建同步文件夹失败', error, { blocking: true });
   } finally {
     starting = false;
-    shareStart.textContent = '创建文件夹';
+    shareStart.textContent = '创建共享';
     shareBrowse.disabled = false;
     shareStart.disabled = false;
     byId('share-back').disabled = false;
@@ -2807,32 +2999,29 @@ byId('share-setup-form').addEventListener('submit', async (event) => {
 });
 
 byId('deleteRepository').addEventListener('click', () => askDeleteRepository());
-byId('stopActivePeer').addEventListener('click', async (event) => {
+byId('stopActivePeer').addEventListener('click', () => {
   const repo = getActiveRepo();
-  if (!repo.id) return;
-  const button = event.currentTarget;
-  button.disabled = true;
-  try {
-    await invoke('stop_share', { id: repo.backendId });
-    await loadFolders();
-    toasts.success('已停止此同步文件夹');
-  } catch (error) {
-    notices.error('停止同步失败', error, { blocking: true });
-  } finally {
-    button.disabled = false;
-  }
+  if (!repo.id || repo.pending) return;
+  confirmRemoval('停止这台设备的同步？', [repo.localPath],
+    '将移除本机同步登记和此文件夹的服务与插件设置。保留本机文件和历史，其他设备不受影响。仅在线文件不会下载。如需临时中断，请改用“暂停同步”。',
+    '停止本机同步', async () => {
+      if (!state.repos.some(r => r.backendId === repo.backendId && r.directory === repo.directory && !r.pending))
+        throw new Error('文件夹已变化，请重新选择。');
+      await invoke('stop_share', { id: repo.backendId });
+      await returnToSync();
+    });
 });
 
 const actions = {
   openMediaFolder(id){const found=findItemAcrossRepos(id);if(found)plugins.showLibrary(found.item.path,found.repo.id);},
-  startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, openFileHistory, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
+  showTransfers, connectionSettings, manageNetwork, retryStatus, startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, openFileHistory, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
   openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, toggleSyncPause, removePending, askForgetPeer, askDeleteRepository,
   cancelDownload, stopFolderDownloads,
   batchPinSelected,
 };
 Object.assign(window, actions);
 
-const layoutActions = new Set(`batchFreeSelected browseRepo clearSearch clearSelection
+const layoutActions = new Set(`showSyncHome batchFreeSelected browseRepo clearSearch clearSelection
   closeContextMenu closeDrawers closeFilterPopover closeIpConnectModal closeSettings handleRowClick handleRowDblClick
   handleSearchInput openCardDirectory openContextMenu openIpConnectModal resetAllFilters
   sortColumn setDeviceFilter setReplicaOp setReplicaValue setSortBy setSortOrder setStatusFilter setTransferTab
@@ -2862,7 +3051,7 @@ function describeLocation(input, receiving) {
   hint.hidden = false;
   const value = input.value?.trim();
   hint.textContent = value?.startsWith('/')
-    ? '手机存储 · ' + value + (receiving ? '。建议选择空目录，已有文件也可能参与同步。' : '。此目录内的文件将参与同步。')
+    ? '手机存储 · ' + value + (receiving ? '' : '。此目录内的文件将参与同步。')
     : '输入名称使用应用内目录，卸载时会删除本机副本。也可选择手机文件夹。';
 }
 
@@ -2885,7 +3074,7 @@ async function refreshStoragePermission(manage = false) {
         : '同步手机文件夹需要此权限。授权范围覆盖共享存储，应用内文件夹无需授权。';
     const previous = storageGranted;
     storageGranted = granted;
-    if (previous && !granted) notices.error('存储权限已撤销', '请在「软件设置 → 存储权限」重新授权，恢复手机文件夹同步。');
+    if (previous && !granted) notices.error('存储权限已撤销', '请在「软件设置 → 应用权限」重新授权，恢复手机文件夹同步。');
     if (previous === false && granted) await loadFolders();
   } catch (error) {
     if (request !== permissionRequest) return;
@@ -2897,14 +3086,67 @@ async function refreshStoragePermission(manage = false) {
   }
 }
 
+let networkRestricted = false;
+let networkCheck = 0;
+async function refreshNetworkPermission() {
+  const request = ++networkCheck;
+  try {
+    const status = await invoke('network_permission', {manage:false});
+    if (request !== networkCheck || !status) return;
+    const blocked = status.supported && status.granted === false;
+    byId('networkPermissionRow').hidden = !status.supported;
+    byId('networkPermissionStatus').textContent = blocked ? '受限' : '已授权';
+    byId('networkWarning').hidden = !blocked;
+    if (networkRestricted !== blocked) {
+      networkRestricted = blocked;
+      renderSyncHome();
+    }
+  } catch {
+    if (request === networkCheck) byId('networkPermissionStatus').textContent = '无法检查';
+  }
+}
+
+function refreshPermissions() {
+  return Promise.all([refreshStoragePermission(), refreshNetworkPermission()]);
+}
+
+async function manageNetwork() {
+  try { await invoke('network_permission', {manage:true}); }
+  catch (error) { notices.error('无法打开应用权限', error); }
+}
+
+async function scanInvitation() {
+  const button = byId('scanInvitation');
+  if (button.disabled || connecting) return;
+  const request = invitationRequest;
+  button.disabled = true;
+  try {
+    const {code} = await invoke('scan_invitation');
+    if (!code || request !== invitationRequest || !byId('ipConnectModal').open) return;
+    if (!code.startsWith('RS4-')) throw new Error('请扫描 RustSync 生成的共享二维码，或手动粘贴共享码。');
+    byId('ipAddressInput').value = code;
+    await readInvitationMode();
+  } catch (error) {
+    if (request === invitationRequest) notices.error('扫码失败', error);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function configureAndroid() {
   state.android = true;
   byId('permissionSection').hidden = byId('permissionJump').hidden = false;
   byId('managePermission').addEventListener('click', () => refreshStoragePermission(true));
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) void refreshStoragePermission();
+    if (!document.hidden) return refreshPermissions();
   });
-  void refreshStoragePermission();
+  byId('scanInvitation').hidden = false;
+  byId('joinWelcomeHint').textContent = '扫码或粘贴共享码，选择存放位置。';
+  byId('scanInvitation').addEventListener('click', scanInvitation);
+  byId('manageNetwork').addEventListener('click', manageNetwork);
+  byId('joinNetworkSettings').addEventListener('click', manageNetwork);
+  window.addEventListener?.('rustsync-network-permission', refreshNetworkPermission);
+  refreshPermissions();
   document.body.classList.add('android');
   byId('androidSyncHint').hidden = false;
   byId('globalSearchInput').placeholder = '搜索所有文件';
@@ -3030,6 +3272,7 @@ byId('importConfirm').addEventListener('click', async () => {
 async function initialize() {
   initTheme();
   if (bridge.server) await bridge.ready;
+  setHome(true);
   updateRepositories();
   renderTransferBar();
   try {
@@ -3048,18 +3291,13 @@ async function initialize() {
     if (['list', 'tiles', 'grid'].includes(view)) state.fileView = view;
     void reportStartupIssues();
     void plugins.refresh();
-    await Promise.all([loadFolders(), sampleTransfers()]);
+    await retryStatus();
     if (state.android) {
       window.addEventListener('rustsync-incoming', () => void checkIncoming());
       void checkIncoming();
     }
     plugins.links();
-    setInterval(async () => {
-      if (readingTransfers) return;
-      readingTransfers = true;
-      try { await sampleTransfers(); } catch (error) { console.error(error); }
-      finally { readingTransfers = false; }
-    }, 750);
+    setInterval(pollTransfers, 750);
     setInterval(async () => {
       if (refreshing) return;
       refreshing = true;
@@ -3067,6 +3305,9 @@ async function initialize() {
       finally { refreshing = false; }
     }, 1500);
   } catch (error) {
+    loadingFolders = false;
+    statusError = '初始化未完成。请检查设备权限和连接，重新启动 RustSync。';
+    renderSyncHome();
     byId('listenStatus').textContent = '读取失败';
     notices.error('初始化失败', error, { blocking: true });
   }

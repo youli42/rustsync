@@ -10,13 +10,14 @@
   <link rel="stylesheet" href="review.css">
   <link rel="stylesheet" href="plugins.css">
   <link rel="stylesheet" href="library.css">
+  <script defer src="assets/qrcode.js"></script>
   <script defer src="assets/diff.min.js"></script>
   <script defer src="assets/lucide.min.js"></script>
   <script defer src="coverage.js"></script>
   <script defer src="prototype.js"></script>
   <script type="module" src="app.mjs"></script>
 </head>
-<body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 font-sans antialiased h-screen flex flex-col overflow-hidden select-none">
+<body class="sync-home no-folders bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 font-sans antialiased h-screen flex flex-col overflow-hidden select-none">
 
   <!-- 顶部导航栏 -->
   <header class="h-10 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 px-3 flex items-center justify-between gap-3 shrink-0 z-30">
@@ -45,7 +46,7 @@
           id="globalSearchInput"
           type="text"
           data-on-input="handleSearchInput(this.value)"
-          placeholder="搜索全部设备与仓库文件..."
+          placeholder="搜索所有同步文件夹"
           class="w-full h-8 pl-8 pr-7 rounded-lg text-xs bg-slate-100/80 dark:bg-slate-800/80 border border-transparent focus:border-rust-500/50 focus:bg-white dark:focus:bg-slate-900 text-slate-800 dark:text-slate-200 placeholder-slate-400 outline-none transition-all"
         />
         <button
@@ -66,8 +67,8 @@
         </summary>
         <div class="absolute right-0 top-full mt-1 w-44 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg p-1">
           <button type="button" id="addFiles" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">添加文件</button>
-          <button type="button" data-on-click="openAddRepoModal()" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">创建共享文件夹</button>
-          <button type="button" data-on-click="openReceiveDialog()" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">打开其他人的共享</button>
+          <button type="button" data-on-click="openAddRepoModal()" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">同步我的文件夹</button>
+          <button type="button" data-on-click="openReceiveDialog()" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">打开已有的同步文件夹</button>
         </div>
       </details>
       <button
@@ -99,7 +100,8 @@
 
     <!-- 左侧边栏：同步仓库与设备节点 -->
     <aside id="leftSidebar" class="w-60 bg-slate-100/60 dark:bg-slate-900/70 border-r border-slate-200/80 dark:border-slate-800 flex flex-col shrink-0 transition-all duration-200 overflow-hidden">
-      <div class="px-3.5 pt-3 pb-2 flex items-center justify-between">
+      <button id="syncNav" type="button" data-on-click="showSyncHome()"><i data-lucide="refresh-cw"></i>同步</button>
+      <div id="folderListTitle" class="px-3.5 pt-3 pb-2 flex items-center justify-between">
         <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">同步文件夹</span>
       </div>
 
@@ -109,9 +111,6 @@
       <!-- 底部设置入口 -->
       <div class="p-2 border-t border-slate-200/80 dark:border-slate-800">
         <button id="shelfNav" class="plugin-nav" hidden><i data-lucide="library"></i>媒体库</button>
-        <button id="pluginNav" class="plugin-nav">
-          <i data-lucide="puzzle"></i>插件管理<span id="pluginCount"></span>
-        </button>
         <button
           id="settingsNavBtn"
           data-on-click="openAppSettings()"
@@ -128,6 +127,37 @@
 
     <!-- 中央主视图容器 -->
     <main class="flex-1 flex flex-col min-w-0 bg-white dark:bg-slate-950 relative overflow-hidden">
+
+      <section id="syncHome" aria-label="同步">
+        <p id="syncLoading" class="m-auto" role="status">正在读取同步状态…</p>
+        <div class="start-sync" id="syncWelcome" hidden>
+          <h1>开始同步</h1>
+          <p>先在一台设备上创建共享，再用共享码连接另一台。</p>
+          <div class="start-choices">
+            <button type="button" data-on-click="openAddRepoModal()">
+              <i data-lucide="folder-sync"></i>
+              <strong>同步我的文件夹</strong>
+              <span>选择本机文件夹，生成共享码。</span>
+              <i data-lucide="arrow-right"></i>
+            </button>
+            <button type="button" data-on-click="openReceiveDialog()">
+              <i data-lucide="monitor-smartphone"></i>
+              <strong>打开已有的同步文件夹</strong>
+              <span id="joinWelcomeHint">粘贴共享码，选择文件存放位置。</span>
+              <i data-lucide="arrow-right"></i>
+            </button>
+          </div>
+        </div>
+        <div id="syncProblem" role="alert" hidden>
+          <p id="syncProblemText"></p>
+          <button type="button" class="settings-button" data-on-click="retryStatus()">重新读取</button>
+        </div>
+        <div class="sync-dashboard" id="syncDashboard" hidden>
+          <h1>同步</h1>
+          <p id="syncOverview" role="status"></p>
+          <div id="syncFolders"></div>
+        </div>
+      </section>
 
       <!-- 视图 A：文件浏览器 -->
       <div id="browserView" class="flex-1 flex flex-col min-h-0">
@@ -199,7 +229,7 @@
                   <button type="button" data-on-click="setStatusFilter('all')" data-filter="all" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900">全部</button>
                   <button type="button" data-on-click="setStatusFilter('local')" data-filter="local" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">本地可用</button>
                   <button type="button" data-on-click="setStatusFilter('cloud')" data-filter="cloud" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">可下载</button>
-                  <button type="button" data-on-click="setStatusFilter('offline')" data-filter="offline" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">始终离线</button>
+                  <button type="button" data-on-click="setStatusFilter('offline')" data-filter="offline" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">始终保存在此设备</button>
                   <button type="button" data-on-click="setStatusFilter('unavailable')" data-filter="unavailable" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">暂不可获取</button>
                 </div>
               </div>
@@ -243,7 +273,10 @@
           </div>
         </div>
 
-        <button type="button" id="coverageSummary" hidden data-on-click="openCoverage(false)" aria-label="查看文件分布与覆盖率"></button>
+        <details id="fileDetails">
+          <summary>文件分布与副本详情</summary>
+          <button type="button" id="coverageSummary" hidden data-on-click="openCoverage(false)" aria-label="查看文件分布与覆盖率"></button>
+        </details>
         <!-- 文件列表滚动区域 -->
         <nav id="directoryTrail" aria-label="当前目录" hidden></nav>
         <div id="fileScrollArea" class="flex-1 overflow-y-auto relative">
@@ -281,13 +314,13 @@
               <i data-lucide="download" class="w-3.5 h-3.5"></i>下载
             </button>
             <button data-on-click="batchPinSelected()" class="hover:text-indigo-400 flex items-center gap-1 transition-colors">
-              <i data-lucide="pin" class="w-3.5 h-3.5"></i>始终离线
+              <i data-lucide="pin" class="w-3.5 h-3.5"></i>始终保存在此设备
             </button>
             <button id="batchFree" data-on-click="batchFreeSelected()" class="hover:text-amber-400 flex items-center gap-1 transition-colors">
-              <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>释放空间
+              <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>节省本机空间
             </button>
             <button aria-label="在所有设备中删除" title="在所有设备中删除" data-on-click="openDelete()" class="text-rose-300 flex items-center gap-1">
-              <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>删除
+              <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>在所有设备中删除
             </button>
             <button aria-label="取消多选" data-on-click="clearSelection()" class="ml-1 text-slate-400 hover:text-white">
               <i data-lucide="x" class="w-3.5 h-3.5"></i>
@@ -316,8 +349,8 @@
                 <button data-on-click="setTransferTab('overview')" data-ttab="overview" class="ttab-btn px-2 py-0.5 rounded font-medium bg-white dark:bg-slate-900 text-slate-800 dark:text-white shadow-2xs">总览视图</button>
                 <button data-on-click="setTransferTab('nodes')" data-ttab="nodes" class="ttab-btn px-2 py-0.5 rounded font-medium text-slate-500 dark:text-slate-400">细节视图</button>
               </div>
-              <button data-on-click="toggleTransferDrawer()" class="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200">
-                <i id="transferChevronIcon" data-lucide="chevron-up" class="w-3.5 h-3.5 transition-transform"></i>
+              <button aria-label="传输详情" data-on-click="toggleTransferDrawer()" class="flex items-center gap-1 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200">
+                <span>传输详情</span><i id="transferChevronIcon" data-lucide="chevron-up" class="w-3.5 h-3.5 transition-transform"></i>
               </button>
             </div>
           </div>
@@ -328,12 +361,12 @@
         </div>
       </div>
 
-      <!-- 软件设置与仓库设置共用返回栏 -->
+      <!-- 软件设置与文件夹设置共用返回栏 -->
       <div id="settingsView" class="hidden flex-1 flex flex-col min-h-0 bg-slate-50/70 dark:bg-slate-950">
         <div class="settings-bar h-12 px-6 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 flex items-center gap-3 shrink-0">
           <button type="button" data-on-click="closeSettings()" class="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700">
             <i data-lucide="arrow-left" class="w-3.5 h-3.5"></i>
-            返回文件
+            返回
           </button>
           <h1 id="settingsTitle" class="shrink-0 text-sm font-semibold truncate"></h1>
           <span id="settingsRepoName" data-settings-scope="repo" hidden class="truncate text-xs text-slate-500 dark:text-slate-400"></span>
@@ -341,102 +374,43 @@
 
         <nav class="mobile-settings-nav" aria-label="设置分区">
           <div data-settings-scope="app" hidden>
-            <button id="permissionJump" hidden data-on-click="jumpSettings('permissionHeading')">存储权限</button>
-            <button data-on-click="jumpSettings('registrationHeading')">同步登记</button>
-            <button data-on-click="jumpSettings('networkSettingsHeading')">网络监听</button>
-            <button id="navigationJump" hidden data-on-click="jumpSettings('navigationHeading')">资源管理器导航栏</button>
-            <button data-on-click="jumpSettings('deviceHeading')">设备与连接</button>
-            <button data-on-click="jumpSettings('appearanceSettingsHeading')">外观</button>
+            <button id="permissionJump" hidden data-section="permissionHeading" data-on-click="jumpSettings('permissionHeading')">应用权限</button>
+            <button data-section="deviceHeading" data-on-click="jumpSettings('deviceHeading')">设备与连接</button>
+            <button data-section="pluginHeading" data-on-click="jumpSettings('pluginHeading')">插件管理</button>
+            <button data-section="networkSettingsHeading" data-on-click="jumpSettings('networkSettingsHeading')">网络监听</button>
+            <button id="loginJump" hidden data-section="loginHeading" data-on-click="jumpSettings('loginHeading')">登录启动</button>
+            <button id="navigationJump" hidden data-section="navigationHeading" data-on-click="jumpSettings('navigationHeading')">资源管理器导航栏</button>
+            <button data-section="registrationHeading" data-on-click="jumpSettings('registrationHeading')">同步登记</button>
+            <button data-section="appearanceSettingsHeading" data-on-click="jumpSettings('appearanceSettingsHeading')">外观</button>
           </div>
           <div data-settings-scope="repo" hidden>
-            <button data-on-click="jumpSettings('repoGeneral')">存储</button>
-            <button data-on-click="jumpSettings('repoHistory')">历史</button>
-            <button data-on-click="jumpSettings('repoIndex')">索引</button>
-            <button data-on-click="jumpSettings('repoNetwork')">同步</button>
-            <button data-on-click="jumpSettings('repoNodes')">节点管理</button>
-            <button data-on-click="jumpSettings('repoPlugins')">插件</button>
+            <button data-section="repoGeneral" data-on-click="jumpSettings('repoGeneral')">存储</button>
+            <button data-section="repoNodes" data-on-click="jumpSettings('repoNodes')">共享设备</button>
+            <button data-section="repoPlugins" data-on-click="jumpSettings('repoPlugins')">插件与服务</button>
+            <button data-section="repoHistory" data-on-click="jumpSettings('repoHistory')">历史</button>
+            <button data-section="repoIndex" data-on-click="jumpSettings('repoIndex')">索引</button>
+            <button data-section="repoNetwork" data-on-click="jumpSettings('repoNetwork')">同步</button>
           </div>
         </nav>
         <div id="settingsScrollContainer" class="flex-1 overflow-y-auto px-6 py-6">
           <div data-settings-scope="app" hidden class="max-w-3xl mx-auto space-y-6">
             <section id="permissionSection" hidden aria-labelledby="permissionHeading">
-              <h2 id="permissionHeading" class="settings-heading"><i data-lucide="folder-key" class="w-4 h-4"></i>存储权限</h2>
-              <div class="settings-card setting-row">
-                <span>所有文件访问权限 · <strong id="permissionStatus" aria-live="polite">检查中</strong>
-                  <small id="permissionHelp" class="block">应用内文件夹无需授权。</small>
-                </span>
-                <button type="button" id="managePermission" class="settings-button" disabled>前往设置</button>
-              </div>
-            </section>
-            <section aria-labelledby="registrationHeading">
-              <h2 id="registrationHeading" class="settings-heading">同步登记</h2>
+              <h2 id="permissionHeading" class="settings-heading"><i data-lucide="folder-key" class="w-4 h-4"></i>应用权限</h2>
               <div class="settings-card">
-                <div class="setting-row">
-                  <span>失效的同步登记<small class="block">仅列出可访问、未运行且缺少仓库记录的目录。</small></span>
-                  <button type="button" id="checkStale" class="settings-button">检查失效登记</button>
-                </div>
-                <div id="staleRows" aria-live="polite"></div>
-              </div>
-            </section>
-            <section aria-labelledby="pluginHeading">
-              <div class="settings-heading"><i data-lucide="puzzle" class="w-4 h-4"></i><h2 id="pluginHeading">插件管理</h2></div>
-              <div class="settings-card setting-row">
-                <span>应用与共享服务<small id="pluginSummary" class="block">管理插件、安装本地文件和配置仓库服务</small></span>
-                <button class="settings-button" id="pluginSettings">管理插件</button>
-              </div>
-            </section>
-            <section aria-labelledby="networkSettingsHeading">
-              <div class="settings-heading">
-                <i data-lucide="radio" class="w-4 h-4"></i><h2 id="networkSettingsHeading">网络监听</h2>
-                <span id="listenStatus" class="listen-status ml-auto" role="status">正在读取</span>
-              </div>
-              <form id="listenSettingsForm" class="settings-card" aria-describedby="listenSettingsHint">
-                <div class="setting-row setting-field">
-                  <label for="configuredListenAddress">监听地址<small>0.0.0.0 表示监听所有 IPv4 接口。</small></label>
-                  <input id="configuredListenAddress" type="text" required spellcheck="false" autocapitalize="off" class="field-input font-mono" aria-describedby="activeListenAddress" />
-                  <small id="activeListenAddress" class="setting-note" hidden></small>
-                </div>
-                <div class="setting-row setting-field">
-                  <label for="configuredListenPort">监听端口<small>填 0 由系统自动分配。</small></label>
-                  <input id="configuredListenPort" type="number" inputmode="numeric" required min="0" max="65535" step="1" class="field-input font-mono" aria-describedby="activeListenPort" />
-                  <small id="activeListenPort" class="setting-note" hidden></small>
+                <div class="setting-row" id="networkPermissionRow" hidden>
+                  <span>本地网络 · <strong id="networkPermissionStatus" aria-live="polite"></strong>
+                    <small class="block">连接局域网设备需要允许“附近的设备”或“本地网络”。</small>
+                  </span>
+                  <button type="button" id="manageNetwork" class="settings-button">前往设置</button>
                 </div>
                 <div class="setting-row">
-                  <span id="listenSettingsHint" class="setting-note">保存后立即生效</span>
-                  <button type="submit" class="settings-button settings-apply">应用监听设置</button>
+                  <span>所有文件访问权限 · <strong id="permissionStatus" aria-live="polite">检查中</strong>
+                    <small id="permissionHelp" class="block">应用内文件夹无需授权。</small>
+                  </span>
+                  <button type="button" id="managePermission" class="settings-button" disabled>前往设置</button>
                 </div>
-              </form>
-            </section>
-
-            <section id="loginSection" hidden>
-              <h2 class="settings-heading">Windows 登录</h2>
-              <label class="setting-row settings-card"><span>登录后自动启动 RustSync<small id="loginHint">静默进入托盘，按原设置同步。单击托盘图标恢复窗口。</small></span>
-                <input type="checkbox" id="loginStart" disabled>
-              </label>
-            </section>
-            <section id="navigationSection" hidden aria-labelledby="navigationHeading">
-              <h2 id="navigationHeading" class="settings-heading"><i data-lucide="folder" class="w-4 h-4"></i>资源管理器导航栏</h2>
-              <div class="settings-card">
-                <div class="setting-row">
-                  <span>仓库入口<small>只控制左侧导航栏显示，不影响同步和按需浏览。未挂载的仓库将在连接后应用。</small></span>
-                  <div class="flex gap-2 shrink-0 flex-wrap">
-                    <button type="button" class="settings-button" id="refreshRoots">刷新</button>
-                    <button type="button" class="settings-button" id="showRoots">全部显示</button>
-                    <button type="button" class="settings-button" id="hideRoots">全部隐藏</button>
-                  </div>
-                </div>
-                <div id="navigationList"></div>
-              </div>
-              <div id="otherRoots" hidden>
-                <div class="mt-4 flex flex-wrap items-center justify-between gap-2">
-                  <h3 class="settings-caption">其他 RustSync 入口</h3>
-                  <button type="button" class="settings-button text-rose-700 dark:text-rose-300" id="cleanMissingRoots" hidden>清理失效注册</button>
-                </div>
-                <p class="settings-help">隐藏只改变导航栏显示。注销会解除 Windows 同步根注册，保留普通文件和完整下载的副本。批量清理仅包含目录已不存在的注册。</p>
-                <div class="settings-card" id="otherRootList"></div>
               </div>
             </section>
-
             <section aria-labelledby="deviceHeading">
               <h2 id="deviceHeading" class="settings-heading"><i data-lucide="monitor-smartphone" class="w-4 h-4"></i>设备与连接</h2>
               <form id="deviceSettingsForm" class="settings-card">
@@ -467,6 +441,76 @@
               <p id="androidSyncHint" hidden class="settings-help">锁屏后同步可能暂停。如需后台同步，请在手机的电池或应用启动设置中允许 RustSync 后台运行。若系统已关闭应用，重新打开后会在对端在线时继续同步。</p>
             </section>
 
+            <section aria-labelledby="pluginHeading">
+              <div class="settings-heading"><i data-lucide="puzzle" class="w-4 h-4"></i><h2 id="pluginHeading">插件管理</h2></div>
+              <div class="settings-card setting-row">
+                <span>应用与共享服务<small id="pluginSummary" class="block">管理插件、安装本地文件和配置仓库服务</small></span>
+                <button class="settings-button" id="pluginSettings">管理插件</button>
+              </div>
+              <p class="settings-help">WebDAV 和 SFTP 按文件夹配置。在同步主页打开“查看详情 → 文件夹设置 → 插件与服务”。</p>
+            </section>
+            <section aria-labelledby="networkSettingsHeading">
+              <div class="settings-heading">
+                <i data-lucide="radio" class="w-4 h-4"></i><h2 id="networkSettingsHeading">网络监听</h2>
+                <span id="listenStatus" class="listen-status ml-auto" role="status">正在读取</span>
+              </div>
+              <form id="listenSettingsForm" class="settings-card" aria-describedby="listenSettingsHint">
+                <div class="setting-row setting-field">
+                  <label for="configuredListenAddress">监听地址<small>0.0.0.0 表示监听所有 IPv4 接口。</small></label>
+                  <input id="configuredListenAddress" type="text" required spellcheck="false" autocapitalize="off" class="field-input font-mono" aria-describedby="activeListenAddress" />
+                  <small id="activeListenAddress" class="setting-note" hidden></small>
+                </div>
+                <div class="setting-row setting-field">
+                  <label for="configuredListenPort">监听端口<small>填 0 由系统自动分配。</small></label>
+                  <input id="configuredListenPort" type="number" inputmode="numeric" required min="0" max="65535" step="1" class="field-input font-mono" aria-describedby="activeListenPort" />
+                  <small id="activeListenPort" class="setting-note" hidden></small>
+                </div>
+                <div class="setting-row">
+                  <span id="listenSettingsHint" class="setting-note">保存后立即生效</span>
+                  <button type="submit" class="settings-button settings-apply">应用监听设置</button>
+                </div>
+              </form>
+            </section>
+
+            <section id="loginSection" hidden>
+              <h2 id="loginHeading" class="settings-heading"><i data-lucide="power" class="w-4 h-4"></i>Windows 登录</h2>
+              <label class="setting-toggle settings-card"><span>登录后自动启动 RustSync<small id="loginHint">静默进入托盘，按原设置同步。单击托盘图标恢复窗口。</small></span>
+                <input class="switch" role="switch" type="checkbox" id="loginStart" disabled>
+              </label>
+            </section>
+            <section id="navigationSection" hidden aria-labelledby="navigationHeading">
+              <h2 id="navigationHeading" class="settings-heading"><i data-lucide="folder" class="w-4 h-4"></i>资源管理器导航栏</h2>
+              <div class="settings-card">
+                <div class="setting-row">
+                  <span>仓库入口<small>只控制左侧导航栏显示，不影响同步和按需浏览。未挂载的仓库将在连接后应用。</small></span>
+                  <div class="flex gap-2 shrink-0 flex-wrap">
+                    <button type="button" class="settings-button" id="refreshRoots">刷新</button>
+                    <button type="button" class="settings-button" id="showRoots">全部显示</button>
+                    <button type="button" class="settings-button" id="hideRoots">全部隐藏</button>
+                  </div>
+                </div>
+                <div id="navigationList"></div>
+              </div>
+              <div id="otherRoots" hidden>
+                <div class="mt-4 flex flex-wrap items-center justify-between gap-2">
+                  <h3 class="settings-caption">其他 RustSync 入口</h3>
+                  <button type="button" class="settings-button text-rose-700 dark:text-rose-300" id="cleanMissingRoots" hidden>清理失效注册</button>
+                </div>
+                <p class="settings-help">隐藏只改变导航栏显示。注销会解除 Windows 同步根注册，保留普通文件和完整下载的副本。批量清理仅包含目录已不存在的注册。</p>
+                <div class="settings-card" id="otherRootList"></div>
+              </div>
+            </section>
+
+            <section aria-labelledby="registrationHeading">
+              <h2 id="registrationHeading" class="settings-heading"><i data-lucide="list-checks" class="w-4 h-4"></i>同步登记</h2>
+              <div class="settings-card">
+                <div class="setting-row">
+                  <span>失效的同步登记<small class="block">仅列出可访问、未运行且缺少仓库记录的目录。</small></span>
+                  <button type="button" id="checkStale" class="settings-button">检查失效登记</button>
+                </div>
+                <div id="staleRows" aria-live="polite"></div>
+              </div>
+            </section>
             <section aria-labelledby="appearanceSettingsHeading">
               <h2 id="appearanceSettingsHeading" class="settings-heading"><i data-lucide="palette" class="w-4 h-4"></i>外观</h2>
               <div class="settings-card">
@@ -491,35 +535,38 @@
                     <span id="settingsRepoPath" class="font-mono select-all"></span>
                     <button type="button" id="repoPathAction" class="settings-button">打开目录</button>
                   </div>
-                  <div id="layoutPanel" hidden>
-                    <div class="setting-row setting-field">
-                      <label for="repoStorageKind">本机存储方式<small id="layoutHint">切换时需重建本机仓库，大型仓库可能需要数小时。</small></label>
-                      <select id="repoStorageKind" class="field-input">
-                        <option value="files">普通文件</option>
-                        <option value="blocks">分块存储</option>
-                      </select>
-                    </div>
-                    <div id="layoutConfirm" class="setting-row" hidden>
-                      <div class="min-w-0">
-                        <strong id="layoutHeading" class="font-medium"></strong>
-                        <p class="mt-1 leading-relaxed" id="layoutWarning"></p>
-                        <div class="flex flex-wrap gap-2 mt-3">
-                          <button type="button" class="settings-button" id="layoutCancel">取消</button>
-                          <button type="button" class="settings-button settings-apply" id="layoutApply">确认重建</button>
+                  <details id="storageAdvanced" hidden>
+                    <summary>高级存储设置</summary>
+                    <div id="layoutPanel" hidden>
+                      <div class="setting-row setting-field">
+                        <label for="repoStorageKind">本机存储方式<small id="layoutHint">切换时需重建本机仓库，大型仓库可能需要数小时。</small></label>
+                        <select id="repoStorageKind" class="field-input">
+                          <option value="files">普通文件</option>
+                          <option value="blocks">分块存储</option>
+                        </select>
+                      </div>
+                      <div id="layoutConfirm" class="setting-row" hidden>
+                        <div class="min-w-0">
+                          <strong id="layoutHeading" class="font-medium"></strong>
+                          <p class="mt-1 leading-relaxed" id="layoutWarning"></p>
+                          <div class="flex flex-wrap gap-2 mt-3">
+                            <button type="button" class="settings-button" id="layoutCancel">取消</button>
+                            <button type="button" class="settings-button settings-apply" id="layoutApply">确认重建</button>
+                          </div>
                         </div>
                       </div>
+                      <div class="setting-row" id="layoutStatus" role="status" hidden></div>
                     </div>
-                    <div class="setting-row" id="layoutStatus" role="status" hidden></div>
-                  </div>
+                  </details>
                   <div class="setting-row">
                     <span>仓库同步<small id="pauseHint"></small></span>
                     <button id="pauseSync" type="button" class="settings-button shrink-0" data-on-click="toggleSyncPause()">暂停同步</button>
                   </div>
                   <div class="setting-row setting-field">
-                    <label id="repoSyncModeLabel" for="repoSyncMode">同步类型</label>
+                    <label id="repoSyncModeLabel" for="repoSyncMode">同步方式<small>全量同步会将普通文件夹里的删除同步到所有设备。按需下载时，文件管理器中的删除只影响本机。</small></label>
                     <select id="repoSyncMode" class="field-input">
-                      <option value="full">始终同步全部文件</option>
-                      <option value="selective">选择性同步（按需下载）</option>
+                      <option value="full">全量同步 · 离线可用</option>
+                      <option value="selective">按需下载 · 节省本机空间</option>
                     </select>
                   </div>
                   <label class="setting-toggle">
@@ -527,7 +574,7 @@
                     <input id="backupDeleted" class="switch" type="checkbox" role="switch" />
                   </label>
                   <label id="autoReleaseRow" class="setting-toggle">
-                    <span>自动释放闲置文件<small>首次开启默认 30 天。始终离线的文件不会被自动释放。</small></span>
+                    <span>自动释放闲置文件<small>首次开启默认 30 天。选择“始终保存在此设备”的文件不会被自动释放。</small></span>
                     <input id="autoRelease" class="switch" type="checkbox" role="switch" />
                   </label>
                   <div id="idleDaysRow" class="setting-row" hidden>
@@ -584,11 +631,11 @@
               </section>
 
               <section id="repoNodes">
-                <h2 class="settings-heading">节点管理 <small id="nodeCount"></small></h2>
+                <h2 class="settings-heading">共享设备 <small id="nodeCount"></small></h2>
                 <div class="settings-card" id="nodeList"></div>
               </section>
               <section id="repoPlugins">
-                <h2 class="settings-heading">插件</h2>
+                <h2 class="settings-heading">插件与服务</h2>
                 <div id="repoPluginList" class="settings-card"></div>
                 <div id="repoPluginNotice" role="status"></div>
                 <div class="settings-card" id="sftpRow" hidden>
@@ -609,10 +656,10 @@
                       <label for="sftpClient">客户端公钥<small>只粘贴 .pub 文件中的一行公钥。用户名为 rustsync。</small></label>
                       <textarea id="sftpClient" rows="3" class="field-input" spellcheck="false" placeholder="ssh-ed25519 …"></textarea>
                     </div>
-                    <div class="setting-row">
-                      <label for="sftpWritable">允许写入<small>允许客户端新建目录、上传和覆盖文件。更改权限前请先关闭共享。</small></label>
-                      <input type="checkbox" id="sftpWritable" />
-                    </div>
+                    <label class="setting-toggle">
+                      <span>允许写入<small>允许客户端新建目录、上传和覆盖文件。更改权限前请先关闭共享。</small></span>
+                      <input class="switch" role="switch" type="checkbox" id="sftpWritable" />
+                    </label>
                     <div class="setting-row">
                       <span id="sftpStatus" role="status" class="break-all select-all"></span>
                       <button type="button" id="sftpToggle" class="settings-button">开启共享</button>
@@ -767,17 +814,17 @@
                   </div>
                 </div>
                 <div class="mt-3 flex flex-wrap justify-end gap-2">
-                  <button id="forceSyncNow" type="button" data-on-click="forceSync()" class="settings-button">强制同步</button>
+                  <button id="forceSyncNow" type="button" data-on-click="forceSync()" class="settings-button">立即同步</button>
                   <button type="button" data-on-click="openShareDialog()" class="settings-button">分享</button>
-                  <button id="stopActivePeer" type="button" class="settings-button">停止同步</button>
+                  <button id="stopActivePeer" type="button" class="settings-button">停止本机同步</button>
                   <button id="deleteRepository" type="button" class="settings-button text-rose-700 dark:text-rose-300">删除本机仓库</button>
                 </div>
               </section>
             </div>
             <nav aria-label="文件夹设置导航" class="settings-nav sticky top-0 w-28 shrink-0 gap-1 text-xs">
               <a href="#repoGeneral" class="settings-button">常规与存储</a>
-              <a href="#repoNodes" class="settings-button">节点管理</a>
-              <a href="#repoPlugins" class="settings-button">插件</a>
+              <a href="#repoNodes" class="settings-button">共享设备</a>
+              <a href="#repoPlugins" class="settings-button">插件与服务</a>
               <a href="#repoHistory" class="settings-button">版本历史</a>
               <a href="#repoIndex" class="settings-button">本地索引</a>
               <a href="#repoNetwork" class="settings-button">共享与同步</a>
@@ -819,46 +866,59 @@
   <div id="contextMenu" class="hidden fixed z-50 w-52 bg-white dark:bg-slate-900 rounded-xl shadow-xl border border-slate-200 dark:border-slate-800 py-1.5 text-xs"></div>
 
   <!-- 打开共享弹窗 -->
-  <div id="ipConnectModal" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-    <div class="w-full max-w-sm max-h-full overflow-y-auto bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
+  <dialog id="ipConnectModal" aria-labelledby="receiveTitle" class="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 backdrop:bg-slate-950/60">
+    <div class="join-panel w-full overflow-y-auto bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
       <div class="flex items-center justify-between">
-        <span class="text-sm font-semibold">打开其他人的共享</span>
-        <button data-on-click="closeIpConnectModal()" class="text-slate-400 hover:text-slate-600"><i data-lucide="x" class="w-4 h-4"></i></button>
+        <span id="receiveTitle" class="text-base font-semibold">打开已有的同步文件夹</span>
+        <button aria-label="关闭" data-on-click="closeIpConnectModal()" class="text-slate-400 hover:text-slate-600"><i data-lucide="x" class="w-4 h-4"></i></button>
       </div>
-      <label for="ipAddressInput" class="block text-xs">对等仓库共享码</label>
-      <textarea id="ipAddressInput" rows="4" spellcheck="false" placeholder="粘贴 RS4- 开头的共享码" class="w-full text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 outline-none focus:border-rust-500"></textarea>
-      <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">可以先离线添加。新版共享码会在局域网和预定义主机中查找在线成员。临时码须在生成后 15 分钟内完成授权。</p>
-      <label for="receivePath" class="block text-xs">存放位置</label>
-      <div class="flex gap-2">
-        <input id="receivePath" type="text" required placeholder="选择本地文件夹" class="field-input min-w-0" />
-        <button id="receiveBrowse" type="button" class="settings-button shrink-0">浏览…</button>
+      <div id="networkWarning" class="layout-caution" role="status" hidden>
+        本地网络受限。请允许“附近的设备”或“本地网络”，再返回继续加入。
+        <button type="button" id="joinNetworkSettings" class="settings-button">前往设置</button>
       </div>
-      <p id="receiveLocation" hidden class="text-xs text-slate-500 dark:text-slate-400 break-all"></p>
-      <div class="space-y-1" id="receiveStorageRow" hidden>
-        <label for="receiveStorage" class="block text-xs">本机存储类型</label>
-        <select class="field-input" id="receiveStorage">
-          <option value="files">普通文件 · 时间戳历史副本</option>
-          <option value="blocks">分块存储 · 去重与差异历史</option>
-        </select>
-        <p id="receiveStorageInfo" class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">普通文件自动连接 Windows 云文件。分块存储无需挂载，可稍后在仓库设置中选择挂载目录。</p>
-        <div id="receiveBlockNotice" class="layout-caution" role="alert" hidden>
-          <p id="receiveBlockInfo">此目录已有内容。同步文件经校验后会转为分块，并从原路径移除。请先备份并预留额外空间。</p>
-          <label class="flex gap-2 items-center mt-2"><input type="checkbox" id="receiveBlockConsent">我已了解并同意转换原文件</label>
+      <div class="flex items-center justify-between">
+        <label for="ipAddressInput" class="text-xs font-medium">共享码</label>
+        <button id="scanInvitation" type="button" class="settings-button settings-apply" hidden><i data-lucide="scan-line" class="inline w-4 h-4"></i> 扫码</button>
+      </div>
+      <textarea id="ipAddressInput" rows="2" autocomplete="off" spellcheck="false" placeholder="粘贴 RS4- 开头的共享码" class="w-full text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 outline-none focus:border-rust-500"></textarea>
+      <p class="invitation-help text-xs leading-relaxed text-slate-500 dark:text-slate-400">请在另一台设备的“分享”窗口生成共享码。临时码需在 15 分钟内完成授权。</p>
+      <p id="invitationInfo" role="status" hidden></p>
+      <div id="receiveOptions" class="space-y-3 text-xs" hidden>
+        <p class="text-xs">建议选择空文件夹。已有文件也可能同步到其他设备。</p>
+        <label for="receivePath" class="block text-xs">存放位置</label>
+        <div class="flex gap-2">
+          <input id="receivePath" type="text" required placeholder="选择本地文件夹" class="field-input min-w-0" />
+          <button id="receiveBrowse" type="button" class="settings-button shrink-0">浏览…</button>
         </div>
+        <p id="receiveLocation" hidden class="text-xs text-slate-500 dark:text-slate-400 break-all"></p>
+        <div class="space-y-1">
+          <label for="receiveMode" class="block text-xs">同步方式</label>
+          <select id="receiveMode" class="field-input">
+            <option value="full">全量同步 · 离线可用</option>
+            <option value="selective">按需下载 · 节省本机空间</option>
+          </select>
+        </div>
+        <p class="sync-warning" id="receiveWarning"></p>
+        <details class="storage-choice space-y-2" id="receiveStorageRow" hidden>
+          <summary>高级设置 · <span id="receiveStorageLabel">普通文件</span></summary>
+          <label for="receiveStorage" class="block text-xs">本机存储类型</label>
+          <select class="field-input" id="receiveStorage">
+            <option value="files">普通文件（推荐）</option>
+            <option value="blocks">分块存储 · 去重与差异历史</option>
+          </select>
+          <p id="receiveStorageInfo" class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">普通文件自动连接 Windows 云文件。分块存储无需挂载，可稍后在文件夹设置中选择挂载目录。</p>
+          <div id="receiveBlockNotice" class="layout-caution" role="alert" hidden>
+            <p id="receiveBlockInfo">此目录已有内容。同步文件经校验后会转为分块，并从原路径移除。请先备份并预留额外空间。</p>
+            <label class="flex gap-2 items-center mt-2"><input type="checkbox" id="receiveBlockConsent">我已了解并同意转换原文件</label>
+          </div>
+        </details>
       </div>
-      <div class="space-y-1">
-        <label for="receiveMode" class="block text-xs">同步类型</label>
-        <select id="receiveMode" class="field-input">
-          <option value="full">始终同步全部文件</option>
-          <option value="selective">选择性同步（按需下载）</option>
-        </select>
-      </div>
-      <div class="flex justify-end gap-2">
+      <div class="join-actions flex justify-end gap-2">
         <button data-on-click="closeIpConnectModal()" class="px-3 py-1.5 rounded-lg text-xs text-slate-500">取消</button>
-        <button id="connectSubmit" data-on-click="submitIpConnect()" class="px-4 py-1.5 rounded-lg text-xs font-medium bg-rust-500 text-white">添加文件夹</button>
+        <button id="connectSubmit" disabled data-on-click="submitIpConnect()" class="px-4 py-1.5 rounded-lg text-xs font-medium bg-rust-500 text-white disabled:opacity-50">确认加入</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- 右上角非阻塞通知（默认通道） -->
   <div id="toastContainer" class="rs-toast-host" popover="manual" role="region" aria-label="通知" aria-live="polite" aria-relevant="additions text"></div>
@@ -883,6 +943,10 @@
         <span id="notice-icon" class="rs-notice__icon" aria-hidden="true"><i data-lucide="info" class="w-4 h-4"></i></span>
         <h2 id="notice-title" class="rs-notice__title"></h2>
       </div>
+      <div id="notice-qr" hidden>
+        <canvas aria-label="共享二维码" role="img"></canvas>
+        <p class="text-xs text-center">在 Android 上扫码打开。请勿公开分享截图。</p>
+      </div>
       <p id="notice-body" class="rs-notice__body select-text text-slate-600 dark:text-slate-300"></p>
       <div class="rs-notice__actions">
         <button id="notice-copy" type="button" class="rs-notice__ghost" hidden>复制详情</button>
@@ -892,7 +956,7 @@
   </dialog>
   <dialog id="share-setup" class="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 p-5 shadow-xl backdrop:bg-slate-950/60" aria-labelledby="share-setup-title">
     <form id="share-setup-form" class="space-y-4 text-xs">
-      <h2 id="share-setup-title" class="text-sm font-semibold">创建共享文件夹</h2>
+      <h2 id="share-setup-title" class="text-base font-semibold">同步我的文件夹</h2>
       <div class="space-y-1.5">
         <label for="newRepoPathInput" class="block text-slate-600 dark:text-slate-300">本地文件夹</label>
         <div class="flex gap-2">
@@ -901,28 +965,30 @@
         </div>
         <p id="shareLocation" hidden class="text-xs text-slate-500 dark:text-slate-400 break-all"></p>
       </div>
-      <div class="space-y-1" id="createStorageRow" hidden>
+      <div class="space-y-1">
+        <label for="createMode" class="block">同步方式</label>
+        <select id="createMode" class="field-input">
+          <option value="full">全量同步 · 离线可用（推荐）</option>
+          <option value="selective">按需下载 · 节省本机空间</option>
+        </select>
+      </div>
+      <p class="sync-warning" id="createWarning"></p>
+      <details class="storage-choice space-y-2" id="createStorageRow" hidden>
+        <summary>高级设置 · <span id="createStorageLabel">普通文件</span></summary>
         <label for="createStorage" class="block text-xs">本机存储类型</label>
         <select class="field-input" id="createStorage">
-          <option value="files">普通文件 · 时间戳历史副本</option>
+          <option value="files">普通文件（推荐）</option>
           <option value="blocks">分块存储 · 去重与差异历史</option>
         </select>
-        <p id="createStorageInfo" class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">普通文件自动连接 Windows 云文件。分块存储无需挂载，可稍后在仓库设置中选择挂载目录。</p>
+        <p id="createStorageInfo" class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">普通文件自动连接 Windows 云文件。分块存储无需挂载，可稍后在文件夹设置中选择挂载目录。</p>
         <div id="createBlockNotice" class="layout-caution" role="alert" hidden>
           <p id="createBlockInfo">此目录已有内容。同步文件经校验后会转为分块，并从原路径移除。请先备份并预留额外空间。</p>
           <label class="flex gap-2 items-center mt-2"><input type="checkbox" id="createBlockConsent">我已了解并同意转换原文件</label>
         </div>
-      </div>
-      <div class="space-y-1">
-        <label for="createMode" class="block">本机同步类型</label>
-        <select id="createMode" class="field-input">
-          <option value="full">始终同步全部文件</option>
-          <option value="selective">选择性同步（按需下载）</option>
-        </select>
-      </div>
+      </details>
       <div class="flex justify-end gap-2">
         <button id="share-back" type="button" class="settings-button">取消</button>
-        <button id="share-start" type="submit" class="px-4 py-1.5 rounded-lg bg-rust-500 hover:bg-rust-600 text-white disabled:opacity-50">创建文件夹</button>
+        <button id="share-start" type="submit" class="px-4 py-1.5 rounded-lg bg-rust-500 hover:bg-rust-600 text-white disabled:opacity-50">创建共享</button>
       </div>
     </form>
   </dialog>
@@ -941,13 +1007,18 @@
   <dialog id="share-options" class="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 p-5 shadow-xl backdrop:bg-slate-950/60" aria-labelledby="share-options-title">
     <form method="dialog" class="space-y-4 text-xs">
       <h2 id="share-options-title" class="text-sm font-semibold">分享文件夹</h2>
-      <p id="share-options-name" class="break-all"></p>
+      <p id="share-options-name" class="break-all font-medium"></p>
+      <p id="shareIdentity" class="select-text"></p>
+      <p>在另一台设备上选择“打开已有的同步文件夹”，扫码或粘贴共享码并核对标识。请保持这台设备在线。</p>
       <div class="grid gap-2">
-        <button type="button" data-share-code="temporary" class="settings-button">生成临时共享码 · 15 分钟内可重复使用</button>
-        <button type="button" data-share-code="permanent" class="settings-button">生成永久共享码 · 可重复授权设备</button>
-        <p class="text-xs leading-relaxed text-slate-500 dark:text-slate-400">持码人可在有效期内加入仓库，请仅发给可信的人。新生成的共享码已压缩，接收方若无法识别，请先更新 RustSync。发码设备离线后，其他已升级的在线成员也能授权。局域网发现使用 UDP 48224。跨网段或组播受限时，可在软件设置中添加预定义主机。</p>
+        <button type="button" data-share-code="temporary" class="settings-button settings-apply">生成临时共享码 · 15 分钟内可重复使用</button>
+        <p class="sync-warning">持码人可在有效期内加入、修改和删除共享文件。请只发给可信的人。</p>
+        <details class="storage-choice" id="permanentOptions">
+          <summary>长期共享</summary>
+          <button type="button" data-share-code="permanent" class="settings-button">生成永久共享码 · 可重复授权设备</button>
+        </details>
       </div>
-      <div class="text-right"><button class="settings-button">取消</button></div>
+      <div class="text-right"><button class="settings-button">稍后分享</button></div>
     </form>
   </dialog>
   <dialog id="removalDialog" aria-labelledby="removalHeading" class="disk-dialog">

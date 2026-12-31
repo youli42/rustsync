@@ -477,6 +477,21 @@ async fn open_file(desktop: State<'_, Desktop>, id: String, path: String) -> Res
 
 #[cfg(target_os = "android")]
 #[tauri::command]
+async fn network_permission(
+    desktop: State<'_, Desktop>,
+    manage: bool,
+) -> Result<serde_json::Value, String> {
+    desktop.storage.network_permission(manage).await
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn scan_invitation(desktop: State<'_, Desktop>) -> Result<serde_json::Value, String> {
+    desktop.storage.scan_invitation().await
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
 async fn storage_permission(
     desktop: State<'_, Desktop>,
     receiver: State<'_, Receiver>,
@@ -664,6 +679,7 @@ pub fn run() {
             forget_stale,
             transfer_status,
             invitation_mode,
+            invitation_preview,
             set_sync_mode,
             set_sync_paused,
             sync_folder,
@@ -710,6 +726,10 @@ pub fn run() {
             index_sizes,
             #[cfg(target_os = "android")]
             storage_permission,
+            #[cfg(target_os = "android")]
+            network_permission,
+            #[cfg(target_os = "android")]
+            scan_invitation,
             #[cfg(any(desktop, target_os = "android"))]
             choose_folder,
             imports::import_files,
@@ -1035,12 +1055,16 @@ mod tests {
                 )
             };
             assert!(add("RS4-invalid".into(), directory.clone()).await.is_err());
+            assert!(invitation_preview("RS4-invalid".into()).await.is_err());
+            let (preview_id, mode) = invitation_preview(code.clone()).await.unwrap();
+            assert_eq!(mode, Some(origin.sync_mode().unwrap()));
             assert!(!settings_path.exists());
             let id =
                 tokio::time::timeout(Duration::from_secs(2), add(code.clone(), directory.clone()))
                     .await
                     .unwrap()
                     .unwrap();
+            assert_eq!(id, preview_id);
             assert!(add(code.clone(), directory.clone()).await.is_err());
             assert!(
                 desktop

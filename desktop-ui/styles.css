@@ -358,18 +358,45 @@ th[aria-sort]:not([aria-sort="none"]) .sort-heading { @apply text-rust-600 dark:
 .setting-toggle:not(:last-child) { @apply border-b border-slate-100 dark:border-slate-800; }
 #layoutConfirm, .layout-caution { @apply bg-amber-50 text-amber-950 dark:bg-amber-950/40 dark:text-amber-100; }
 .layout-caution { @apply rounded-lg p-3 text-xs leading-relaxed; }
-#ipConnectModal > div { max-height: 92vh; overflow-y: auto; }
+#ipConnectModal > .join-panel { max-height: 92dvh; overflow-y: auto; }
+#ipConnectModal > .join-panel > :not([hidden]) ~ :not([hidden]) { margin-top:.625rem; }
+#receiveOptions > :not([hidden]) ~ :not([hidden]) { margin-top:.5rem; }
+#ipConnectModal textarea { display:block; }
+#ipConnectModal textarea, #invitationInfo { overflow-wrap:anywhere; }
+#ipConnectModal > div > .join-actions,
+#share-setup-form > div:last-child {
+  position:sticky; bottom:-1.25rem; margin-inline:-1.25rem; margin-bottom:-1.25rem;
+  padding:.75rem 1.25rem; @apply bg-white dark:bg-slate-900;
+}
+#share-setup, #ipConnectModal > .join-panel { scroll-padding-bottom:4.5rem; }
 #historyMethod, #explorerPanel small,
 .setting-toggle small { @apply mt-1 block text-[11px] font-normal leading-relaxed text-slate-500 dark:text-slate-400; }
 .setting-toggle:has(:disabled) { @apply cursor-wait opacity-60; }
 .switch {
-  @apply relative h-5 w-9 shrink-0 cursor-pointer appearance-none rounded-full bg-slate-300 shadow-inner outline-none transition-colors checked:bg-rust-500 focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 disabled:cursor-wait dark:bg-slate-600 dark:checked:bg-rust-500 dark:focus-visible:ring-offset-slate-900;
+  @apply relative h-6 w-11 shrink-0 cursor-pointer appearance-none rounded-full bg-slate-300 shadow-inner outline-none transition-colors checked:bg-rust-500 focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 disabled:cursor-wait dark:bg-slate-600 dark:checked:bg-rust-500 dark:focus-visible:ring-offset-slate-900;
 }
 .switch::after {
   content: "";
-  @apply absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform;
+  @apply absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-transform;
 }
-.switch:checked::after { transform: translateX(1rem); }
+.switch:checked::after { transform: translateX(1.25rem); }
+.switch { touch-action: pan-y; border: 0; padding: 0; }
+.switch:disabled { cursor: not-allowed; opacity: .6; }
+.switch:active:not(:disabled)::after { @apply ring-2 ring-white/40; }
+.switch[data-drag]::after { transform: translateX(var(--offset)); transition: none; }
+#settingsScrollContainer .setting-toggle > span { min-width:0; flex:1; }
+#settingsScrollContainer .setting-toggle:focus-within { @apply bg-orange-50/60 dark:bg-slate-800; }
+#settingsTheme { width: min(46%, 12rem); }
+#settingsScrollContainer :is(.setting-toggle,.setting-row) { min-height: 3.25rem; }
+#settingsScrollContainer .setting-row > span > small { display:block; margin-top:.25rem; }
+#settingsScrollContainer .settings-card { @apply shadow-sm; }
+#settingsScrollContainer .settings-heading { scroll-margin-top:1rem; }
+#permissionSection .setting-row > span { min-width:0; flex:1; }
+#networkWarning:not([hidden]) { display:flex; align-items:center; gap:.625rem; }
+#networkWarning button { flex-shrink:0; }
+#ipAddressInput:not(:placeholder-shown) + .invitation-help { display:none; }
+#ipConnectModal .join-actions { border-top:1px solid rgb(148 163 184 / .2); }
+#scanInvitation:not([hidden]) { display:inline-flex; align-items:center; gap:.4rem; }
 @media (prefers-reduced-motion: reduce) {
   .switch, .switch::after { transition: none; }
 }
@@ -460,7 +487,7 @@ body.android {
 .android #repoHealthPill { font-size: .75rem; }
 .android #ipConnectModal :is(button, input, select) { min-height: 2.75rem; font-size: .875rem; }
 .android #ipConnectModal textarea { font-size: .875rem; }
-.android #ipConnectModal > div { max-height: 100%; overflow-y: auto; }
+.android #ipConnectModal > .join-panel { max-height: calc(100dvh - 2rem); }
 .android dialog:not(#review, [data-page="library"]) { max-width: calc(100vw - 1.5rem); max-height: calc(100dvh - 2rem); overflow-y: auto; }
 .android dialog:not(#review) :is(button, input:not([type=checkbox]), select) { min-height: 2.75rem; font-size: .875rem; }
 .android #fileScrollArea { scrollbar-gutter: auto; overscroll-behavior: contain; }
@@ -562,6 +589,7 @@ body.android {
 .android.compact .settings-bar { height: 3.5rem; }
 .android.compact #settingsTitle { font-size: 1rem; }
 .android.compact .settings-nav { display: none; }
+.mobile-settings-nav:has(> [data-settings-scope="app"]:not([hidden])),
 .android.compact .mobile-settings-nav {
   @apply block shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800;
 }
@@ -664,3 +692,84 @@ body.android {
 #deleteTarget, #deleteBackup { white-space: pre-wrap; max-height: 28dvh; overflow: auto; }
 #floatingActionBar { width: max-content; max-width: 96vw; flex-wrap: wrap; }
 #floatingActionBar button[hidden] { display: none; }
+
+/* Home and the file browser share one selection, but only files need the inspector. */
+body:not(.sync-home) #syncHome, .in-settings #syncHome,
+.sync-home :is(#browserView, #rightSidebar, header button[data-on-click="toggleRightSidebar()"]),
+.no-folders #folderListTitle, .no-folders > header :is(.repo-menu, header > div:nth-child(2)),
+#transferBottomBar:not(.expanded) > div:first-child > div:first-child > span:not(:first-child),
+#transferBottomBar:not(.expanded) .ttab-btn, #currentRepoBackendPill { display: none; }
+#syncNav { @apply mx-2 mt-3 flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800; }
+#syncNav svg { width: 1rem; height: 1rem; }
+.sync-home:not(.in-settings) #syncNav { @apply bg-orange-100/80 text-orange-800 dark:bg-orange-950 dark:text-orange-300; }
+#syncHome { @apply flex flex-1 min-h-0 flex-col overflow-y-auto bg-slate-50/50 dark:bg-slate-950; container-type:inline-size; }
+#syncHome > div:not([hidden]) { width:min(100%, 51rem); margin-inline:auto; padding:clamp(1.1rem, 5cqw, 3.5rem); }
+#syncHome h1 { @apply text-2xl font-semibold tracking-tight; }
+#syncHome p, .start-choices span { @apply text-sm leading-relaxed text-slate-500 dark:text-slate-400; overflow-wrap:anywhere; }
+#syncHome h1 + p { margin-top:.5rem; }
+#syncHome .start-sync { margin-block:auto; text-align:center; }
+#syncHome .start-sync h1 { @apply text-3xl; }
+.start-choices { @apply grid gap-4 mt-8 text-left; grid-template-columns:repeat(2,minmax(0,1fr)); }
+.start-choices button { @apply flex flex-col items-start rounded-2xl border border-slate-200 bg-white p-6 text-left shadow-sm transition hover:border-orange-500 hover:shadow-md dark:border-slate-700 dark:bg-slate-900 dark:hover:border-orange-400; }
+.start-choices button:first-child svg:first-child { @apply bg-orange-100 text-orange-700 dark:bg-orange-950 dark:text-orange-300; }
+.start-choices svg:first-child { @apply mb-5 h-12 w-12 rounded-xl bg-sky-100 p-2.5 text-sky-700 dark:bg-sky-950 dark:text-sky-300; }
+.start-choices strong { @apply mb-1 text-base font-semibold; }
+.start-choices svg:last-child { @apply h-5 w-5 mt-5 text-slate-400; }
+.start-choices button:hover svg:last-child { @apply text-orange-600; }
+#syncFolders { @apply mt-6 grid gap-4; }
+#syncFolders article { @apply min-w-0 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:bg-slate-900 dark:border-slate-800; }
+.sync-heading, .sync-foot { @apply flex flex-wrap items-center justify-between gap-2; }
+.sync-heading h2 { @apply text-base font-semibold; overflow-wrap:anywhere; }
+.sync-heading span { @apply inline-flex items-center gap-2 text-sm text-slate-500 dark:text-slate-300; }
+.sync-heading span::before { content:''; width:.5rem; height:.5rem; border-radius:50%; background:currentColor; }
+[data-tone=working] .sync-heading span { @apply text-sky-700 dark:text-sky-400; }
+[data-tone=issue] .sync-heading span { @apply text-rose-700 dark:text-rose-400; }
+[data-tone=waiting] .sync-heading span { @apply text-amber-700 dark:text-amber-400; }
+[data-tone=ok] .sync-heading span { @apply text-emerald-700 dark:text-emerald-400; }
+#syncFolders p { @apply mt-2 text-[13px]; }
+#syncFolders .sync-hint { @apply text-slate-700 dark:text-slate-200; }
+#syncFolders progress { width:100%; height:.6rem; accent-color:#0284c7; }
+.sync-foot { margin-block:.5rem .875rem; }
+.sync-foot > div { @apply flex flex-wrap gap-2; }
+#syncFolders button { @apply py-2; }
+.sync-foot button:last-child { @apply bg-orange-700 text-white hover:bg-orange-800 dark:bg-orange-400 dark:text-slate-950; }
+#syncFolders details { @apply border-t border-slate-100 pt-3 dark:border-slate-800; }
+#syncFolders details button { @apply mt-3 mr-2; }
+#syncFolders summary, #storageAdvanced summary, #fileDetails summary, .storage-choice summary { @apply cursor-pointer text-xs font-medium text-slate-600 dark:text-slate-300; }
+#storageAdvanced summary { @apply px-4 py-3 border-b border-slate-100 dark:border-slate-800; }
+#fileDetails summary { padding:.375rem .75rem; }
+#share-setup, #share-options, #ipConnectModal { line-height:1.65; }
+#share-setup :is(p,label,select,input,button), #ipConnectModal :is(p,label,select,input,button), #share-options :is(p,button) { font-size:.8125rem; line-height:1.65; }
+#share-setup button[type=submit], #connectSubmit { @apply bg-orange-700 hover:bg-orange-800; }
+#share-options .storage-choice button { @apply w-full mt-2; }
+.sync-warning, #invitationInfo, #syncProblem { @apply rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-950 dark:bg-amber-950/50 dark:text-amber-100; }
+#invitationInfo[data-error=false] { @apply bg-sky-50 text-sky-900 dark:bg-sky-950 dark:text-sky-100; }
+.android #syncFolders button, .android .storage-choice summary { min-height:2.75rem; font-size:.875rem; }
+.mobile-settings-nav { overflow-x:auto; }
+.mobile-settings-nav > div { width:max-content; min-width:min(100%,48rem); margin:auto; }
+.mobile-settings-nav button:is(:hover,:focus-visible,[aria-current]), .settings-nav a[aria-current] { @apply text-orange-700 bg-orange-50 dark:text-orange-300 dark:bg-slate-800; }
+@container (max-width:46rem) {
+  .mobile-settings-nav { @apply block shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800; }
+}
+.mobile-settings-nav button { white-space:nowrap; padding-inline:.6rem; }
+.mobile-settings-nav button[aria-current] { box-shadow: inset 0 -2px #ea580c; }
+.settings-nav a[aria-current] { box-shadow: inset 3px 0 #ea580c; }
+@container (max-width: 38rem) {
+  .start-choices { grid-template-columns:1fr; }
+  .start-choices button { display:grid; align-items:center; column-gap:1rem; grid-template-columns:auto 1fr auto; padding:1.125rem; }
+  .start-choices svg:first-child { grid-row:1/3; margin:0; width:2.5rem; height:2.5rem; }
+  .start-choices svg:last-child { grid-area:1/3/3/4; margin:0; }
+  .start-choices span { grid-column:2; font-size:.8125rem; }
+  #syncHome .start-sync { text-align:left; }
+  #syncFolders article { padding:1rem; }
+}
+
+.sync-home .repo-badge { display:none; }
+#repoListContainer .repo-menu > div { width:min(12rem, 100vw - 5rem); }
+#fileDetails:not([open]) ~ #fileScrollArea #fileListView :is(.replicas-column, th:nth-child(3), td:nth-child(3)) { display:none; }
+.android.compact #floatingActionBar:not(.hidden) { grid-template-columns:repeat(2,1fr); }
+.android.compact #floatingActionBar #selectedStatsText { grid-column:1/-1; }
+.android.compact #fileScrollArea:has(#floatingActionBar:not(.hidden)) { padding-bottom:10rem; }
+@media (max-width:700px) {
+  .android.no-folders header > div:first-child > div { display:flex; }
+}

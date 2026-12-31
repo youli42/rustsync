@@ -4,6 +4,7 @@ const output = new URL('../desktop-ui/assets/', import.meta.url);
 const modules = new URL('../node_modules/', import.meta.url);
 await mkdir(output, { recursive: true });
 
+await copyFile(new URL('qrcode-generator/dist/qrcode.js', modules), new URL('qrcode.js', output));
 const lucide = await readFile(new URL('lucide/dist/umd/lucide.min.js', modules), 'utf8');
 await writeFile(new URL('lucide.min.js', output), lucide.replace(/\n?\/\/# sourceMappingURL=.*(?:\r?\n)?$/, '\n'));
 await copyFile(new URL('lucide/LICENSE', modules), new URL('lucide-LICENSE.txt', output));

@@ -22,6 +22,9 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import com.journeyapps.barcodescanner.ScanOptions
+import com.journeyapps.barcodescanner.ScanIntentResult
+import android.content.pm.PackageManager
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.Executors
@@ -50,6 +53,68 @@ class StoragePlugin(private val host: Activity) : Plugin(host) {
         val enabled = invoke.parseArgs(SyncScheduleArgs::class.java).enabled
         if (SyncJob.configure(host, enabled)) invoke.resolve(JSObject())
         else invoke.reject("系统未能安排后台同步")
+    }
+
+    private val localNetwork = "android.permission.ACCESS_LOCAL_NETWORK"
+    private var requestedNetwork = false
+
+    @Command
+    fun networkPermission(invoke: Invoke) {
+        // Earlier systems do not know this permission. On API 37 even a
+        // compatibility grant for target 36 can be revoked in Settings.
+        val supported = Build.VERSION.SDK_INT >= 37
+        invoke.resolve(JSObject().apply {
+            put("supported", supported)
+            put("granted", !supported || host.checkSelfPermission(localNetwork) == PackageManager.PERMISSION_GRANTED)
+        })
+    }
+
+    @Command
+    fun manageNetwork(invoke: Invoke) {
+        host.runOnUiThread {
+            try {
+                if (Build.VERSION.SDK_INT >= 37 && host.applicationInfo.targetSdkVersion >= 37 &&
+                    !requestedNetwork && host.checkSelfPermission(localNetwork) != PackageManager.PERMISSION_GRANTED) {
+                    requestedNetwork = true
+                    (host as MainActivity).requestNetworkAccess(localNetwork)
+                } else {
+                    host.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + host.packageName)))
+                }
+                invoke.resolve(JSObject())
+            } catch (_: Exception) {
+                invoke.reject("请在系统设置中打开 RustSync 的应用权限。")
+            }
+        }
+    }
+
+    @Command
+    fun scanInvitation(invoke: Invoke) {
+        host.runOnUiThread {
+            if (!host.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+                invoke.reject("这台设备没有摄像头，请手动粘贴共享码。")
+                return@runOnUiThread
+            }
+            val options = ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                .setPrompt("将另一台设备的共享二维码放入框内")
+                .setBeepEnabled(false)
+                .setOrientationLocked(false)
+            try {
+                startActivityForResult(invoke, options.createScanIntent(host), "afterScan")
+            } catch (_: Exception) {
+                invoke.reject("无法打开相机，请手动粘贴共享码。")
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun afterScan(invoke: Invoke, result: ActivityResult) {
+        val scan = ScanIntentResult.parseActivityResult(result.resultCode, result.data)
+        if (scan.contents == null && host.checkSelfPermission(android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            invoke.reject("未获得相机权限。请在系统设置中允许使用相机，或手动粘贴共享码。")
+        } else {
+            invoke.resolve(JSObject().apply { put("code", scan.contents ?: "") })
+        }
     }
 
     private val covers = Executors.newSingleThreadExecutor()

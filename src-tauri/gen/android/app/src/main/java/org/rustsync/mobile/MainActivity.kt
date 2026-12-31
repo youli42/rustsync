@@ -13,6 +13,14 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.activity.enableEdgeToEdge
 
 class MainActivity : TauriActivity() {
+  private val networkRequest = registerForActivityResult(
+    androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+  ) {
+    browser?.evaluateJavascript("window.dispatchEvent(new Event('rustsync-network-permission'))", null)
+  }
+
+  internal fun requestNetworkAccess(permission: String) = networkRequest.launch(permission)
+
   private var discoveryLock: WifiManager.MulticastLock? = null
 
   private var browser: WebView? = null
@@ -71,6 +79,8 @@ class MainActivity : TauriActivity() {
 
   override fun onStart() {
     super.onStart()
+    // Settings can return without changing WebView visibility (multi-window).
+    browser?.evaluateJavascript("window.dispatchEvent(new Event('rustsync-network-permission'))", null)
     // Some Wi-Fi drivers filter multicast while the app is listening.
     discoveryLock = runCatching {
       applicationContext.getSystemService(WifiManager::class.java)

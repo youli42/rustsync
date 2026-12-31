@@ -1,3 +1,4 @@
+import { folderStatus, summarizeFolder, syncRow } from '../desktop-ui/sync-home.mjs';
 import { pluginManager, matchFiles } from '../desktop-ui/plugins.mjs';
 import { webdavPanel } from '../desktop-ui/webdav.mjs';
 import { sftpPanel } from '../desktop-ui/sftp.mjs';
@@ -13,16 +14,31 @@ const prototypeSource = readFileSync(new URL('../desktop-ui/coverage.js', import
 
 test('软件设置从侧栏进入，仓库设置从各自菜单进入', () => {
   assert.match(html, /data-on-click="openAddRepoModal\(\)"/);
-  assert.match(html, /<details class="repo-menu relative">[\s\S]*?创建共享文件夹[\s\S]*?打开其他人的共享[\s\S]*?<\/details>/);
+  assert.match(html, /<details class="repo-menu relative">[\s\S]*?同步我的文件夹[\s\S]*?打开已有的同步文件夹[\s\S]*?<\/details>/);
   assert.match(html, /id="settingsNavBtn"\s+data-on-click="openAppSettings\(\)"/);
   assert.match(prototypeSource, /class="repo-menu[\s\S]*?data-on-click="openRepoSettings\('/);
   assert.match(html, /data-settings-scope="app"[\s\S]*?id="listenStatus"/);
   assert.match(html, /data-settings-scope="repo"[\s\S]*?id="backupDeleted"/);
-  assert.match(html, /创建共享文件夹/);
+  assert.match(html, /同步我的文件夹/);
   assert.match(html, /网络监听[\s\S]*?id="listenStatus"/);
   assert.doesNotMatch(html, /实际监听地址|实际监听端口|id="repoNodeId"|id="layoutCurrent"/);
   assert.doesNotMatch(html, /发布文件夹|networkIndicator|P2P · 本机|storageFormatModal/);
   assert.doesNotMatch(html, /\son(?:click|input|change|scroll)=|src="https:/);
+});
+
+test('设置页布尔选项统一使用开关，文件转换仍须明确勾选', () => {
+  const page = html.slice(html.indexOf('id="settingsView"'), html.indexOf('id="ipConnectModal"'));
+  const inputs = page.match(/<input[^>]+type="checkbox"[^>]*>/g);
+  assert.ok(inputs.length >= 9);
+  for (const input of inputs) {
+    assert.match(input, /role="switch"/);
+    assert.match(input, /class="switch"/);
+  }
+  for (const name of ['receiveBlockConsent', 'createBlockConsent']) {
+    const control = html.match(new RegExp('<input[^>]+id="' + name + '"[^>]*>'))[0];
+    assert.match(control, /type="checkbox"/);
+    assert.doesNotMatch(control, /role="switch"/);
+  }
 });
 
 test('原型事件只解析有限参数并保留调用顺序', () => {
@@ -134,11 +150,12 @@ test('网格和平铺只为可预览的图片生成缩略图', () => {
 
 // Run the classic script and module in separate scopes, with the same global window.
 // Only the DOM, notification delivery, and Tauri boundary are simulated.
-function desktop(folders, platform = '', server = false) {
+// Existing file-action fixtures open a folder. Home fixtures opt into the launch view.
+function desktop(folders, platform = '', server = false, home = !folders.length) {
   const calls = [], messages = [], nodes = new Map();
   function element() {
     return {
-      showModal() { this.open = true; }, close() { this.open = false; },
+      showModal() { this.open = true; }, close() { this.open = false; }, focus() {}, reset() {},
       dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {} },
       setAttribute(key,value) { this[key] = value; }, listeners: {}, addEventListener(type, handler) { this.listeners[type] = handler; },
       reportValidity() { return true; }, setCustomValidity() {}, querySelector() {}, querySelectorAll: () => [],
@@ -159,12 +176,13 @@ function desktop(folders, platform = '', server = false) {
       calls.push({ command, ...args });
       if (command === 'refresh_index_only') await args.finished.onmessage(null);
       if (command === 'list_folders') return folders;
+      if (command === 'transfer_status') return {active:[],sent_bytes:0,received_bytes:0,synced_bytes:0};
     },
   };
   const window = {
     navigator: { platform }, clearTimeout() {}, setTimeout() {}, document, performance: { now: () => performance.now() }, localStorage: { setItem() {} },
     openReview: ({id,path,anchor,compare,canExport}) => calls.push({command:'openReview',id,path,anchor,compare,canExport}),
-    indexTree, parseAttribute, __TAURI__: { core, folders: folders },
+    indexTree, parseAttribute, folderStatus, summarizeFolder, syncRow, __TAURI__: { core, folders: folders },
     lucide: { createIcons() {} }, IntersectionObserver: class { disconnect() {} },
     createToasts: () => ({ attachToModal() {}, info: notify, success: notify, warn: notify }),
     createNotices: () => ({ error: notify }),
@@ -179,6 +197,8 @@ function desktop(folders, platform = '', server = false) {
     ${moduleBody}
     localDeviceId = 'local';
     folders = __TAURI__.folders;
+    loadingFolders = false;
+    state.home = ${home};
     updateRepositories();
     return { loadNetwork, updateSharedConnections, sampleTransfers, loadFolders, configureAndroid, refreshStoragePermission, reportStartupIssues };
   })()`, window);
@@ -331,7 +351,7 @@ test('离线添加立即选中等待项，设备上线后原位显示文件列�
   const ui = desktop(folders);
   const invoke = ui.core.invoke;
   ui.core.invoke = async (cmd, args) => {
-    if (cmd === 'invitation_mode') return 'selective';
+    if (cmd === 'invitation_preview') return ['B','selective'];
     if (cmd === 'join_share') {
       assert.equal(args.mode, 'selective');
       folders.push({ id: 'B', directory: args.directory, pending: true, index: null });
@@ -340,12 +360,14 @@ test('离线添加立即选中等待项，设备上线后原位显示文件列�
     return invoke(cmd, args);
   };
   ui.byId('ipAddressInput').value = 'RS4-test';
+  await ui.byId('ipAddressInput').listeners.input();
   ui.byId('receivePath').value = 'B';
   await ui.submitIpConnect();
   const id = ui.state.activeRepoId;
   assert.equal(ui.state.repos[1].id, id);
   assert.match(ui.byId('repoListContainer').innerHTML, /等待设备/);
-  assert.match(ui.byId('emptyStateMessage').textContent, /等待仓库设备上线/);
+  assert.match(ui.byId('syncFolders').innerHTML, /等待其他设备授权/);
+  assert.equal(ui.state.home, true);
   assert.equal(ui.byId('ipAddressInput').value, '');
   assert.equal(await ui.forceSync(), false);
   assert.ok(!ui.messages.some(message => message.includes('已同步文件列表')));
@@ -357,7 +379,7 @@ test('离线添加立即选中等待项，设备上线后原位显示文件列�
 });
 
 test('共享码被拒绝时显示原因并可移除等待项', async () => {
-  const folders = [{id:'A', directory:'A', pending:true, join_error:'共享码已过期', index:null}];
+  const folders = [{id:'A', directory:'A', pending:true, rejected:true, join_error:'共享码已过期', index:null}];
   const ui = desktop(folders);
   assert.match(ui.byId('emptyStateMessage').textContent, /共享码已过期/);
   const menu = ui.byId('repoListContainer').innerHTML;
@@ -372,6 +394,72 @@ test('仅安卓显示后台运行和重新打开后续传的提示', () => {
   assert.match(html, /id="androidSyncHint" hidden[^>]*>[^<]*允许 RustSync 后台运行[^<]*重新打开/);
   ui.configureAndroid();
   assert.equal(ui.byId('androidSyncHint').hidden, false);
+});
+
+test('安卓本地网络撤权时标明等待项，授权后保留目录并恢复正常离线提示', async () => {
+  const ui = desktop([{id:'A',directory:'Docs',pending:true,index:null}], '', false, true);
+  const el = ui.byId, invoke = ui.core.invoke;
+  let granted = false;
+  ui.core.invoke = async (cmd, args) => cmd === 'network_permission' && !args.manage
+    ? {supported:true, granted} : invoke(cmd,args);
+  ui.configureAndroid();
+  ui.openReceiveDialog();
+  await ui.document.listeners.visibilitychange();
+  assert.equal(el('networkWarning').hidden, false);
+  assert.match(el('syncFolders').innerHTML, /Docs[\s\S]*本地网络受限[\s\S]*manageNetwork/);
+  el('receivePath').value = 'Docs2';
+  await el('joinNetworkSettings').listeners.click();
+  assert.ok(ui.calls.some(c=>c.command==='network_permission' && c.manage));
+  granted = true;
+  await ui.document.listeners.visibilitychange();
+  assert.equal(el('networkWarning').hidden, true);
+  assert.equal(el('receivePath').value, 'Docs2');
+  assert.match(el('syncFolders').innerHTML, /等待其他设备授权/);
+  assert.doesNotMatch(el('syncFolders').innerHTML, /本地网络受限/);
+  assert.ok(!ui.calls.some(c=>c.command==='join_share'));
+});
+
+test('安卓扫码取消或无效时可继续手填，过期码不可提交，有效码经预览和确认才加入', async () => {
+  const ui = desktop([]), el = ui.byId, invoke = ui.core.invoke;
+  let code = '';
+  ui.core.invoke = async (cmd,args) => {
+    if (cmd === 'scan_invitation') {
+      if (code === null) throw '未获得相机权限，请手动粘贴共享码。';
+      return {code};
+    }
+    if (cmd === 'invitation_preview') {
+      if (args.pairing === 'RS4-expired') throw '共享码已过期';
+      return ['abcdef012345','selective'];
+    }
+    return invoke(cmd,args);
+  };
+  ui.configureAndroid();
+  ui.openReceiveDialog();
+  const scan = el('scanInvitation').listeners.click;
+  el('ipAddressInput').value = 'draft';
+  await scan();
+  code = null;
+  await scan();
+  assert.equal(el('scanInvitation').disabled,false);
+  assert.equal(el('ipAddressInput').value,'draft');
+  code = 'https://example.invalid';
+  await scan();
+  assert.equal(el('ipAddressInput').value,'draft');
+  assert.ok(ui.messages.includes('扫码失败'));
+  code = 'RS4-expired';
+  await scan();
+  assert.match(el('invitationInfo').textContent,/过期/);
+  assert.equal(el('connectSubmit').disabled,true);
+  code = 'RS4-demo';
+  await scan();
+  assert.match(el('invitationInfo').textContent,/abcdef · 012345/);
+  assert.equal(el('receiveMode').value,'selective');
+  assert.ok(!ui.calls.some(c=>c.command==='join_share'));
+  el('receivePath').value = 'Photos';
+  await ui.submitIpConnect();
+  assert.deepEqual(ui.calls.filter(c=>c.command==='join_share'), [
+    {command:'join_share',pairing:code,mode:'selective',directory:'Photos'}
+  ]);
 });
 
 test('安卓存储权限从系统设置返回后刷新，撤权及旧版 Android 提示可用范围', async () => {
@@ -399,7 +487,7 @@ test('安卓窄屏侧栏互斥，卡片和列表单击本地文件均调用打�
   const ui = desktop([share('A', [{ path: 'hello.txt', size: 8, local: true, holders: ['local'] }])]);
   ui.configureAndroid();
   assert.deepEqual(ui.calls.splice(0).filter(c => !c.command.startsWith('preview_')),
-    [{ command: 'storage_permission', manage: false }]);
+    [{ command: 'storage_permission', manage: false }, { command: 'network_permission', manage: false }]);
   assert.equal(ui.byId('share-browse').textContent, '手机文件夹');
   assert.equal(ui.byId('receiveBrowse').textContent, '手机文件夹');
   assert.equal(ui.state.fileView, 'tiles');
@@ -482,7 +570,7 @@ test('文件菜单按常用操作、历史、离线和删除分组，目录省�
     const groups = ui.byId('contextMenu').innerHTML.split(/<hr[^>]*>/);
     assert.match(groups.shift(), /重命名.*在资源管理器中显示.*属性/s);
     if (item !== dir) assert.match(groups.shift(), /本机历史版本/);
-    assert.match(groups.shift(), /始终离线.*释放本地空间/s);
+    assert.match(groups.shift(), /始终保存在此设备.*节省本机空间/s);
     assert.match(groups.shift(), /在所有设备中删除/);
     assert.equal(groups.length, 0);
   }
@@ -643,10 +731,10 @@ test('软件设置打开时左栏仍会刷新设备连接，不重置正在编�
   ui.updateSharedConnections([{ share: 'A', first: 'local', second: 'nas' }]);
   ui.openAppSettings();
   ui.byId('deviceNameInput').value = '未保存的名称';
-  assert.match(ui.byId('repoListContainer').innerHTML, /P2P 直连/);
+  assert.match(ui.byId('repoListContainer').innerHTML, /直接连接/);
   ui.updateSharedConnections([]);
   assert.match(ui.byId('repoListContainer').innerHTML, /未连接/);
-  assert.doesNotMatch(ui.byId('repoListContainer').innerHTML, /P2P 直连/);
+  assert.doesNotMatch(ui.byId('repoListContainer').innerHTML, /直接连接/);
   assert.equal(ui.state.settingsScope, 'app');
   assert.equal(ui.byId('deviceNameInput').value, '未保存的名称');
 });
@@ -1069,8 +1157,8 @@ test('表头切换同层排序，文件夹保留操作，副本数量只算持�
   assert.match(ui.byId('repoListContainer').innerHTML, /在线 2\/3/);
   const table = ui.byId('fileTableBody');
   assert.match(table.innerHTML, /下载文件夹/);
-  assert.match(table.innerHTML, /释放文件夹空间/);
-  assert.doesNotMatch(table.innerHTML, /P2P 直连/);
+  assert.match(table.innerHTML, /节省本机空间/);
+  assert.doesNotMatch(table.innerHTML, /直接连接/);
   ui.toggleFolderExpand(dir.id);
   ui.sortColumn('size');
   assert.deepEqual(ui.visible(), ['z','dir','dir/a','dir/b']);
@@ -1386,16 +1474,16 @@ test('文件与文件夹使用相同图钉、选中状态和切换操作，空�
     for (const [button] of pins) {
       assert.match(button, /data-lucide="pin"/);
       assert.ok(button.includes(`aria-pressed="${pinned}"`));
-      assert.ok(button.includes(pinned ? 'title="取消始终离线"' : 'title="设为始终离线"'));
+      assert.ok(button.includes(pinned ? 'title="取消始终保存在此设备"' : 'title="始终保存在此设备"'));
     }
     assert.doesNotMatch(table.innerHTML, /pin-off/);
     assert.equal((table.innerHTML.match(/data-lucide="cloud-off"/g) ?? []).length, pinned ? 0 : 2);
   };
   checkPins(true);
-  assert.equal((table.innerHTML.match(/title="始终离线"/g) ?? []).length, 2);
+  assert.equal((table.innerHTML.match(/title="始终保存在此设备"/g) ?? []).length, 2);
   for (const item of [file, folder]) {
     ui.openContextMenu(item.id, ui.state.activeRepoId, {preventDefault(){},stopPropagation(){}});
-    assert.match(ui.byId('contextMenu').innerHTML, /取消始终离线/);
+    assert.match(ui.byId('contextMenu').innerHTML, /取消始终保存在此设备/);
   }
   const invoke = ui.core.invoke;
   ui.core.invoke = (command,args) => {
@@ -1410,7 +1498,7 @@ test('文件与文件夹使用相同图钉、选中状态和切换操作，空�
     [['docs','offline'],['docs/a.txt','pinned']]);
   for (const view of ['tiles','grid']) {
     ui.setFileView(view);
-    assert.match(ui.byId('fileCardView').innerHTML, /1 个文件 · 始终离线/);
+    assert.match(ui.byId('fileCardView').innerHTML, /1 个文件 · 始终保存在此设备/);
   }
 });
 
@@ -1424,7 +1512,7 @@ test('固定策略和实际持有分别展示，部分下载的文件夹不显�
   assert.match(markup, /下载文件夹/);
   assert.doesNotMatch(markup, /check-circle-2|pin-off/);
   ui.setFileView('grid');
-  assert.doesNotMatch(ui.byId('fileCardView').innerHTML, /始终离线/);
+  assert.doesNotMatch(ui.byId('fileCardView').innerHTML, /始终保存在此设备/);
 });
 
 test('共享路由消失时忽略历史邻居，路径恢复仅重启未取消的任务', async () => {
@@ -1490,7 +1578,7 @@ test('本机快照与回收站按仓库分页，恢复需确认，跨仓库忽�
   assert.equal(el('snapshotList').disabled, false);
 });
 
-test('始终离线按仓库合并父子选择，只下载远端文件，重复点击不重复提交', async () => {
+test('始终保存在此设备按仓库合并父子选择，只下载远端文件，重复点击不重复提交', async () => {
   const ui = desktop([share('A', [
     { path: 'dir/a', size: 5, holders: ['nas'] },
     { path: 'dir/b', size: 1, local: true },
@@ -2095,6 +2183,9 @@ test('Windows 空目录创建及加入分块仓库不要求确认或选择挂载
   assert.equal(el('createBlockNotice').hidden, true);
   await el('share-setup-form').listeners.submit({preventDefault() {}});
   el('ipAddressInput').value = 'RS4-test';
+  const invoke = ui.core.invoke;
+  ui.core.invoke = (cmd,args) => cmd === 'invitation_preview' ? ['B','full'] : invoke(cmd,args);
+  await el('ipAddressInput').listeners.input();
   el('receivePath').value = 'D:/receive';
   el('receiveStorage').value = 'blocks';
   el('receiveStorage').listeners.change();
@@ -2232,6 +2323,9 @@ test('安卓返回依次关闭菜单、抽屉、设置和搜索，根页面交�
   assert.equal(ui.state.searchQuery, 'photo');
   assert.equal(ui.androidBack(), true);
   assert.equal(ui.state.searchQuery, '');
+  assert.equal(ui.state.home, false);
+  assert.equal(ui.androidBack(), true);
+  assert.equal(ui.state.home, true);
   assert.equal(ui.androidBack(), false);
 });
 
@@ -2360,7 +2454,7 @@ test('内置插件默认停用并可直接开关，外部视图从文件安装�
   await click('pluginEnabled');
   await body().children[0].children[2].listeners.click();
   assert.ok(el('pluginShortcuts').hidden);
-  await click('pluginNav');
+  await click('pluginSettings');
   const picker = el('pluginFile');
   picker.files = [{size:4,text:async () => 'oops'}];
   await picker.listeners.change();
@@ -2606,9 +2700,9 @@ test('全量模式隐藏仓库、行、菜单、多选和自动释放操作，�
   const item = ui.getActiveRepo().files[0];
   ui.openContextMenu(item.id, null, { preventDefault(){}, stopPropagation(){} });
   ui.toggleSelection(item.id);
-  assert.doesNotMatch(ui.byId('contextMenu').innerHTML,/释放本地空间/);
+  assert.doesNotMatch(ui.byId('contextMenu').innerHTML,/节省本机空间/);
   assert.doesNotMatch(ui.byId('fileTableBody').innerHTML,/freeLocalSpace/);
-  assert.doesNotMatch(ui.byId('repoListContainer').innerHTML,/释放本地空间/);
+  assert.doesNotMatch(ui.byId('repoListContainer').innerHTML,/节省本机空间/);
   assert.equal(ui.byId('batchFree').hidden, true);
   await ui.freeLocalSpace(item.id);
   assert.ok(!ui.calls.some(c => c.command === 'set_availability'));
@@ -2734,4 +2828,168 @@ test('Windows login setting can be retried after failure', async () => {
   assert.equal(elements.loginStart.checked, true);
   assert.equal(elements.loginStart.disabled, false);
   assert.doesNotMatch(elements.loginHint.textContent, /unable to write/);
+});
+
+
+test('空状态进入推荐创建流程，先提示删除范围，再分享新文件夹', async () => {
+  const folders = [], ui = desktop(folders,'Win32'), el = ui.byId;
+  assert.equal(ui.state.home, true);
+  assert.equal(el('syncWelcome').hidden, false);
+  assert.match(html, /id="syncWelcome"[\s\S]*?同步我的文件夹[\s\S]*?打开已有的同步文件夹/);
+  assert.doesNotMatch(html, /id="pluginNav"/);
+  const invoke = ui.core.invoke;
+  ui.core.invoke = async (command,args) => {
+    if (command === 'start_share') {
+      assert.deepEqual({...args},{directory:'demo', mode:'full', storage:'files'});
+      folders.push({...share('0123456789abcdef',[]),directory:'demo',sync_mode:'full'});
+      return folders[0].id;
+    }
+    return invoke(command,args);
+  };
+  el('createMode').value = 'full';
+  ui.openAddRepoModal();
+  assert.equal(el('createStorageRow').open,false);
+  assert.match(el('createWarning').textContent,/删除.*同步到其他设备/);
+  el('createMode').value='selective';
+  el('createMode').listeners.change();
+  assert.match(el('createWarning').textContent,/只影响本机.*在所有设备中删除/);
+  el('createMode').value='full';
+  el('createMode').listeners.change();
+  el('newRepoPathInput').value='demo';
+  await el('share-setup-form').listeners.submit({preventDefault(){}});
+  assert.equal(el('syncWelcome').hidden,true);
+  assert.equal(el('share-options').open,true);
+  assert.match(el('shareIdentity').textContent,/012345 · abcdef/);
+  assert.equal(el('permanentOptions').open,false);
+  assert.match(el('syncFolders').innerHTML,/等待另一台设备加入/);
+  assert.ok(!ui.calls.some(c => c.command === 'get_share_code'));
+});
+
+test('共享码必须先核对，换码后拒绝迟到响应，提交使用用户确认的方式', async () => {
+  const ui = desktop([], 'Win32'), el = ui.byId;
+  const invoke = ui.core.invoke;
+  let finish;
+  ui.core.invoke = async (cmd,args) => {
+    if (cmd !== 'invitation_preview') return invoke(cmd,args);
+    if (args.pairing === 'RS4-invalid') throw Error('签名无效');
+    if (args.pairing === 'RS4-slow') return new Promise(resolve => {finish = resolve;});
+    return ['abcdef1234567890','selective'];
+  };
+  ui.openReceiveDialog();
+  const input = el('ipAddressInput');
+  const paste = value => { input.value=value;return input.listeners.input(); };
+  const slow = paste('RS4-slow');
+  await paste('RS4-invalid');
+  finish(['old','full']);
+  await slow;
+  assert.equal(el('receiveOptions').hidden,true);
+  assert.match(el('invitationInfo').textContent,/签名无效/);
+  assert.equal(el('connectSubmit').disabled,true);
+  await ui.submitIpConnect();
+  assert.ok(!ui.calls.some(c=>c.command === 'join_share'));
+  await paste('RS4-demo');
+  assert.equal(el('receiveOptions').hidden,false);
+  assert.match(el('invitationInfo').textContent,/abcdef · 567890.*按需下载/);
+  assert.equal(el('receiveMode').value,'selective');
+  assert.equal(el('receiveStorage').value,'files');
+  el('receiveMode').value='full';
+  el('receiveMode').listeners.change();
+  assert.match(el('receiveWarning').textContent,/删除.*其他设备/);
+  el('receivePath').value='target';
+  await ui.submitIpConnect();
+  assert.deepEqual(ui.calls.filter(c=>c.command==='join_share'),
+    [{command:'join_share',pairing:'RS4-demo',mode:'full',directory:'target',storage:'files'}]);
+});
+
+test('首页按实际交换结果、下载策略和离线状态展示进度，只刷新时间不重建索引', async () => {
+  const folder = {...share('demo',[{path:'photo.jpg',local:false,holders:['P']}],{P:'电脑<&>'}),sync_mode:'full'};
+  const ui = desktop([folder], '', false, true), home = ui.byId('syncFolders');
+  await ui.updateSharedConnections([{share:'demo',first:'local',second:'P'}]);
+  await ui.loadFolders();
+  assert.match(home.innerHTML,/1 个文件待下载/);
+  assert.doesNotMatch(home.innerHTML,/本机同步完成/);
+  folder.sync_mode = 'selective';
+  await ui.loadFolders();
+  assert.match(home.innerHTML,/等待同步/);
+  const first = ui.state.repos[0].files;
+  folder.last_run = {peers:{attempted:1,succeeded:1},last_exchange_ms:Date.now()};
+  await ui.loadFolders();
+  assert.equal(ui.state.repos[0].files,first);
+  assert.match(home.innerHTML,/文件列表已同步.*本机已有 0 \/ 1.*最近同步文件列表/s);
+  assert.doesNotMatch(home.innerHTML,/本机同步完成/);
+  folder.index.files[0].pinned = true;
+  await ui.loadFolders();
+  assert.match(home.innerHTML,/待下载/);
+  folder.index.files[0].local = true;
+  folder.sync_mode='full';
+  await ui.loadFolders();
+  assert.match(home.innerHTML,/本机同步完成/);
+  await ui.updateSharedConnections([]);
+  assert.match(home.innerHTML,/等待设备上线.*电脑&lt;&amp;&gt;/s);
+  folder.last_run.error = '读取 <demo> 失败';
+  await ui.loadFolders();
+  assert.match(home.innerHTML,/读取 &lt;demo&gt; 失败.*立即重试/s);
+  assert.doesNotMatch(home.innerHTML,/本机同步完成/);
+  folder.paused = true;
+  await ui.loadFolders();
+  assert.match(home.innerHTML,/恢复同步/);
+  assert.doesNotMatch(home.innerHTML,/立即重试/);
+});
+
+test('传输只归属目标文件夹，失败读取不显示空状态或过期的已完成结论', async () => {
+  const ui = desktop([share('A',[]),share('B',[])], '', false, true);
+  const invoke=ui.core.invoke;
+  ui.core.invoke=async (cmd,args)=>{
+    if (cmd==='transfer_status') return {active:[{id:1,folder_id:'B',upload:true,peer:'P',path:'a<&>.txt',processed:4,size:8}]};
+    if (cmd==='list_folders') throw Error('存储不可用');
+    return invoke(cmd,args);
+  };
+  await ui.sampleTransfers();
+  const rows=ui.byId('syncFolders').innerHTML.split('</article>');
+  assert.doesNotMatch(rows[0],/正在传输/);
+  assert.match(rows[1],/正在传输 · 50%.*a&lt;&amp;&gt;.txt.*传输详情/s);
+  await ui.retryStatus();
+  assert.equal(ui.byId('syncProblem').hidden,false);
+  assert.match(ui.byId('syncProblemText').textContent,/存储不可用/);
+  assert.equal(ui.byId('syncWelcome').hidden,true);
+  assert.equal(ui.byId('syncDashboard').hidden,true);
+  ui.core.invoke=invoke;
+  await ui.retryStatus();
+  assert.equal(ui.byId('syncProblem').hidden,true);
+  assert.equal(ui.byId('syncDashboard').hidden,false);
+});
+
+test('可恢复的接收目录错误保留等待任务，失效共享码给出移除入口', async () => {
+  const folder={id:'A',directory:'test',pending:true,index:null,join_error:'无法访问接收目录'};
+  const ui=desktop([folder], '', false, true),home=ui.byId('syncFolders');
+  assert.match(home.innerHTML,/接收目录.*自动重试.*软件设置/s);
+  assert.doesNotMatch(home.innerHTML,/新共享码/);
+  folder.join_error='请移除此项后使用新共享码添加。';
+  folder.rejected=true;
+  await ui.loadFolders();
+  assert.match(home.innerHTML,/新共享码.*保留本机文件.*移除等待项/s);
+});
+
+test('切换全量和停止本机同步必须明确确认并绑定原目录', async () => {
+  const folders=[{...share('A',[]),sync_mode:'selective'}], ui=desktop(folders),el=ui.byId;
+  const mode=el('repoSyncMode');
+  mode.value='full';
+  await mode.listeners.change({target:mode});
+  assert.equal(mode.value,'selective');
+  assert.match(el('removalWarning').textContent,/删除文件会同步到其他设备/);
+  el('removalCancel').onclick();
+  assert.ok(!ui.calls.some(c=>c.command==='set_sync_mode'));
+  mode.value='full';
+  await mode.listeners.change({target:mode});
+  await el('removalConfirm').onclick();
+  assert.deepEqual(ui.calls.find(c=>c.command==='set_sync_mode'),{command:'set_sync_mode',id:'A',mode:'full'});
+  el('stopActivePeer').listeners.click();
+  assert.match(el('removalWarning').textContent,/保留本机文件和历史.*其他设备不受影响/);
+  el('removalCancel').onclick();
+  assert.ok(!ui.calls.some(c=>c.command==='stop_share'));
+  el('stopActivePeer').listeners.click();
+  folders[0].directory='another';
+  await ui.loadFolders();
+  await el('removalConfirm').onclick();
+  assert.ok(!ui.calls.some(c=>c.command==='stop_share'));
 });

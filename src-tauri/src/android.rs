@@ -121,6 +121,25 @@ pub(super) mod storage {
             Ok(staged.names)
         }
 
+        pub async fn network_permission(&self, manage: bool) -> Result<serde_json::Value, String> {
+            let command = if manage {
+                "manageNetwork"
+            } else {
+                "networkPermission"
+            };
+            self.plugin
+                .run_mobile_plugin_async(command, ())
+                .await
+                .map_err(message)
+        }
+
+        pub async fn scan_invitation(&self) -> Result<serde_json::Value, String> {
+            self.plugin
+                .run_mobile_plugin_async("scanInvitation", ())
+                .await
+                .map_err(message)
+        }
+
         pub async fn permission(&self, manage: bool) -> Result<serde_json::Value, String> {
             let command = if manage {
                 "manageStorage"

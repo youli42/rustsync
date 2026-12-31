@@ -24,10 +24,33 @@ function detailOf(message) {
   return message.length > 90 || firstLine !== message ? message : '';
 }
 
+function drawInvitation(canvas, code) {
+  const qr = globalThis.qrcode(0, 'M');
+  qr.addData(code, 'Byte');
+  qr.make();
+  const size = qr.getModuleCount();
+  const scale = 8;
+  // Keep a four-module quiet zone even in dark mode.
+  canvas.width = canvas.height = (size + 8) * scale;
+  // Render whole CSS pixels per module to avoid uneven finder patterns.
+  const modules = size + 8;
+  canvas.style.width = Math.floor(312 / modules) * modules + 'px';
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = '#000';
+  for (let row = 0; row < size; row++) {
+    for (let col = 0; col < size; col++) {
+      if (qr.isDark(row, col)) ctx.fillRect((col + 4) * scale, (row + 4) * scale, scale, scale);
+    }
+  }
+}
+
 export function createNotices(dialog, toasts) {
   const queue = [];
   const parts = dialog ? {
     title: dialog.querySelector('#notice-title'),
+    qr: dialog.querySelector('#notice-qr'),
     body: dialog.querySelector('#notice-body'),
     icon: dialog.querySelector('#notice-icon'),
     confirm: dialog.querySelector('#notice-confirm'),
@@ -49,6 +72,17 @@ export function createNotices(dialog, toasts) {
     if (!parts || !notice) return;
     if (parts.title) parts.title.textContent = notice.heading ?? '';
     if (parts.body) parts.body.textContent = notice.message ?? '';
+    if (parts.qr) {
+      parts.qr.hidden = true;
+      if (notice.qr) {
+        try {
+          drawInvitation(parts.qr.querySelector('canvas'), notice.message);
+          parts.qr.hidden = false;
+        } catch {
+          parts.title.textContent += '（二维码不可用，请复制共享码）';
+        }
+      }
+    }
     if (parts.icon) parts.icon.innerHTML = `<i data-lucide="${TONE_ICONS[notice.tone] ?? TONE_ICONS.info}" class="w-4 h-4"></i>`;
     if (dialog && dialog.dataset) dialog.dataset.tone = notice.tone;
 
@@ -56,7 +90,7 @@ export function createNotices(dialog, toasts) {
     if (parts.copy) {
       parts.copy.hidden = !copyText;
       parts.copy.dataset.copy = copyText;
-      parts.copy.textContent = '复制详情';
+      parts.copy.textContent = notice.copyLabel ?? '复制详情';
     }
     if (parts.confirm) {
       const more = queue.length ? `（还有 ${queue.length} 条）` : '';
@@ -95,12 +129,13 @@ export function createNotices(dialog, toasts) {
   if (parts?.copy) {
     parts.copy.addEventListener('click', () => {
       const text = parts.copy.dataset.copy ?? '';
+      const source = current;
       const settle = (label) => {
-        if (!parts.copy) return;
+        if (!parts.copy || current !== source) return;
         parts.copy.textContent = label;
         globalThis.clearTimeout(copyTimer);
         copyTimer = globalThis.setTimeout(() => {
-          if (parts.copy) parts.copy.textContent = '复制详情';
+          if (parts.copy && current === source) parts.copy.textContent = source?.copyLabel ?? '复制详情';
         }, 2000);
       };
       const clipboard = globalThis.navigator?.clipboard;
@@ -119,6 +154,12 @@ export function createNotices(dialog, toasts) {
   if (dialog && typeof dialog.addEventListener === 'function') {
     dialog.addEventListener('close', () => {
       current = null;
+      if (parts.qr && !parts.qr.hidden) {
+        parts.qr.querySelector('canvas').width = 0;
+        parts.qr.hidden = true;
+      }
+      if (parts.copy) delete parts.copy.dataset.copy;
+      if (parts.body) parts.body.textContent = '';
       const next = queue.shift();
       if (next) present(next);
     });

@@ -30,13 +30,6 @@ impl Response {
 }
 include!("../control.rs");
 
-#[derive(Serialize)]
-struct SyncOutcome {
-    peers: Option<rustsync::PeerSync>,
-    finished_at: String,
-    error: Option<String>,
-}
-
 struct Server {
     desktop: Desktop,
     device: Receiver,

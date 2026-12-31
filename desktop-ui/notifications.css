@@ -164,6 +164,9 @@
 
 /* 2. 阻塞对话框（仅警告/错误/需要复制的关键结果） ───────── */
 .rs-notice { max-height: min(80vh, 34rem); }
+#notice-qr canvas { height:auto; max-width: min(100%, 54dvh); margin: 0 auto .5rem; image-rendering: pixelated; }
+#notice-qr:not([hidden]) + .rs-notice__body { max-height: 3.6rem; font-family: monospace; }
+.rs-notice:has(#notice-qr:not([hidden])) { max-height: 94dvh; overflow-y: auto; }
 .rs-notice__form { display: flex; flex-direction: column; gap: 1rem; }
 .rs-notice__head { display: flex; align-items: flex-start; gap: 0.5rem; }
 .rs-notice__icon { display: flex; padding-top: 0.125rem; color: #6366f1; }

@@ -298,6 +298,7 @@ async fn dispatch(s: &Server, cmd: &str, mut args: Value) -> Result<Http, String
         "device_id" => json!(device_id(State(r))?),
         "transfer_status" => json!(transfer_status(State(r))),
         "invitation_mode" => json!(invitation_mode(arg!("pairing")).await?),
+        "invitation_preview" => json!(invitation_preview(arg!("pairing")).await?),
         "list_folders" => json!(Box::pin(list_folders(State(d))).await?),
         "forget_peer" => json!(forget_peer(State(d), arg!("id"), arg!("device")).await?),
         "set_sync_paused" => {

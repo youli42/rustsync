@@ -145,6 +145,8 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
       input.setAttribute('aria-label',f.label);
       reset.setAttribute('aria-label',f.label+' 恢复继承');
       reset.type='checkbox';
+      reset.className='switch';
+      reset.setAttribute('role','switch');
       reset.checked=!Object.hasOwn(own,k);
       input.multiple=f.kind==='multi';
       for(const c of f.choices||[]) {
@@ -164,6 +166,10 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
         },{once:true});
       }
       if(!path && !f.choices?.length) input.type=f.kind==='switch'?'checkbox':f.kind;
+      if(input.type==='checkbox'){
+        input.className='switch';
+        input.setAttribute('role','switch');
+      }
       if(['range','number'].includes(f.kind)){input.min=f.min??0;input.max=f.max??100;}
       const write=v=>{
         if(f.kind==='switch') input.checked=v;
@@ -173,7 +179,9 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
       write(own[k]??inherited[k]);
       input.addEventListener('input',()=>{reset.checked=false;dirty();});
       reset.addEventListener('change',()=>{if(reset.checked) write(inherited[k]);dirty();});
-      line.append(el('span',f.label),input,reset,el('small',r?'继承':'默认'));
+      const inherit=el('label',r?'继承':'默认','plugin-inherit');
+      inherit.append(reset);
+      line.append(el('span',f.label),input,inherit);
       box.append(line);
       fields.push([k,input,reset,f.kind]);
     }
@@ -216,7 +224,6 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
     repositoryPage();
     const list = installed(), enabled = list.filter(p => effective(p,active()));
     byId('pluginSummary').textContent = '共 ' + list.length + ' 个 · 已启用 ' + enabled.length + ' 个';
-    byId('pluginCount').textContent = list.filter(p=>effective(p,active())).length || '';
     const side = byId('pluginShortcuts');
     const apps = list.filter(p => !p.service && effective(p,active()));
     side.hidden = !apps.length;
@@ -628,10 +635,12 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
     const set=(enabled,id)=>load({action:'set',plugin:reader.id,repo:id,enabled});
     const global=el('input');
     global.type='checkbox';
+    global.className='switch';
+    global.setAttribute('role','switch');
     global.checked=reader.enabled;
     global.onchange=()=>set(global.checked);
     const label=el('label','默认启用漫画包与双页阅读');
-    label.prepend(global);
+    label.append(global);
     const select=el('select');
     select.setAttribute('aria-label','当前仓库漫画阅读');
     for(const [value,title] of [['inherit','继承默认'],['true','启用'],['false','停用']]){
@@ -683,7 +692,6 @@ export function pluginManager({native,createFolder,cardBlob,byId, document, invo
       };
       redraw();
   }
-  byId('pluginNav').addEventListener('click',() => open());
   byId('pluginSettings').addEventListener('click',() => open());
   byId('pluginRefresh').addEventListener('click',refreshView);
   byId('pluginBack').addEventListener('click',render);

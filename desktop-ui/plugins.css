@@ -6,7 +6,6 @@
 .plugin-nav svg { width:16px;height:16px;color:#94a3b8 }
 .plugin-nav:hover { background:#94a3b81a }
 .dark .plugin-nav { color:#cbd5e1 }
-#pluginCount { margin-left:auto;font-variant-numeric:tabular-nums }
 #pluginShortcuts { padding:6px 8px; max-height:25vh;overflow:auto;border-top:1px solid #94a3b833 }
 #pluginShortcuts button:before { content:'';width:6px;height:6px;border-radius:50%;background:#e56c39;flex:none }
 #pluginDialog {
@@ -23,7 +22,7 @@
 }
 #pluginDialog header {padding:18px 20px 14px;flex:none}
 #pluginTitle {font-size:18px;font-weight:650;flex:1;min-width:0;overflow-wrap:anywhere}
-#pluginDialog :is(button,select,input) {font-size:13px;font-weight:500;border:1px solid var(--border);border-radius:9px;padding:7px 12px;background:var(--surface);color:var(--ink);max-width:100%}
+#pluginDialog :is(button,select,input:not(.switch)) {font-size:13px;font-weight:500;border:1px solid var(--border);border-radius:9px;padding:7px 12px;background:var(--surface);color:var(--ink);max-width:100%}
 #pluginDialog button:hover:not(:disabled) {border-color:var(--accent);color:var(--accent)}
 #pluginDialog button:disabled {opacity:.45}
 #pluginDialog button.plugin-primary {background:#bc4619;color:white;border-color:transparent}
@@ -118,6 +117,7 @@
 .plugin-options .setting-row>span { flex:1; min-width:90px }
 .plugin-options input, .plugin-options select { accent-color:#15803d; max-width:55%; color:inherit }
 .plugin-options input:not([type=checkbox]), .plugin-options select { border:1px solid #94a3b855; border-radius:8px; padding:4px }
+.plugin-options .plugin-inherit { display:flex; align-items:center; gap:6px; font-size:12px; cursor:pointer }
 .plugin-options button { margin:8px 8px 0 0 }
 
 #pluginDialog button:focus-visible {outline:2px solid var(--accent);outline-offset:2px}

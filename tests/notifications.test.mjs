@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import qrcode from 'qrcode-generator';
 
 import { createNotices } from '../desktop-ui/notices.mjs';
 import { createToasts } from '../desktop-ui/toast.mjs';
@@ -152,6 +153,32 @@ function stubDialog() {
   dialog.querySelector = (selector) => elements.get(selector);
   return { dialog, elements };
 }
+
+test('分享二维码与复制内容一致，关闭后清空，普通通知不显示码', t => {
+  const {dialog,elements} = stubDialog();
+  const canvas = {style:{},getContext: () => ({fillRect() {}})};
+  const panel = {querySelector: () => canvas};
+  elements.set('#notice-qr',panel);
+  const code = 'RS4-' + 'A9_b-'.repeat(100);
+  const original = globalThis.qrcode;
+  t.after(()=>{globalThis.qrcode = original;});
+  let encoded;
+  globalThis.qrcode = (...args) => {
+    const qr = qrcode(...args);
+    const add = qr.addData;
+    qr.addData = value => { encoded = value; add(value); };
+    return qr;
+  };
+  const notices = createNotices(dialog);
+  notices.dialog({message:code,copy:code,qr:true});
+  assert.equal(encoded,elements.get('#notice-copy').dataset.copy);
+  assert.ok(canvas.width > 0 && canvas.height === canvas.width);
+  assert.equal(panel.hidden,false);
+  dialog.close();
+  assert.equal(canvas.width,0);
+  notices.dialog({message:'Done'});
+  assert.equal(panel.hidden,true);
+});
 
 test('toast 跟随最上层模态框，关闭后恢复原位置', () => {
   const body = new StubElement('body');
