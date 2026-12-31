@@ -1,4 +1,4 @@
-import { readerFor, bindComicTaps, putPosition, textAnchor } from './reading.mjs';
+import { readerFor, bindComicTaps, putPosition, positions, textAnchor } from './reading.mjs';
 import { launchScript } from '../../js-plugin.mjs';
 
 let context, retired = false;
@@ -35,6 +35,10 @@ function message(text, error = false) {
   notice.className = error ? 'reader-error' : '';
 }
 function fileArgs(file) { return {id: context.repo.backendId, path: file.path}; }
+
+function verifyFile(file) {
+  return invoke('reader_verify', {...fileArgs(file), expected:file.contentHash});
+}
 
 async function mountBook() {
   const {book, start = {}} = context;
@@ -81,7 +85,10 @@ async function mountBook() {
     } catch { message('当前窗口无法全屏', true); }
   });
   doc.onfullscreenchange = () => { fullscreen.textContent = doc.fullscreenElement ? '退出全屏' : '全屏'; };
-  header.append(button('返回书架', closeWindow), button('目录', openDirectory), title);
+  header.append(button('返回书架', async () => {
+    await saveScroll();
+    if (!retired) closeWindow();
+  }), button('目录', openDirectory), title);
   if (!novel) header.append(fit, direction);
   header.append(button('−', () => adjust(-1)), scale, button('+', () => adjust(1)), theme, fullscreen);
   footer.append(previous, slider, counter, next);
@@ -150,24 +157,49 @@ async function mountBook() {
     list.children[index].scrollIntoView({block:'center'});
   }
 
-  let lastWrittenTime=0;
-  function record(force=false) {
+  let lastWrittenTime=0, lastY, checking, pendingSave;
+  const paths=new Set(pages.map(p=>p.file.path));
+  function latestTime(mark){
+    const shared=positions(localStorage,context.repo.backendId).find(p=>paths.has(p.path));
+    return Math.max(Number(mark.time||0),Number(shared?.time||0));
+  }
+  function readMark(){
+    try{return JSON.parse(localStorage.getItem(context.storageKey))||{};}catch{return {};}
+  }
+  function record() {
     if (retired || !ready || !context.storageKey) return;
     const {file} = pages[index];
     try {
-      const previousMark = JSON.parse(localStorage.getItem(context.storageKey) || '{}');
-      if (force !== true && Number(previousMark.time||0)>lastWrittenTime) return;
-      const time=Math.max(Date.now(),Number(previousMark.time||0)+1);
+      const previousMark = readMark();
+      if (latestTime(previousMark)>lastWrittenTime) return;
+      const time=Math.max(Date.now(),lastWrittenTime+1);
       const mark = {...previousMark, path:file.path, hash:file.contentHash, page, y:stage.scrollTop,
         offset:anchor?.capture(), member:null, received:false, time,
         done:next.disabled && stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 10};
       localStorage.setItem(context.storageKey, JSON.stringify(mark));
       putPosition(localStorage, context.repo.backendId, mark);
       lastWrittenTime=time;
+      lastY=mark.y;
     } catch { message('无法保存阅读进度', true); }
   }
-  stage.onscroll = record;
-  window.addEventListener('pagehide', record);
+  // A retire event is best effort. Even pagehide must prove this document is
+  // still live. Coalesce scroll events while one index check is in flight.
+  function saveScroll(){
+    if(retired||!ready||lastY===stage.scrollTop)return;
+    if(checking===ticket)return pendingSave;
+    const current=ticket;
+    checking=current;
+    pendingSave=verifyFile(pages[index].file).then(()=>{
+      if(current===ticket)record();
+    }).catch(error=>{
+      if(current===ticket&&!retired)message(String(error),true);
+    }).finally(()=>{
+      if(checking===current)checking=undefined;
+    });
+    return pendingSave;
+  }
+  stage.onscroll = saveScroll;
+  window.addEventListener('pagehide', saveScroll);
   window.addEventListener('rustsync-reader-retire', () => {
     ++ticket;
     ready = false;
@@ -175,6 +207,7 @@ async function mountBook() {
   async function show(i, p = 0, y = 0, offset) {
     if (retired || !pages[i] || p < 0) return;
     const current = ++ticket;
+    lastWrittenTime=latestTime(readMark());
     const {file, arts = []} = pages[i];
     ready = more = false;
     anchor = null;
@@ -192,18 +225,18 @@ async function mountBook() {
         ? await invoke('reading_page', {...fileArgs(file), page:p})
         : await loadImage(file);
       if (current !== ticket) return;
-      if (file.contentHash) {
-        await invoke('reader_verify', {...fileArgs(file), expected:file.contentHash});
+      const illustrations=[];
+      if (novel && !p) for (const art of arts) {
+        const image = await loadImage(art).catch(() => null);
         if (current !== ticket) return;
+        if (image) illustrations.push(image);
       }
+      await verifyFile(file);
+      if (current !== ticket) return;
       if (novel) {
         more = result.truncated;
         next.disabled = !more && i === pages.length - 1;
-        if (!p) for (const art of arts) {
-          const image = await loadImage(art).catch(() => null);
-          if (current !== ticket) return;
-          if (image) stage.append(image);
-        }
+        stage.append(...illustrations);
         const paragraph = el('p', result.content);
         stage.append(paragraph);
         anchor = textAnchor(stage, paragraph, result.start);
@@ -217,7 +250,7 @@ async function mountBook() {
       stage.scrollTop = y;
       if (offset != null) anchor?.restore(offset);
       ready = true;
-      record(true);
+      record();
     } catch (error) {
       if (current !== ticket) return;
       next.disabled = i === pages.length - 1;
@@ -253,7 +286,7 @@ async function mountPlugin() {
   const app = {...plugin, builtin:true,
     authorize:async()=> (await invoke('reader_plugin')).settings,
     resolveSettings:()=>plugin.settings,configured:()=>plugin.configured};
-  const stop = launchScript({app, singleWork:true, body:root, repos:() => [repo], pick, files:() => repo.files,
+  const stop = launchScript({app, singleWork:true, verifyFile, body:root, repos:() => [repo], pick, files:() => repo.files,
     cardBlob:async (r, file) => new Blob([await invoke('card_thumbnail', {id:r.backendId, path:file.path})], {type:'image/jpeg'}),
     invoke, message});
   window.addEventListener('beforeunload', stop);

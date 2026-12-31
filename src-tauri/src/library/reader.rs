@@ -11,12 +11,15 @@ use tauri::{
 const INK: &str = "example.ink-reader";
 
 #[derive(Default)]
-pub(crate) struct ReaderContexts(Mutex<HashMap<String, ReaderContext>>);
+pub(crate) struct ReaderContexts {
+    sessions: Mutex<HashMap<String, ReaderContext>>,
+    opening: tokio::sync::Mutex<()>,
+}
 
 struct ReaderContext {
     target: Target,
     data: Arc<String>,
-    files: HashSet<String>,
+    files: HashMap<String, String>,
     session: Arc<()>,
     tokens: HashSet<String>,
 }
@@ -27,7 +30,6 @@ impl Drop for ReaderContext {
     }
 }
 
-// Deserialize only the identity, skipping the potentially large page list.
 #[derive(Deserialize, PartialEq)]
 struct Target {
     repo: Repo,
@@ -82,7 +84,9 @@ impl Target {
     }
 
     fn check_live(&self, prefs: &Preferences) -> Result<(), String> {
-        if !prefs.repositories.contains_key(&self.repo.id) {
+        if !prefs.repositories.contains_key(&self.repo.id)
+            || prefs.removals.contains_key(&self.repo.id)
+        {
             return Err("仓库已停止共享".into());
         }
         self.check(&prefs.plugins)
@@ -113,32 +117,60 @@ impl ReaderContext {
 
     // The physical window outlives individual documents. Keep its destruction
     // guard, but never let an in-flight archive grant cross a document change.
-    fn refresh(&mut self, target: &Target, data: String) -> Result<bool, String> {
-        if !self.target.same_work(target) {
+    fn refresh(&mut self, mut next: Self) -> Result<bool, String> {
+        if !self.target.same_work(&next.target) {
             return Err("阅读窗口与作品不匹配".into());
         }
-        if *self.data == data {
+        if self.data == next.data {
             return Ok(false);
         }
-        let files = context_files(&data)?;
-        self.close_grants();
-        self.data = Arc::new(data);
-        self.files = files;
+        next.session = self.session.clone();
+        *self = next;
         Ok(true)
+    }
+
+    fn parse(data: String) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(&data).map_err(message)?;
+        let target = Target::deserialize(&value).map_err(message)?;
+        let files = context_files(&value["book"], &target)?;
+        Ok(Self {
+            target,
+            data: Arc::new(data),
+            files,
+            session: Arc::new(()),
+            tokens: Default::default(),
+        })
+    }
+
+    fn verify(&self, folder: &FolderReplica) -> Result<(), String> {
+        folder
+            .verify_indexed_files(
+                self.files
+                    .iter()
+                    .map(|(path, hash)| (path.as_str(), hash.as_str())),
+            )
+            .map_err(|_| "作品已变化或不可用，请刷新媒体库并重新打开".to_owned())
     }
 
     fn permits(&self, command: &str, args: &serde_json::Value) -> bool {
         let same_repo = args["id"].as_str() == Some(&self.target.repo.id);
-        let in_context = args["path"]
-            .as_str()
-            .is_some_and(|path| self.files.contains(path));
+        let revision = args["path"].as_str().and_then(|path| self.files.get(path));
+        let in_context = revision.is_some();
         let ink = self.target.mode == Mode::Ink;
         match command {
             "reader_context" => true,
             "reader_plugin" => ink,
-            "reading_page" | "reader_verify" => !ink && same_repo && in_context,
+            "reading_page" => !ink && same_repo && in_context,
+            "reader_verify" => {
+                same_repo && revision.is_some_and(|hash| args["expected"].as_str() == Some(hash))
+            }
             "preview_file" | "card_thumbnail" => same_repo && in_context,
-            "plugin_open" => ink && same_repo && in_context && args["plugin"] == INK,
+            "plugin_open" => {
+                ink && same_repo
+                    && in_context
+                    && args["plugin"] == INK
+                    && matches!(&self.target.book.ink_target, Some(InkTarget::Archive(path)) if args["path"].as_str() == Some(path))
+            }
             "plugin_read" | "plugin_close" => {
                 ink && args["token"]
                     .as_str()
@@ -149,33 +181,117 @@ impl ReaderContext {
     }
 }
 
-fn context_files(data: &str) -> Result<HashSet<String>, String> {
-    let value: serde_json::Value = serde_json::from_str(data).map_err(message)?;
-    let pages = value["book"]["pages"]
+fn context_files(
+    book: &serde_json::Value,
+    target: &Target,
+) -> Result<HashMap<String, String>, String> {
+    let invalid = "阅读文件与所选作品不匹配";
+    let path = book["path"].as_str().ok_or(invalid)?;
+    let root = book["root"].as_str().ok_or(invalid)?;
+    let kind = book["kind"].as_str().ok_or(invalid)?;
+    let key: (String, String) =
+        serde_json::from_str(target.book.key.as_deref().ok_or(invalid)?).map_err(|_| invalid)?;
+    if key.0 != kind
+        || key.1 != path
+        || !matches!(kind, "图片" | "漫画" | "小说")
+        || (kind == "小说" && target.mode == Mode::Ink)
+    {
+        return Err(invalid.into());
+    }
+    fn parent(p: &str) -> &str {
+        p.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
+    let inside = |p: &str| {
+        root.is_empty()
+            || p.strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let pages = book["pages"]
         .as_array()
-        .ok_or("阅读数据没有页面")?;
-    let mut files = HashSet::new();
-    for page in pages {
-        if let Some(path) = page["file"]["path"].as_str() {
-            files.insert(path.to_owned());
+        .filter(|p| !p.is_empty())
+        .ok_or(invalid)?;
+    let mut files = HashMap::new();
+    let mut add = |file: &serde_json::Value, art: bool, archive: bool| -> Result<(), String> {
+        let name = file["path"].as_str().ok_or(invalid)?;
+        let hash = file["contentHash"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(invalid)?;
+        let ext = name.rsplit_once('.').ok_or(invalid)?.1.to_ascii_lowercase();
+        let image = matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "avif" | "ico"
+        );
+        let allowed = if art {
+            kind == "小说" && image && inside(name)
+        } else {
+            let belongs = if name == path {
+                pages.len() == 1 && root == parent(path)
+            } else {
+                // Only comics group images from chapter subdirectories.
+                let dir = parent(name);
+                root == path
+                    && (dir == root || (kind == "漫画" && !root.is_empty() && parent(dir) == root))
+            };
+            let format = match &target.book.ink_target {
+                Some(InkTarget::Directory(dir)) => !archive && image && parent(name) == dir,
+                Some(InkTarget::Archive(selected)) => {
+                    archive
+                        && kind == "漫画"
+                        && name == path
+                        && selected == name
+                        && matches!(ext.as_str(), "cbz" | "cbr" | "zip" | "rar")
+                }
+                None if kind == "小说" => !archive && matches!(ext.as_str(), "txt" | "md"),
+                None => !archive && image,
+            };
+            belongs && format
+        };
+        if !allowed
+            || files
+                .insert(name.to_owned(), hash.to_owned())
+                .is_some_and(|old| old != hash)
+        {
+            return Err(invalid.into());
         }
+        Ok(())
+    };
+    for page in pages {
+        add(
+            &page["file"],
+            false,
+            page["archive"].as_bool().unwrap_or(false),
+        )?;
         if let Some(arts) = page["arts"].as_array() {
             for art in arts {
-                if let Some(path) = art["path"].as_str() {
-                    files.insert(path.to_owned());
-                }
+                add(art, true, false)?;
             }
         }
-    }
-    if files.is_empty() {
-        return Err("阅读数据没有可访问文件".into());
     }
     Ok(files)
 }
 
 impl ReaderContexts {
+    // A logical work can be reopened before the previous native window has
+    // finished closing. Never reassign its IPC identity to the new session.
+    fn active_label(&self, target: &Target) -> Result<Option<String>, String> {
+        Ok(self
+            .sessions
+            .lock()
+            .map_err(message)?
+            .iter()
+            .find(|(_, context)| context.target.same_work(target))
+            .map(|(label, _)| label.clone()))
+    }
+
+    fn fresh_label(logical: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        format!("{logical}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
     fn remove_session(&self, label: &str, session: &Arc<()>) {
-        if let Ok(mut map) = self.0.lock()
+        if let Ok(mut map) = self.sessions.lock()
             && map
                 .get(label)
                 .is_some_and(|entry| Arc::ptr_eq(&entry.session, session))
@@ -194,7 +310,7 @@ impl ReaderContexts {
 
     fn remove_matching(&self, matches: impl Fn(&Target) -> bool) -> Vec<String> {
         let mut labels = Vec::new();
-        self.0.lock().unwrap().retain(|label, context| {
+        self.sessions.lock().unwrap().retain(|label, context| {
             let keep = !matches(&context.target);
             if !keep {
                 labels.push(label.clone());
@@ -230,7 +346,7 @@ fn destroy_windows(app: &tauri::AppHandle, labels: Vec<String>) {
 fn authorize_request(invoke: &Invoke<tauri::Wry>) -> Result<(), String> {
     let webview = invoke.message.webview_ref();
     let contexts = webview.state::<ReaderContexts>();
-    let map = contexts.0.lock().map_err(message)?;
+    let map = contexts.sessions.lock().map_err(message)?;
     let context = map.get(webview.label()).ok_or("阅读数据不可用")?;
     let desktop = webview.state::<Desktop>();
     context
@@ -269,7 +385,7 @@ fn reader_context(
     window: WebviewWindow,
     contexts: State<ReaderContexts>,
 ) -> Result<String, String> {
-    let map = contexts.0.lock().map_err(message)?;
+    let map = contexts.sessions.lock().map_err(message)?;
     Ok(map
         .get(window.label())
         .ok_or("阅读数据不可用")?
@@ -282,25 +398,37 @@ fn reader_context(
 // contents at the same path before the shelf is refreshed and reopened.
 #[tauri::command]
 async fn reader_verify(
+    window: WebviewWindow,
+    contexts: State<'_, ReaderContexts>,
     desktop: State<'_, Desktop>,
     id: String,
     path: String,
     expected: String,
 ) -> Result<(), String> {
+    let document = contexts
+        .sessions
+        .lock()
+        .map_err(message)?
+        .get(window.label())
+        .ok_or("阅读数据不可用")?
+        .data
+        .clone();
     let repo = desktop.repository(&id).await?;
     async_runtime::spawn_blocking(move || {
-        if repo
-            .folder
-            .indexed_hash(&path)
-            .is_ok_and(|hash| hash == expected)
-        {
-            Ok(())
-        } else {
-            Err("作品已变化或不可用，请刷新媒体库并重新打开".into())
-        }
+        repo.folder
+            .verify_indexed_files([(path.as_str(), expected.as_str())])
+            .map_err(|_| "作品已变化或不可用，请刷新媒体库并重新打开".to_owned())
     })
     .await
-    .map_err(message)?
+    .map_err(message)??;
+    let sessions = contexts.sessions.lock().map_err(message)?;
+    let current = sessions
+        .get(window.label())
+        .filter(|entry| Arc::ptr_eq(&document, &entry.data))
+        .ok_or("阅读窗口已关闭或更新")?;
+    current
+        .target
+        .check_live(&*desktop.preferences.lock().map_err(message)?)
 }
 
 #[tauri::command]
@@ -309,7 +437,7 @@ fn reader_plugin(
     contexts: State<ReaderContexts>,
     desktop: State<Desktop>,
 ) -> Result<serde_json::Value, String> {
-    let map = contexts.0.lock().map_err(message)?;
+    let map = contexts.sessions.lock().map_err(message)?;
     let context = map.get(window.label()).ok_or("阅读数据不可用")?;
     let prefs = desktop.preferences.lock().map_err(message)?;
     bundled_reader(&prefs.plugins, &context.target.repo.id)
@@ -325,7 +453,7 @@ async fn plugin_open_grant(
     path: String,
 ) -> Result<rustsync::plugin_io::Opened, String> {
     let document = contexts
-        .0
+        .sessions
         .lock()
         .map_err(message)?
         .get(window.label())
@@ -333,7 +461,7 @@ async fn plugin_open_grant(
         .data
         .clone();
     let grant = crate::plugin_open(desktop, plugin, id, path).await?;
-    let mut map = contexts.0.lock().map_err(message)?;
+    let mut map = contexts.sessions.lock().map_err(message)?;
     if let Some(context) = map.get_mut(window.label())
         && Arc::ptr_eq(&context.data, &document)
     {
@@ -347,7 +475,7 @@ async fn plugin_open_grant(
 
 #[tauri::command(rename = "plugin_close")]
 fn plugin_close_grant(window: WebviewWindow, contexts: State<ReaderContexts>, token: String) {
-    if let Some(context) = contexts.0.lock().unwrap().get_mut(window.label())
+    if let Some(context) = contexts.sessions.lock().unwrap().get_mut(window.label())
         && context.tokens.remove(&token)
     {
         plugin_close(token);
@@ -360,7 +488,7 @@ pub(crate) async fn open_reading_window(
     label: String,
     title: String,
     context: String,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if !matches!(
         label.as_bytes().first(),
         Some(b'a'..=b'z') | Some(b'A'..=b'Z')
@@ -373,42 +501,52 @@ pub(crate) async fn open_reading_window(
     {
         return Err("invalid reader window request".into());
     }
-    let target: Target = serde_json::from_str(&context).map_err(message)?;
-    let files = context_files(&context)?;
+    let next = ReaderContext::parse(context)?;
     let desktop = app.state::<Desktop>();
-    let repository = desktop.repository(&target.repo.id).await?;
+    next.target
+        .check_live(&*desktop.preferences.lock().map_err(message)?)?;
+    let repository = desktop.repository(&next.target.repo.id).await?;
     let contexts = app.state::<ReaderContexts>();
-    let existing = app.get_webview_window(&label);
-    let session = Arc::new(());
+    // Serialize opens through native creation, without blocking revocation.
+    let _opening = contexts.opening.lock().await;
+    let source = repository.clone();
+    let next = async_runtime::spawn_blocking(move || {
+        next.verify(&source.folder)?;
+        Ok::<_, String>(next)
+    })
+    .await
+    .map_err(message)??;
 
-    let refresh = {
-        // Register against this incarnation only. Removal clears the session
-        // under the same lock before another repository can reuse its ID.
+    let (label, session, existing, refresh) = {
         let _guard = desktop.folder_changes.lock().await;
-        if !Arc::ptr_eq(&repository, &desktop.repository(&target.repo.id).await?) {
+        if !Arc::ptr_eq(
+            &repository,
+            &desktop.repository(&next.target.repo.id).await?,
+        ) {
             return Err("仓库已重新加入，请刷新".into());
         }
-        let mut map = contexts.0.lock().map_err(message)?;
-        target.check_live(&*desktop.preferences.lock().map_err(message)?)?;
-        if existing.is_some() {
-            map.get_mut(&label)
-                .ok_or("阅读窗口正在切换")?
-                .refresh(&target, context)?
+        next.target
+            .check_live(&*desktop.preferences.lock().map_err(message)?)?;
+        let active = contexts.active_label(&next.target)?;
+        let window = active.as_deref().and_then(|id| app.get_webview_window(id));
+        let mut map = contexts.sessions.lock().map_err(message)?;
+        if let Some(window) = window
+            && let Some(entry) = map.get_mut(window.label())
+        {
+            (
+                window.label().to_owned(),
+                entry.session.clone(),
+                Some(window),
+                entry.refresh(next)?,
+            )
         } else {
-            if map.contains_key(&label) {
-                return Err("阅读窗口正在切换".into());
+            if let Some(id) = active {
+                map.remove(&id);
             }
-            map.insert(
-                label.clone(),
-                ReaderContext {
-                    target,
-                    data: Arc::new(context),
-                    files,
-                    session: session.clone(),
-                    tokens: Default::default(),
-                },
-            );
-            false
+            let label = ReaderContexts::fresh_label(&label);
+            let session = next.session.clone();
+            map.insert(label.clone(), next);
+            (label, session, None, false)
         }
     };
     if let Some(window) = existing {
@@ -418,6 +556,7 @@ pub(crate) async fn open_reading_window(
             if let Err(error) = window.eval(
                 "window.dispatchEvent(new Event('rustsync-reader-retire')); location.reload();",
             ) {
+                contexts.remove_session(&label, &session);
                 let _ = window.destroy();
                 return Err(message(error));
             }
@@ -426,7 +565,7 @@ pub(crate) async fn open_reading_window(
         window.set_title(&title).map_err(message)?;
         window.show().map_err(message)?;
         window.set_focus().map_err(message)?;
-        return Ok(());
+        return Ok(true);
     }
     let window = tauri::WebviewWindowBuilder::new(
         &app,
@@ -436,16 +575,24 @@ pub(crate) async fn open_reading_window(
     .title(title)
     .inner_size(1040.0, 760.0)
     .min_inner_size(640.0, 480.0)
-    .build()
-    .map_err(|err| {
-        contexts.remove_session(&label, &session);
-        message(err)
-    })?;
+    .build();
+    let window = match window {
+        Ok(window) => window,
+        Err(error) => {
+            contexts.remove_session(&label, &session);
+            eprintln!("无法创建阅读窗口: {error}");
+            // Only native creation failures allow embedded fallback.
+            return Ok(false);
+        }
+    };
     let handle = app.clone();
     let window_label = label.clone();
     let window_session = session.clone();
     window.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::Destroyed) {
+        if matches!(
+            event,
+            tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+        ) {
             handle
                 .state::<ReaderContexts>()
                 .remove_session(&window_label, &window_session);
@@ -453,7 +600,7 @@ pub(crate) async fn open_reading_window(
     });
     // Settings may have changed while the native window was being built.
     if !contexts
-        .0
+        .sessions
         .lock()
         .map_err(message)?
         .get(&label)
@@ -462,7 +609,8 @@ pub(crate) async fn open_reading_window(
         let _ = window.destroy();
         return Err("阅读权限已失效".into());
     }
-    window.set_focus().map_err(message)
+    window.set_focus().map_err(message)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -490,35 +638,83 @@ mod tests {
     }
 
     fn context(repo: &str, mode: &str) -> ReaderContext {
-        let mut data = json!({"repo":{"backendId":repo},"book":{"key":"test","pages":[{"file":{"path":"test/a.jpg"}}]},"mode":mode});
+        let mut data = json!({"repo":{"backendId":repo},"book":{"key":"[\"图片\",\"test\"]","kind":"图片","root":"test","path":"test","pages":[{"file":{"path":"test/a.jpg","contentHash":"initial"}}]},"mode":mode});
         if mode == "ink" {
             data["book"]["inkTarget"] = json!({"directory":"test"});
         }
-        let data = data.to_string();
-        ReaderContext {
-            target: serde_json::from_str(&data).unwrap(),
-            data: Arc::new(data),
-            files: ["test/a.jpg".into()].into_iter().collect(),
-            session: Arc::new(()),
-            tokens: Default::default(),
+        ReaderContext::parse(data.to_string()).unwrap()
+    }
+
+    #[test]
+    fn rapid_reopen_ignores_a_revoked_window_awaiting_native_destruction() {
+        let windows = ReaderContexts::default();
+        let old = context("A", "book");
+        let session = old.session.clone();
+        let logical = "reader-book-one";
+        let first = ReaderContexts::fresh_label(logical);
+        windows.sessions.lock().unwrap().insert(first.clone(), old);
+        let fresh = context("A", "book");
+        let lookup = |target: &Target| windows.active_label(target).unwrap();
+        assert_eq!(lookup(&fresh.target), Some(first.clone()));
+        assert_eq!(
+            windows.revoke(&Registry::default()),
+            std::slice::from_ref(&first)
+        );
+        assert_eq!(lookup(&fresh.target), None);
+        let second = ReaderContexts::fresh_label(logical);
+        assert_ne!(first, second);
+        windows
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(second.clone(), fresh);
+        windows.remove_session(&first, &session);
+        assert!(!windows.sessions.lock().unwrap().contains_key(&first));
+        assert_eq!(lookup(&context("A", "book").target), Some(second));
+    }
+
+    #[test]
+    fn selection_rejects_sibling_work_wrong_ink_chapter_and_unrelated_art() {
+        let mut ink: serde_json::Value = serde_json::from_str(&context("A", "ink").data).unwrap();
+        for path in ["test2/a.jpg", "test/other/a.jpg", "test/a.txt"] {
+            ink["book"]["pages"][0]["file"]["path"] = json!(path);
+            assert!(ReaderContext::parse(ink.to_string()).is_err());
         }
+        ink["book"]["pages"][0]["file"]["path"] = json!("test/a.jpg");
+        ink["book"]["pages"][0]["arts"] = json!([{"path":"test/a.txt","contentHash":"h"}]);
+        assert!(ReaderContext::parse(ink.to_string()).is_err());
+        let mut comic = json!({"repo":{"backendId":"A"},"mode":"ink","book":{
+            "key":"[\"漫画\",\"test\"]","path":"test","kind":"漫画","root":"test","inkTarget":{"directory":"test/01"},
+            "pages":[{"file":{"path":"test/01/a.jpg","contentHash":"h"}}]}});
+        assert!(ReaderContext::parse(comic.to_string()).is_ok());
+        comic["book"]["inkTarget"]["directory"] = json!("test/02");
+        assert!(ReaderContext::parse(comic.to_string()).is_err());
+        let mut single = json!({"repo":{"backendId":"A"},"mode":"book","book":{
+            "key":"[\"小说\",\"test/a.txt\"]","path":"test/a.txt","kind":"小说","root":"test",
+            "pages":[{"file":{"path":"test/a.txt","contentHash":"h"},"arts":[{"path":"test/art/a.jpg","contentHash":"a"}]}]}});
+        assert!(ReaderContext::parse(single.to_string()).is_ok());
+        single["book"]["pages"][0]["arts"][0]["path"] = json!("test2/a.jpg");
+        assert!(ReaderContext::parse(single.to_string()).is_err());
     }
 
     #[test]
     fn refresh_replaces_changed_documents_but_keeps_the_window_session() {
         let mut window = context("A", "book");
         let session = window.session.clone();
-        let target: Target = serde_json::from_str(&window.data).unwrap();
         let mut data: serde_json::Value = serde_json::from_str(&window.data).unwrap();
         let mut refresh = |value: &serde_json::Value| {
             let previous = window.data.clone();
             let json = value.to_string();
-            assert!(window.refresh(&target, json.clone()).unwrap());
+            assert!(
+                window
+                    .refresh(ReaderContext::parse(json.clone()).unwrap())
+                    .unwrap()
+            );
             assert!(!Arc::ptr_eq(&window.data, &previous));
             assert_eq!(*window.data, json);
             assert!(Arc::ptr_eq(&window.session, &session));
             let current = window.data.clone();
-            assert!(!window.refresh(&target, json).unwrap());
+            assert!(!window.refresh(ReaderContext::parse(json).unwrap()).unwrap());
             assert!(Arc::ptr_eq(&window.data, &current));
         };
         data["book"]["pages"][0]["file"]["contentHash"] = json!("old");
@@ -528,7 +724,7 @@ mod tests {
         data["book"]["pages"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"file":{"path":"test/b.jpg"}}));
+            .push(json!({"file":{"path":"test/b.jpg","contentHash":"h"}}));
         refresh(&data);
         data["start"] = json!({"index":1,"page":0});
         refresh(&data);
@@ -536,11 +732,7 @@ mod tests {
         data["start"]["index"] = json!(0);
         refresh(&data);
         let other = context("B", "book");
-        assert!(
-            window
-                .refresh(&other.target, other.data.to_string())
-                .is_err()
-        );
+        assert!(window.refresh(other).is_err());
         assert_eq!(*window.data, data.to_string());
     }
 
@@ -548,30 +740,27 @@ mod tests {
     fn shared_work_allows_path_refresh_but_rejects_another_work() {
         let data = json!({
             "repo": {"backendId": "A"},
-            "book": {"key": "[\"小说\",\"old\"]", "shared": {"id": "work"},
-                "pages": [{"file": {"path": "old/a.txt"}}]},
+            "book": {"key": "[\"小说\",\"old\"]", "shared": {"id": "work"}, "path":"old","root":"old","kind":"小说",
+                "pages": [{"file": {"path": "old/a.txt","contentHash":"h"}}]},
             "mode": "book"
         });
-        let text = data.to_string();
-        let target: Target = serde_json::from_str(&text).unwrap();
-        let mut window = ReaderContext {
-            target,
-            data: Arc::new(text),
-            files: ["old/a.txt".into()].into_iter().collect(),
-            session: Arc::new(()),
-            tokens: Default::default(),
-        };
+        let mut window = ReaderContext::parse(data.to_string()).unwrap();
         let mut moved = data.clone();
         moved["book"]["key"] = json!("[\"小说\",\"new\"]");
         moved["book"]["pages"][0]["file"]["path"] = json!("new/a.txt");
-        let moved_text = moved.to_string();
-        let moved_target: Target = serde_json::from_value(moved).unwrap();
-        assert!(window.refresh(&moved_target, moved_text).is_ok());
-
-        let mut other = serde_json::from_str::<serde_json::Value>(window.data.as_ref()).unwrap();
-        other["book"]["shared"]["id"] = json!("other-work");
-        let other_target: Target = serde_json::from_value(other.clone()).unwrap();
-        assert!(window.refresh(&other_target, other.to_string()).is_err());
+        moved["book"]["root"] = json!("new");
+        moved["book"]["path"] = json!("new");
+        assert!(
+            window
+                .refresh(ReaderContext::parse(moved.to_string()).unwrap())
+                .is_ok()
+        );
+        moved["book"]["shared"]["id"] = json!("other-work");
+        assert!(
+            window
+                .refresh(ReaderContext::parse(moved.to_string()).unwrap())
+                .is_err()
+        );
     }
 
     #[test]
@@ -588,6 +777,47 @@ mod tests {
         assert!(first != target(json!({"directory":"书/02"})));
         assert!(first != target(json!({"archive":"书/01"})));
         assert!(target(json!({"archive":"书/01.cbz"})) != target(json!({"archive":"书/02.cbz"})));
+    }
+
+    #[test]
+    fn opening_and_sending_require_the_current_indexed_revision() {
+        async_runtime::block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap().join("work");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("book.txt"), "old").unwrap();
+            let device = Receiver::open_device(&temp.path().join("device")).unwrap();
+            let folder = FolderReplica::open(&device, &root).unwrap();
+            folder.initialize_files().unwrap();
+            let pairing = folder.create_repository().await.unwrap();
+            let hash = folder.indexed_hash("book.txt").unwrap();
+            let book = ReaderContext::parse(
+                json!({"repo":{"backendId":"A"},"mode":"book","book":{
+                "key":"[\"小说\",\"book.txt\"]","path":"book.txt","kind":"小说","root":"",
+                "pages":[{"file":{"path":"book.txt","contentHash":hash}}]}})
+                .to_string(),
+            )
+            .unwrap();
+            let mut position: rustsync::ReadingPosition = serde_json::from_value(json!({
+                "chapter":"book.txt","hash":hash,"page":0,"scroll":0,"work":"work","device":"device","time":1
+            })).unwrap();
+            assert!(book.verify(&folder).is_ok());
+            let check = |path: Option<&str>, position: &rustsync::ReadingPosition| {
+                check_source(&folder, path, position)
+            };
+            assert!(check(Some("book.txt"), &position).is_ok());
+            assert!(check(None, &position).is_err());
+            assert!(check(Some("../book.txt"), &position).is_err());
+            position.chapter = "ook.txt".into();
+            assert!(check(Some("book.txt"), &position).is_err());
+            position.chapter = "book.txt".into();
+            fs::write(root.join("book.txt"), "new content").unwrap();
+            folder.sync(&pairing, false, false).await.unwrap();
+            assert!(book.verify(&folder).is_err());
+            assert!(check(Some("book.txt"), &position).is_err());
+            position.hash = folder.indexed_hash("book.txt").unwrap();
+            assert!(check(Some("book.txt"), &position).is_ok());
+        });
     }
 
     #[test]
@@ -632,7 +862,7 @@ mod tests {
             };
             assert!(live().is_ok());
             {
-                let mut map = windows.0.lock().unwrap();
+                let mut map = windows.sessions.lock().unwrap();
                 map.insert("A-ink".into(), old);
                 map.insert("A-book".into(), context(&id, "book"));
                 map.insert("B".into(), context("B", "ink"));
@@ -643,11 +873,11 @@ mod tests {
                 })
             };
             assert!(remove(Some(temp.path().to_owned())).await.is_err());
-            assert_eq!(windows.0.lock().unwrap().len(), 3);
+            assert_eq!(windows.sessions.lock().unwrap().len(), 3);
             remove(None).await.unwrap();
             assert!(live().is_err());
-            assert_eq!(windows.0.lock().unwrap().len(), 1);
-            assert!(windows.0.lock().unwrap().contains_key("B"));
+            assert_eq!(windows.sessions.lock().unwrap().len(), 1);
+            assert!(windows.sessions.lock().unwrap().contains_key("B"));
 
             let folder = FolderReplica::open(&device, &root).unwrap();
             desktop
@@ -658,18 +888,18 @@ mod tests {
             let fresh = context(&id, "ink");
             assert!(
                 windows
-                    .0
+                    .sessions
                     .lock()
                     .unwrap()
                     .insert("A-ink".into(), fresh)
                     .is_none()
             );
             windows.remove_session("A-ink", &old_session);
-            assert!(windows.0.lock().unwrap().contains_key("A-ink"));
+            assert!(windows.sessions.lock().unwrap().contains_key("A-ink"));
             remove(Some(root.clone())).await.unwrap();
             assert!(live().is_err());
-            assert_eq!(windows.0.lock().unwrap().len(), 1);
-            assert!(windows.0.lock().unwrap().contains_key("B"));
+            assert_eq!(windows.sessions.lock().unwrap().len(), 1);
+            assert!(windows.sessions.lock().unwrap().contains_key("B"));
             assert_eq!(fs::read(root.join("keep.txt")).unwrap(), b"keep");
         });
     }
@@ -690,10 +920,24 @@ mod tests {
             }
         }
         assert!(book.permits("reading_page", &args));
-        for command in ["reader_plugin", "plugin_open"] {
-            assert!(!book.permits(command, &args));
-            assert!(ink.permits(command, &args));
-        }
+        assert!(!book.permits("reader_plugin", &args));
+        assert!(ink.permits("reader_plugin", &args));
+        assert!(!ink.permits("plugin_open", &args));
+        let archive = ReaderContext::parse(json!({"repo":{"backendId":"A"},"mode":"ink","book":{
+            "key":"[\"漫画\",\"test.cbz\"]","path":"test.cbz","kind":"漫画","root":"","inkTarget":{"archive":"test.cbz"},
+            "pages":[{"archive":true,"file":{"path":"test.cbz","contentHash":"h"}}]}}).to_string()).unwrap();
+        assert!(archive.permits(
+            "plugin_open",
+            &json!({"id":"A","plugin":INK,"path":"test.cbz"})
+        ));
+        assert!(ink.permits(
+            "reader_verify",
+            &json!({"id":"A","path":"test/a.jpg","expected":"initial"})
+        ));
+        assert!(!ink.permits(
+            "reader_verify",
+            &json!({"id":"A","path":"test/a.jpg","expected":"wrong"})
+        ));
         assert!(!ink.permits("plugin_open", &json!({"id":"A","plugin":"other"})));
         assert!(!ink.permits("preview_file", &json!({"id":"A","path":"test/other.jpg"})));
         ink.tokens.insert("mine".into());
@@ -716,7 +960,7 @@ mod tests {
             ("B-ink", "B", "ink"),
         ] {
             windows
-                .0
+                .sessions
                 .lock()
                 .unwrap()
                 .insert(label.into(), context(repo, mode));
@@ -725,12 +969,12 @@ mod tests {
         set(&mut registry, INK, Some("A"), false);
         assert_eq!(windows.revoke(&registry), ["A-ink"]);
         set(&mut registry, INK, Some("A"), true);
-        assert_eq!(windows.0.lock().unwrap().len(), 2);
+        assert_eq!(windows.sessions.lock().unwrap().len(), 2);
         set(&mut registry, LIBRARY, None, false);
         assert_eq!(windows.revoke(&registry), ["A-book"]);
         set(&mut registry, LIBRARY, Some("B"), false);
         assert_eq!(windows.revoke(&registry), ["B-ink"]);
-        assert!(windows.0.lock().unwrap().is_empty());
+        assert!(windows.sessions.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -758,22 +1002,25 @@ mod tests {
         let replaced = open();
         let mut previous = context("A", "ink");
         previous.tokens.insert(replaced.clone());
-        let target: Target = serde_json::from_str(&previous.data).unwrap();
         let mut changed: serde_json::Value = serde_json::from_str(&previous.data).unwrap();
         changed["book"]["pages"][0]["file"]["contentHash"] = json!("new");
         assert!(
             !previous
-                .refresh(&target, previous.data.to_string())
+                .refresh(ReaderContext::parse(previous.data.to_string()).unwrap())
                 .unwrap()
         );
         assert!(plugin_io::read(&replaced, page()).is_ok());
-        assert!(previous.refresh(&target, changed.to_string()).unwrap());
+        assert!(
+            previous
+                .refresh(ReaderContext::parse(changed.to_string()).unwrap())
+                .unwrap()
+        );
         assert!(plugin_io::read(&replaced, page()).is_err());
         let reader = open();
         let mut ink = context("A", "ink");
         ink.tokens.insert(reader.clone());
         let windows = ReaderContexts::default();
-        windows.0.lock().unwrap().insert("A-ink".into(), ink);
+        windows.sessions.lock().unwrap().insert("A-ink".into(), ink);
         let mut registry = Registry::default();
         set(&mut registry, INK, None, true);
         set(&mut registry, LIBRARY, None, true);

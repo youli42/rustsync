@@ -21,7 +21,8 @@ test('reader window opener reports native creation failures for embedded fallbac
   assert.equal(await openReadingWindow(async (command, args) => { calls.push({command, args}); }, context), true);
   assert.deepEqual(JSON.parse(calls[0].args.context),context);
   assert.equal(calls[0].command, 'open_reading_window');
-  assert.equal(await openReadingWindow(async () => { throw Error('window unavailable'); }, context), false);
+  assert.equal(await openReadingWindow(async () => false, context), false);
+  await assert.rejects(openReadingWindow(async () => { throw Error('作品已变化'); }, context), /作品已变化/);
 });
 
 test('reader window keeps the existing novel marker and page command', async () => {
@@ -147,18 +148,25 @@ test('同步更新时旧窗口不保存错版进度，重载前的 pagehide 不�
   assert.equal(mark().hash,'old');
   nodes.main.scrollTop=55;
   win.dispatchEvent(new Event('pagehide'));
+  await new Promise(resolve=>setImmediate(resolve));
   assert.equal(mark().y,55);
   hash='new';
   const before=new Map(saved);
+  nodes.main.scrollTop=80;
+  win.dispatchEvent(new Event('pagehide'));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(saved,before);
   await nodes.input.onchange();
   assert.match(nodes['#readerNotice'].textContent,/请刷新媒体库/);
   assert.deepEqual(saved,before);
 
   hash='old';
   await nodes.input.onchange();
+  const loading=nodes.input.onchange();
   saved.set(context.storageKey,JSON.stringify({hash:'new',page:4,time:Date.now()+1000}));
   const latest=new Map(saved);
-  nodes.main.onscroll();
+  await loading;
+  await nodes.main.onscroll();
   win.dispatchEvent(new Event('pagehide'));
   assert.deepEqual(saved,latest);
   win.dispatchEvent(new Event('rustsync-reader-retire'));
@@ -167,7 +175,7 @@ test('同步更新时旧窗口不保存错版进度，重载前的 pagehide 不�
   assert.deepEqual(saved,latest);
 });
 
-test('撤权事件先于 pagehide 阻止最终位置写入',async t=>{
+test('无论撤权通知是否送达，pagehide 和在途校验都不能再保存进度',async t=>{
   const saved=new Map(),nodes={};
   const context=minimalReadingContext({repo:{backendId:'A'},book:{key:'test',kind:'小说',
     pages:[{file:{path:'书/a.txt',name:'a.txt',ext:'txt',contentHash:'old'}}]}});
@@ -176,10 +184,16 @@ test('撤权事件先于 pagehide 阻止最终位置写入',async t=>{
     classList:{add(){},toggle(){},remove(){}},scrollTop:0,clientHeight:100,scrollHeight:500,
   });
   const win=new EventTarget();
+  let active=true, checks=0;
   win.__TAURI__={core:{async invoke(command){
     if(command==='reader_context')return JSON.stringify(context);
     if(command==='reading_page')return {content:'old',truncated:false};
-    if(command==='reader_verify')return;
+    if(command==='reader_verify'){
+      ++checks;
+      await new Promise(resolve=>setImmediate(resolve));
+      if(!active)throw Error('阅读数据不可用');
+      return;
+    }
     throw Error(command);
   }}};
   for(const [key,value] of Object.entries({window:win,document:{createElement,querySelector:createElement},
@@ -190,9 +204,24 @@ test('撤权事件先于 pagehide 阻止最终位置写入',async t=>{
   }
   await import('../desktop-ui/builtins/library/reading-window.mjs?retire');
   await new Promise(resolve=>setImmediate(resolve));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(checks,1);
+  assert.ok(saved.has(context.storageKey));
   const before=new Map(saved);
+  nodes.main.scrollTop=50;
+  const saving=nodes.main.onscroll();
+  active=false;
+  win.dispatchEvent(new Event('pagehide'));
+  await saving;
+  assert.equal(checks,2);
+  assert.deepEqual(saved,before);
+  win.dispatchEvent(new Event('pagehide'));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(checks,3);
+  assert.deepEqual(saved,before);
   win.dispatchEvent(new Event('rustsync-reader-retire'));
   nodes.main.scrollTop=99;
   win.dispatchEvent(new Event('pagehide'));
+  assert.equal(checks,3);
   assert.deepEqual(saved,before);
 });

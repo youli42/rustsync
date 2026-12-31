@@ -171,7 +171,7 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
     try{
       const device=readerDevice(localStorage),work=b.shared.id;
       const update=exportPosition(b,mark,device);
-      const task=queuePosition(autoKey(b),invoke,{sourceId:repo.backendId,id,device,work},update,
+      const task=queuePosition(autoKey(b),invoke,{sourceId:repo.backendId,sourcePath:mark.path,id,device,work},update,
         ()=>canAccess(id)&&b.shared.id===work&&binding(b)===id&&mark.time===update.time&&!mark.received,
         error=>{
           if(b.shared.id!==work||binding(b)!==id||mark.time!==update.time)return;
@@ -255,10 +255,15 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
       if(update)save(book,{...update,received:false,offset:undefined});
     }catch{warning.textContent='漫画进度暂不可用';}
   }
+  async function tryWindow(selection){
+    if(!openWindow)return false;
+    try{return await openWindow(selection);}
+    catch(error){warning.textContent=String(error);return true;}
+  }
   async function launchInk(book,file){
     const subset=book.pages.filter(p=>parent(p.file.path)===parent(file.path)).map(p=>p.file);
     const ticket=generation;
-    if(openWindow&&await openWindow({mode:'ink',repo,book:{...book,pages:subset.map(file=>({file}))},index:0}))return;
+    if(await tryWindow({mode:'ink',repo,book:{...book,pages:subset.map(file=>({file}))},index:0}))return;
     if(ticket!==generation)return;
     beginReader();
     body.append(btn(returnDetail?'返回详情':'返回书架',back));
@@ -605,15 +610,15 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
       target.replaceChildren(img);
     } catch {target.textContent=full?'无法打开图片，请检查本机原件或大小限制':'暂无封面';}
   }
-  function mergeProgress(){
+  function mergeProgress(changedOnly=false){
     const records=bridgeInk?loadInk(localStorage):null;
     const list=positions(localStorage,repo.backendId);
     for(const book of books){
-      const mark=marks.get(book);
+      const mark=marks.get(book),previous=mark.time;
       if(records)inkUpdate(book,records);
       const update=pluginMark(book,list,mark);
       if(update)save(book,update);
-      publish(book);
+      if(!changedOnly||mark.time!==previous)publish(book);
     }
   }
   function wall() {
@@ -741,7 +746,7 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
     const reader=readerFor(item),archive=reader==='ink',novel=reader==='text';
     if(archive&&blocked(book))return detail(book);
     if(novel&&file.size!=null&&page*4096>=file.size)page=0;
-    if(openWindow&&await openWindow({repo,book,index,page,y,offset,...(archive?{mode:'ink'}:{})}))return;
+    if(await tryWindow({repo,book,index,page,y,offset,...(archive?{mode:'ink'}:{})}))return;
     if(ticket!==generation)return;
     beginReader();
     const leaveLabel=returnDetail?'返回详情':'返回书架';
@@ -823,13 +828,7 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
   }
   function refreshMarks(event){
     if(event.key===progressStorage || (bridgeInk&&event.key===inkStorage)){
-      const records=bridgeInk?loadInk(localStorage):null;
-      const list=positions(localStorage,repo.backendId);
-      for(const book of books){
-        if(records)inkUpdate(book,records);
-        const update=pluginMark(book,list,marks.get(book));
-        if(update)save(book,update);
-      }
+      mergeProgress(true);
       if(body.querySelector('.media-main')){
         wallY=body.scrollTop;
         wall();
@@ -843,7 +842,12 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
     if(!event.key?.startsWith(prefix) || event.key===storage)return;
     const book=books.find(b=>prefix+b.key===event.key);
     if(!book)return;
-    try{Object.assign(marks.get(book),JSON.parse(event.newValue));}catch{return;}
+    try{
+      const mark=marks.get(book),next=JSON.parse(event.newValue);
+      if(!next || (next.time||0)<(mark.time||0))return;
+      Object.assign(mark,next);
+      publish(book);
+    }catch{return;}
     if(body.querySelector('.media-main')){
       wallY=body.scrollTop;
       wall();
@@ -869,6 +873,8 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
       }
     },
     stop(){
+      // Same-window Ink saves do not dispatch storage events.
+      if(!stopped)mergeProgress(true);
       stopped=true;
       // The local mark was saved synchronously. Flush on ordinary navigation only.
       const draining=[];

@@ -80,11 +80,32 @@ fn check_pair(
     Ok(())
 }
 
+// The full repository-relative path is local IPC metadata only. A position
+// sent to another device contains just the chapter relative to the work.
+fn check_source(
+    folder: &FolderReplica,
+    path: Option<&str>,
+    position: &rustsync::ReadingPosition,
+) -> Result<(), String> {
+    let path = path.ok_or("缺少续读来源")?;
+    if !path
+        .strip_suffix(&position.chapter)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+    {
+        return Err("续读章节与来源不匹配".into());
+    }
+    folder
+        .verify_indexed_files([(path, position.hash.as_str())])
+        .map_err(|_| "作品已变化或不可用，请刷新媒体库后再发送进度".to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(super) async fn reading_position(
     desktop: State<'_, Desktop>,
     id: String,
     source_id: String,
+    source_path: Option<String>,
     work: String,
     device: String,
     expected: Option<String>,
@@ -112,7 +133,11 @@ pub(super) async fn reading_position(
         target.require_running()?;
     }
     let repo = target.clone();
+    let origin = source.clone();
     let result = async_runtime::spawn_blocking(move || {
+        if let Some(position) = &update {
+            check_source(&origin.folder, source_path.as_deref(), position)?;
+        }
         repo.folder
             .reading_position(&work, &device, expected.as_deref(), update)
             .map_err(message)

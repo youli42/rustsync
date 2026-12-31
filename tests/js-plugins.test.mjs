@@ -525,6 +525,40 @@ function nativeHost(t){
   return {doc,byId,storage};
 }
 
+test('独立墨页只在正文解码成功且来源版本仍有效时写进度',async t=>{
+  const {doc,byId,storage}=nativeHost(t);
+  const oldWorker=globalThis.Worker;
+  t.after(()=>{globalThis.Worker=oldWorker;});
+  const file={type:'file',path:'书/1.png',name:'1.png',ext:'png',previewType:'image/png',
+    availability:'local',contentHash:'hash',size:123};
+  const repo={id:'one',backendId:'A',name:'作品',files:[file]};
+  const app={...parseScript(source),builtin:true,authorize:async()=>({formats:['图片目录'],remember:true})};
+  const create=doc.createElement;
+  for(const phase of ['thumbnail','decode','stale','ok']){
+    const calls=[];
+    doc.createElement=tag=>{
+      const node=create(tag);
+      if(tag==='img')node.decode=async()=>{calls.push('decode');if(phase==='decode')throw Error('解码失败');};
+      return node;
+    };
+    globalThis.Worker=class {
+      postMessage(){
+        this.onmessage({data:{frame:{ui:{tag:'img',file:0,thumbnail:phase==='thumbnail'},
+          progress:{index:0},save:{name:file.name}}}});
+      }
+      terminate(){}
+    };
+    const stop=launchScript({app,body:byId('pluginBody'),pick:Object.assign(doc.createElement('select'),{value:'one'}),
+      singleWork:true,repos:()=>[repo],files:items=>items,invoke:async()=>new Uint8Array([1]),
+      verifyFile:async selected=>{calls.push(selected.path);if(phase==='stale')throw Error('版本已变化');},message(){}});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(calls,phase==='thumbnail'?[]:phase==='decode'?['decode']:['decode',file.path]);
+    assert.equal(storage.has('rustsync.progress.1."A"'),phase==='ok');
+    assert.equal(storage.has('rustsync-js-v2:example.ink-reader'),phase==='ok');
+    stop();
+  }
+});
+
 test('图片读取失败时不保存墨页进度',async t=>{
   const {doc,byId,storage}=nativeHost(t);
   const oldWorker=globalThis.Worker;
@@ -685,6 +719,42 @@ test('切换墨页、下载或移除漫画包时读取原有无 type 的小说�
   }
 });
 
+test('停留作品详情收到独立窗口进度或退出前收到内嵌墨页进度，均只发送一次',async t=>{
+  const {doc,byId,storage}=nativeHost(t);
+  const ink=parseScript(source);
+  const repo={id:'one',backendId:'A',name:'作品',files:shelfFiles('书/1.png','书/media.json')};
+  Object.assign(repo.files[0],{contentHash:'hash',previewType:'image/png'});
+  const personal={id:'two',backendId:'B',name:'个人',files:[]};
+  const work='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',prefix='rustsync.shelf.1."A".';
+  storage.set(prefix+'auto.'+work,'B');
+  const registry={installed:{},enabled_builtins:[library.id,ink.id],disabled:[],overrides:{}};
+  const writes=[];
+  const manager=pluginManager({native:true,document:doc,byId,state:{repos:[repo,personal],activeRepoId:repo.id},
+    panels:[],closeDrawers(){},files:items=>items,cardBlob:async()=>{throw Error('unused');},
+    invoke:async(cmd,args)=>{
+      if(cmd==='plugin_manager')return {bundled:[library,ink],registry,services:[],warnings:[]};
+      if(cmd==='media_record')return {data:{id:work},version:'meta'};
+      if(cmd==='reading_position'){if(args.update)writes.push(args.update.time);return {version:'old'};}
+      throw Error(cmd);
+    }});
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  const walk=node=>[node,...(node.children||[]).flatMap(walk)];
+  for(const time of [100,200]){
+    await manager.open(library.id);await tick();
+    walk(byId('pluginBody')).find(n=>n.className==='poster-title').events.click();
+    const progress='rustsync.progress.1."A"';
+    storage.set(progress,JSON.stringify([{time,path:'书/1.png',hash:'hash',page:0}]));
+    if(time===100){
+      window.dispatchEvent(Object.assign(new Event('storage'),{key:progress}));
+      await new Promise(resolve=>setTimeout(resolve,810));
+      assert.deepEqual(writes,[100]);
+    }
+    byId('pluginDialog').close();
+    await tick();
+  }
+  assert.deepEqual(writes,[100,200]);
+});
+
 test('续读排队、关闭页面、异步读取期间撤销任一仓库权限都不会新写入，普通退出发送最后位置',async t=>{
   const {doc,byId,storage}=nativeHost(t);
   const repo={id:'one',backendId:'A',name:'作品',files:shelfFiles('书/第1章.txt','书/media.json')};
@@ -736,6 +806,9 @@ test('续读排队、关闭页面、异步读取期间撤销任一仓库权限�
     assert.equal(calls.length,phase==='normal'?2:phase==='queued'?0:1);
     if(phase==='normal'){
       assert.equal(calls[1].update.page,7);
+      assert.equal(calls[1].sourcePath,'书/第1章.txt');
+      assert.equal(calls[1].update.chapter,'第1章.txt');
+      assert.ok(!Object.hasOwn(calls[1].update,'sourcePath'));
       assert.equal(calls[1].expected,'old');
     }
     const latest=JSON.parse(storage.get(key));

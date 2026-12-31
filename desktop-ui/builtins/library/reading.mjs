@@ -175,7 +175,7 @@ function minimalFile(file){
 }
 export function minimalReadingContext({repo,book,index=0,page=0,y=0,offset,mode='book'}){
   const pages=(book?.pages||[]).map(item=>({file:minimalFile(item.file||item),archive:!!item.archive,
-    arts:(item.arts||[]).map(art=>minimalFile(art))}));
+    arts:mode==='book'&&book.kind==='小说'?(item.arts||[]).map(art=>minimalFile(art)):[]}));
   const result={mode,title:String(book?.title||book?.base||book?.path||'RustSync'),
     repo:{id:repo?.id,backendId:repo?.backendId,name:repo?.name},
     book:{key:book?.key||book?.path,kind:book?.kind,path:book?.path,root:book?.root,
@@ -189,9 +189,7 @@ export function minimalReadingContext({repo,book,index=0,page=0,y=0,offset,mode=
 export async function openReadingWindow(invoke,context){
   if(typeof invoke!=='function'||!context?.repo?.backendId||!context?.book?.pages?.length)return false;
   const label=readingWindowLabel(context.repo,context.book,context.mode);
-  try{
-    await invoke('open_reading_window',{label,
-      title:context.title,context:JSON.stringify(context)});
-    return true;
-  } catch(error){console.warn('无法打开独立阅读窗口',error);return false;}
+  // A rejected selection must not be retried in a less restricted reader.
+  const opened=await invoke('open_reading_window',{label,title:context.title,context:JSON.stringify(context)});
+  return opened!==false;
 }

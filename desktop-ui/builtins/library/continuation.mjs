@@ -93,7 +93,7 @@ export function continuationPanel({book,mark,repo,otherRepos,invoke,el,btn,row,c
                 try{
                   const update=exportPosition(book,mark,device);
                   if(data&&update.time<data.time)throw Error('已有更新进度，请刷新');
-                  await invoke('reading_position',{...args,device,expected:version,update});
+                  await invoke('reading_position',{...args,device,sourcePath:mark.path,expected:version,update});
                   if(binding(book)===id)save(book,{sent:update.time});
                   status.textContent='已发送';
                 }catch(e){status.textContent=String(e);send.disabled=false;}

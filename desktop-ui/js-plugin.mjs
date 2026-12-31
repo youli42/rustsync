@@ -133,7 +133,7 @@ export async function readChunk(invoke,grant,access,query) {
   return {type:'data',index,offset,data,next:offset+used,eof:offset+used>=entry.size};
 }
 
-export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,singleWork=false}) {
+export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,singleWork=false,verifyFile}) {
   const doc = body.ownerDocument;
   // Never bypass the picker or attach host hooks for user-installed scripts.
   const adapter=app.builtin ? scriptAdapter(app.id) : null;
@@ -268,10 +268,18 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,
             const url=URL.createObjectURL(bytes instanceof Blob ? bytes : new Blob([bytes],{type:thumb||access==='gallery'?'image/jpeg':item.previewType||''}));
             urls.push(url);
             node.src=url;
+            if(direct){
+              if(thumb)return;
+              await node.decode?.();
+              if(ticket!==revision)return;
+              if(verifyFile)await verifyFile(file||item);
+              if(ticket!==revision)return;
+            }
             loaded.add(index);
             commit();
           } catch (e) {
             if (ticket===revision) {
+              if(direct)node.removeAttribute?.('src');
               node.alt=item.availability==='local'||grant?'无法读取图片，请检查格式或文件大小。':'暂时无法预览，请先下载原件。';
               if (!thumb) message(String(e),true);
             }
@@ -312,7 +320,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,
           try {localStorage.setItem(key,JSON.stringify(records));} catch {message('本机存储不可用，无法保存进度。',true);}
         }
       }
-      if(!queue.length)commit();
+      if(!queue.length&&!(direct&&verifyFile))commit();
       async function pump() {while (queue.length && ticket===revision) await queue.shift()();}
       void pump(); void pump(); void pump();
     }

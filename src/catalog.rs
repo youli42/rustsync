@@ -1455,6 +1455,21 @@ impl Catalog {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Check a whole selection against one consistent snapshot without hydration.
+    pub(crate) fn verify_files<'a>(
+        &self,
+        files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<()> {
+        let snapshot = self.0.unchecked_transaction()?;
+        let mut lookup = snapshot.prepare("SELECT hash FROM files WHERE path = ?1")?;
+        for (path, expected) in files {
+            validate_path(path)?;
+            let hash: String = lookup.query_row([path], |row| row.get(0))?;
+            ensure!(hash == expected, "file revision changed");
+        }
+        Ok(())
+    }
+
     pub fn lookup(&self, path: &str) -> Result<(Peer, FileEntry)> {
         lookup(&self.0, path)
     }

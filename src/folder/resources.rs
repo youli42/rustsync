@@ -121,6 +121,13 @@ impl FolderReplica {
         Ok(Catalog::open(&self.receiver.state)?.lookup(path)?.1.hash)
     }
 
+    pub fn verify_indexed_files<'a>(
+        &self,
+        files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<()> {
+        Catalog::read_only(&self.receiver.state)?.verify_files(files)
+    }
+
     pub(crate) fn resource_index(&self) -> Result<BTreeMap<String, Entry>> {
         let cat = Catalog::open(&self.receiver.state)?;
         ensure!(
