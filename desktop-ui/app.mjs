@@ -6,29 +6,35 @@ import { webBridge } from './web.mjs';
 import { openReview } from './review.mjs';
 import { createNotices } from './notices.mjs';
 import { createToasts } from './toast.mjs';
-import { indexTree, parseAttribute } from './prototype-bridge.mjs';
+import { indexTree } from './prototype-bridge.mjs';
+import { createLayout } from './prototype.js';
+import { bindActions, withId, withEvent, withRow, withPolicy } from './actions.mjs';
 
 const byId = (id) => document.getElementById(id);
 const bridge = window.__TAURI__?.core ?? webBridge(() => loadFolders());
+const invoke = (command, args) => bridge.invoke(command, args);
+const layout = createLayout({
+  byId, invoke, startDownload, openLocalFile, freeLocalSpace, setAlwaysOffline, renderSyncHome,
+  renderTransferBar, clearServiceSettings, releaseComparison, get plugins() { return plugins; },
+});
+const {
+  state, getActiveRepo, escapeText, formatBytes, collectAllFiles, selectedFiles, findItemAcrossRepos,
+  deviceInRepo, deviceLabel, downloadPhaseLabel, initTheme, closeDrawers, updateDrawerShade,
+  toggleLeftSidebar, toggleRightSidebar, renderSidebar, setHome, showSyncHome, browseRepo,
+  selectRepo, renderFileTable, updateFloatingBar, clearSelection, setTransferTab, renderInspector,
+  closeContextMenu, closeFilterPopover, renderFilterControls, jumpSettings, showSettings,
+  closeSettings, closeRepoMenus, openIpConnectModal, closeIpConnectModal, cardBlob, clearPreviews,
+} = layout;
 state.server = !!bridge.server;
 const canExport = () => !state.server && !state.android;
-const invoke = (command, args) => bridge.invoke(command, args);
 const toasts = createToasts(byId('toastContainer'));
 const notices = createNotices(byId('notice'), toasts);
-// 原型脚本是经典脚本，通过 window 复用同一套 toast。
-window.toasts = toasts;
-byId('coverageDialog').addEventListener('close', () => {
-  coverage = null;
-  byId('coverageBody').replaceChildren();
-});
 const setup = byId('share-setup');
 const shareBrowse = byId('share-browse');
 const shareStart = byId('share-start');
 const listenAddressInput = byId('configuredListenAddress');
 const listenPortInput = byId('configuredListenPort');
 const ids = new Map();
-const previews = new Map();
-const pendingPreviews = new Map();
 const identify = (repo, path) => {
   const key = `${repo}/${path}`;
   if (!ids.has(key)) ids.set(key, `entry-${ids.size + 1}`);
@@ -47,8 +53,6 @@ const syncing = new Set();
 const repoIds = new Map();
 let connecting = false;
 let starting = false;
-let previewEpoch = 0;
-let inspectedPreview = null;
 let directPeers = new Set();
 let transfers = { active: [], synced_bytes: 0, sent_bytes: 0, received_bytes: 0 };
 let transferSampleTime = null;
@@ -216,239 +220,6 @@ function updateDirectPeers(active) {
   renderInspector();
   return reconcileDownloads();
 }
-
-const cardCache = new Map();
-const queuedCards = new Set();
-let activeCardRequests = 0;
-
-function showCardImage(img, url) {
-  if (url && img.isConnected) {
-    img.onload = () => { img.hidden = false; };
-    img.src = url;
-  }
-}
-
-const cardObserver = new IntersectionObserver(changes => {
-  for (const { target, isIntersecting } of changes) {
-    if (!isIntersecting) {
-      queuedCards.delete(target);
-      continue;
-    }
-    queuedCards.add(target);
-  }
-  requestCardImages();
-}, { rootMargin: '120px' });
-
-window.observeCardThumbnails = function observeCardThumbnails(container) {
-  cardObserver.disconnect();
-  queuedCards.clear();
-  // A hidden image has no layout box, so observe the visible preview frame until it enters view.
-  container.querySelectorAll('[data-card-thumbnail]').forEach(img => !img.src && !img.dataset.loading && cardObserver.observe(img.parentElement));
-};
-
-function requestCardImages() {
-  while (activeCardRequests < 4 && queuedCards.size) {
-    const frame = queuedCards.values().next().value;
-    queuedCards.delete(frame);
-    cardObserver.unobserve(frame);
-    if (!frame.isConnected) continue;
-    const img = frame.querySelector('[data-card-thumbnail]');
-    if (!img) continue;
-    const found = findItemAcrossRepos(img.dataset.cardThumbnail);
-    if (!found?.item.previewType) continue;
-    const { repo, item } = found;
-    const key = item.id + '/' + cardVersion(item);
-    if (cardCache.has(key)) {
-      const cached = cardCache.get(key);
-      cardCache.delete(key);
-      cardCache.set(key, cached);
-      showCardImage(img, cached);
-      continue;
-    }
-    img.dataset.loading = 'true';
-    activeCardRequests += 1;
-    void cardBlob(repo, item).then(blob => {
-      const url = URL.createObjectURL(blob);
-      if (cardCache.has(key)) URL.revokeObjectURL(cardCache.get(key));
-      cardCache.set(key, url);
-      if (cardCache.size > 96) {
-        const oldest = cardCache.keys().next().value;
-        URL.revokeObjectURL(cardCache.get(oldest));
-        cardCache.delete(oldest);
-      }
-      showCardImage(img, url);
-    }).catch(() => {
-      // Avoid decoding broken media again on every transfer progress update.
-      if (cardCache.size < 96 && !cardCache.has(key)) cardCache.set(key, null);
-    }).finally(() => {
-      delete img.dataset.loading;
-      activeCardRequests -= 1;
-      requestCardImages();
-    });
-  }
-}
-
-byId('fileCardView').addEventListener('keydown', event => {
-  if (event.key !== 'Enter' || !event.target.matches('.file-card')) return;
-  handleRowDblClick(event.target.dataset.entryId, state.activeRepoId, event);
-});
-
-function revokePreviews() {
-  previewEpoch += 1;
-  const player = byId('audioPreview');
-  if (player.src) {
-    player.pause();
-    player.removeAttribute('src');
-    player.load();
-    player.hidden = true;
-  }
-  for (const preview of previews.values()) if (preview.url) URL.revokeObjectURL(preview.url);
-  previews.clear();
-  pendingPreviews.clear();
-}
-
-// The native command returns a bounded clip with a canonical 16-bit PCM header.
-function wavPreview(bytes, withPlayer = true) {
-  const view = new DataView(bytes);
-  const rate = view.getUint32(24, true);
-  const count = view.getUint32(40, true) / 2;
-  const seconds = count / (rate * view.getUint16(22, true));
-  const peaks = Array(48).fill(0);
-  for (let i = 0; i < count; i++) {
-    const bucket = Math.floor(i * peaks.length / count);
-    peaks[bucket] = Math.max(peaks[bucket], Math.abs(view.getInt16(44 + i * 2, true)));
-  }
-  const peak = Math.max(1, ...peaks);
-  return {
-    audio: { duration: seconds.toFixed(1) + ' 秒', codec: 'PCM 16 bit', sampleRate: rate + ' Hz',
-      peaks: peaks.map(value => Math.max(3, Math.round(value * 100 / peak))) },
-    url: withPlayer ? URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' })) : null,
-  };
-}
-
-const drawInspector = window.renderInspector;
-function jpeg(canvas) {
-  return new Promise((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(), 'image/jpeg', .85));
-}
-
-function waveform(bytes) {
-  const { audio } = wavPreview(bytes, false);
-  const canvas = document.createElement('canvas');
-  canvas.width = 288;
-  canvas.height = 160;
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#171f30';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.fillStyle = '#fb923c';
-  audio.peaks.forEach((peak, i) => {
-    const height = Math.round(peak * 1.2);
-    ctx.fillRect(1 + i * 6, (canvas.height - height) / 2, 4, height);
-  });
-  return jpeg(canvas);
-}
-
-async function videoCover(bytes, ext) {
-  const data = new Uint8Array(bytes);
-  if (data[0] === 0xff && data[1] === 0xd8) return new Blob([data], { type: 'image/jpeg' });
-  if (data[0] === 0x89 && data[1] === 0x50) return new Blob([data], { type: 'image/png' });
-  // The web service returns a size-limited local video instead of an OS thumbnail.
-  const type = ({ mov: 'quicktime', m4v: 'mp4', mkv: 'x-matroska', '3gp': '3gpp' })[ext] || ext;
-  const url = URL.createObjectURL(new Blob([data], { type: 'video/' + type }));
-  const video = document.createElement('video');
-  video.muted = true;
-  video.playsInline = true;
-  let timer;
-  try {
-    await new Promise((resolve, reject) => {
-      timer = setTimeout(reject, 10000);
-      video.onerror = reject;
-      video.onloadedmetadata = () => {
-        if (Number.isFinite(video.duration) && video.duration > 0) video.currentTime = Math.min(1, video.duration / 4);
-      };
-      video.onloadeddata = () => { if (!video.seeking) resolve(); };
-      video.onseeked = resolve;
-      video.src = url;
-      video.load();
-    });
-    const canvas = document.createElement('canvas');
-    const scale = Math.min(1, 512 / Math.max(video.videoWidth, video.videoHeight));
-    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-    return jpeg(canvas);
-  } finally {
-    clearTimeout(timer);
-    video.removeAttribute('src');
-    video.load();
-    URL.revokeObjectURL(url);
-  }
-}
-
-async function cardBlob(repo, item) {
-  const args = { id: repo.backendId, path: item.path };
-  if (item.availability === 'local') {
-    if (item.contentPreview === 'video') return videoCover(await invoke('preview_video', args), item.ext);
-    if (item.contentPreview === 'audio') return waveform(await invoke('preview_wav', args));
-    // Only keep small originals in the 96-entry card cache. Larger files
-    // use the bounded JPEG path or remain available through the inspector.
-    if (item.size <= 1024 * 1024 && ['gif', 'ico', 'avif'].includes(item.ext)) {
-      return new Blob([await invoke('preview_file', args)], { type: item.previewType });
-    }
-  }
-  return new Blob([await invoke('card_thumbnail', args)], { type: 'image/jpeg' });
-}
-
-window.stopFilePreview = () => {
-  if (inspectedPreview !== null) revokePreviews();
-  inspectedPreview = null;
-};
-window.renderInspector = function renderInspector() {
-  if (state.home) return;
-  const found = findItemAcrossRepos(state.inspectedId);
-  const item = found?.item;
-  const kind = item?.availability === 'local' && item.contentPreview;
-  const command = kind === 'text' ? 'preview_text' : kind === 'audio' ? 'preview_wav'
-    : kind === 'video' ? 'preview_video' : kind === 'thumbnail' ? 'card_thumbnail'
-    : item?.previewType ? 'preview_file' : null;
-  const key = command ? item.id + '/' + item.contentHash + '/' + item.availability : null;
-  if (key !== inspectedPreview) {
-    revokePreviews();
-    inspectedPreview = key;
-  }
-  if (command) {
-    const preview = previews.get(item.id);
-    item.previewImage = preview?.audio ? null : preview?.url;
-    item.previewCode = preview?.text;
-    item.previewAudio = preview?.audio;
-    item.previewError = preview?.error;
-    const player = byId('audioPreview');
-    if (preview?.audio && player.src !== preview.url) {
-      player.src = preview.url;
-      player.hidden = false;
-    }
-  }
-  drawInspector();
-  if (!command || previews.has(item.id) || pendingPreviews.has(item.id)) return;
-  const epoch = previewEpoch;
-  pendingPreviews.set(item.id, epoch);
-  void invoke(command, { id: found.repo.backendId, path: item.path }).then(async (bytes) => {
-    if (epoch !== previewEpoch) return;
-    if (kind === 'text') previews.set(item.id, { text: bytes });
-    else if (kind === 'audio') previews.set(item.id, wavPreview(bytes));
-    else if (kind === 'video') {
-      const blob = await videoCover(bytes, item.ext);
-      if (epoch === previewEpoch) previews.set(item.id, { url: URL.createObjectURL(blob) });
-    }
-    else previews.set(item.id, { url: URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: item.previewType })) });
-  }).catch(() => {
-    if (epoch === previewEpoch) previews.set(item.id, { error: kind === 'audio' ? '无法解码此音频，请检查文件及声道格式' :
-      kind === 'video' ? '无法提取视频封面，请检查系统解码支持或文件大小' :
-      kind === 'text' ? '无法读取文本，请检查文件或 UTF-8 编码' : '无法读取图片' });
-  }).finally(() => {
-    if (pendingPreviews.get(item.id) === epoch) pendingPreviews.delete(item.id);
-    if (epoch === previewEpoch && state.inspectedId === item.id) window.renderInspector();
-  });
-};
 
 function redraw() {
   renderFileTable();
@@ -802,12 +573,12 @@ function openDelete(id) {
 
 let viewReview;
 const reviewDialog = byId('viewDeleteDialog');
-byId('viewInspect').addEventListener('click', () => {
+function viewInspect() {
   const issue = folders.find(f => f.view_error);
   if (issue) notices.error('挂载操作未完成', issue.directory + '\n' + issue.view_error +
     '\n请先保留本机修改，检查名称冲突、文件占用和设备连接，然后在文件夹设置中刷新挂载目录。', {blocking:true});
-});
-byId('viewReview').addEventListener('click', () => {
+}
+function reviewViewDeletes() {
   const target = folders.find(f => Object.keys(f.view_deletes ?? {}).length);
   if (!target || viewReview?.busy) return;
   const paths = Object.keys(target.view_deletes);
@@ -822,11 +593,11 @@ byId('viewReview').addEventListener('click', () => {
   byId('viewDelete').textContent = '在所有设备中删除 ' + paths.length + ' 项';
   reviewDialog.showModal();
   toasts.attachToModal(reviewDialog);
-});
+}
 reviewDialog.addEventListener('cancel', event => { if (viewReview?.busy) event.preventDefault(); });
-byId('viewLater').addEventListener('click', () => {
+function viewLater() {
   if (!viewReview?.busy) { viewReview = null; reviewDialog.close(); }
-});
+}
 async function decideExplorerDeletes(remove) {
   const request = viewReview;
   if (!request || request.busy) return;
@@ -849,12 +620,9 @@ async function decideExplorerDeletes(remove) {
   if (issue) notices.error('操作未完成，请重新核对', issue, {blocking:true});
   else toasts.success(remove ? '已保存到本机回收站，其他设备将在同步时删除' : '已取消删除，正在恢复显示');
 }
-byId('viewRestore').addEventListener('click', () => decideExplorerDeletes(false));
-byId('viewDelete').addEventListener('click', () => decideExplorerDeletes(true));
 
-byId('deleteCancel').addEventListener('click', () => deleteDialog.close());
 deleteDialog.addEventListener('close', () => { deleting = null; });
-byId('deleteForm').addEventListener('submit', async event => {
+async function submitDelete(_, event) {
   event.preventDefault();
   if (!deleting || byId('deleteConfirm').disabled) return;
   const request = deleting;
@@ -876,7 +644,7 @@ byId('deleteForm').addEventListener('submit', async event => {
     byId('deleteConfirm').disabled = false;
     await loadFolders().catch(console.error);
   }
-});
+}
 
 function openRename(id) {
   const found = findItemAcrossRepos(id);
@@ -889,10 +657,8 @@ function openRename(id) {
   byId('renameInput').select();
 }
 
-byId('renameCancel').addEventListener('click', () => byId('rename-entry').close());
-byId('renameForm').addEventListener('submit', async event => {
+async function submitRename(form, event) {
   event.preventDefault();
-  const form = event.currentTarget;
   const save = event.submitter;
   const { repo, item } = renaming;
   const name = byId('renameInput').value.trim();
@@ -907,7 +673,7 @@ byId('renameForm').addEventListener('submit', async event => {
   } finally {
     save.disabled = false;
   }
-});
+}
 
 async function openLocalFile(id) {
   let found = findItemAcrossRepos(id);
@@ -1192,15 +958,14 @@ function renderSyncHome() {
   }
   if (restore) {
     const row = list.querySelector('[data-folder="' + restore.dataset.folder + '"]');
-    const action = focused.getAttribute('data-on-click');
-    row?.querySelector(action ? '[data-on-click="' + action + '"]' : 'summary')?.focus({preventScroll:true});
+    const action = focused.getAttribute('data-action');
+    row?.querySelector(action ? '[data-action="' + action + '"]' : 'summary')?.focus({preventScroll:true});
   }
   const labels = {issue:'待处理', working:'同步中', waiting:'等待中', paused:'已暂停', ok:'本机已同步'};
   const overview = Object.entries(labels).filter(([key]) => totals.has(key))
     .map(([key,label]) => totals.get(key) + ' 个文件夹' + label).join('  ·  ');
   if (byId('syncOverview').textContent !== overview) byId('syncOverview').textContent = overview;
 }
-window.renderSyncHome = renderSyncHome;
 
 function showTransfers(id) {
   browseRepo(id);
@@ -1460,13 +1225,15 @@ function clearConversion(scope) {
   byId(scope + 'BlockConsent').checked = false;
 }
 
-for (const scope of ['create', 'receive']) {
-  byId(scope + 'Mode').addEventListener('change', () => updateSetupHint(scope));
-  byId(scope + 'Storage').addEventListener('change', () => {
-    clearConversion(scope);
-    updateSetupHint(scope);
-  });
-  byId(scope === 'create' ? 'newRepoPathInput' : 'receivePath').addEventListener('input', () => clearConversion(scope));
+function setupPath(input) {
+  const {scope} = input.dataset;
+  clearConversion(scope);
+  if (state.android) describeLocation(input, scope === 'receive');
+}
+
+function setupStorage(input) {
+  clearConversion(input.dataset.scope);
+  updateSetupHint(input.dataset.scope);
 }
 
 function updateSetupHint(scope) {
@@ -1573,9 +1340,7 @@ function renderListener() {
   }
 }
 
-listenAddressInput.addEventListener('input', validateListenAddress);
-for (const input of [listenAddressInput, listenPortInput]) input.addEventListener('input', renderListener);
-byId('listenSettingsForm').addEventListener('submit', async (event) => {
+async function saveListener(_, event) {
   event.preventDefault();
   const host = validateListenAddress();
   if (!host) return listenAddressInput.reportValidity();
@@ -1590,7 +1355,7 @@ byId('listenSettingsForm').addEventListener('submit', async (event) => {
     await loadNetwork().catch(error => notices.error('读取监听状态失败', error));
     save.disabled = false;
   }
-});
+}
 
 async function loadNetwork() {
   const initializing = !network.bind;
@@ -1907,8 +1672,7 @@ function openAppSettings() {
 }
 
 // save_device writes the entire record. A relay toggle must not submit other drafts.
-byId('relayEnabled').addEventListener('change', async (event) => {
-  const toggle = event.target;
+async function changeRelay(toggle) {
   const save = byId('saveDevice');
   const relay = toggle.checked;
   toggle.disabled = save.disabled = true;
@@ -1925,9 +1689,9 @@ byId('relayEnabled').addEventListener('change', async (event) => {
   } finally {
     toggle.disabled = save.disabled = false;
   }
-});
+}
 
-byId('deviceSettingsForm').addEventListener('submit', async (event) => {
+async function saveDeviceSettings(_, event) {
   event.preventDefault();
   const save = event.submitter;
   byId('relayEnabled').disabled = save.disabled = true;
@@ -1948,7 +1712,7 @@ byId('deviceSettingsForm').addEventListener('submit', async (event) => {
   } finally {
     byId('relayEnabled').disabled = save.disabled = false;
   }
-});
+}
 
 async function copySetting(id, label) {
   const element = byId(id);
@@ -1967,18 +1731,16 @@ async function copySetting(id, label) {
   }
 }
 
-byId('copyNodeId').addEventListener('click', () => copySetting('localNodeId', '本机节点 ID'));
-byId('copyRepoId').addEventListener('click', () => copySetting('settingsPeerAddress', '仓库 ID'));
-byId('repoPathAction').addEventListener('click', async () => {
+async function showRepoPath() {
   if (state.server || state.android || storageView?.options?.kind === 'blocks') return copySetting('settingsRepoPath', '保存路径');
   try {
     await invoke('reveal_entry', { id: getActiveRepo().backendId, path: '', folder: true });
   } catch (error) {
     notices.error('打开目录失败', error);
   }
-});
+}
 
-const storageFields = ['idleDays', 'autoRelease', 'storeThumbnails', 'storeMetadata', 'generateForPeers', 'indexQuality', 'historyLimit', 'historyDays'].map(byId);
+const storageFields = Array.from(document.querySelectorAll('[data-change-action="changeStorage"]'));
 let storageView;
 
 const layoutNames = { files: '普通文件', blocks: '分块存储' };
@@ -2038,9 +1800,8 @@ function showLayoutWarning(options) {
       target === 'blocks' ? '转换后将移除已验证的工作文件。可稍后在文件夹设置中选择挂载目录。' :
       '将还原本地文件并断开分块挂载，原挂载目录可能保留下载副本。');
 }
-byId('repoStorageKind').addEventListener('change', () => showLayoutWarning(storageView.options));
-byId('layoutCancel').addEventListener('click', () => displayLayout(storageView.options));
-byId('layoutApply').addEventListener('click', async () => {
+
+async function layoutApply() {
   const view = storageView;
   if (!view?.options || view.saving) return;
   const target = byId('repoStorageKind').value;
@@ -2073,7 +1834,7 @@ byId('layoutApply').addEventListener('click', async () => {
       }
     }
   }
-});
+}
 
 function renderReleaseSettings() {
   const full = getActiveRepo().syncMode === 'full';
@@ -2135,6 +1896,7 @@ function openFileHistory(id, compare = false) {
 
 const servicePanels = [webdavPanel({ byId, document, navigator, notices, toasts, copySetting }), sftpPanel({byId, notices})];
 const plugins = pluginManager({
+  openAddRepoModal, revealEntry, showEntryProperties,
   async downloadFile(repo,file) {
     const current=()=>findItemAcrossRepos(file.id);
     const found=current();
@@ -2154,7 +1916,7 @@ const plugins = pluginManager({
   byId, document, invoke, state, panels: servicePanels, closeDrawers, files: collectAllFiles, formatBytes,
   serviceChanged() {
     if(state.settingsScope==='repo') {
-      window.clearServiceSettings();
+      clearServiceSettings();
       void loadServices(storageView);
     }
   },
@@ -2166,12 +1928,11 @@ const plugins = pluginManager({
     }
   },
 });
-window.refreshPluginLinks = plugins.links;
 let serviceRequest = 0;
-window.clearServiceSettings = () => {
+function clearServiceSettings() {
   serviceRequest++;
   for (const panel of servicePanels) panel.clear();
-};
+}
 
 async function loadServices(view) {
   const request = serviceRequest;
@@ -2200,7 +1961,7 @@ async function openRepoSettings(repoId, historyPath = null) {
   byId('storageAdvanced').open = false;
   releaseComparison();
   const view = storageView = { id: repo.backendId, sizesRequest: 0, historyPath };
-  window.clearServiceSettings();
+  clearServiceSettings();
   byId('snapshotPanel').hidden = true;
   byId('snapshotItems').replaceChildren();
   for (const id of snapshotControls) byId(id).disabled = false;
@@ -2314,24 +2075,18 @@ async function explorerAction(view, action = 'status') {
   }
 }
 
-for (const [button, action] of [['Enable', 'enable'], ['Open', 'open'], ['Refresh', 'refresh'], ['Clear', 'clear_cache']]) {
-  byId('explorer' + button).addEventListener('click', () => void explorerAction(storageView, action));
+function confirmExplorerRemoval(action) {
+  const view = storageView;
+  byId('explorerCloseHint').hidden = action === 'forget';
+  byId('explorerForgetHint').hidden = action !== 'forget';
+  const packed = view.options?.kind === 'blocks';
+  byId('explorerCloseHint').textContent = packed
+    ? '取消挂载会先保存本机编辑，再移除仅在线占位文件。已完整下载的文件会保留，仓库继续同步。'
+    : '关闭后将移除仅在线占位文件，保留已完整下载的文件。原工作目录和其他设备不受影响。';
+  byId('explorerRemove').textContent = action === 'forget' ? '确认解除配置' : packed ? '确认取消挂载' : '确认关闭';
+  byId('explorerRemove').onclick = () => explorerAction(view, action);
+  byId('explorerConfirm').hidden = false;
 }
-for (const [button, action] of [['Disable', 'disable'], ['Forget', 'forget']]) {
-  byId('explorer' + button).addEventListener('click', () => {
-    const view = storageView;
-    byId('explorerCloseHint').hidden = action === 'forget';
-    byId('explorerForgetHint').hidden = action !== 'forget';
-    const packed = view.options?.kind === 'blocks';
-    byId('explorerCloseHint').textContent = packed
-      ? '取消挂载会先保存本机编辑，再移除仅在线占位文件。已完整下载的文件会保留，仓库继续同步。'
-      : '关闭后将移除仅在线占位文件，保留已完整下载的文件。原工作目录和其他设备不受影响。';
-    byId('explorerRemove').textContent = action === 'forget' ? '确认解除配置' : packed ? '确认取消挂载' : '确认关闭';
-    byId('explorerRemove').onclick = () => explorerAction(view, action);
-    byId('explorerConfirm').hidden = false;
-  });
-}
-byId('explorerCancel').addEventListener('click', () => { byId('explorerConfirm').hidden = true; });
 
 function renderRepoSettings() {
   const repo = getActiveRepo();
@@ -2372,8 +2127,7 @@ function renderRepoSettings() {
   if (!byId('backupDeleted').disabled) byId('backupDeleted').checked = repo.backupDeleted ?? false;
 }
 
-byId('backupDeleted').addEventListener('change', async (event) => {
-  const input = event.target;
+async function changeDeleteBackup(input) {
   const repo = getActiveRepo();
   input.disabled = true;
   try {
@@ -2385,10 +2139,9 @@ byId('backupDeleted').addEventListener('change', async (event) => {
     input.disabled = false;
     renderRepoSettings();
   }
-});
+}
 
-byId('repoSyncMode').addEventListener('change', async event => {
-  const input = event.target;
+async function changeSyncMode(input) {
   const repo = getActiveRepo();
   const mode = input.value;
   if (!repo.id || mode === repo.syncMode) return;
@@ -2412,7 +2165,7 @@ byId('repoSyncMode').addEventListener('change', async event => {
   }
   try { await apply(); }
   catch (error) { notices.error('保存同步方式失败', error); }
-});
+}
 
 function openReceiveDialog() {
   if (state.android) void refreshNetworkPermission();
@@ -2473,7 +2226,6 @@ async function readInvitationMode() {
   }
 }
 
-byId('ipAddressInput').addEventListener('input', readInvitationMode);
 byId('ipConnectModal').addEventListener('cancel', event => {
   if (connecting || byId('receiveBrowse').disabled) event.preventDefault();
 });
@@ -2507,9 +2259,7 @@ async function refreshIndex(view = storageView) {
     }
     if (error) notices.error(`${job.name} 更新索引失败`, error);
     else {
-      revokePreviews();
-      for (const url of cardCache.values()) URL.revokeObjectURL(url);
-      cardCache.clear();
+      clearPreviews();
     }
     await loadFolders().catch(console.error);
   };
@@ -2521,9 +2271,7 @@ async function refreshIndex(view = storageView) {
   }
 }
 
-byId('refreshIndex').addEventListener('click', () => refreshIndex());
-
-byId('verifyBlocks').addEventListener('click', async () => {
+async function verifyBlocks() {
   const view = storageView;
   const button = byId('verifyBlocks');
   if (!view || button.disabled) return;
@@ -2550,7 +2298,7 @@ byId('verifyBlocks').addEventListener('click', async () => {
   } finally {
     if (storageView === view) button.disabled = false;
   }
-});
+}
 
 const snapshotControls = ['snapshotCreate', 'snapshotTrash', 'snapshotList', 'snapshotPrev', 'snapshotNext'];
 
@@ -2593,7 +2341,6 @@ function releaseComparison(view = storageView) {
   view.comparison = null;
   void invoke('comparison_page', { id: view.id, generation, offset: null }).catch(console.error);
 }
-window.releaseSnapshotComparison = releaseComparison;
 
 function comparisonTarget(view, item, base) {
   const row = document.createElement('div');
@@ -2745,17 +2492,14 @@ async function showSnapshots(view, trash, cursors = [], options = {}) {
   }
 }
 
-byId('snapshotCreate').addEventListener('click', () => showSnapshots(storageView, false, [], { action: 'create' }));
-byId('snapshotList').addEventListener('click', () => showSnapshots(storageView, false));
-byId('snapshotTrash').addEventListener('click', () => showSnapshots(storageView, true));
-byId('snapshotPrev').addEventListener('click', () => {
+function snapshotPrev() {
   const page = storageView?.snapshotPage;
   if (page?.cursors.length) return showSnapshots(storageView, page.trash, page.cursors.slice(0, -1), { base: page.base });
-});
-byId('snapshotNext').addEventListener('click', () => {
+}
+function snapshotNext() {
   const page = storageView?.snapshotPage;
   if (page?.next) return showSnapshots(storageView, page.trash, [...page.cursors, page.next], { base: page.base });
-});
+}
 
 async function showHistory(view, action = 'list', version = null, cursors = [], expected = null) {
   if (!view || view.readingHistory || storageView !== view) return;
@@ -2820,74 +2564,72 @@ async function showHistory(view, action = 'list', version = null, cursors = [], 
     if (storageView === view) stats.textContent = '本机版本操作失败，' + String(error);
   } finally { view.readingHistory = false; }
 }
-byId('showHistory').addEventListener('click', () => {
+function showAllHistory() {
   const view = storageView;
   if (!view || view.readingHistory) return;
   view.historyPath = null;
   byId('showHistory').textContent = '查看版本';
   return showHistory(view);
-});
-byId('historyPrev').addEventListener('click', () => {
+}
+function historyPrev() {
   const view = storageView;
   if (view?.historyCursors?.length) return showHistory(view, 'list', null, view.historyCursors.slice(0, -1));
-});
-byId('historyNext').addEventListener('click', () => {
+}
+function historyNext() {
   const view = storageView;
   if (view?.nextBefore) return showHistory(view, 'list', null, [...view.historyCursors, view.nextBefore]);
-});
+}
 
-byId('retentionCancel').addEventListener('click', () => {
+function retentionCancel() {
   if (!storageView?.pendingOptions) return;
   storageView.pendingOptions = null;
   displayStorageOptions(storageView.options);
   setStorageBusy(false);
-});
-byId('retentionApply').addEventListener('click', () => {
+}
+function retentionApply() {
   const view = storageView;
   if (!view?.pendingOptions) return;
   const options = view.pendingOptions;
   view.pendingOptions = null;
   byId('retentionConfirm').hidden = true;
   return saveStorage(view, options);
-});
+}
 
-for (const field of storageFields) {
-  field.addEventListener('change', async () => {
-    const view = storageView;
-    if (!view?.options || field.disabled) return;
-    const days = byId('idleDays');
-    const autoRelease = byId('autoRelease').checked;
-    renderReleaseSettings();
-    if (autoRelease && !days.reportValidity()) {
-      displayStorageOptions(view.options);
-      return;
-    }
-    const blocks = Boolean(view.options.block_store);
-    byId('historyDaysRow').hidden = Number(byId('historyLimit').value) === 0;
-    if ((!byId('historyLimit').reportValidity() || !byId('historyDays').reportValidity())) {
-      displayStorageOptions(view.options);
-      return;
-    }
-    const options = {
-      block_store: blocks,
-      history_limit: Number(byId('historyLimit').value),
-      history_days: Number(byId('historyDays').value),
-      quality: byId('indexQuality').value,
-      idle_days: autoRelease ? Number(days.value) : 0,
-      thumbnails: byId('storeThumbnails').checked,
-      metadata: byId('storeMetadata').checked,
-      generate_for_peers: byId('generateForPeers').checked,
-    };
-    const oldDays = view.options.history_days || Infinity;
-    if ((options.history_limit < view.options.history_limit ||
-        (options.history_limit > 0 && (options.history_days || Infinity) < oldDays))) {
-      view.pendingOptions = options;
-      setStorageBusy(true);
-      byId('retentionConfirm').hidden = false;
-      return;
-    }
-    return saveStorage(view, options);
-  });
+async function changeStorage(field) {
+  const view = storageView;
+  if (!view?.options || field.disabled) return;
+  const days = byId('idleDays');
+  const autoRelease = byId('autoRelease').checked;
+  renderReleaseSettings();
+  if (autoRelease && !days.reportValidity()) {
+    displayStorageOptions(view.options);
+    return;
+  }
+  const blocks = Boolean(view.options.block_store);
+  byId('historyDaysRow').hidden = Number(byId('historyLimit').value) === 0;
+  if ((!byId('historyLimit').reportValidity() || !byId('historyDays').reportValidity())) {
+    displayStorageOptions(view.options);
+    return;
+  }
+  const options = {
+    block_store: blocks,
+    history_limit: Number(byId('historyLimit').value),
+    history_days: Number(byId('historyDays').value),
+    quality: byId('indexQuality').value,
+    idle_days: autoRelease ? Number(days.value) : 0,
+    thumbnails: byId('storeThumbnails').checked,
+    metadata: byId('storeMetadata').checked,
+    generate_for_peers: byId('generateForPeers').checked,
+  };
+  const oldDays = view.options.history_days || Infinity;
+  if ((options.history_limit < view.options.history_limit ||
+      (options.history_limit > 0 && (options.history_days || Infinity) < oldDays))) {
+    view.pendingOptions = options;
+    setStorageBusy(true);
+    byId('retentionConfirm').hidden = false;
+    return;
+  }
+  return saveStorage(view, options);
 }
 
 async function saveStorage(view, options) {
@@ -2973,12 +2715,9 @@ async function browsePath(input, browse, submit, receiving) {
   }
 }
 
-byId('receiveBrowse').addEventListener('click', () => browsePath(
-  byId('receivePath'), byId('receiveBrowse'), byId('connectSubmit'), true));
-byId('share-back').addEventListener('click', () => setup.close());
 setup.addEventListener('cancel', (event) => { if (starting || shareBrowse.disabled) event.preventDefault(); });
-shareBrowse.addEventListener('click', () => browsePath(byId('newRepoPathInput'), shareBrowse, shareStart, false));
-byId('share-setup-form').addEventListener('submit', async (event) => {
+
+async function submitShare(_, event) {
   event.preventDefault();
   if (starting || shareBrowse.disabled) return;
   const directory = byId('newRepoPathInput').value.trim();
@@ -3007,10 +2746,9 @@ byId('share-setup-form').addEventListener('submit', async (event) => {
     shareStart.disabled = false;
     byId('share-back').disabled = false;
   }
-});
+}
 
-byId('deleteRepository').addEventListener('click', () => askDeleteRepository());
-byId('stopActivePeer').addEventListener('click', () => {
+function stopActivePeer() {
   const repo = getActiveRepo();
   if (!repo.id || repo.pending) return;
   confirmRemoval('停止这台设备的同步？', [repo.localPath],
@@ -3021,45 +2759,99 @@ byId('stopActivePeer').addEventListener('click', () => {
       await invoke('stop_share', { id: repo.backendId });
       await returnToSync();
     });
-});
+}
 
-const actions = {
-  pluginFolderActions:plugins.folderActions,
-  openPluginFolder(plugin,id){
-    const found=findItemAcrossRepos(id);
-    if(found?.item.type==='folder')return plugins.openFolder(plugin,found.repo,found.item);
+function openPluginFolder(node) {
+  const found = findItemAcrossRepos(node.dataset.id);
+  if (found?.item.type === 'folder') return plugins.openFolder(node.dataset.plugin, found.repo, found.item);
+}
+
+const {coverage} = layout;
+const routes = {
+  click: {
+    showSyncHome, toggleLeftSidebar, toggleRightSidebar, closeDrawers, closeSettings, closeContextMenu,
+    closeFilterPopover, clearSelection, closeIpConnectModal, openAddRepoModal, openReceiveDialog,
+    openAppSettings, retryStatus, connectionSettings, manageNetwork, submitIpConnect,
+    batchDownloadSelected, batchPinSelected, openPluginFolder,
+    viewInspect, reviewViewDeletes, viewLater, showRepoPath, layoutApply, verifyBlocks,
+    snapshotPrev, snapshotNext, showAllHistory, historyPrev, historyNext, retentionCancel,
+    retentionApply, stopActivePeer, confirmImport,
+    viewRestore: () => decideExplorerDeletes(false),
+    viewDelete: () => decideExplorerDeletes(true),
+    deleteCancel: () => deleteDialog.close(),
+    renameCancel: () => byId('rename-entry').close(),
+    copyNodeId: () => copySetting('localNodeId', '本机节点 ID'),
+    copyRepoId: () => copySetting('settingsPeerAddress', '仓库 ID'),
+    layoutCancel: () => displayLayout(storageView.options),
+    explorerCancel: () => { byId('explorerConfirm').hidden = true; },
+    refreshIndex: () => refreshIndex(),
+    snapshotCreate: () => showSnapshots(storageView, false, [], { action: 'create' }),
+    snapshotList: () => showSnapshots(storageView, false),
+    snapshotTrash: () => showSnapshots(storageView, true),
+    chooseReceivePath: () => browsePath(byId('receivePath'), byId('receiveBrowse'), byId('connectSubmit'), true),
+    cancelShare: () => setup.close(),
+    chooseSharePath: () => browsePath(byId('newRepoPathInput'), shareBrowse, shareStart, false),
+    deleteRepository: () => askDeleteRepository(),
+    addFiles: () => showImport(),
+    importCancel: () => importDialog.close(),
+    explorerEnable: () => explorerAction(storageView, 'enable'),
+    explorerOpen: () => explorerAction(storageView, 'open'),
+    explorerRefresh: () => explorerAction(storageView, 'refresh'),
+    explorerClear: () => explorerAction(storageView, 'clear_cache'),
+    explorerDisable: () => confirmExplorerRemoval('disable'),
+    explorerForget: () => confirmExplorerRemoval('forget'),
+    managePermission: () => state.android && refreshStoragePermission(true),
+    scanInvitation: () => state.android && scanInvitation(),
+    cycleTheme: layout.cycleTheme, toggleTransferDrawer: layout.toggleTransferDrawer,
+    toggleFilterPopover: layout.toggleFilterPopover, toggleUnavailableFilter: layout.toggleUnavailableFilter,
+    batchFreeSelected: layout.batchFreeSelected, clearSearch: layout.clearSearch, resetAllFilters: layout.resetAllFilters,
+    showTransfers: withId(showTransfers), browseRepo: withId(browseRepo), removePending: withId(removePending),
+    toggleSyncPause: withId(toggleSyncPause), forceSync: withId(forceSync),
+    openShareDialog: withId(openShareDialog), openRepoSettings: withId(openRepoSettings),
+    setRepoAvailability: withPolicy(setRepoAvailability), setEntryAvailability: withPolicy(setEntryAvailability),
+    startDownload: withEvent(startDownload), cancelDownload: withEvent(cancelDownload),
+    stopFolderDownloads: withEvent(stopFolderDownloads), freeLocalSpace: withEvent(freeLocalSpace),
+    toggleAlwaysOffline: withEvent(layout.toggleAlwaysOffline), toggleRepoDevices: withEvent(layout.toggleRepoDevices),
+    openCardDirectory: withEvent(layout.openCardDirectory), toggleSelection: withId(layout.toggleSelection),
+    handleRowClick: withRow(layout.handleRowClick), toggleFolderExpand: withRow(layout.toggleFolderExpand),
+    openContextMenu: withRow(layout.openContextMenu), openRename: withId(openRename),
+    revealEntry: withId(revealEntry), showEntryProperties: withId(showEntryProperties),
+    openDelete: node => openDelete(node.hasAttribute('data-selection') ? undefined : node.dataset.id),
+    openFileHistory: node => openFileHistory(node.dataset.id, node.hasAttribute('data-compare')),
+    setFileView: node => layout.setFileView(node.dataset.view),
+    setTransferTab: node => setTransferTab(node.dataset.ttab),
+    jumpSettings: node => jumpSettings(node.dataset.section),
+    sortColumn: node => layout.sortColumn(node.dataset.column),
+    setSortBy: node => layout.setSortBy(node.dataset.sort),
+    setSortOrder: node => layout.setSortOrder(node.dataset.order),
+    setStatusFilter: node => layout.setStatusFilter(node.dataset.filter),
+    setReplicaOp: node => layout.setReplicaOp(node.dataset.repop),
+    setDeviceFilter: node => layout.setDeviceFilter(Number(node.dataset.index)),
+    openCoverage: node => coverage.openCoverage(node.dataset.all === 'true'),
+    refreshCoverage: coverage.refreshCoverage,
+    inspectCoverage: node => coverage.inspectCoverage(node.dataset.filter, Number(node.dataset.index)),
+    coveragePage: node => coverage.coveragePage(Number(node.dataset.index)),
+    locateCopy: node => coverage.locateCopy(Number(node.dataset.index)),
   },
-  showTransfers, connectionSettings, manageNetwork, retryStatus, startDownload, batchDownloadSelected, freeLocalSpace, setEntryAvailability, setRepoAvailability, revealEntry, openRename, openDelete, openFileHistory, showEntryProperties, submitIpConnect, renderTransferBar, openLocalFile, setAlwaysOffline,
-  openAddRepoModal, openReceiveDialog, openAppSettings, openRepoSettings, openShareDialog, forceSync, toggleSyncPause, removePending, askForgetPeer, askDeleteRepository,
-  cancelDownload, stopFolderDownloads,
-  batchPinSelected,
+  dblclick: {handleRowDblClick: withRow(layout.handleRowDblClick)},
+  contextmenu: {openContextMenu: withRow(layout.openContextMenu)},
+  submit: {submitDelete, submitRename, submitShare, saveListener, saveDeviceSettings},
+  input: {
+    setupPath, readInvitationMode,
+    listenAddress() { validateListenAddress(); renderListener(); },
+    listenPort: renderListener,
+    handleSearchInput: node => layout.handleSearchInput(node.value),
+    setReplicaValue: node => layout.setReplicaValue(node.value),
+  },
+  change: {
+    setupStorage, changeStorage, changeRelay, changeDeleteBackup, changeSyncMode, importDirectories,
+    setupMode: node => updateSetupHint(node.dataset.scope),
+    storageKind: () => showLayoutWarning(storageView.options),
+    toggleTheme: node => layout.toggleTheme(node.value),
+    changeCopyGoal: node => coverage.changeCopyGoal(node.value),
+  },
 };
-Object.assign(window, actions);
-
-const layoutActions = new Set(`showSyncHome batchFreeSelected browseRepo clearSearch clearSelection
-  closeContextMenu closeDrawers closeFilterPopover closeIpConnectModal closeSettings handleRowClick handleRowDblClick
-  handleSearchInput openCardDirectory openContextMenu openIpConnectModal resetAllFilters
-  sortColumn setDeviceFilter setReplicaOp setReplicaValue setSortBy setSortOrder setStatusFilter setTransferTab
-  toggleAlwaysOffline toggleFilterPopover toggleFolderExpand toggleLeftSidebar toggleRepoDevices toggleRightSidebar
-  openCoverage refreshCoverage inspectCoverage changeCopyGoal coveragePage locateCopy
-  jumpSettings cycleTheme toggleTheme toggleTransferDrawer toggleUnavailableFilter setFileView toggleSelection`.split(/\s+/));
-
-function dispatch(event) {
-  const attribute = `data-on-${event.type}`;
-  const elements = event.composedPath().filter((node) => node instanceof Element && node.hasAttribute(attribute));
-  for (const element of elements) {
-    for (const { name, args } of parseAttribute(element.getAttribute(attribute), event, element)) {
-      if (name === 'event.stopPropagation') event.stopPropagation();
-      else if (Object.hasOwn(actions, name)) actions[name](...args);
-      else if (layoutActions.has(name)) window[name](...args);
-    }
-    if (event.cancelBubble) break;
-  }
-}
-
-for (const type of ['click', 'dblclick', 'contextmenu', 'input', 'change', 'scroll']) {
-  document.body.addEventListener(type, dispatch, type === 'scroll');
-}
+bindActions(document.body, routes);
 
 function describeLocation(input, receiving) {
   const hint = byId(receiving ? 'receiveLocation' : 'shareLocation');
@@ -3151,15 +2943,11 @@ async function scanInvitation() {
 function configureAndroid() {
   state.android = true;
   byId('permissionSection').hidden = byId('permissionJump').hidden = false;
-  byId('managePermission').addEventListener('click', () => refreshStoragePermission(true));
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) return refreshPermissions();
   });
   byId('scanInvitation').hidden = false;
   byId('joinWelcomeHint').textContent = '扫码或粘贴共享码，选择存放位置。';
-  byId('scanInvitation').addEventListener('click', scanInvitation);
-  byId('manageNetwork').addEventListener('click', manageNetwork);
-  byId('joinNetworkSettings').addEventListener('click', manageNetwork);
   window.addEventListener?.('rustsync-network-permission', refreshNetworkPermission);
   refreshPermissions();
   document.body.classList.add('android');
@@ -3191,9 +2979,7 @@ function configureAndroid() {
   for (const [input, browse] of [['receivePath', 'receiveBrowse'], ['newRepoPathInput', 'share-browse']]) {
     byId(browse).textContent = '手机文件夹';
     byId(input).placeholder = '应用内文件夹名称';
-    const receiving = input === 'receivePath';
-    describeLocation(byId(input), receiving);
-    byId(input).addEventListener('input', () => describeLocation(byId(input), receiving));
+    describeLocation(byId(input), input === 'receivePath');
   }
 }
 
@@ -3251,16 +3037,14 @@ async function checkIncoming(dismiss = null) {
     if (pending?.ticket && !importing) showImport(pending);
   } catch (error) { notices.error('读取分享失败', error); }
 }
-byId('addFiles').addEventListener('click', () => showImport());
-importRepo.addEventListener('change', importDirectories);
-byId('importCancel').addEventListener('click', () => importDialog.close());
+
 importDialog.addEventListener('cancel', e => { if (importing) e.preventDefault(); });
 importDialog.addEventListener('close', () => {
   const ticket = incomingTicket;
   incomingTicket = null;
   void checkIncoming(ticket);
 });
-byId('importConfirm').addEventListener('click', async () => {
+async function confirmImport() {
   if (importing || !importRepo.value) return;
   const controls = [importRepo, importDir, byId('importConfirm'), byId('importCancel')];
   importing = true;
@@ -3282,7 +3066,7 @@ byId('importConfirm').addEventListener('click', async () => {
     importing = false;
     controls.forEach(el => el.disabled = false);
   }
-});
+}
 
 async function initialize() {
   initTheme();

@@ -546,6 +546,10 @@ mod tests {
         for path in [
             "index.html",
             "app.mjs",
+            "actions.mjs",
+            "prototype.js",
+            "coverage.js",
+            "previews.mjs",
             "plugins.mjs",
             "builtins/ink-reader.mjs",
             "assets/plugin-worker.js",

@@ -519,7 +519,7 @@ body.android {
 .android .menu-filename { @apply truncate border-b border-slate-200 px-3 py-3 text-sm font-semibold dark:border-slate-700; }
 .android #contextMenu button { min-height: 3rem; gap: .875rem; border-radius: .75rem; }
 .android #contextMenu button svg { width: 1.125rem; height: 1.125rem; }
-.android #contextMenu button[data-on-click^="openDelete"] { @apply text-red-600 dark:text-red-400; }
+.android #contextMenu button[data-action="openDelete"] { @apply text-red-600 dark:text-red-400; }
 
 /* The compact class follows the same media query as the sidebar state. */
 .android.compact #workspace { position: relative; }
@@ -535,15 +535,15 @@ body.android {
 .android.compact #rightSidebar.w-72 { width: 22rem; padding: 1rem; }
 .android.compact #leftSidebar :is(button, summary) { min-height: 2.5rem; }
 .android.compact #leftSidebar summary { display: grid; place-items: center; min-width: 2.75rem; }
-.android.compact #leftSidebar button[data-on-click^="browseRepo"] span { font-size: .875rem; }
-.android.in-settings header button[data-on-click="toggleRightSidebar()"] { display: none; }
+.android.compact #leftSidebar button[data-action="browseRepo"] span { font-size: .875rem; }
+.android.in-settings header button[data-action="toggleRightSidebar"] { display: none; }
 .android.compact #fileCardView { padding: .75rem; gap: .625rem; }
 .android.compact #transferDrawerBody { max-height: min(40dvh, 18rem); }
 .android.compact #transferBottomBar > div:first-child { min-height: 3rem; padding-inline: .5rem; }
 .android.compact #transferBottomBar button { min-height: 2.25rem; font-size: .75rem; }
 @media (max-width: 700px) {
   .android header > div:first-child > div,
-  .android header button[data-on-click="cycleTheme()"],
+  .android header button[data-action="cycleTheme"],
   .android #currentRepoBackendPill, .android #currentRepoLockIcon,
   .android #transferBottomBar > div:first-child > div:first-child > span:not(:first-child) { display: none; }
   .android #browserView > div:first-child { padding: .375rem .75rem; gap: .375rem; }
@@ -695,7 +695,7 @@ body.android {
 
 /* Home and the file browser share one selection, but only files need the inspector. */
 body:not(.sync-home) #syncHome, .in-settings #syncHome,
-.sync-home :is(#browserView, #rightSidebar, header button[data-on-click="toggleRightSidebar()"]),
+.sync-home :is(#browserView, #rightSidebar, header button[data-action="toggleRightSidebar"]),
 .no-folders #folderListTitle, .no-folders > header :is(.repo-menu, header > div:nth-child(2)),
 #transferBottomBar:not(.expanded) > div:first-child > div:first-child > span:not(:first-child),
 #transferBottomBar:not(.expanded) .ttab-btn, #currentRepoBackendPill { display: none; }

@@ -5,18 +5,21 @@ import { sftpPanel } from '../desktop-ui/sftp.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
+import { runInNewContext, Script } from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { buildSync } from 'esbuild';
+import { wavPreview } from '../desktop-ui/previews.mjs';
 
-import { indexTree, parseAttribute } from '../desktop-ui/prototype-bridge.mjs';
+import { indexTree } from '../desktop-ui/prototype-bridge.mjs';
 
 const html = readFileSync(new URL('../desktop-ui/index.html', import.meta.url), 'utf8');
 const prototypeSource = readFileSync(new URL('../desktop-ui/coverage.js', import.meta.url), 'utf8') + '\n' + readFileSync(new URL('../desktop-ui/prototype.js', import.meta.url), 'utf8');
 
 test('软件设置从侧栏进入，仓库设置从各自菜单进入', () => {
-  assert.match(html, /data-on-click="openAddRepoModal\(\)"/);
+  assert.match(html, /data-action="openAddRepoModal"/);
   assert.match(html, /<details class="repo-menu relative">[\s\S]*?同步我的文件夹[\s\S]*?打开已有的同步文件夹[\s\S]*?<\/details>/);
-  assert.match(html, /id="settingsNavBtn"\s+data-on-click="openAppSettings\(\)"/);
-  assert.match(prototypeSource, /class="repo-menu[\s\S]*?data-on-click="openRepoSettings\('/);
+  assert.match(html, /id="settingsNavBtn"\s+data-action="openAppSettings"/);
+  assert.match(prototypeSource, /class="repo-menu[\s\S]*?data-action="openRepoSettings"/);
   assert.match(html, /data-settings-scope="app"[\s\S]*?id="listenStatus"/);
   assert.match(html, /data-settings-scope="repo"[\s\S]*?id="backupDeleted"/);
   assert.match(html, /同步我的文件夹/);
@@ -39,17 +42,6 @@ test('设置页布尔选项统一使用开关，文件转换仍须明确勾选',
     assert.match(control, /type="checkbox"/);
     assert.doesNotMatch(control, /role="switch"/);
   }
-});
-
-test('原型事件只解析有限参数并保留调用顺序', () => {
-  const event = {};
-  const element = { value: '待同步', checked: true };
-  assert.deepEqual(parseAttribute("startDownload('entry-1', event); closeContextMenu()", event, element), [
-    { name: 'startDownload', args: ['entry-1', event] },
-    { name: 'closeContextMenu', args: [] },
-  ]);
-  assert.deepEqual(parseAttribute('toggleAutoEvict(this.checked)', event, element)[0].args, [true]);
-  assert.throws(() => parseAttribute('handleSearchInput(document.cookie)', event, element));
 });
 
 const appSource = readFileSync(new URL('../desktop-ui/app.mjs', import.meta.url), 'utf8');
@@ -116,10 +108,7 @@ test('实际索引映射为原型的目录树并保留展开状态', () => {
 });
 
 test('网格和平铺只为可预览的图片生成缩略图', () => {
-  const { state, renderFileCards, flattenFiles } = runInNewContext(
-    prototypeSource + '\n({ state, renderFileCards, flattenFiles })',
-    { document: { addEventListener() {} } },
-  );
+  const { state, renderFileCards, flattenFiles } = desktop([]);
   const entries = [
     { path: 'Album, 2026/A&B.png', local: true, holders: ['peer-b'], size: 1024, modified_ms: 1700000000000 },
     { path: 'Album, 2026/未下载.jpg', local: false, size: 800 },
@@ -141,16 +130,50 @@ test('网格和平铺只为可预览的图片生成缩略图', () => {
       ['entry-2', 'entry-4']);
     assert.match(container.innerHTML, /A&amp;B.png/);
     assert.match(container.innerHTML, /class="file-card-path" title="Album, 2026"/);
-    assert.match(container.innerHTML, /handleRowDblClick\('entry-1', 'repo-1', event\)/);
-    assert.match(container.innerHTML, /openContextMenu\('entry-2', 'repo-1', event\)/);
+    assert.match(container.innerHTML, /data-entry-id="entry-1"[^>]*data-repo-id="repo-1"[^>]*data-dblclick-action="handleRowDblClick"/);
+    assert.match(container.innerHTML, /data-entry-id="entry-2"[^>]*data-repo-id="repo-1"[^>]*data-contextmenu-action="openContextMenu"/);
     assert.equal(container.innerHTML.includes('1.0 KB · 2 副本'), view === 'tiles');
     assert.equal(container.innerHTML.includes(files[0].children[0].modified), view === 'tiles');
   }
 });
 
-// Run the classic script and module in separate scopes, with the same global window.
-// Only the DOM, notification delivery, and Tauri boundary are simulated.
-// Existing file-action fixtures open a folder. Home fixtures opt into the launch view.
+// Bundle the browser modules in an isolated realm. Only the DOM, native bridge
+// and external panels are provided by the fixture. The UI never needs window exports.
+const desktopScript = new Script(buildSync({
+  stdin: {
+    resolveDir: fileURLToPath(new URL('../desktop-ui/', import.meta.url)),
+    contents: appSource
+      .replace(/^import (?!.*(?:prototype\.js|actions\.mjs)).*$/gm, '')
+      .replace('void initialize();', `
+        export function fixture(home) {
+          localDeviceId = 'local';
+          folders = __TAURI__.folders;
+          loadingFolders = false;
+          state.home = home;
+          updateRepositories();
+          return { ...layout, ...layout.coverage, routes, loadNetwork, updateSharedConnections, sampleTransfers,
+            loadFolders, configureAndroid, refreshStoragePermission, reportStartupIssues, openRepoSettings,
+            askForgetPeer, submitIpConnect, forceSync, removePending, openReceiveDialog, openAppSettings,
+            batchDownloadSelected, startDownload, cancelDownload, stopFolderDownloads, setEntryAvailability,
+            openDelete, batchPinSelected, freeLocalSpace, openFileHistory, toggleSyncPause, askDeleteRepository,
+            openAddRepoModal, retryStatus };
+        }
+      `),
+  },
+  bundle: true, format: 'iife', globalName: 'browserFixture', write: false,
+}).outputFiles[0].text + '\nbrowserFixture.fixture');
+// Build the same data attributes that the browser would expose to the delegate.
+function actionNode(tag) {
+  const attrs = new Map(Array.from(tag.matchAll(/\b(data-[\w-]+)(?:="([^"]*)")?/g),
+    ([,key,value]) => [key,value ?? '']));
+  const dataset = Object.fromEntries(Array.from(attrs, ([name, value]) =>
+    [name.slice(5).replace(/-([a-z])/g, (_,c)=>c.toUpperCase()), value]));
+  return {dataset, hasAttribute: name=>attrs.has(name), getAttribute: name=>attrs.get(name) ?? null};
+}
+
+const staticControls = new Map(Array.from(html.matchAll(/<(?:button|form|select|textarea|input)\b[^>]*>/g), ([tag])=>
+  [tag.match(/\bid="([^"]+)"/)?.[1], tag]));
+
 function desktop(folders, platform = '', server = false, home = !folders.length) {
   const calls = [], messages = [], nodes = new Map();
   function element() {
@@ -164,10 +187,29 @@ function desktop(folders, platform = '', server = false, home = !folders.length)
     };
   }
   const byId = id => {
-    if (!nodes.has(id)) nodes.set(id, element());
+    if (!nodes.has(id)) {
+      const node = element(), tag = staticControls.get(id);
+      if (tag) {
+        Object.assign(node, actionNode(tag));
+        for (const [, type = 'click'] of tag.matchAll(/data-(?:(\w+)-)?action="/g)) {
+          node.listeners[type] = overrides => dispatch(type, [node], overrides);
+        }
+      }
+      nodes.set(id, node);
+    }
     return nodes.get(id);
   };
-  const document = { ...element(), body: element(), getElementById: byId, createElement: element };
+  function dispatch(type, path, overrides = {}) {
+    const event = {type, target:path[0], composedPath:()=>[...path, document.body, document],
+      stopPropagation(){this.cancelBubble=true;}, preventDefault(){this.defaultPrevented=true;}, ...overrides};
+    return document.body.listeners[type](event);
+  }
+  const document = { ...element(), body: element(), getElementById: byId, createElement: element,
+    querySelectorAll(selector) {
+      if (selector !== '[data-change-action="changeStorage"]') return [];
+      return [...staticControls].filter(([,tag]) => tag.includes('data-change-action="changeStorage"')).map(([id])=>byId(id));
+    }
+  };
   const notify = message => messages.push(message);
   const core = {
     server,
@@ -182,7 +224,7 @@ function desktop(folders, platform = '', server = false, home = !folders.length)
   const window = {
     navigator: { platform }, clearTimeout() {}, setTimeout() {}, document, performance: { now: () => performance.now() }, localStorage: { setItem() {} },
     openReview: ({id,path,anchor,compare,canExport}) => calls.push({command:'openReview',id,path,anchor,compare,canExport}),
-    indexTree, parseAttribute, folderStatus, summarizeFolder, syncRow, __TAURI__: { core, folders: folders },
+    indexTree, folderStatus, summarizeFolder, syncRow, __TAURI__: { core, folders: folders },
     lucide: { createIcons() {} }, IntersectionObserver: class { disconnect() {} },
     createToasts: () => ({ attachToModal() {}, info: notify, success: notify, warn: notify }),
     createNotices: () => ({ error: notify }),
@@ -191,19 +233,9 @@ function desktop(folders, platform = '', server = false, home = !folders.length)
   window.webdavPanel = webdavPanel;
   window.sftpPanel = sftpPanel;
   window.window = window;
-  const state = runInNewContext(prototypeSource + '\nstate', window);
-  const moduleBody = appSource.replace(/^import .*$/gm, '').replace('void initialize();', '');
-  const api = runInNewContext(`(() => {
-    ${moduleBody}
-    localDeviceId = 'local';
-    folders = __TAURI__.folders;
-    loadingFolders = false;
-    state.home = ${home};
-    updateRepositories();
-    return { loadNetwork, updateSharedConnections, sampleTransfers, loadFolders, configureAndroid, refreshStoragePermission, reportStartupIssues };
-  })()`, window);
-  return { ...window, ...api, state, byId, calls, messages, core,
-    visible: () => Array.from(window.getVisibleFiles(), row => row.path) };
+  const api = desktopScript.runInNewContext(window)(home);
+  return { ...window, ...api, byId, calls, messages, core, dispatch,
+    visible: () => Array.from(api.getVisibleFiles(), row => row.path) };
 }
 
 function share(id, entries, names = {}) {
@@ -211,6 +243,130 @@ function share(id, entries, names = {}) {
   return { id, directory: id, index: { peer: 'rs3-' + id, share_id: id,
     files: entries, inventory_times, peers: Object.keys(names), member_names: names } };
 }
+
+function actionTag(markup, name, type = 'click') {
+  const attr = type === 'click' ? 'data-action' : 'data-' + type + '-action';
+  const tag = markup.match(/<[^>]+>/g)?.find(tag => tag.includes(attr + '="' + name + '"'));
+  assert.ok(tag, 'missing ' + name);
+  return actionNode(tag);
+}
+
+test('静态页面和动态模板只引用已注册的动作，不再暴露全局函数或解析表达式', () => {
+  const ui = desktop([]);
+  const source = [html, prototypeSource, appSource, ...['web.mjs','actions.mjs','sync-home.mjs','plugins.mjs',
+    'previews.mjs','prototype-bridge.mjs','styles.css'].map(path =>
+      readFileSync(new URL('../desktop-ui/' + path, import.meta.url),'utf8'))].join('\n');
+  assert.doesNotMatch(source, /data-on-|parseAttribute|layoutActions|Object\.assign\(window|window\[name\]/);
+  assert.doesNotMatch(html, /<script[^>]+src="(?:prototype|coverage)\.js"/);
+  for (const [,type = 'click',name] of source.matchAll(/data-(?:(\w+)-)?action="([\w.]+)"/g)) {
+    assert.ok(Object.hasOwn(ui.routes[type], name), type + ' ' + name);
+  }
+  for (const handlers of Object.values(ui.routes)) {
+    for (const [name, handler] of Object.entries(handlers)) {
+      assert.equal(typeof handler, 'function', name);
+      assert.notEqual(typeof ui.window[name], 'function', name);
+    }
+  }
+  for (const name of ['renderInspector','observeCardThumbnails','clearServiceSettings','androidBack','toasts']) {
+    assert.equal(ui.window[name], undefined, name);
+  }
+});
+
+test('委托分发只匹配当前事件和自身注册项，冒泡在容器边界停止', () => {
+  const ui = desktop([]), log = [];
+  ui.window.unregistered = () => log.push('window');
+  ui.routes.click.first = () => log.push('first');
+  ui.routes.click.last = () => log.push('last');
+  const first = actionNode('data-action="first"'), last = actionNode('data-action="last"');
+  for (const name of ['__proto__','constructor','unregistered','first(); last()']) {
+    ui.dispatch('click', [actionNode('data-action="' + name + '"')]);
+  }
+  ui.dispatch('change', [first]);
+  ui.dispatch('click', [{},first,actionNode('data-stop-click'),last]);
+  assert.deepEqual(log, ['first']);
+  ui.dispatch('click', [first,last,ui.document.body,first]);
+  assert.deepEqual(log, ['first','first','last']);
+});
+
+test('列表子按钮和双击使用当前行与仓库，切换视图后无需重新绑定', () => {
+  const ui = desktop([share('A',[{path:'folder/a.txt',local:true,size:10}])]);
+  const folder = ui.getActiveRepo().files[0];
+  const table = ui.byId('fileTableBody');
+  const row = actionTag(table.innerHTML, 'handleRowClick');
+  assert.equal(row.dataset.entryId, folder.id);
+  ui.state.inspectedId = null;
+  ui.dispatch('click', [{},actionTag(table.innerHTML,'toggleFolderExpand'),row]);
+  assert.equal(folder.expanded, true);
+  assert.notEqual(ui.state.inspectedId, folder.id);
+  ui.dispatch('click', [row], {ctrlKey:true});
+  assert.ok(ui.state.selectedIds.has(folder.id));
+  ui.dispatch('dblclick', [row]);
+  assert.equal(folder.expanded, false);
+  const grid = actionNode(html.match(/<button[^>]*data-view="grid"[^>]*>/)[0]);
+  ui.dispatch('click', [grid]);
+  const cards = ui.byId('fileCardView');
+  ui.dispatch('dblclick', [actionTag(cards.innerHTML, 'handleRowDblClick','dblclick')]);
+  assert.equal(ui.state.cardDirectory, 'folder');
+});
+
+test('右键菜单操作传递单项与多选范围，停止冒泡后仍关闭菜单', () => {
+  for (const multiple of [true,false]) {
+    const ui = desktop([share('A',['a.txt','b.txt'].map(path=>({path,size:1,local:true,content_hash:path})))]);
+    const [a,b] = ui.getActiveRepo().files;
+    ui.state.selectedIds.add(b.id);
+    if (multiple) ui.state.selectedIds.add(a.id);
+    const table = ui.byId('fileTableBody'), menu = ui.byId('contextMenu');
+    const row = actionTag(table.innerHTML,'openContextMenu','contextmenu');
+    let prevented = false;
+    ui.dispatch('contextmenu',[row],{preventDefault(){prevented=true;},clientX:30,clientY:40});
+    assert.equal(prevented,true);
+    const del = actionTag(menu.innerHTML,'openDelete');
+    assert.equal(del.dataset.id,a.id);
+    ui.byId('menuShade').hidden=false;
+    ui.dispatch('click',[del]);
+    assert.equal(ui.byId('menuShade').hidden,true);
+    const summary = ui.byId('deleteTarget').textContent;
+    assert.ok(summary.includes(a.path));
+    assert.equal(summary.includes(b.path),multiple);
+    assert.equal(ui.calls.some(c=>c.command==='delete_everywhere'),false);
+  }
+});
+
+test('搜索值按原文传递，文件分布设备索引和分页按数字分发', () => {
+  const ui = desktop([share('A',Array.from({length:34}, (_,i)=>({path:'doc-'+i, local:true, size:1})))]);
+  const search = actionTag(html,'handleSearchInput','input');
+  search.value = "first(), 'x'; clearSearch()";
+  ui.dispatch('input',[search]);
+  assert.equal(ui.state.searchQuery,search.value);
+  ui.dispatch('click',[actionTag(html,'clearSearch')]);
+  ui.dispatch('click',[actionTag(html,'openCoverage')]);
+  const body=ui.byId('coverageBody'), files=ui.byId('coverageFiles');
+  const device=actionNode(body.innerHTML.match(/<button[^>]*data-filter="device"[^>]*>/)[0]);
+  ui.dispatch('click',[device]);
+  assert.match(files.innerHTML,/34 个文件/);
+  const next=actionNode(files.innerHTML.match(/<button[^>]*data-action="coveragePage" data-index="1"[^>]*>/)[0]);
+  ui.dispatch('click',[next]);
+  assert.match(files.innerHTML,/2 \/ 2/);
+  assert.equal((files.innerHTML.match(/data-action="locateCopy"/g)||[]).length,4);
+  const goal=actionTag(body.innerHTML,'changeCopyGoal','change');
+  goal.value='3';
+  ui.dispatch('change',[goal]);
+  assert.match(files.innerHTML,/低于目标/);
+});
+
+test('安卓返回事件只在当前界面消费返回操作时取消默认行为', () => {
+  const ui=desktop([]);
+  ui.byId('menuShade').hidden=true;
+  ui.state.filterPopoverOpen=true;
+  const back=()=>{
+    const event=new Event('rustsync-back',{cancelable:true});
+    ui.document.listeners['rustsync-back'](event);
+    return event.defaultPrevented;
+  };
+  assert.equal(back(),true);
+  assert.equal(ui.state.filterPopoverOpen,false);
+  assert.equal(back(),false);
+});
 
 test('导入后刷新列表期间收到的下一次分享仍会弹出确认框', async () => {
   const folders = [share('A', [])];
@@ -1665,15 +1821,13 @@ test('音视频和扩展图片格式按本机可用性选择卡片和属性预�
 });
 
 test('试听波形来自真实采样，左右声道都计入峰值', () => {
-  const wav = runInNewContext(appSource.slice(appSource.indexOf('function wavPreview'), appSource.indexOf('const drawInspector')) + '\nwavPreview',
-    { Blob, URL });
   const data = new ArrayBuffer(44 + 32000);
   const view = new DataView(data);
   view.setUint16(22, 2, true);
   view.setUint32(24, 8000, true);
   view.setUint32(40, 32000, true);
   view.setInt16(46, -32768, true);
-  const clip = wav(data);
+  const clip = wavPreview(data);
   assert.equal(clip.audio.duration, '1.0 秒');
   assert.equal(clip.audio.peaks[0], 100);
   assert.equal(clip.audio.peaks[1], 3);
@@ -1993,7 +2147,7 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
   assert.equal(calls.at(-1)[1].id, 'one');
   assert.equal(ui.byId('explorerEnable').hidden, true);
   assert.match(ui.byId('explorerStatus').textContent, /7 个文件/);
-  ui.byId('explorerDisable').listeners.click();
+  ctx.confirmExplorerRemoval('disable');
   assert.equal(ui.byId('explorerConfirm').hidden, false);
   ui.byId('explorerCancel').listeners.click();
   assert.equal(ui.byId('explorerConfirm').hidden, true);
@@ -2038,7 +2192,7 @@ test('资源管理器按需浏览区分启用、重连、取消和确认关闭�
   assert.equal(timers.size, 1);
   failStatus = false;
   await action(view);
-  ui.byId('explorerForget').listeners.click();
+  ctx.confirmExplorerRemoval('forget');
   assert.equal(ui.byId('explorerForgetHint').hidden, false);
   await ui.byId('explorerRemove').onclick();
   assert.equal(calls.at(-1)[1].action, 'forget');

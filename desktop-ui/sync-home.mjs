@@ -83,7 +83,7 @@ export function syncRow(repo, status, run, escape, deviceLabel) {
     {year:'numeric', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false}) : '本次启动后尚未同步';
   const names = offline.map(d => deviceLabel(d,repo.devices));
   const button = (handler, label) =>
-    `<button type="button" class="settings-button" data-on-click="${handler}('${repo.id}')">${label}</button>`;
+    `<button type="button" class="settings-button" data-action="${handler}" data-id="${escape(repo.id)}">${label}</button>`;
   return `<article data-tone="${tone}" data-folder="${repo.id}">
     <div class="sync-heading">
       <h2>${escape(repo.name)}</h2>

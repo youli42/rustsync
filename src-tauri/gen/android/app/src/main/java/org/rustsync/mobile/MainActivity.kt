@@ -53,7 +53,7 @@ class MainActivity : TauriActivity() {
     browser = webView
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
-        webView.evaluateJavascript("window.androidBack?.()") { handled ->
+        webView.evaluateJavascript("!document.dispatchEvent(new Event('rustsync-back', { cancelable: true }))") { handled ->
           if (handled == "false") moveTaskToBack(true)
         }
       }

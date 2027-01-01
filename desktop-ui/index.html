@@ -12,8 +12,6 @@
   <script defer src="assets/qrcode.js"></script>
   <script defer src="assets/diff.min.js"></script>
   <script defer src="assets/lucide.min.js"></script>
-  <script defer src="coverage.js"></script>
-  <script defer src="prototype.js"></script>
   <script type="module" src="app.mjs"></script>
 </head>
 <body class="sync-home no-folders bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 font-sans antialiased h-screen flex flex-col overflow-hidden select-none">
@@ -23,7 +21,7 @@
     <!-- 左侧：边栏折叠与品牌 -->
     <div class="flex items-center gap-2 shrink-0">
       <button
-        data-on-click="toggleLeftSidebar()"
+        data-action="toggleLeftSidebar"
         class="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
         title="折叠/展开左侧边栏"
       >
@@ -44,13 +42,13 @@
         <input
           id="globalSearchInput"
           type="text"
-          data-on-input="handleSearchInput(this.value)"
+          data-input-action="handleSearchInput"
           placeholder="搜索所有同步文件夹"
           class="w-full h-8 pl-8 pr-7 rounded-lg text-xs bg-slate-100/80 dark:bg-slate-800/80 border border-transparent focus:border-rust-500/50 focus:bg-white dark:focus:bg-slate-900 text-slate-800 dark:text-slate-200 placeholder-slate-400 outline-none transition-all"
         />
         <button
           id="clearSearchBtn"
-          data-on-click="clearSearch()"
+          data-action="clearSearch"
           class="hidden absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
         >
           <i data-lucide="x" class="w-3.5 h-3.5"></i>
@@ -65,20 +63,20 @@
           <i data-lucide="plus" class="w-4 h-4"></i>
         </summary>
         <div class="absolute right-0 top-full mt-1 w-44 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg p-1">
-          <button type="button" id="addFiles" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">添加文件</button>
-          <button type="button" data-on-click="openAddRepoModal()" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">同步我的文件夹</button>
-          <button type="button" data-on-click="openReceiveDialog()" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">打开已有的同步文件夹</button>
+          <button type="button" id="addFiles" data-action="addFiles" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">添加文件</button>
+          <button type="button" data-action="openAddRepoModal" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">同步我的文件夹</button>
+          <button type="button" data-action="openReceiveDialog" class="w-full rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">打开已有的同步文件夹</button>
         </div>
       </details>
       <button
-        data-on-click="cycleTheme()"
+        data-action="cycleTheme"
         class="w-8 h-8 rounded-lg flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
         title="切换暗色/亮色主题"
       >
         <i id="themeIcon" data-lucide="moon" class="w-4 h-4"></i>
       </button>
       <button
-        data-on-click="toggleRightSidebar()"
+        data-action="toggleRightSidebar"
         class="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
         title="折叠/展开右侧预览栏"
       >
@@ -89,17 +87,17 @@
 
   <div id="viewActions" class="shrink-0 px-4 py-2 flex items-center gap-3 text-xs bg-amber-50 text-amber-950 dark:bg-amber-950/40 dark:text-amber-100" hidden>
     <span id="viewActionsText" class="min-w-0 flex-1 truncate" role="status"></span>
-    <button id="viewInspect" class="settings-button shrink-0" type="button" hidden>查看挂载问题</button>
-    <button id="viewReview" class="settings-button shrink-0" type="button" hidden>核对删除</button>
+    <button id="viewInspect" data-action="viewInspect" class="settings-button shrink-0" type="button" hidden>查看挂载问题</button>
+    <button id="viewReview" data-action="reviewViewDeletes" class="settings-button shrink-0" type="button" hidden>核对删除</button>
   </div>
 
   <!-- 主工作区 -->
   <div id="workspace" class="flex-1 flex min-h-0 overflow-hidden">
-    <button id="drawerShade" hidden aria-label="收起侧栏" data-on-click="closeDrawers()"></button>
+    <button id="drawerShade" hidden aria-label="收起侧栏" data-action="closeDrawers"></button>
 
     <!-- 左侧边栏：同步仓库与设备节点 -->
     <aside id="leftSidebar" class="w-60 bg-slate-100/60 dark:bg-slate-900/70 border-r border-slate-200/80 dark:border-slate-800 flex flex-col shrink-0 transition-all duration-200 overflow-hidden">
-      <button id="syncNav" type="button" data-on-click="showSyncHome()"><i data-lucide="refresh-cw"></i>同步</button>
+      <button id="syncNav" type="button" data-action="showSyncHome"><i data-lucide="refresh-cw"></i>同步</button>
       <div id="folderListTitle" class="px-3.5 pt-3 pb-2 flex items-center justify-between">
         <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">同步文件夹</span>
       </div>
@@ -111,7 +109,7 @@
       <div class="p-2 border-t border-slate-200/80 dark:border-slate-800">
         <button
           id="settingsNavBtn"
-          data-on-click="openAppSettings()"
+          data-action="openAppSettings"
           class="w-full px-3 py-2 rounded-xl flex items-center justify-between text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 transition-colors"
         >
           <span class="flex items-center gap-2">
@@ -132,13 +130,13 @@
           <h1>开始同步</h1>
           <p>先在一台设备上创建共享，再用共享码连接另一台。</p>
           <div class="start-choices">
-            <button type="button" data-on-click="openAddRepoModal()">
+            <button type="button" data-action="openAddRepoModal">
               <i data-lucide="folder-sync"></i>
               <strong>同步我的文件夹</strong>
               <span>选择本机文件夹，生成共享码。</span>
               <i data-lucide="arrow-right"></i>
             </button>
-            <button type="button" data-on-click="openReceiveDialog()">
+            <button type="button" data-action="openReceiveDialog">
               <i data-lucide="monitor-smartphone"></i>
               <strong>打开已有的同步文件夹</strong>
               <span id="joinWelcomeHint">粘贴共享码，选择文件存放位置。</span>
@@ -148,7 +146,7 @@
         </div>
         <div id="syncProblem" role="alert" hidden>
           <p id="syncProblemText"></p>
-          <button type="button" class="settings-button" data-on-click="retryStatus()">重新读取</button>
+          <button type="button" class="settings-button" data-action="retryStatus">重新读取</button>
         </div>
         <div class="sync-dashboard" id="syncDashboard" hidden>
           <h1>同步</h1>
@@ -166,28 +164,28 @@
             <div id="currentRepoDetails" class="hidden flex items-center gap-1.5 shrink-0">
               <span id="currentRepoBackendPill" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 shrink-0"></span>
               <i id="currentRepoLockIcon" data-lucide="shield-check" class="w-3.5 h-3.5 text-emerald-500 shrink-0"></i>
-              <button id="repoHealthPill" data-on-click="toggleUnavailableFilter()" title="查看暂未确认可获取的文件"></button>
+              <button id="repoHealthPill" data-action="toggleUnavailableFilter" title="查看暂未确认可获取的文件"></button>
             </div>
           </div>
 
           <div class="file-view-controls" role="group" aria-label="文件显示模式">
-            <button type="button" data-view="list" data-on-click="setFileView('list')" aria-pressed="true" title="列表">
+            <button type="button" data-view="list" data-action="setFileView" aria-pressed="true" title="列表">
               <i data-lucide="list" aria-hidden="true"></i><span>列表</span>
             </button>
-            <button type="button" data-view="tiles" data-on-click="setFileView('tiles')" aria-pressed="false" title="平铺 · 显示详细信息">
+            <button type="button" data-view="tiles" data-action="setFileView" aria-pressed="false" title="平铺 · 显示详细信息">
               <i data-lucide="layout-list" aria-hidden="true"></i><span>平铺</span>
             </button>
-            <button type="button" data-view="grid" data-on-click="setFileView('grid')" aria-pressed="false" title="网格 · 浏览缩略图">
+            <button type="button" data-view="grid" data-action="setFileView" aria-pressed="false" title="网格 · 浏览缩略图">
               <i data-lucide="layout-grid" aria-hidden="true"></i><span>网格</span>
             </button>
           </div>
 
           <!-- 紧凑筛选与排序触发器 + 悬浮筛选框 -->
-          <div class="relative" id="filterDropdownWrapper" data-on-click="event.stopPropagation()">
+          <div class="relative" id="filterDropdownWrapper" data-stop-click>
             <button
               id="filterTriggerBtn"
               aria-label="筛选与排序"
-              data-on-click="toggleFilterPopover()"
+              data-action="toggleFilterPopover"
               class="h-7 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-medium bg-slate-100/90 dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-rust-500/50 transition-colors"
             >
               <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5 text-slate-400"></i>
@@ -206,15 +204,15 @@
                 <div class="flex items-center justify-between text-[11px] font-medium text-slate-400">
                   <span>排序方式</span>
                   <div class="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800" id="sortOrderGroup">
-                    <button type="button" data-on-click="setSortOrder('asc')" data-order="asc" class="order-btn px-2 py-0.5 rounded-md text-[10px] font-medium bg-white dark:bg-slate-900 text-slate-800 dark:text-white shadow-2xs">正序 ↑</button>
-                    <button type="button" data-on-click="setSortOrder('desc')" data-order="desc" class="order-btn px-2 py-0.5 rounded-md text-[10px] font-medium text-slate-500 dark:text-slate-400">倒序 ↓</button>
+                    <button type="button" data-action="setSortOrder" data-order="asc" class="order-btn px-2 py-0.5 rounded-md text-[10px] font-medium bg-white dark:bg-slate-900 text-slate-800 dark:text-white shadow-2xs">正序 ↑</button>
+                    <button type="button" data-action="setSortOrder" data-order="desc" class="order-btn px-2 py-0.5 rounded-md text-[10px] font-medium text-slate-500 dark:text-slate-400">倒序 ↓</button>
                   </div>
                 </div>
                 <div class="grid grid-cols-4 gap-1" id="sortOptionGroup">
-                  <button type="button" data-on-click="setSortBy('default')" data-sort="default" class="sort-btn px-2 py-1.5 rounded-lg text-center text-[11px] font-medium bg-rust-500/10 text-rust-600 dark:text-rust-400">目录树</button>
-                  <button type="button" data-on-click="setSortBy('replicas')" data-sort="replicas" class="sort-btn px-2 py-1.5 rounded-lg text-center text-[11px] font-medium bg-slate-100/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300">副本数</button>
-                  <button type="button" data-on-click="setSortBy('size')" data-sort="size" class="sort-btn px-2 py-1.5 rounded-lg text-center text-[11px] font-medium bg-slate-100/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300">大小</button>
-                  <button type="button" data-on-click="setSortBy('name')" data-sort="name" class="sort-btn px-2 py-1.5 rounded-lg text-center text-[11px] font-medium bg-slate-100/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300">名称</button>
+                  <button type="button" data-action="setSortBy" data-sort="default" class="sort-btn px-2 py-1.5 rounded-lg text-center text-[11px] font-medium bg-rust-500/10 text-rust-600 dark:text-rust-400">目录树</button>
+                  <button type="button" data-action="setSortBy" data-sort="replicas" class="sort-btn px-2 py-1.5 rounded-lg text-center text-[11px] font-medium bg-slate-100/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300">副本数</button>
+                  <button type="button" data-action="setSortBy" data-sort="size" class="sort-btn px-2 py-1.5 rounded-lg text-center text-[11px] font-medium bg-slate-100/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300">大小</button>
+                  <button type="button" data-action="setSortBy" data-sort="name" class="sort-btn px-2 py-1.5 rounded-lg text-center text-[11px] font-medium bg-slate-100/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300">名称</button>
                 </div>
               </div>
 
@@ -224,11 +222,11 @@
               <div class="space-y-1.5">
                 <div class="text-[11px] font-medium text-slate-400">同步状态</div>
                 <div class="flex flex-wrap gap-1.5" id="filterStatusGroup">
-                  <button type="button" data-on-click="setStatusFilter('all')" data-filter="all" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900">全部</button>
-                  <button type="button" data-on-click="setStatusFilter('local')" data-filter="local" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">本地可用</button>
-                  <button type="button" data-on-click="setStatusFilter('cloud')" data-filter="cloud" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">可下载</button>
-                  <button type="button" data-on-click="setStatusFilter('offline')" data-filter="offline" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">始终保存在此设备</button>
-                  <button type="button" data-on-click="setStatusFilter('unavailable')" data-filter="unavailable" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">暂不可获取</button>
+                  <button type="button" data-action="setStatusFilter" data-filter="all" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900">全部</button>
+                  <button type="button" data-action="setStatusFilter" data-filter="local" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">本地可用</button>
+                  <button type="button" data-action="setStatusFilter" data-filter="cloud" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">可下载</button>
+                  <button type="button" data-action="setStatusFilter" data-filter="offline" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">始终保存在此设备</button>
+                  <button type="button" data-action="setStatusFilter" data-filter="unavailable" class="filter-btn px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">暂不可获取</button>
                 </div>
               </div>
 
@@ -237,10 +235,10 @@
                 <div class="text-[11px] font-medium text-slate-400">副本数量</div>
                 <div class="flex items-center gap-1.5">
                   <div class="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 shrink-0" id="filterReplicaOpGroup">
-                    <button type="button" data-on-click="setReplicaOp('all')" data-repop="all" class="repop-btn px-2 py-1 rounded-md text-[11px] font-medium bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs">不限</button>
-                    <button type="button" data-on-click="setReplicaOp('eq')" data-repop="eq" class="repop-btn px-2.5 py-1 rounded-md text-[11px] font-mono font-medium text-slate-500 dark:text-slate-400">=</button>
-                    <button type="button" data-on-click="setReplicaOp('gt')" data-repop="gt" class="repop-btn px-2.5 py-1 rounded-md text-[11px] font-mono font-medium text-slate-500 dark:text-slate-400">&gt;</button>
-                    <button type="button" data-on-click="setReplicaOp('lt')" data-repop="lt" class="repop-btn px-2.5 py-1 rounded-md text-[11px] font-mono font-medium text-slate-500 dark:text-slate-400">&lt;</button>
+                    <button type="button" data-action="setReplicaOp" data-repop="all" class="repop-btn px-2 py-1 rounded-md text-[11px] font-medium bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs">不限</button>
+                    <button type="button" data-action="setReplicaOp" data-repop="eq" class="repop-btn px-2.5 py-1 rounded-md text-[11px] font-mono font-medium text-slate-500 dark:text-slate-400">=</button>
+                    <button type="button" data-action="setReplicaOp" data-repop="gt" class="repop-btn px-2.5 py-1 rounded-md text-[11px] font-mono font-medium text-slate-500 dark:text-slate-400">&gt;</button>
+                    <button type="button" data-action="setReplicaOp" data-repop="lt" class="repop-btn px-2.5 py-1 rounded-md text-[11px] font-mono font-medium text-slate-500 dark:text-slate-400">&lt;</button>
                   </div>
                   <div class="relative flex-1">
                     <input
@@ -249,7 +247,7 @@
                       min="0"
                       max="99"
                       placeholder="数量 n"
-                      data-on-input="setReplicaValue(this.value)"
+                      data-input-action="setReplicaValue"
                       class="w-full h-7 px-2.5 pr-8 rounded-lg font-mono text-[11px] bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 outline-none focus:border-rust-500"
                     />
                     <span class="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 pointer-events-none">副本</span>
@@ -264,8 +262,8 @@
               </div>
 
               <div class="pt-1 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                <button type="button" data-on-click="resetAllFilters()" class="text-[11px] text-slate-400 hover:text-rust-500 transition-colors">重置筛选与排序</button>
-                <button type="button" data-on-click="closeFilterPopover()" class="px-3 py-1 rounded-lg bg-rust-500 hover:bg-rust-600 text-white text-[11px] font-medium">完成</button>
+                <button type="button" data-action="resetAllFilters" class="text-[11px] text-slate-400 hover:text-rust-500 transition-colors">重置筛选与排序</button>
+                <button type="button" data-action="closeFilterPopover" class="px-3 py-1 rounded-lg bg-rust-500 hover:bg-rust-600 text-white text-[11px] font-medium">完成</button>
               </div>
             </div>
           </div>
@@ -273,7 +271,7 @@
 
         <details id="fileDetails">
           <summary>文件分布与副本详情</summary>
-          <button type="button" id="coverageSummary" hidden data-on-click="openCoverage(false)" aria-label="查看文件分布与覆盖率"></button>
+          <button type="button" id="coverageSummary" hidden data-action="openCoverage" data-all="false" aria-label="查看文件分布与覆盖率"></button>
         </details>
         <!-- 文件列表滚动区域 -->
         <nav id="directoryTrail" aria-label="当前目录" hidden></nav>
@@ -287,9 +285,9 @@
             </colgroup>
             <thead class="sticky top-0 z-10 bg-white/95 dark:bg-slate-950/95 backdrop-blur-xs border-b border-slate-100 dark:border-slate-800/80 text-[11px] font-medium text-slate-400">
               <tr>
-                <th class="pl-3" data-column="name" aria-sort="none"><button type="button" class="sort-heading" data-on-click="sortColumn('name')">名称</button></th>
-                <th class="text-right" data-column="size" aria-sort="none"><button type="button" class="sort-heading" data-on-click="sortColumn('size')">大小</button></th>
-                <th class="text-right" data-column="replicas" aria-sort="none"><button type="button" class="sort-heading" data-on-click="sortColumn('replicas')">副本数量</button></th>
+                <th class="pl-3" data-column="name" aria-sort="none"><button type="button" class="sort-heading" data-action="sortColumn" data-column="name">名称</button></th>
+                <th class="text-right" data-column="size" aria-sort="none"><button type="button" class="sort-heading" data-action="sortColumn" data-column="size">大小</button></th>
+                <th class="text-right" data-column="replicas" aria-sort="none"><button type="button" class="sort-heading" data-action="sortColumn" data-column="replicas">副本数量</button></th>
                 <th class="text-center">操作</th>
               </tr>
             </thead>
@@ -308,19 +306,19 @@
           <div id="floatingActionBar" class="hidden fixed bottom-12 left-1/2 -translate-x-1/2 z-30 bg-slate-900 dark:bg-slate-800 text-white px-4 py-2 rounded-full shadow-xl border border-slate-700/80 flex items-center gap-3 text-xs">
             <span id="selectedStatsText" class="font-mono text-slate-300">已选 0 项</span>
             <div class="h-3.5 w-px bg-slate-700"></div>
-            <button data-on-click="batchDownloadSelected()" class="hover:text-sky-400 flex items-center gap-1 transition-colors">
+            <button data-action="batchDownloadSelected" class="hover:text-sky-400 flex items-center gap-1 transition-colors">
               <i data-lucide="download" class="w-3.5 h-3.5"></i>下载
             </button>
-            <button data-on-click="batchPinSelected()" class="hover:text-indigo-400 flex items-center gap-1 transition-colors">
+            <button data-action="batchPinSelected" class="hover:text-indigo-400 flex items-center gap-1 transition-colors">
               <i data-lucide="pin" class="w-3.5 h-3.5"></i>始终保存在此设备
             </button>
-            <button id="batchFree" data-on-click="batchFreeSelected()" class="hover:text-amber-400 flex items-center gap-1 transition-colors">
+            <button id="batchFree" data-action="batchFreeSelected" class="hover:text-amber-400 flex items-center gap-1 transition-colors">
               <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>节省本机空间
             </button>
-            <button aria-label="在所有设备中删除" title="在所有设备中删除" data-on-click="openDelete()" class="text-rose-300 flex items-center gap-1">
+            <button aria-label="在所有设备中删除" title="在所有设备中删除" data-action="openDelete" class="text-rose-300 flex items-center gap-1">
               <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>在所有设备中删除
             </button>
-            <button aria-label="取消多选" data-on-click="clearSelection()" class="ml-1 text-slate-400 hover:text-white">
+            <button aria-label="取消多选" data-action="clearSelection" class="ml-1 text-slate-400 hover:text-white">
               <i data-lucide="x" class="w-3.5 h-3.5"></i>
             </button>
           </div>
@@ -328,7 +326,7 @@
 
         <!-- 与文件列表等宽的底部传输状态监控下边栏 -->
         <div id="transferBottomBar" class="border-t border-slate-200/80 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/90 shrink-0">
-          <div data-on-click="toggleTransferDrawer()" class="min-h-8 px-3 flex gap-2 items-center justify-between cursor-pointer hover:bg-slate-100/80 dark:hover:bg-slate-800/60 transition-colors text-[11px]">
+          <div data-action="toggleTransferDrawer" class="min-h-8 px-3 flex gap-2 items-center justify-between cursor-pointer hover:bg-slate-100/80 dark:hover:bg-slate-800/60 transition-colors text-[11px]">
             <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 py-1">
               <span id="transferStatusIndicator" class="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
                 <span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span>
@@ -342,12 +340,12 @@
               <span class="text-slate-500 dark:text-slate-400" title="本次运行，按已完成传输的文件原始大小累计">累计已同步 <strong id="totalSyncedVolume" class="font-mono text-slate-800 dark:text-slate-200">0 B</strong></span>
             </div>
 
-            <div class="flex shrink-0 items-center gap-1" data-on-click="event.stopPropagation()">
+            <div class="flex shrink-0 items-center gap-1" data-stop-click>
               <div class="inline-flex p-0.5 rounded-md bg-slate-200/70 dark:bg-slate-800 text-[10px]">
-                <button data-on-click="setTransferTab('overview')" data-ttab="overview" class="ttab-btn px-2 py-0.5 rounded font-medium bg-white dark:bg-slate-900 text-slate-800 dark:text-white shadow-2xs">总览视图</button>
-                <button data-on-click="setTransferTab('nodes')" data-ttab="nodes" class="ttab-btn px-2 py-0.5 rounded font-medium text-slate-500 dark:text-slate-400">细节视图</button>
+                <button data-action="setTransferTab" data-ttab="overview" class="ttab-btn px-2 py-0.5 rounded font-medium bg-white dark:bg-slate-900 text-slate-800 dark:text-white shadow-2xs">总览视图</button>
+                <button data-action="setTransferTab" data-ttab="nodes" class="ttab-btn px-2 py-0.5 rounded font-medium text-slate-500 dark:text-slate-400">细节视图</button>
               </div>
-              <button aria-label="传输详情" data-on-click="toggleTransferDrawer()" class="flex items-center gap-1 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200">
+              <button aria-label="传输详情" data-action="toggleTransferDrawer" class="flex items-center gap-1 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200">
                 <span>传输详情</span><i id="transferChevronIcon" data-lucide="chevron-up" class="w-3.5 h-3.5 transition-transform"></i>
               </button>
             </div>
@@ -362,7 +360,7 @@
       <!-- 软件设置与文件夹设置共用返回栏 -->
       <div id="settingsView" class="hidden flex-1 flex flex-col min-h-0 bg-slate-50/70 dark:bg-slate-950">
         <div class="settings-bar h-12 px-6 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 flex items-center gap-3 shrink-0">
-          <button type="button" data-on-click="closeSettings()" class="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700">
+          <button type="button" data-action="closeSettings" class="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700">
             <i data-lucide="arrow-left" class="w-3.5 h-3.5"></i>
             返回
           </button>
@@ -372,22 +370,22 @@
 
         <nav class="mobile-settings-nav" aria-label="设置分区">
           <div data-settings-scope="app" hidden>
-            <button id="permissionJump" hidden data-section="permissionHeading" data-on-click="jumpSettings('permissionHeading')">应用权限</button>
-            <button data-section="deviceHeading" data-on-click="jumpSettings('deviceHeading')">设备与连接</button>
-            <button data-section="pluginHeading" data-on-click="jumpSettings('pluginHeading')">插件管理</button>
-            <button data-section="networkSettingsHeading" data-on-click="jumpSettings('networkSettingsHeading')">网络监听</button>
-            <button id="loginJump" hidden data-section="loginHeading" data-on-click="jumpSettings('loginHeading')">登录启动</button>
-            <button id="navigationJump" hidden data-section="navigationHeading" data-on-click="jumpSettings('navigationHeading')">资源管理器导航栏</button>
-            <button data-section="registrationHeading" data-on-click="jumpSettings('registrationHeading')">同步登记</button>
-            <button data-section="appearanceSettingsHeading" data-on-click="jumpSettings('appearanceSettingsHeading')">外观</button>
+            <button id="permissionJump" hidden data-section="permissionHeading" data-action="jumpSettings">应用权限</button>
+            <button data-section="deviceHeading" data-action="jumpSettings">设备与连接</button>
+            <button data-section="pluginHeading" data-action="jumpSettings">插件管理</button>
+            <button data-section="networkSettingsHeading" data-action="jumpSettings">网络监听</button>
+            <button id="loginJump" hidden data-section="loginHeading" data-action="jumpSettings">登录启动</button>
+            <button id="navigationJump" hidden data-section="navigationHeading" data-action="jumpSettings">资源管理器导航栏</button>
+            <button data-section="registrationHeading" data-action="jumpSettings">同步登记</button>
+            <button data-section="appearanceSettingsHeading" data-action="jumpSettings">外观</button>
           </div>
           <div data-settings-scope="repo" hidden>
-            <button data-section="repoGeneral" data-on-click="jumpSettings('repoGeneral')">存储</button>
-            <button data-section="repoNodes" data-on-click="jumpSettings('repoNodes')">共享设备</button>
-            <button data-section="repoPlugins" data-on-click="jumpSettings('repoPlugins')">插件与服务</button>
-            <button data-section="repoHistory" data-on-click="jumpSettings('repoHistory')">历史</button>
-            <button data-section="repoIndex" data-on-click="jumpSettings('repoIndex')">索引</button>
-            <button data-section="repoNetwork" data-on-click="jumpSettings('repoNetwork')">同步</button>
+            <button data-section="repoGeneral" data-action="jumpSettings">存储</button>
+            <button data-section="repoNodes" data-action="jumpSettings">共享设备</button>
+            <button data-section="repoPlugins" data-action="jumpSettings">插件与服务</button>
+            <button data-section="repoHistory" data-action="jumpSettings">历史</button>
+            <button data-section="repoIndex" data-action="jumpSettings">索引</button>
+            <button data-section="repoNetwork" data-action="jumpSettings">同步</button>
           </div>
         </nav>
         <div id="settingsScrollContainer" class="flex-1 overflow-y-auto px-6 py-6">
@@ -399,26 +397,26 @@
                   <span>本地网络 · <strong id="networkPermissionStatus" aria-live="polite"></strong>
                     <small class="block">连接局域网设备需要允许“附近的设备”或“本地网络”。</small>
                   </span>
-                  <button type="button" id="manageNetwork" class="settings-button">前往设置</button>
+                  <button type="button" id="manageNetwork" data-action="manageNetwork" class="settings-button">前往设置</button>
                 </div>
                 <div class="setting-row">
                   <span>所有文件访问权限 · <strong id="permissionStatus" aria-live="polite">检查中</strong>
                     <small id="permissionHelp" class="block">应用内文件夹无需授权。</small>
                   </span>
-                  <button type="button" id="managePermission" class="settings-button" disabled>前往设置</button>
+                  <button type="button" id="managePermission" data-action="managePermission" class="settings-button" disabled>前往设置</button>
                 </div>
               </div>
             </section>
             <section aria-labelledby="deviceHeading">
               <h2 id="deviceHeading" class="settings-heading"><i data-lucide="monitor-smartphone" class="w-4 h-4"></i>设备与连接</h2>
-              <form id="deviceSettingsForm" class="settings-card">
+              <form id="deviceSettingsForm" data-submit-action="saveDeviceSettings" class="settings-card">
                 <div class="setting-row setting-field">
                   <label for="deviceNameInput">设备名称<small>留空时使用系统设备名称。</small></label>
                   <input id="deviceNameInput" maxlength="80" class="field-input" />
                 </div>
                 <label class="setting-toggle">
                   <span>中继数据<small>为同一共享的授权设备转发数据，切换后立即生效。</small></span>
-                  <input id="relayEnabled" class="switch" type="checkbox" role="switch" checked />
+                  <input id="relayEnabled" data-change-action="changeRelay" class="switch" type="checkbox" role="switch" checked />
                 </label>
                 <div class="setting-row setting-field">
                   <label for="relayLimit">中继带宽上限<small>单位为 KiB/s，0 表示不限速。</small></label>
@@ -433,7 +431,7 @@
               <div class="setting-row setting-reference">
                 <span>本机节点 ID</span>
                 <span id="localNodeId" class="font-mono select-all">—</span>
-                <button type="button" id="copyNodeId" class="settings-button" aria-label="复制本机节点 ID">复制</button>
+                <button type="button" id="copyNodeId" data-action="copyNodeId" class="settings-button" aria-label="复制本机节点 ID">复制</button>
               </div>
               <p class="settings-help">传输默认开启端到端加密。</p>
               <p id="androidSyncHint" hidden class="settings-help">锁屏后同步可能暂停。如需后台同步，请在手机的电池或应用启动设置中允许 RustSync 后台运行。若系统已关闭应用，重新打开后会在对端在线时继续同步。</p>
@@ -452,15 +450,15 @@
                 <i data-lucide="radio" class="w-4 h-4"></i><h2 id="networkSettingsHeading">网络监听</h2>
                 <span id="listenStatus" class="listen-status ml-auto" role="status">正在读取</span>
               </div>
-              <form id="listenSettingsForm" class="settings-card" aria-describedby="listenSettingsHint">
+              <form id="listenSettingsForm" data-submit-action="saveListener" class="settings-card" aria-describedby="listenSettingsHint">
                 <div class="setting-row setting-field">
                   <label for="configuredListenAddress">监听地址<small>0.0.0.0 表示监听所有 IPv4 接口。</small></label>
-                  <input id="configuredListenAddress" type="text" required spellcheck="false" autocapitalize="off" class="field-input font-mono" aria-describedby="activeListenAddress" />
+                  <input id="configuredListenAddress" data-input-action="listenAddress" type="text" required spellcheck="false" autocapitalize="off" class="field-input font-mono" aria-describedby="activeListenAddress" />
                   <small id="activeListenAddress" class="setting-note" hidden></small>
                 </div>
                 <div class="setting-row setting-field">
                   <label for="configuredListenPort">监听端口<small>填 0 由系统自动分配。</small></label>
-                  <input id="configuredListenPort" type="number" inputmode="numeric" required min="0" max="65535" step="1" class="field-input font-mono" aria-describedby="activeListenPort" />
+                  <input id="configuredListenPort" data-input-action="listenPort" type="number" inputmode="numeric" required min="0" max="65535" step="1" class="field-input font-mono" aria-describedby="activeListenPort" />
                   <small id="activeListenPort" class="setting-note" hidden></small>
                 </div>
                 <div class="setting-row">
@@ -514,7 +512,7 @@
               <div class="settings-card">
                 <label class="setting-toggle">
                     <span>主题<small>跟随系统时，外观随设备自动切换。</small></span>
-                    <select id="settingsTheme" class="field-input shrink-0" data-on-change="toggleTheme()">
+                    <select id="settingsTheme" class="field-input shrink-0" data-change-action="toggleTheme">
                       <option value="system">跟随系统</option><option value="light">亮色</option><option value="dark">暗色</option>
                     </select>
                   </label>
@@ -531,14 +529,14 @@
                   <div class="setting-row setting-reference">
                     <span>保存路径</span>
                     <span id="settingsRepoPath" class="font-mono select-all"></span>
-                    <button type="button" id="repoPathAction" class="settings-button">打开目录</button>
+                    <button type="button" id="repoPathAction" data-action="showRepoPath" class="settings-button">打开目录</button>
                   </div>
                   <details id="storageAdvanced" hidden>
                     <summary>高级存储设置</summary>
                     <div id="layoutPanel" hidden>
                       <div class="setting-row setting-field">
                         <label for="repoStorageKind">本机存储方式<small id="layoutHint">切换时需重建本机仓库，大型仓库可能需要数小时。</small></label>
-                        <select id="repoStorageKind" class="field-input">
+                        <select id="repoStorageKind" data-change-action="storageKind" class="field-input">
                           <option value="files">普通文件</option>
                           <option value="blocks">分块存储</option>
                         </select>
@@ -548,8 +546,8 @@
                           <strong id="layoutHeading" class="font-medium"></strong>
                           <p class="mt-1 leading-relaxed" id="layoutWarning"></p>
                           <div class="flex flex-wrap gap-2 mt-3">
-                            <button type="button" class="settings-button" id="layoutCancel">取消</button>
-                            <button type="button" class="settings-button settings-apply" id="layoutApply">确认重建</button>
+                            <button type="button" class="settings-button" id="layoutCancel" data-action="layoutCancel">取消</button>
+                            <button type="button" class="settings-button settings-apply" id="layoutApply" data-action="layoutApply">确认重建</button>
                           </div>
                         </div>
                       </div>
@@ -558,26 +556,26 @@
                   </details>
                   <div class="setting-row">
                     <span>仓库同步<small id="pauseHint"></small></span>
-                    <button id="pauseSync" type="button" class="settings-button shrink-0" data-on-click="toggleSyncPause()">暂停同步</button>
+                    <button id="pauseSync" type="button" class="settings-button shrink-0" data-action="toggleSyncPause">暂停同步</button>
                   </div>
                   <div class="setting-row setting-field">
                     <label id="repoSyncModeLabel" for="repoSyncMode">同步方式<small>全量同步会将普通文件夹里的删除同步到所有设备。按需下载时，文件管理器中的删除只影响本机。</small></label>
-                    <select id="repoSyncMode" class="field-input">
+                    <select id="repoSyncMode" data-change-action="changeSyncMode" class="field-input">
                       <option value="full">全量同步 · 离线可用</option>
                       <option value="selective">按需下载 · 节省本机空间</option>
                     </select>
                   </div>
                   <label class="setting-toggle">
                     <span>保留被远端删除的文件<small>全设备删除时也保留本机副本。使用分块存储时进入本机回收站，否则归档到 .RustSync/backup。关闭后不再生成新备份。</small></span>
-                    <input id="backupDeleted" class="switch" type="checkbox" role="switch" />
+                    <input id="backupDeleted" data-change-action="changeDeleteBackup" class="switch" type="checkbox" role="switch" />
                   </label>
                   <label id="autoReleaseRow" class="setting-toggle">
                     <span>自动释放闲置文件<small>首次开启默认 30 天。选择“始终保存在此设备”的文件不会被自动释放。</small></span>
-                    <input id="autoRelease" class="switch" type="checkbox" role="switch" />
+                    <input id="autoRelease" data-change-action="changeStorage" class="switch" type="checkbox" role="switch" />
                   </label>
                   <div id="idleDaysRow" class="setting-row" hidden>
                     <label for="idleDays">闲置期限</label>
-                    <div class="flex items-center gap-2"><input id="idleDays" type="number" min="1" max="3650" required class="field-input" style="width:6rem" /> 天</div>
+                    <div class="flex items-center gap-2"><input id="idleDays" data-change-action="changeStorage" type="number" min="1" max="3650" required class="field-input" style="width:6rem" /> 天</div>
                   </div>
                 </div>
                 <div id="explorerPanel" hidden>
@@ -590,7 +588,7 @@
                         <small id="explorerHint"></small>
                         <small>读取未下载的内容时，请保持 RustSync 运行。</small>
                       </div>
-                      <button class="settings-button shrink-0" type="button" id="explorerEnable" hidden>选择空目录</button>
+                      <button class="settings-button shrink-0" type="button" id="explorerEnable" data-action="explorerEnable" hidden>选择空目录</button>
                     </div>
                     <label class="setting-toggle" id="repoNavigationRow" hidden>
                       <span>在资源管理器导航栏中显示<small id="repoNavigationDetail">隐藏入口后仍可从原路径按需访问文件。</small></span>
@@ -602,10 +600,10 @@
                         <small id="explorerStatus" role="status"></small>
                       </div>
                       <div class="flex gap-2 shrink-0 flex-wrap">
-                        <button type="button" class="settings-button" id="explorerOpen">打开目录</button>
-                        <button type="button" class="settings-button" id="explorerRefresh">刷新</button>
-                        <button type="button" class="settings-button" id="explorerDisable" hidden>关闭独立目录</button>
-                        <button type="button" class="settings-button" id="explorerForget" hidden>仅解除本机配置</button>
+                        <button type="button" class="settings-button" id="explorerOpen" data-action="explorerOpen">打开目录</button>
+                        <button type="button" class="settings-button" id="explorerRefresh" data-action="explorerRefresh">刷新</button>
+                        <button type="button" class="settings-button" id="explorerDisable" data-action="explorerDisable" hidden>关闭独立目录</button>
+                        <button type="button" class="settings-button" id="explorerForget" data-action="explorerForget" hidden>仅解除本机配置</button>
                       </div>
                     </div>
                     <div class="setting-row" id="explorerCache" hidden>
@@ -614,13 +612,13 @@
                         <small>新版对端支持分段读取，断线后只补缺块。每个仓库最多保留 64 MiB 文件数据和 16 MiB 校验清单，旧版对端按整文件下载。</small>
                         <small>清理会移除续传数据，保留资源管理器中已经下载或固定的文件。</small>
                       </div>
-                      <button type="button" class="settings-button shrink-0" id="explorerClear">清理缓存</button>
+                      <button type="button" class="settings-button shrink-0" id="explorerClear" data-action="explorerClear">清理缓存</button>
                     </div>
                     <div class="setting-row" id="explorerConfirm" hidden>
                       <span id="explorerCloseHint">关闭后将移除仅在线占位文件，保留已完整下载的文件。原工作目录和其他设备不受影响。</span>
                       <span id="explorerForgetHint" hidden>仅解除本实例与旧目录的关联。不会注销旧同步根、修改导航栏入口或删除文件。原有系统注册可能仍然存在。</span>
                       <div class="flex gap-2 shrink-0">
-                        <button type="button" class="settings-button" id="explorerCancel">取消</button>
+                        <button type="button" class="settings-button" id="explorerCancel" data-action="explorerCancel">取消</button>
                         <button type="button" class="settings-button" id="explorerRemove">确认关闭</button>
                       </div>
                     </div>
@@ -713,26 +711,26 @@
               </section>
               <section id="repoHistory" aria-labelledby="blockHeading">
                 <div class="settings-heading"><i data-lucide="history" class="w-4 h-4"></i><h2 id="blockHeading">本机版本历史</h2>
-                  <button class="settings-button ml-auto" type="button" id="showHistory">查看版本</button>
+                  <button class="settings-button ml-auto" type="button" id="showHistory" data-action="showAllHistory">查看版本</button>
                 </div>
                 <div class="settings-card">
                   <div class="setting-row"><span>版本保存方式<small id="historyMethod"></small></span></div>
                   <div class="setting-row" id="historyRow" hidden>
                     <label for="historyLimit">每个文件保留的旧版本数（0 为仅当前版）</label>
-                    <input id="historyLimit" type="number" required min="0" max="1000" step="1" class="field-input" />
+                    <input id="historyLimit" data-change-action="changeStorage" type="number" required min="0" max="1000" step="1" class="field-input" />
                   </div>
                   <div class="setting-row" id="historyDaysRow" hidden>
                     <label for="historyDays">旧版本保留天数（0 为不限天数）<small>从被替换或删除时算起。数量或天数达到上限时清理。</small></label>
-                    <input id="historyDays" type="number" required min="0" max="3650" step="1" class="field-input" />
+                    <input id="historyDays" data-change-action="changeStorage" type="number" required min="0" max="3650" step="1" class="field-input" />
                   </div>
                   <div id="retentionConfirm" hidden>
                     <p class="settings-help" role="alert">缩短保留范围会永久清理本机超出限制的旧版本，不影响当前文件和其他设备。</p>
-                    <button type="button" class="settings-button" id="retentionCancel">取消</button>
-                    <button type="button" class="settings-button" id="retentionApply">确认保存并清理</button>
+                    <button type="button" class="settings-button" id="retentionCancel" data-action="retentionCancel">取消</button>
+                    <button type="button" class="settings-button" id="retentionApply" data-action="retentionApply">确认保存并清理</button>
                   </div>
                   <div class="setting-row">
                     <label for="verifyBlocks">本机版本完整性<small>校验当前版、历史版、快照和回收站，不修改文件。大型仓库可能需要较长时间。</small></label>
-                    <button type="button" class="settings-button" id="verifyBlocks">检查完整性</button>
+                    <button type="button" class="settings-button" id="verifyBlocks" data-action="verifyBlocks">检查完整性</button>
                   </div>
                   <div id="verifyPanel" hidden>
                     <p class="settings-help" role="status" id="verifyStatus"></p>
@@ -742,22 +740,22 @@
                     <span>本机快照与回收站<small>快照只保存本机目录中的普通文件，不含云端未下载内容和空目录。手动快照和回收站共用数据块，须手动清理。</small></span>
                   </div>
                   <div class="flex flex-wrap gap-2 px-4 py-2">
-                    <button type="button" class="settings-button" id="snapshotCreate">创建本机快照</button>
-                    <button type="button" class="settings-button" id="snapshotList">查看快照</button>
-                    <button type="button" class="settings-button" id="snapshotTrash">回收站</button>
+                    <button type="button" class="settings-button" id="snapshotCreate" data-action="snapshotCreate">创建本机快照</button>
+                    <button type="button" class="settings-button" id="snapshotList" data-action="snapshotList">查看快照</button>
+                    <button type="button" class="settings-button" id="snapshotTrash" data-action="snapshotTrash">回收站</button>
                   </div>
                   <div id="snapshotPanel" hidden>
                     <p class="settings-help" role="status" id="snapshotStatus"></p>
                     <p class="settings-help">恢复会在共享目录下新建 Recovered 文件夹，随后同步给其他设备。不会覆盖原文件。</p>
                     <div id="snapshotItems" style="max-height:18rem;overflow:auto"></div>
-                    <button type="button" class="settings-button" id="snapshotPrev" hidden>上一页</button>
-                    <button type="button" class="settings-button" id="snapshotNext" hidden>下一页</button>
+                    <button type="button" class="settings-button" id="snapshotPrev" data-action="snapshotPrev" hidden>上一页</button>
+                    <button type="button" class="settings-button" id="snapshotNext" data-action="snapshotNext" hidden>下一页</button>
                   </div>
                   <div id="historyPanel" hidden>
                     <p class="settings-help" id="historyStats" role="status"></p>
                     <div id="historyItems" style="max-height:18rem;overflow:auto"></div>
-                    <button type="button" class="settings-button" id="historyPrev" hidden>上一页</button>
-                    <button type="button" class="settings-button" id="historyNext" hidden>下一页</button>
+                    <button type="button" class="settings-button" id="historyPrev" data-action="historyPrev" hidden>上一页</button>
+                    <button type="button" class="settings-button" id="historyNext" data-action="historyNext" hidden>下一页</button>
                   </div>
                 </div>
               </section>
@@ -765,7 +763,7 @@
               <section id="repoIndex" aria-labelledby="indexSettingsHeading">
                 <div class="settings-heading">
                   <i data-lucide="database" class="w-4 h-4"></i><h2 id="indexSettingsHeading">本地索引</h2>
-                  <button type="button" id="refreshIndex" class="settings-button ml-auto" title="只更新索引，不下载文件正文">更新索引</button>
+                  <button type="button" id="refreshIndex" data-action="refreshIndex" class="settings-button ml-auto" title="只更新索引，不下载文件正文">更新索引</button>
                 </div>
                 <div class="settings-card">
                   <div class="index-summary">
@@ -779,11 +777,11 @@
                   <div id="indexProgress" class="index-summary" hidden></div>
                   <label class="setting-toggle">
                     <span>离线缩略图 <span class="setting-note" id="indexThumbSizeText">—</span><small>无需下载原图即可预览。关闭后清除本机的缩略图缓存。</small></span>
-                    <input id="storeThumbnails" class="switch" type="checkbox" role="switch" />
+                    <input id="storeThumbnails" data-change-action="changeStorage" class="switch" type="checkbox" role="switch" />
                   </label>
                   <div class="setting-row setting-field">
                     <label for="indexQuality">缩略图质量<small class="block mt-1 text-slate-500 dark:text-slate-400">适用于本机生成和请求按需生成的缩略图。对端已有的缩略图保留原质量。</small></label>
-                    <select id="indexQuality" class="field-input">
+                    <select id="indexQuality" data-change-action="changeStorage" class="field-input">
                       <option value="compact">省空间 · 128 px</option>
                       <option value="standard">标准 · 256 px</option>
                       <option value="high">高清 · 512 px</option>
@@ -791,11 +789,11 @@
                   </div>
                   <label class="setting-toggle">
                     <span>图片尺寸<small>在文件属性中查看宽度和高度。关闭后清除本机的尺寸记录。</small></span>
-                    <input id="storeMetadata" class="switch" type="checkbox" role="switch" />
+                    <input id="storeMetadata" data-change-action="changeStorage" class="switch" type="checkbox" role="switch" />
                   </label>
                   <label class="setting-toggle">
                     <span>为其他设备按需生成索引<small>本机没有现成索引时，允许为已授权设备读取原图并生成缩略图或尺寸。关闭后仍可提供已有索引。</small></span>
-                    <input id="generateForPeers" class="switch" type="checkbox" role="switch" />
+                    <input id="generateForPeers" data-change-action="changeStorage" class="switch" type="checkbox" role="switch" />
                   </label>
                 </div>
                 <p class="settings-help">图片索引优先从在线设备获取，无需下载原图。若仍有缺项，请在有原图的设备上开启“为其他设备按需生成索引”，再点“更新索引”。过大或损坏的图片可能无法生成缩略图。</p>
@@ -808,14 +806,14 @@
                   <div class="setting-row setting-reference">
                     <span>仓库 ID</span>
                     <span id="settingsPeerAddress" class="font-mono select-all">—</span>
-                    <button type="button" id="copyRepoId" class="settings-button" aria-label="复制仓库 ID">复制</button>
+                    <button type="button" id="copyRepoId" data-action="copyRepoId" class="settings-button" aria-label="复制仓库 ID">复制</button>
                   </div>
                 </div>
                 <div class="mt-3 flex flex-wrap justify-end gap-2">
-                  <button id="forceSyncNow" type="button" data-on-click="forceSync()" class="settings-button">立即同步</button>
-                  <button type="button" data-on-click="openShareDialog()" class="settings-button">分享</button>
-                  <button id="stopActivePeer" type="button" class="settings-button">停止本机同步</button>
-                  <button id="deleteRepository" type="button" class="settings-button text-rose-700 dark:text-rose-300">删除本机仓库</button>
+                  <button id="forceSyncNow" type="button" data-action="forceSync" class="settings-button">立即同步</button>
+                  <button type="button" data-action="openShareDialog" class="settings-button">分享</button>
+                  <button id="stopActivePeer" data-action="stopActivePeer" type="button" class="settings-button">停止本机同步</button>
+                  <button id="deleteRepository" data-action="deleteRepository" type="button" class="settings-button text-rose-700 dark:text-rose-300">删除本机仓库</button>
                 </div>
               </section>
             </div>
@@ -860,7 +858,7 @@
   </dialog>
 
   <!-- 右键上下文菜单 -->
-  <button id="menuShade" hidden aria-label="关闭操作菜单" data-on-click="closeContextMenu()"></button>
+  <button id="menuShade" hidden aria-label="关闭操作菜单" data-action="closeContextMenu"></button>
   <div id="contextMenu" class="hidden fixed z-50 w-52 bg-white dark:bg-slate-900 rounded-xl shadow-xl border border-slate-200 dark:border-slate-800 py-1.5 text-xs"></div>
 
   <!-- 打开共享弹窗 -->
@@ -868,30 +866,30 @@
     <div class="join-panel w-full overflow-y-auto bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
       <div class="flex items-center justify-between">
         <span id="receiveTitle" class="text-base font-semibold">打开已有的同步文件夹</span>
-        <button aria-label="关闭" data-on-click="closeIpConnectModal()" class="text-slate-400 hover:text-slate-600"><i data-lucide="x" class="w-4 h-4"></i></button>
+        <button aria-label="关闭" data-action="closeIpConnectModal" class="text-slate-400 hover:text-slate-600"><i data-lucide="x" class="w-4 h-4"></i></button>
       </div>
       <div id="networkWarning" class="layout-caution" role="status" hidden>
         本地网络受限。请允许“附近的设备”或“本地网络”，再返回继续加入。
-        <button type="button" id="joinNetworkSettings" class="settings-button">前往设置</button>
+        <button type="button" id="joinNetworkSettings" data-action="manageNetwork" class="settings-button">前往设置</button>
       </div>
       <div class="flex items-center justify-between">
         <label for="ipAddressInput" class="text-xs font-medium">共享码</label>
-        <button id="scanInvitation" type="button" class="settings-button settings-apply" hidden><i data-lucide="scan-line" class="inline w-4 h-4"></i> 扫码</button>
+        <button id="scanInvitation" data-action="scanInvitation" type="button" class="settings-button settings-apply" hidden><i data-lucide="scan-line" class="inline w-4 h-4"></i> 扫码</button>
       </div>
-      <textarea id="ipAddressInput" rows="2" autocomplete="off" spellcheck="false" placeholder="粘贴 RS4- 开头的共享码" class="w-full text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 outline-none focus:border-rust-500"></textarea>
+      <textarea id="ipAddressInput" data-input-action="readInvitationMode" rows="2" autocomplete="off" spellcheck="false" placeholder="粘贴 RS4- 开头的共享码" class="w-full text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 outline-none focus:border-rust-500"></textarea>
       <p class="invitation-help text-xs leading-relaxed text-slate-500 dark:text-slate-400">请在另一台设备的“分享”窗口生成共享码。临时码需在 15 分钟内完成授权。</p>
       <p id="invitationInfo" role="status" hidden></p>
       <div id="receiveOptions" class="space-y-3 text-xs" hidden>
         <p class="text-xs">建议选择空文件夹。已有文件也可能同步到其他设备。</p>
         <label for="receivePath" class="block text-xs">存放位置</label>
         <div class="flex gap-2">
-          <input id="receivePath" type="text" required placeholder="选择本地文件夹" class="field-input min-w-0" />
-          <button id="receiveBrowse" type="button" class="settings-button shrink-0">浏览…</button>
+          <input id="receivePath" data-input-action="setupPath" data-scope="receive" type="text" required placeholder="选择本地文件夹" class="field-input min-w-0" />
+          <button id="receiveBrowse" data-action="chooseReceivePath" type="button" class="settings-button shrink-0">浏览…</button>
         </div>
         <p id="receiveLocation" hidden class="text-xs text-slate-500 dark:text-slate-400 break-all"></p>
         <div class="space-y-1">
           <label for="receiveMode" class="block text-xs">同步方式</label>
-          <select id="receiveMode" class="field-input">
+          <select id="receiveMode" data-change-action="setupMode" data-scope="receive" class="field-input">
             <option value="full">全量同步 · 离线可用</option>
             <option value="selective">按需下载 · 节省本机空间</option>
           </select>
@@ -900,7 +898,7 @@
         <details class="storage-choice space-y-2" id="receiveStorageRow" hidden>
           <summary>高级设置 · <span id="receiveStorageLabel">普通文件</span></summary>
           <label for="receiveStorage" class="block text-xs">本机存储类型</label>
-          <select class="field-input" id="receiveStorage">
+          <select class="field-input" id="receiveStorage" data-change-action="setupStorage" data-scope="receive">
             <option value="files">普通文件（推荐）</option>
             <option value="blocks">分块存储 · 去重与差异历史</option>
           </select>
@@ -912,8 +910,8 @@
         </details>
       </div>
       <div class="join-actions flex justify-end gap-2">
-        <button data-on-click="closeIpConnectModal()" class="px-3 py-1.5 rounded-lg text-xs text-slate-500">取消</button>
-        <button id="connectSubmit" disabled data-on-click="submitIpConnect()" class="px-4 py-1.5 rounded-lg text-xs font-medium bg-rust-500 text-white disabled:opacity-50">确认加入</button>
+        <button data-action="closeIpConnectModal" class="px-3 py-1.5 rounded-lg text-xs text-slate-500">取消</button>
+        <button id="connectSubmit" disabled data-action="submitIpConnect" class="px-4 py-1.5 rounded-lg text-xs font-medium bg-rust-500 text-white disabled:opacity-50">确认加入</button>
       </div>
     </div>
   </dialog>
@@ -926,9 +924,9 @@
     <div class="coverage-heading">
       <div><h2 id="coverageTitle">文件分布</h2><p id="coverageScope"></p></div>
       <div class="coverage-tools">
-        <button data-on-click="openCoverage(false)" id="scopeRepo">当前仓库</button>
-        <button data-on-click="openCoverage(true)" id="scopeAll">全部仓库</button>
-        <button data-on-click="refreshCoverage()">刷新</button>
+        <button data-action="openCoverage" data-all="false" id="scopeRepo">当前仓库</button>
+        <button data-action="openCoverage" data-all="true" id="scopeAll">全部仓库</button>
+        <button data-action="refreshCoverage">刷新</button>
         <form method="dialog"><button aria-label="关闭文件分布">关闭</button></form>
       </div>
     </div>
@@ -953,19 +951,19 @@
     </form>
   </dialog>
   <dialog id="share-setup" class="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 p-5 shadow-xl backdrop:bg-slate-950/60" aria-labelledby="share-setup-title">
-    <form id="share-setup-form" class="space-y-4 text-xs">
+    <form id="share-setup-form" data-submit-action="submitShare" class="space-y-4 text-xs">
       <h2 id="share-setup-title" class="text-base font-semibold">同步我的文件夹</h2>
       <div class="space-y-1.5">
         <label for="newRepoPathInput" class="block text-slate-600 dark:text-slate-300">本地文件夹</label>
         <div class="flex gap-2">
-          <input id="newRepoPathInput" type="text" required placeholder="选择文件夹或输入完整路径" class="min-w-0 flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono" />
-          <button id="share-browse" type="button" class="settings-button shrink-0">浏览…</button>
+          <input id="newRepoPathInput" data-input-action="setupPath" data-scope="create" type="text" required placeholder="选择文件夹或输入完整路径" class="min-w-0 flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono" />
+          <button id="share-browse" data-action="chooseSharePath" type="button" class="settings-button shrink-0">浏览…</button>
         </div>
         <p id="shareLocation" hidden class="text-xs text-slate-500 dark:text-slate-400 break-all"></p>
       </div>
       <div class="space-y-1">
         <label for="createMode" class="block">同步方式</label>
-        <select id="createMode" class="field-input">
+        <select id="createMode" data-change-action="setupMode" data-scope="create" class="field-input">
           <option value="full">全量同步 · 离线可用（推荐）</option>
           <option value="selective">按需下载 · 节省本机空间</option>
         </select>
@@ -974,7 +972,7 @@
       <details class="storage-choice space-y-2" id="createStorageRow" hidden>
         <summary>高级设置 · <span id="createStorageLabel">普通文件</span></summary>
         <label for="createStorage" class="block text-xs">本机存储类型</label>
-        <select class="field-input" id="createStorage">
+        <select class="field-input" id="createStorage" data-change-action="setupStorage" data-scope="create">
           <option value="files">普通文件（推荐）</option>
           <option value="blocks">分块存储 · 去重与差异历史</option>
         </select>
@@ -985,7 +983,7 @@
         </div>
       </details>
       <div class="flex justify-end gap-2">
-        <button id="share-back" type="button" class="settings-button">取消</button>
+        <button id="share-back" data-action="cancelShare" type="button" class="settings-button">取消</button>
         <button id="share-start" type="submit" class="px-4 py-1.5 rounded-lg bg-rust-500 hover:bg-rust-600 text-white disabled:opacity-50">创建共享</button>
       </div>
     </form>
@@ -993,12 +991,12 @@
   <dialog id="importDialog" class="disk-dialog" aria-labelledby="importTitle">
     <div class="space-y-4 text-xs">
       <h2 id="importTitle" class="text-sm font-semibold">添加文件</h2>
-      <label class="block">同步文件夹<select class="field-input w-full" id="importRepo"></select></label>
+      <label class="block">同步文件夹<select class="field-input w-full" id="importRepo" data-change-action="importDirectories"></select></label>
       <label class="block">保存到<select class="field-input w-full" id="importDir"></select></label>
       <p class="settings-help" id="importHint" role="status"></p>
       <div class="flex justify-end gap-2">
-        <button type="button" class="settings-button" id="importCancel">取消</button>
-        <button type="button" class="settings-button" id="importConfirm">选择文件</button>
+        <button type="button" class="settings-button" id="importCancel" data-action="importCancel">取消</button>
+        <button type="button" class="settings-button" id="importConfirm" data-action="confirmImport">选择文件</button>
       </div>
     </div>
   </dialog>
@@ -1053,31 +1051,31 @@
       <p class="text-amber-700 dark:text-amber-400">如果只想清空本机缓存，请先恢复显示，再在资源管理器右键选择“释放空间”。</p>
       <p id="viewDeleteStatus" role="status" hidden>正在核对文件并备份，请勿编辑这些路径…</p>
       <div class="flex gap-2 justify-end flex-wrap">
-        <button id="viewLater" type="button" class="settings-button" autofocus>稍后处理</button>
-        <button id="viewRestore" type="button" class="settings-button">恢复显示</button>
-        <button id="viewDelete" type="button" class="rounded-lg px-3 py-1.5 text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50">在所有设备中删除</button>
+        <button id="viewLater" data-action="viewLater" type="button" class="settings-button" autofocus>稍后处理</button>
+        <button id="viewRestore" data-action="viewRestore" type="button" class="settings-button">恢复显示</button>
+        <button id="viewDelete" data-action="viewDelete" type="button" class="rounded-lg px-3 py-1.5 text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50">在所有设备中删除</button>
       </div>
     </div>
   </dialog>
 
   <dialog id="deleteEverywhere" aria-labelledby="deleteTitle" class="w-full max-w-md rounded-xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 p-5 shadow-xl backdrop:bg-slate-950/60">
-    <form id="deleteForm" class="space-y-4">
+    <form id="deleteForm" data-submit-action="submitDelete" class="space-y-4">
       <h2 id="deleteTitle" class="text-sm font-semibold">在所有设备中删除？</h2>
       <p id="deleteTarget" class="text-sm break-all"></p>
       <p class="text-xs leading-relaxed">此操作会从共享目录移除所选文件、文件夹及其全部内容。离线设备下次同步时执行删除。各设备按自己的设置保留备份，已关闭备份的设备将直接删除文件。</p>
       <p id="deleteBackup" class="text-xs text-amber-600 dark:text-amber-400"></p>
       <div class="flex justify-end gap-2">
-        <button type="button" id="deleteCancel" class="settings-button" autofocus>取消</button>
+        <button type="button" id="deleteCancel" data-action="deleteCancel" class="settings-button" autofocus>取消</button>
         <button type="submit" id="deleteConfirm" class="rounded-lg bg-rose-600 px-3 py-1.5 text-xs text-white hover:bg-rose-700 disabled:opacity-50">在所有设备中删除</button>
       </div>
     </form>
   </dialog>
   <dialog id="rename-entry" class="w-full max-w-sm rounded-xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 p-5 shadow-xl backdrop:bg-slate-950/60">
-    <form id="renameForm" class="space-y-4">
+    <form id="renameForm" data-submit-action="submitRename" class="space-y-4">
       <label for="renameInput" class="block text-sm font-semibold">重命名</label>
       <input id="renameInput" class="field-input" required maxlength="255" />
       <div class="flex justify-end gap-2">
-        <button id="renameCancel" type="button" class="settings-button">取消</button>
+        <button id="renameCancel" data-action="renameCancel" type="button" class="settings-button">取消</button>
         <button type="submit" class="settings-button">保存</button>
       </div>
     </form>

@@ -1,6 +1,9 @@
-// ==========================================
-    // 原版 Web 界面的交互和渲染
-    // ==========================================
+import { createCoverage } from './coverage.js';
+import { createPreviews } from './previews.mjs';
+
+export function createLayout(host) {
+    const {byId, invoke, renderSyncHome, renderTransferBar, startDownload, openLocalFile,
+      freeLocalSpace, setAlwaysOffline, clearServiceSettings, releaseComparison} = host;
     const DEVICE_COLORS = {
       '本机': 'bg-rust-500',
       'NAS-Linux': 'bg-emerald-500',
@@ -44,6 +47,13 @@
       id: '', name: '同步文件夹', backend: 'local', blockStorage: false, localPath: '',
       encrypted: true, repoPassword: '', devices: [], files: []
     };
+
+    const {renderInspector, observeCardThumbnails, stopFilePreview, clearPreviews, cardBlob} =
+      createPreviews({state, byId, invoke, findItemAcrossRepos, cardVersion, drawInspector});
+    const coverage = createCoverage({state, getActiveRepo, deviceInRepo, deviceLabel, connectionLabel,
+      formatBytes, escapeText, findItemAcrossRepos, collectAllFiles, setHome, selectRepo, resetAllFilters,
+      renderFileTable, renderInspector});
+    const {copyLabels, copyStatus, summarizeCopies, coverageMessage, coverageStrip, closeCoverageFiles} = coverage;
 
     function getActiveRepo() {
       return state.repos.find(r => r.id === state.activeRepoId) || state.repos[0] || emptyRepo;
@@ -282,6 +292,10 @@
       lucide.createIcons();
     }
 
+    document.addEventListener('rustsync-back', event => {
+      if (androidBack()) event.preventDefault();
+    });
+
     // Consume one navigation layer per system back gesture.
     function androidBack() {
       const dialog = document.activeElement?.closest('dialog[open]') ||
@@ -372,10 +386,10 @@
         return `
           <div class="rounded-xl ${isActive ? 'bg-white dark:bg-slate-800/90 shadow-2xs' : 'hover:bg-white/60 dark:hover:bg-slate-800/40'} transition-colors">
             <div class="px-2.5 py-1.5 flex items-center gap-1.5">
-              <button type="button" data-on-click="toggleRepoDevices('${repo.id}', event)" aria-expanded="${repo.expandedInSidebar}" aria-label="设备列表" class="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-700 text-slate-400">
+              <button type="button" data-action="toggleRepoDevices" data-id="${repo.id}" aria-expanded="${repo.expandedInSidebar}" aria-label="设备列表" class="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-700 text-slate-400">
                 <i data-lucide="${repo.expandedInSidebar ? 'chevron-down' : 'chevron-right'}" class="w-3 h-3"></i>
               </button>
-              <button type="button" data-on-click="browseRepo('${repo.id}')" class="flex flex-1 items-center gap-1.5 min-w-0 text-left py-0.5">
+              <button type="button" data-action="browseRepo" data-id="${repo.id}" class="flex flex-1 items-center gap-1.5 min-w-0 text-left py-0.5">
                 <i data-lucide="folder-sync" class="w-3.5 h-3.5 ${isActive ? 'text-rust-500' : 'text-slate-400'} shrink-0"></i>
                 <span class="text-xs font-medium truncate" title="${escapeText(repo.name)}">${escapeText(repo.name)}</span>
               </button>
@@ -389,26 +403,26 @@
                 </summary>
                 <div class="absolute right-0 top-full z-20 mt-1 w-32 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1 shadow-lg">
                   ${repo.pending ? `
-                  <button type="button" data-on-click="removePending('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <button type="button" data-action="removePending" data-id="${repo.id}" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="x" class="w-3.5 h-3.5"></i>移除等待项
                   </button>` : `
-                  <button type="button" data-on-click="openShareDialog('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <button type="button" data-action="openShareDialog" data-id="${repo.id}" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="share-2" class="w-3.5 h-3.5"></i>分享
                   </button>
-                  <button type="button" data-on-click="setRepoAvailability('${repo.id}', 'pinned')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <button type="button" data-action="setRepoAvailability" data-id="${repo.id}" data-policy="pinned" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="pin" class="w-3.5 h-3.5"></i>始终保存在此设备
                   </button>
-                  ${repo.syncMode === 'full' ? '' : `<button type="button" data-on-click="setRepoAvailability('${repo.id}', 'online')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                  ${repo.syncMode === 'full' ? '' : `<button type="button" data-action="setRepoAvailability" data-id="${repo.id}" data-policy="online" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>节省本机空间
                   </button>`}`}
-                  <button type="button" data-on-click="toggleSyncPause('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <button type="button" data-action="toggleSyncPause" data-id="${repo.id}" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="${repo.paused ? 'play' : 'pause'}" class="w-3.5 h-3.5"></i>${repo.paused ? '恢复同步' : '暂停同步'}
                   </button>
                   ${repo.pending ? '' : `
-                  <button type="button" ${repo.paused ? 'disabled' : ''} data-on-click="forceSync('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <button type="button" ${repo.paused ? 'disabled' : ''} data-action="forceSync" data-id="${repo.id}" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>立即同步
                   </button>
-                  <button type="button" data-on-click="openRepoSettings('${repo.id}')" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <button type="button" data-action="openRepoSettings" data-id="${repo.id}" class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                     <i data-lucide="settings" class="w-3.5 h-3.5"></i>文件夹设置
                   </button>`}
                 </div>
@@ -430,8 +444,8 @@
       document.body.classList.toggle('sync-home', home);
       document.getElementById('syncNav').setAttribute('aria-current', home ? 'page' : 'false');
       if (home) {
-        window.renderSyncHome?.();
-        window.stopFilePreview?.();
+        renderSyncHome();
+        stopFilePreview();
       }
     }
 
@@ -460,7 +474,7 @@
 
     function selectRepo(repoId) {
       state.activeRepoId = repoId;
-      window.refreshPluginLinks?.();
+      host.plugins.links();
       state.cardDirectory = '';
       state.selectedIds.clear();
       state.deviceFilter = 'all';
@@ -578,10 +592,10 @@
       if (nav.hidden) return;
       const crumbs = [{ id: '', name: repo.name }, ...trail];
       nav.innerHTML = `<button type="button" title="返回上级目录" aria-label="返回上级目录"
-        data-on-click="openCardDirectory('${crumbs.at(-2).id}')"><i data-lucide="arrow-up"></i></button>
+        data-action="openCardDirectory" data-id="${crumbs.at(-2).id}"><i data-lucide="arrow-up"></i></button>
         <div>${crumbs.map((entry, i) => i === crumbs.length - 1
           ? `<span aria-current="page" title="${escapeText(entry.name)}">${escapeText(entry.name)}</span>`
-          : `<button type="button" data-on-click="openCardDirectory('${entry.id}')" title="${escapeText(entry.name)}">${escapeText(entry.name)}</button><i data-lucide="chevron-right"></i>`
+          : `<button type="button" data-action="openCardDirectory" data-id="${entry.id}" title="${escapeText(entry.name)}">${escapeText(entry.name)}</button><i data-lucide="chevron-right"></i>`
         ).join('')}</div>`;
       const path = nav.querySelector('div');
       if (path) path.scrollLeft = path.scrollWidth;
@@ -604,7 +618,7 @@
     function touchMenu(item, repo) {
       if (!state.android) return '';
       return `<button type="button" class="entry-more" aria-label="更多操作 · ${escapeText(item.name)}"
-        data-on-click="openContextMenu('${item.id}', '${repo.id}', event)">
+        data-action="openContextMenu" data-id="${item.id}" data-repo-id="${repo.id}">
         <i data-lucide="ellipsis" aria-hidden="true"></i></button>`;
     }
 
@@ -619,7 +633,7 @@
         const badge = item.contentPreview === 'video'
           ? '<span class="absolute bottom-1 left-1 rounded bg-slate-950/75 p-1 text-white"><i data-lucide="film" class="w-3 h-3" aria-label="视频"></i></span>' : '';
         const toggle = folder ? `<button type="button" class="file-card-toggle" title="进入文件夹" aria-label="进入文件夹"
-          data-on-click="openCardDirectory('${item.id}', event)">
+          data-action="openCardDirectory" data-id="${item.id}">
           <i data-lucide="arrow-right" aria-hidden="true"></i>
         </button>` : '';
         const download = state.activeDownloads[item.id];
@@ -634,9 +648,9 @@
         const parent = item.path.includes('/') ? item.path.slice(0, item.path.lastIndexOf('/')) : '';
         const location = [item._repo?.name, item._repo || parent !== state.cardDirectory ? parent : ''].filter(Boolean).join(' / ');
         return `<article class="file-card ${rowColor(item.id)}" data-entry-id="${item.id}" tabindex="0"
-          data-on-click="handleRowClick('${item.id}', '${home.id}', event)"
-          data-on-dblclick="handleRowDblClick('${item.id}', '${home.id}', event)"
-          data-on-contextmenu="openContextMenu('${item.id}', '${home.id}', event)">
+          data-action="handleRowClick" data-repo-id="${home.id}"
+          data-dblclick-action="handleRowDblClick"
+          data-contextmenu-action="openContextMenu">
           <div class="file-card-image ${folder ? 'file-card-folder' : ''}"><i data-lucide="${icon}" aria-hidden="true"></i>${thumb}${badge}${toggle}</div>
           <div class="file-card-text">
             <div class="file-card-name" title="${escapeText(item.name)}">${escapeText(item.name)}</div>
@@ -685,23 +699,23 @@
       if (busy) {
         const action = folder ? 'stopFolderDownloads' : 'cancelDownload';
         const label = folder ? '停止文件夹下载' : '停止下载';
-        return `<button type="button" data-on-click="${action}('${item.id}', event)" class="col-span-3 inline-flex items-center justify-center gap-1 rounded-md text-[11px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white transition-colors" title="${label}" aria-label="${label}">
+        return `<button type="button" data-action="${action}" data-id="${item.id}" class="col-span-3 inline-flex items-center justify-center gap-1 rounded-md text-[11px] font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white transition-colors" title="${label}" aria-label="${label}">
           <i data-lucide="square" class="w-3 h-3 fill-current"></i><span>停止下载</span>
         </button>`;
       }
       const buttons = [];
       if (!fullyLocal(item)) {
         const label = folder ? '下载文件夹' : copyStatus(item, repo) === 'waiting' ? '持有设备上线后自动下载' : '下载到本地';
-        buttons.push(`<button type="button" data-on-click="startDownload('${item.id}', event)" class="col-start-1 rounded-md text-sky-500 hover:bg-sky-500/10" title="${label}" aria-label="${label}">
+        buttons.push(`<button type="button" data-action="startDownload" data-id="${item.id}" class="col-start-1 rounded-md text-sky-500 hover:bg-sky-500/10" title="${label}" aria-label="${label}">
           <i data-lucide="download" class="w-3.5 h-3.5"></i>
         </button>`);
       }
-      buttons.push(`<button type="button" data-on-click="toggleAlwaysOffline('${item.id}', event)" class="pin-action" aria-pressed="${Boolean(item.alwaysOffline)}" aria-label="始终保存在此设备" title="${pinActionLabel(item)}">
+      buttons.push(`<button type="button" data-action="toggleAlwaysOffline" data-id="${item.id}" class="pin-action" aria-pressed="${Boolean(item.alwaysOffline)}" aria-label="始终保存在此设备" title="${pinActionLabel(item)}">
         <i data-lucide="pin" class="w-3.5 h-3.5" aria-hidden="true"></i>
       </button>`);
       if (repo.syncMode !== 'full' && !item.alwaysOffline && (folder ? item.localCount > 0 : fullyLocal(item))) {
         const label = '节省本机空间';
-        buttons.push(`<button type="button" data-on-click="freeLocalSpace('${item.id}', event)" class="col-start-3 rounded-md text-slate-400 hover:text-sky-500 hover:bg-slate-100 dark:hover:bg-slate-800" title="${label}" aria-label="${label}">
+        buttons.push(`<button type="button" data-action="freeLocalSpace" data-id="${item.id}" class="col-start-3 rounded-md text-slate-400 hover:text-sky-500 hover:bg-slate-100 dark:hover:bg-slate-800" title="${label}" aria-label="${label}">
           <i data-lucide="cloud-off" class="w-3.5 h-3.5"></i>
         </button>`);
       }
@@ -729,7 +743,7 @@
       if (rows.length === 0) {
         tbody.innerHTML = '';
         cards.replaceChildren();
-        window.observeCardThumbnails?.(cards);
+        observeCardThumbnails(cards);
         document.getElementById('emptyStateMessage').textContent = repo.pending
           ? (repo.paused ? '已暂停连接，恢复后将继续等待设备上线。' : repo.joinError || '正在等待仓库设备上线，连接后将自动同步文件列表。')
           : repo.id ? '未找到匹配的文件或目录' : '尚未添加同步文件夹';
@@ -744,13 +758,13 @@
 
       if (!list) {
         tbody.replaceChildren();
-        if (renderFileCards(cards, rows, repo)) window.observeCardThumbnails?.(cards);
+        if (renderFileCards(cards, rows, repo)) observeCardThumbnails(cards);
         lucide.createIcons();
         return;
       }
       if (cards.childElementCount) {
         cards.replaceChildren();
-        window.observeCardThumbnails?.(cards);
+        observeCardThumbnails(cards);
       }
 
       const busyFolders = new Set();
@@ -810,16 +824,16 @@
         return `
           <tr
             data-entry-id="${item.id}"
-            data-on-click="handleRowClick('${item.id}', '${targetRepo.id}', event)"
-            data-on-dblclick="handleRowDblClick('${item.id}', '${targetRepo.id}', event)"
-            data-on-contextmenu="openContextMenu('${item.id}', '${targetRepo.id}', event)"
+            data-action="handleRowClick" data-repo-id="${targetRepo.id}"
+            data-dblclick-action="handleRowDblClick"
+            data-contextmenu-action="openContextMenu"
             class="group cursor-pointer transition-colors ${rowBg} ${isCloud && !unavailable ? 'opacity-80 hover:opacity-100' : ''}"
           >
             <td class="relative pl-3 pr-1.5">
               ${indentPx ? `<span class="tree-guides" aria-hidden="true" style="width: ${indentPx}px"></span>` : ''}
               <div class="entry-line" style="--indent: ${indentPx}px">
                 ${item.type === 'folder' ? `
-                  <button data-on-click="toggleFolderExpand('${item.id}', '${targetRepo.id}', event)" class="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-400 shrink-0">
+                  <button data-action="toggleFolderExpand" data-id="${item.id}" data-repo-id="${targetRepo.id}" class="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-400 shrink-0">
                     <i data-lucide="${item.expanded ? 'chevron-down' : 'chevron-right'}" class="w-3.5 h-3.5"></i>
                   </button>
                 ` : '<span class="w-[18px] shrink-0"></span>'}
@@ -839,7 +853,7 @@
             </td>
             <td class="text-right text-[11px] font-mono ${replicaCount < 2 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'}"
                 title="${folder ? '持有全部子文件的设备数量' : '持有此文件的设备数量'}">${folder && !item.filesCount ? '—' : replicaCount}</td>
-            <td class="pl-2 pr-2" data-on-click="event.stopPropagation()">
+            <td class="pl-2 pr-2" data-stop-click>
               <div class="entry-actions">
                 ${quickBtns}
               </div>
@@ -1041,7 +1055,7 @@
           <span class="text-xs text-slate-500">本机存储</span>
           <div class="grid gap-1 mt-2 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
             ${options.map(([value, label, tooltip]) => `<button type="button" aria-pressed="${selected === value}"
-              title="${tooltip}" data-on-click="setEntryAvailability('${item.id}', '${value}')"
+              title="${tooltip}" data-action="setEntryAvailability" data-id="${item.id}" data-policy="${value}"
               class="px-2 py-1 rounded-md text-[11px] whitespace-nowrap ${selected === value ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400' : 'text-slate-500 dark:text-slate-400'}">${label}</button>`).join('')}
           </div>
           <p class="mt-2 text-[11px] text-slate-500">节省空间只移除本机副本，再次下载需要持有文件的设备在线。</p>
@@ -1049,7 +1063,7 @@
       </div>`;
     }
 
-    function renderInspector() {
+    function drawInspector() {
       const container = document.getElementById('inspectorContent');
       if (!container) return;
 
@@ -1138,7 +1152,7 @@
       if (dl && downloadPhaseLabel(dl)) {
         activeDlSection = `<div class="rounded-xl bg-sky-500/5 border border-sky-500/20 p-3 text-xs space-y-2">
           <p>${dl.phase === 'waiting' ? '持有设备上线后将自动开始下载' : downloadPhaseLabel(dl)}</p>
-          <button type="button" class="text-rose-500" data-on-click="cancelDownload('${item.id}', event)">停止下载</button>
+          <button type="button" class="text-rose-500" data-action="cancelDownload" data-id="${item.id}">停止下载</button>
         </div>`;
       } else if (dl) {
         const dlSpeed = dl.speed ?? 0;
@@ -1170,7 +1184,7 @@
               `).join('')}
             </div>
             <button
-              data-on-click="cancelDownload('${item.id}', event)"
+              data-action="cancelDownload" data-id="${item.id}"
               class="w-full py-1.5 px-3 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 bg-rose-500/10 hover:bg-rose-500 text-rose-600 dark:text-rose-400 hover:text-white transition-colors"
             >
               <i data-lucide="square" class="w-3 h-3 fill-current"></i>
@@ -1212,8 +1226,8 @@
           </div>
 
           ${item.type === 'file' ? `<div class="flex flex-wrap gap-2">
-            <button class="settings-button" data-on-click="openFileHistory('${item.id}')">版本历史</button>
-            <button class="settings-button" data-on-click="openFileHistory('${item.id}', true)">与上一版比较</button>
+            <button class="settings-button" data-action="openFileHistory" data-id="${item.id}">版本历史</button>
+            <button class="settings-button" data-action="openFileHistory" data-id="${item.id}" data-compare>与上一版比较</button>
           </div>` : ''}
 
           ${activeDlSection}
@@ -1261,33 +1275,32 @@
       const menu = document.getElementById('contextMenu');
       const folderBusy = state.android && item.children &&
         collectAllFiles(item.children).some(child => state.activeDownloads[child.id]);
-      const action = (label, icon, expression) => `<button type="button" data-on-click="${expression}; closeContextMenu()"
-        class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2">
-        <i data-lucide="${icon}" class="w-3.5 h-3.5"></i>${label}</button>`;
+      const multiple = state.selectedIds.has(item.id) && state.selectedIds.size > 1;
+      const action = (label, icon, name, extra = '') => `<button type="button" data-action="${name}" data-close-menu
+        data-id="${escapeText(fileId)}" ${extra} class="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2">
+        <i data-lucide="${escapeText(icon)}" class="w-3.5 h-3.5"></i>${escapeText(label)}</button>`;
       menu.innerHTML = [
         [
           state.android ? `<div class="menu-filename">${escapeText(item.name)}</div>` : '',
-          state.android ? action(state.selectedIds.has(fileId) ? '取消选中' : '多选', 'list-checks', `toggleSelection('${fileId}')`) : '',
-          ...(item.type==='folder' ? (window.pluginFolderActions?.(repo)||[]).map(({id,label,icon})=>
-            action(escapeText(label),icon,`openPluginFolder('${id}', '${item.id}')`)) : []),
-          action('重命名', 'pencil', `openRename('${item.id}')`),
-          state.android ? '' : action(state.server ? '查看服务器路径' : '在资源管理器中显示', 'folder-open', `revealEntry('${item.id}')`),
-          action('属性', 'info', `showEntryProperties('${item.id}')`),
+          state.android ? action(state.selectedIds.has(fileId) ? '取消选中' : '多选', 'list-checks', 'toggleSelection') : '',
+          ...(item.type === 'folder' ? host.plugins.folderActions(repo).map(({id, label, icon}) =>
+            action(label, icon, 'openPluginFolder', `data-plugin="${escapeText(id)}"`)) : []),
+          action('重命名', 'pencil', 'openRename'),
+          state.android ? '' : action(state.server ? '查看服务器路径' : '在资源管理器中显示', 'folder-open', 'revealEntry'),
+          action('属性', 'info', 'showEntryProperties'),
         ].join(''),
-        item.type === 'file' ? action('本机历史版本', 'history', `openFileHistory('${item.id}')`) : '',
+        item.type === 'file' ? action('本机历史版本', 'history', 'openFileHistory') : '',
         [
-          folderBusy ? action('停止文件夹下载', 'square', `stopFolderDownloads('${fileId}', event)`) : '',
+          folderBusy ? action('停止文件夹下载', 'square', 'stopFolderDownloads') : '',
           state.android && !folderBusy && !state.activeDownloads[fileId] && !fullyLocal(item) &&
             (item.type === 'file' || item.filesCount) && (!item.receiving || repo.received)
-            ? action('下载到本机', 'download', `startDownload('${fileId}', event)`) : '',
-          state.activeDownloads[item.id] ? action('停止下载', 'square', `cancelDownload('${item.id}', event)`) : '',
-          item.alwaysOffline ? '' : action('保留本机副本', 'download', `setEntryAvailability('${item.id}', 'offline')`),
-          action(pinActionLabel(item), 'pin', `toggleAlwaysOffline('${item.id}')`),
-          repo.syncMode === 'full' ? '' : action('节省本机空间', 'cloud-off', `setEntryAvailability('${item.id}', 'online')`),
+            ? action('下载到本机', 'download', 'startDownload') : '',
+          state.activeDownloads[item.id] ? action('停止下载', 'square', 'cancelDownload') : '',
+          item.alwaysOffline ? '' : action('保留本机副本', 'download', 'setEntryAvailability', 'data-policy="offline"'),
+          action(pinActionLabel(item), 'pin', 'toggleAlwaysOffline'),
+          repo.syncMode === 'full' ? '' : action('节省本机空间', 'cloud-off', 'setEntryAvailability', 'data-policy="online"'),
         ].join(''),
-        !item.receiving ?
-          action('在所有设备中删除', 'trash-2',
-            state.selectedIds.has(item.id) && state.selectedIds.size > 1 ? 'openDelete()' : `openDelete('${item.id}')`) : '',
+        !item.receiving ? action('在所有设备中删除', 'trash-2', 'openDelete', multiple ? 'data-selection' : '') : '',
       ].filter(Boolean).join('<hr class="my-1 border-slate-200 dark:border-slate-700">');
       menu.classList.remove('hidden');
       document.getElementById('menuShade').hidden = !state.android;
@@ -1471,7 +1484,7 @@
           const cls = active
             ? 'px-2 py-1 rounded-md text-[11px] font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900'
             : 'px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700';
-          return `<button type="button" title="${escapeText(opt.id)}" data-on-click="setDeviceFilter(${index})" class="${cls}">${escapeText(opt.label)}</button>`;
+          return `<button type="button" title="${escapeText(opt.id)}" data-action="setDeviceFilter" data-index="${index}" class="${cls}">${escapeText(opt.label)}</button>`;
         }).join('');
       }
     }
@@ -1545,7 +1558,7 @@
     }
 
     function showSettings(scope) {
-      if (scope !== 'repo') window.clearServiceSettings?.();
+      if (scope !== 'repo') clearServiceSettings();
       closeDrawers();
       state.settingsScope = scope;
       document.body.classList.add('in-settings');
@@ -1563,8 +1576,8 @@
     }
 
     function closeSettings() {
-      window.clearServiceSettings?.();
-      window.releaseSnapshotComparison?.();
+      clearServiceSettings();
+      releaseComparison();
       state.settingsScope = null;
       document.body.classList.remove('in-settings');
       document.getElementById('browserView').classList.remove('hidden');
@@ -1611,6 +1624,11 @@
       if (!event.target.isContentEditable && !event.target.closest('input, textarea')) event.preventDefault();
     });
 
+    byId('fileCardView').addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || !event.target.matches('.file-card')) return;
+      handleRowDblClick(event.target.dataset.entryId, event.target.dataset.repoId, event);
+    });
+
     // 全局键盘快捷键与点击空白关闭菜单
     document.addEventListener('click', (event) => {
       closeRepoMenus(event.target.closest('.repo-menu'));
@@ -1634,3 +1652,19 @@
         renderFileTable();
       }
     });
+
+    return {
+      state, coverage, getActiveRepo, findItemAcrossRepos, collectAllFiles, selectedFiles, deviceInRepo, deviceLabel,
+      escapeText, formatBytes, downloadPhaseLabel, getVisibleFiles, filterDevices, flattenFiles,
+      renderSidebar, renderFileTable, renderFileCards, renderFilterControls, renderInspector,
+      clearPreviews, cardBlob, updateDrawerShade, updateFloatingBar, androidBack,
+      initTheme, cycleTheme, toggleTheme, setHome, showSyncHome, selectRepo, browseRepo,
+      toggleRepoDevices, toggleLeftSidebar, toggleRightSidebar, closeDrawers, openCardDirectory,
+      handleRowClick, handleRowDblClick, openContextMenu, closeContextMenu, toggleFolderExpand,
+      setFileView, sortColumn, setSortBy, setSortOrder, setStatusFilter, setReplicaOp, setReplicaValue,
+      setDeviceFilter, handleSearchInput, clearSearch, resetAllFilters, toggleUnavailableFilter,
+      toggleFilterPopover, closeFilterPopover, toggleSelection, clearSelection, batchFreeSelected,
+      toggleAlwaysOffline, toggleTransferDrawer, setTransferTab, jumpSettings, showSettings,
+      closeSettings, closeRepoMenus, openIpConnectModal, closeIpConnectModal,
+    };
+}

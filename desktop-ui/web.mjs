@@ -24,7 +24,7 @@ export function webBridge(reload) {
     class="grid w-full max-w-sm gap-5 rounded-2xl border border-slate-200 bg-white p-6 text-slate-700 shadow-xl shadow-slate-900/5 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <strong class="text-sm text-orange-700 dark:text-orange-300">RustSync · 服务器管理</strong>
-      <select id="loginTheme" aria-label="外观主题" data-on-change="toggleTheme(this.value)"
+      <select id="loginTheme" aria-label="外观主题" data-change-action="toggleTheme"
         class="rounded-lg border border-slate-200 bg-slate-50 p-2 text-xs dark:border-slate-600 dark:bg-slate-800">
         <option value="system">跟随系统</option><option value="light">亮色</option><option value="dark">暗色</option>
       </select>

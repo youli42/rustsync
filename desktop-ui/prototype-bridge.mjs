@@ -1,22 +1,3 @@
-export function parseAttribute(source, event, element) {
-  return source.split(';').map((part) => {
-    const match = /^\s*([a-zA-Z][\w.]*)\((.*)\)\s*$/.exec(part);
-    if (!match) throw new Error(`Unsupported prototype action: ${part}`);
-    const [, name, argumentsText] = match;
-    const args = argumentsText === '' ? [] : argumentsText.split(',').map((argument) => {
-      const value = argument.trim();
-      if (value === 'event') return event;
-      if (value === 'this.value') return element.value;
-      if (value === 'this.checked') return element.checked;
-      if (value === 'true' || value === 'false') return value === 'true';
-      if (/^\d+$/.test(value)) return Number(value);
-      if (/^'[^']*'$/.test(value)) return value.slice(1, -1);
-      throw new Error(`Unsupported prototype argument: ${value}`);
-    });
-    return { name, args };
-  });
-}
-
 const TEXT_PREVIEWS = new Set('txt md log csv tsv json jsonl xml html css js mjs ts tsx jsx vue rs go java kt c h cpp hpp cs py sh ps1 toml yaml yml ini sql diff patch srt'.split(' '));
 
 const IMAGE_PREVIEWS = new Map([

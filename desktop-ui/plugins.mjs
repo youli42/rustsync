@@ -9,7 +9,7 @@ export function matchFiles(files, view) {
       || natural.compare(a.path,b.path));
 }
 
-export function pluginManager({native,createFolder,downloadFile,cardBlob,byId, document, invoke, state, panels, serviceChanged, configure, files, formatBytes, closeDrawers}) {
+export function pluginManager({native,createFolder,downloadFile,cardBlob,byId, document, invoke, state, panels, serviceChanged, configure, files, formatBytes, closeDrawers, openAddRepoModal, showEntryProperties, revealEntry}) {
   const dialog = byId('pluginDialog'), body = byId('pluginBody'), notice = byId('pluginNotice');
   const search = byId('pluginSearch'), picker = byId('pluginFile');
   let data, tab = 'all', busy = false, revision = 0, urls = [], page = 'manager', serial = 0;
@@ -688,8 +688,8 @@ export function pluginManager({native,createFolder,downloadFile,cardBlob,byId, d
           createFolder:createFolder && ((_,dir,name)=>active() && createFolder(source,dir,name)),
           remount:()=>{if(active())return refreshView();},
           download:downloadFile && (file=>active() && downloadFile(repo,file)),
-          addRepo:()=>{dialog.close();window.openAddRepoModal();},
-          locate:f=>{dialog.close();if(state.android)window.showEntryProperties(f.id);else window.revealEntry(f.id);},
+          addRepo:()=>{dialog.close();openAddRepoModal();},
+          locate:f=>{dialog.close();if(state.android)showEntryProperties(f.id);else revealEntry(f.id);},
           otherRepos:()=>accessible().filter(r=>r.backendId!==source&&!r.paused)
             .map(r=>({id:r.backendId,name:r.name,files:files(r.files)})),
         });
