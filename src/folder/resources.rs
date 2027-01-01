@@ -90,6 +90,56 @@ fn check_target(
 
 impl FolderReplica {
     #[cfg(feature = "media-library")]
+    pub(crate) fn resource_catalog(&self) -> Result<Catalog> {
+        let catalog = Catalog::open(&self.receiver.state)?;
+        ensure!(
+            catalog
+                .replica_owner()?
+                .is_some_and(|(peer, _)| peer.is_repository()),
+            "需要 RS3 仓库"
+        );
+        Ok(catalog)
+    }
+
+    #[cfg(feature = "media-library")]
+    pub(crate) fn read_small_resource(
+        &self,
+        cat: &Catalog,
+        path: &str,
+        limit: u64,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        use std::io::Read;
+        let Some((tag, entry)) = cat.signed_file(path)? else {
+            return Ok(None);
+        };
+        ensure!(entry.size <= limit, "文件过大");
+        ensure!(cat.is_resident(&entry)?, "本机版本不一致，请先下载");
+        let file = if cat.storage_config()?.kind == Some(StorageKind::Blocks) {
+            blocks::cached(&self.receiver.state, &entry)?
+                .context("本地分块不可用")?
+                .into_file()
+        } else {
+            let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+            let meta = root.symlink_metadata(path)?;
+            ensure!(
+                meta.is_file()
+                    && !crate::catalog::needs_recall(&meta)
+                    && root.canonicalize(path)? == Path::new(path),
+                "本机文件不可用"
+            );
+            root.open(path)?.into_std()
+        };
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == entry.size
+                && blake3::hash(&bytes).to_hex().as_str() == entry.hash,
+            "本机版本不一致"
+        );
+        Ok(Some((tag, bytes)))
+    }
+
+    #[cfg(feature = "media-library")]
     pub(crate) async fn ensure_small_resource(&self, path: &str, limit: u64) -> Result<()> {
         let catalog = Catalog::open(&self.receiver.state)?;
         if catalog.sync_mode()? != SyncMode::Selective {

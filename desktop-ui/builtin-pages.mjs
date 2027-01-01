@@ -9,7 +9,7 @@ const pages=new Map([
       return {reader:bindLibrary(host),invoke:pageCommands(this,repo.backendId,active,canAccess,invoke)};
     },
     reader:'example.ink-reader',
-    commands:['media_record','prepare_reading','comic_info','reading_page','preview_file','import_cover'],
+    commands:['media_record','media_records','prepare_reading','comic_info','reading_page','preview_file','import_cover'],
     position:'reading_position',
     window:'open_reading_window',
     folder:{label:'作为媒体库浏览',icon:'library'},

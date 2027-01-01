@@ -4,6 +4,8 @@ mod api;
 mod cli;
 mod portable;
 mod storage;
+#[path = "../../src-tauri/src/working_tree.rs"]
+mod working_tree;
 pub(super) use cli::{Service, run};
 
 mod async_runtime {

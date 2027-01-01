@@ -295,3 +295,54 @@ async fn preparing_reading_preserves_metadata_and_requires_a_current_duplicate()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn media_batch_is_path_scoped_and_validates_cached_versions() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_device, folder) = device(tmp.path(), "batch")?;
+    let path = "book.media.json";
+    let body = br#"{"schemaVersion":1,"id":"563bcda0-0000-4000-8000-000000000000","title":"v1"}"#;
+    fs::write(folder.directory.join(path), body)?;
+    fs::write(folder.directory.join("bad.media.json"), "bad json")?;
+    fs::write(
+        folder.directory.join("too-big.media.json"),
+        vec![b' '; 262145],
+    )?;
+    fs::create_dir(folder.directory.join("folder.media.json"))?;
+    let key = folder.create_repository().await?;
+    let paths = [
+        path,
+        "missing.media.json",
+        "bad.media.json",
+        "../media.json",
+        "folder.media.json",
+        "too-big.media.json",
+        path,
+    ]
+    .map(str::to_owned);
+    let batch = folder.media_records(&paths)?;
+    let first = folder.media_record(path, None, None)?;
+    assert_eq!(batch[0], first);
+    assert_eq!(batch[6], first);
+    assert_eq!(batch[1], json!({"version":null,"data":null}));
+    assert!(batch[2..6].iter().all(|b| b["error"].is_string()));
+    assert!(folder.media_records(&vec![path.to_owned(); 17]).is_err());
+    // A cached parse must not conceal an uncommitted edit.
+    fs::write(folder.directory.join(path), b"changed")?;
+    assert!(folder.media_records(&paths[..1])?[0]["error"].is_string());
+    fs::remove_file(folder.directory.join(path))?;
+    Box::pin(folder.sync(&key, true, true)).await?;
+    fs::write(folder.directory.join(path), body)?;
+    Box::pin(folder.sync(&key, true, true)).await?;
+    let recreated = folder.media_records(&paths[..1])?;
+    assert_eq!(recreated[0]["data"], first["data"]);
+    assert_ne!(recreated[0]["version"], first["version"]);
+    // A single record must never deserialize unrelated event bodies.
+    let db = rusqlite::Connection::open(folder.directory.join(".RustSync/index.sqlite3"))?;
+    db.execute(
+        "UPDATE member_events SET event=x'00' WHERE path='bad.media.json'",
+        [],
+    )?;
+    assert_eq!(folder.media_records(&paths[..1])?, recreated);
+    Ok(())
+}

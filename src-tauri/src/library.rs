@@ -229,6 +229,27 @@ pub(super) async fn prepare_reading(
 }
 
 #[tauri::command]
+pub(super) async fn media_records(
+    desktop: State<'_, Desktop>,
+    id: String,
+    paths: Vec<String>,
+) -> Result<Vec<serde_json::Value>, String> {
+    authorize(&desktop, &id)?;
+    let repo = desktop.repository(&id).await?;
+    let current = repo.clone();
+    let records = async_runtime::spawn_blocking(move || {
+        current.folder.media_records(&paths).map_err(message)
+    })
+    .await
+    .map_err(message)??;
+    if !Arc::ptr_eq(&repo, &desktop.repository(&id).await?) {
+        return Err("作品仓库已变化".into());
+    }
+    authorize(&desktop, &id)?;
+    Ok(records)
+}
+
+#[tauri::command]
 pub(super) async fn media_record(
     desktop: State<'_, Desktop>,
     id: String,

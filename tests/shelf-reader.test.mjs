@@ -220,3 +220,31 @@ test('existing identity is read only and changes block activation',async()=>{
   await assert.rejects(prepareWork({...args,generate:()=>freshId,invoke:async()=>{throw Error('locked')}}),/locked/);
   assert.deepEqual(book.shared,{id:'legacy'});
 });
+
+test('shelf batches local metadata and isolates errors, cancellation and fallback kinds',async()=>{
+  const {loadShelfMetadata}=await import('../desktop-ui/builtins/library/shelf.mjs');
+  const books=Array.from({length:33},(_,i)=>({side:i+'.media.json',kind:'小说'}));
+  books[1].fallback='series/media.json';
+  const index=new Map(books.map(b=>[b.fallback||b.side,{availability:'local'}]));
+  index.get(books[2].side).availability='online';
+  const calls=[],applied=[];
+  const invoke=async(cmd,{id,paths})=>{
+    assert.equal(cmd,'media_records');
+    assert.equal(id,'repo');
+    calls.push(paths);
+    return paths.map(path=>path==='3.media.json'?{error:'broken'}:{version:path,data:{type:'小说'}});
+  };
+  await loadShelfMetadata(books,index,'repo',invoke,()=>true,b=>applied.push(b));
+  assert.deepEqual(calls.map(c=>c.length),[15,16,1]);
+  assert.equal(applied.length,31);
+  assert.equal(books[1].side,'series/media.json');
+  assert.equal(books[1].version,'series/media.json');
+  assert.match(books[2].error,/下载/);
+  assert.match(books[3].error,/broken/);
+  let active=true;
+  await loadShelfMetadata(books,index,'repo',async(...args)=>{
+    active=false;
+    return invoke(...args);
+  },()=>active,()=>assert.fail('closed shelf must discard the reply'));
+  assert.equal(calls.length,4);
+});

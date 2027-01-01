@@ -100,6 +100,8 @@ pub struct FolderReplica {
     downloads: crate::transfer::Downloads,
     range_reads: tokio::sync::Mutex<()>,
     local_index: Arc<Mutex<BTreeMap<String, FileEntry>>>,
+    #[cfg(feature = "media-library")]
+    pub(crate) media_cache: Mutex<crate::plugins::library::MediaCache>,
 }
 
 impl FolderReplica {
@@ -263,6 +265,8 @@ impl FolderReplica {
             downloads: Default::default(),
             range_reads: Default::default(),
             local_index: Default::default(),
+            #[cfg(feature = "media-library")]
+            media_cache: Default::default(),
         })
     }
 
@@ -1878,7 +1882,17 @@ fn publish_changes_locked(
     let mut catalog = Catalog::open(&receiver.state)?;
     let (peer, replica) = catalog.replica_owner()?.context("no active share")?;
     let key = Catalog::open(&receiver.identity_state)?.identity()?;
-    let view = catalog.member_view()?;
+    let view = if peer.is_repository() && rename.is_none() {
+        let paths = edits
+            .keys()
+            .chain(dirs)
+            .chain(moves.values())
+            .cloned()
+            .collect();
+        catalog.member_paths(&paths)?
+    } else {
+        catalog.member_view()?
+    };
     let base = if peer.is_repository() {
         Vec::new()
     } else {

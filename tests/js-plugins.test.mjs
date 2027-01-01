@@ -734,7 +734,7 @@ test('切换墨页、下载或移除漫画包时读取原有无 type 的小说�
     invoke:async(cmd,args)=>{
       if(cmd==='plugin_manager')return {bundled:[library,reader],registry,services:[],warnings:[]};
       calls.push([cmd,args]);
-      return {data:{schemaVersion:1,title:'已有小说'},version:'v1'};
+      return [{data:{schemaVersion:1,title:'已有小说'},version:'v1'}];
     }});
   for(const archive of [null,'cloud','local',null])for(const enabled of [false,true]){
     repo.files=shelfFiles('书/第1章.txt','书/media.json');
@@ -742,7 +742,7 @@ test('切换墨页、下载或移除漫画包时读取原有无 type 的小说�
     registry.enabled_builtins=enabled?[library.id,reader.id]:[library.id];
     await manager.open(library.id);
     await new Promise(resolve=>setImmediate(resolve));
-    assert.deepEqual(calls.splice(0),[['media_record',{id:'A',path:'书/media.json'}]]);
+    assert.deepEqual(calls.splice(0),[['media_records',{id:'A',paths:['书/media.json']}]]);
     assert.match(JSON.stringify(byId('pluginBody').children,(key,value)=>key==='ownerDocument'?undefined:value),/已有小说/);
     byId('pluginDialog').close();
   }
@@ -762,7 +762,7 @@ test('停留作品详情收到独立窗口进度或退出前收到内嵌墨页�
     panels:[],closeDrawers(){},files:items=>items,cardBlob:async()=>{throw Error('unused');},
     invoke:async(cmd,args)=>{
       if(cmd==='plugin_manager')return {bundled:[library,ink],registry,services:[],warnings:[]};
-      if(cmd==='media_record')return {data:{id:work},version:'meta'};
+      if(cmd==='media_records')return [{data:{id:work},version:'meta'}];
       if(cmd==='reading_position'){if(args.update)writes.push(args.update.time);return {version:'old'};}
       throw Error(cmd);
     }});
@@ -798,7 +798,7 @@ test('独立窗口先写完整进度，书架未收到事件就关闭或先收�
     panels:[],closeDrawers(){},files:items=>items,
     invoke:async(cmd,args)=>{
       if(cmd==='plugin_manager')return {bundled:[library],registry,services:[],warnings:[]};
-      if(cmd==='media_record')return {data:{id:work},version:'meta'};
+      if(cmd==='media_records')return [{data:{id:work},version:'meta'}];
       if(cmd==='reading_position'){if(args.update)writes.push(args.update);return {version:'old'};}
       throw Error(cmd);
     }});
@@ -834,7 +834,7 @@ test('续读排队、关闭页面、异步读取期间撤销任一仓库权限�
     panels:[],closeDrawers(){},files:items=>items,
     invoke:async(cmd,args)=>{
       if(cmd==='plugin_manager')return {bundled:[library],registry,services:[],warnings:[]};
-      if(cmd==='media_record')return {data:{id:work},version:'meta'};
+      if(cmd==='media_records')return [{data:{id:work},version:'meta'}];
       assert.equal(cmd,'reading_position');
       assert.equal(args.sourceId,'A');
       assert.equal(args.id,'B');

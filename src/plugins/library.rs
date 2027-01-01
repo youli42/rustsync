@@ -13,43 +13,72 @@ fn reading_id(id: &str) -> bool {
         })
 }
 
-/// Read only local metadata. The signed revision guards the subsequent write.
+const MEDIA_LIMIT: u64 = 262144;
+
+// Scoped to this replica. Never let a cache hit bypass residency or byte
+// verification: an external editor can change a file before the next scan.
+#[derive(Default)]
+pub(crate) struct MediaCache {
+    records: std::collections::BTreeMap<String, serde_json::Value>,
+    bytes: usize,
+}
+
 impl FolderReplica {
-    pub fn media_record(
+    fn read_media(
         &self,
+        cat: &crate::catalog::Catalog,
         path: &str,
-        expected: Option<&str>,
-        patch: Option<serde_json::Value>,
-    ) -> Result<serde_json::Value> {
-        use serde_json::{Value, json};
-        use std::io::Read;
+    ) -> Result<(Option<String>, serde_json::Value)> {
         crate::catalog::validate_path(path)?;
         let name = path.rsplit('/').next().unwrap();
         ensure!(
             name == "media.json" || name.ends_with(".media.json"),
             "资料文件名无效"
         );
-        let entry = self.resource_index()?.remove(path);
-        let tag = entry.as_ref().map(|e| e.tag.as_str());
-        let mut data = if let Some(e) = entry.as_ref() {
-            ensure!(e.size <= 262144, "资料过大");
-            let mut bytes = Vec::new();
-            self.open_download(path)?
-                .take(262145)
-                .read_to_end(&mut bytes)?;
-            ensure!(
-                Some(blake3::hash(&bytes).to_string()) == e.hash,
-                "本机版本不一致"
-            );
-            let value: Value = serde_json::from_slice(&bytes)?;
-            ensure!(
-                value["schemaVersion"] == 1 && (value["id"].is_null() || value["id"].is_string()),
-                "未知资料格式，保留原文件"
-            );
-            value
-        } else {
-            Value::Null
+        let Some((tag, bytes)) = self.read_small_resource(cat, path, MEDIA_LIMIT)? else {
+            return Ok((None, serde_json::Value::Null));
         };
+        if let Some(data) = self.media_cache.lock().unwrap().records.get(&tag).cloned() {
+            return Ok((Some(tag), data));
+        }
+        let data: serde_json::Value = serde_json::from_slice(&bytes)?;
+        ensure!(
+            data["schemaVersion"] == 1 && (data["id"].is_null() || data["id"].is_string()),
+            "未知资料格式，保留原文件"
+        );
+        let mut cache = self.media_cache.lock().unwrap();
+        if cache.records.len() >= 1024 || cache.bytes + bytes.len() > 2 * 1024 * 1024 {
+            *cache = MediaCache::default();
+        }
+        cache.bytes += bytes.len();
+        cache.records.insert(tag.clone(), data.clone());
+        Ok((Some(tag), data))
+    }
+
+    /// One catalog per bounded shelf request. Preserve ordering, duplicates and
+    /// per-book errors so a malformed sidecar cannot hide healthy neighbours.
+    pub fn media_records(&self, paths: &[String]) -> Result<Vec<serde_json::Value>> {
+        use serde_json::json;
+        ensure!(paths.len() <= 16, "一次最多读取 16 份资料");
+        let cat = self.resource_catalog()?;
+        Ok(paths
+            .iter()
+            .map(|path| match self.read_media(&cat, path) {
+                Ok((version, data)) => json!({"version":version,"data":data}),
+                Err(e) => json!({"error":e.to_string()}),
+            })
+            .collect())
+    }
+
+    pub fn media_record(
+        &self,
+        path: &str,
+        expected: Option<&str>,
+        patch: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let (version, mut data) = self.read_media(&self.resource_catalog()?, path)?;
+        let tag = version.as_deref();
         let Some(patch) = patch else {
             return Ok(json!({"data":data,"version":tag}));
         };
@@ -69,7 +98,8 @@ impl FolderReplica {
                 "id" => {}
                 "title" | "type" | "summary" => ensure!(v.is_string(), "无效文本"),
                 "aliases" | "authors" | "tags" | "relatedIds" => ensure!(
-                    v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+                    v.as_array()
+                        .is_some_and(|a| a.iter().all(serde_json::Value::is_string)),
                     "无效列表"
                 ),
                 "coverHidden" => ensure!(v.is_boolean(), "无效封面选项"),
@@ -161,7 +191,7 @@ impl FolderReplica {
         use serde_json::json;
         use std::io::{Seek, Write};
         let bytes = serde_json::to_vec_pretty(&data)?;
-        ensure!(bytes.len() <= 262144, "资料过大");
+        ensure!(bytes.len() as u64 <= MEDIA_LIMIT, "资料过大");
         let mut file = self.resource_temp()?;
         file.write_all(&bytes)?;
         file.rewind()?;
@@ -208,7 +238,7 @@ impl FolderReplica {
         update: Option<ReadingPosition>,
     ) -> Result<serde_json::Value> {
         use serde_json::json;
-        use std::io::{Read, Seek, Write};
+        use std::io::{Seek, Write};
         let path = position_path(work, device)?;
         let validate = |p: &ReadingPosition| -> Result<()> {
             ensure!(
@@ -229,19 +259,10 @@ impl FolderReplica {
             }
             Ok(())
         };
-        let entry = self.resource_index()?.remove(&path);
-        let tag = entry.as_ref().map(|e| e.tag.as_str());
-        let current = if let Some(e) = entry.as_ref() {
-            ensure!(e.size <= POSITION_LIMIT, "进度文件过大");
-            let mut bytes = Vec::new();
-            self.open_download(&path)?
-                .take(POSITION_LIMIT + 1)
-                .read_to_end(&mut bytes)?;
-            ensure!(
-                Some(blake3::hash(&bytes).to_string()) == e.hash,
-                "进度文件已变化"
-            );
-            let saved: ReadingPosition = serde_json::from_slice(&bytes)?;
+        let current = self.read_small_resource(&self.resource_catalog()?, &path, POSITION_LIMIT)?;
+        let tag = current.as_ref().map(|(version, _)| version.as_str());
+        let current = if let Some((_, bytes)) = current.as_ref() {
+            let saved: ReadingPosition = serde_json::from_slice(bytes)?;
             validate(&saved)?;
             Some(saved)
         } else {

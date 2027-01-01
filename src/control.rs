@@ -271,7 +271,7 @@ struct SyncOutcome {
 
 struct Repository {
     services: Mutex<services::Services<Repository>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     changes: Mutex<working_tree::Changes>,
     #[cfg(windows)]
     cloud: cloud::Service,
@@ -293,7 +293,7 @@ impl Repository {
         let registration = Mutex::new((!paused).then(|| folder.serve()));
         Self {
             services: Mutex::default(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "android"))]
             changes: Mutex::default(),
             #[cfg(windows)]
             cloud: Default::default(),
@@ -358,13 +358,13 @@ impl Repository {
         #[cfg(not(any(desktop, mobile)))]
         self.config.volume.verify(&self.folder.directory, true)?;
         let backup_deleted = self.folder.backup_deleted().map_err(message)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
         let scan = self
             .changes
             .lock()
             .unwrap()
             .begin(&self.folder.directory, force);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
         let scan = true;
         // Keep the large sync future off the Tauri command and scheduler stacks.
         let result = Box::pin(self.folder.sync_with_local_scan(
@@ -374,9 +374,18 @@ impl Repository {
             scan,
         ))
         .await;
-        #[cfg(windows)]
-        if scan && result.is_err() {
-            self.changes.lock().unwrap().retry();
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        {
+            let mut changes = self.changes.lock().unwrap();
+            match &result {
+                Ok(report) => changes.completed(
+                    report.files,
+                    report.downloaded_bytes,
+                    std::time::Instant::now(),
+                ),
+                Err(_) if scan => changes.retry(),
+                Err(_) => {}
+            }
         }
         result.map_err(message)
     }
@@ -1087,9 +1096,12 @@ async fn change_pause(desktop: &Desktop, id: &str, paused: bool) -> Result<(), S
             .restore(&repo, settings.as_ref())
     };
     *repo.backoff.lock().unwrap() = Default::default();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     {
         *repo.changes.lock().unwrap() = Default::default();
+    }
+    #[cfg(windows)]
+    {
         drop(gate);
         drop(_policy);
         if !paused {
@@ -2167,7 +2179,7 @@ async fn remove_local(
         rustsync::plugin_io::revoke_repo(&id);
         repo.registration.lock().unwrap().take();
         repo.services.lock().unwrap().stop();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
         {
             *repo.changes.lock().unwrap() = Default::default();
         }
@@ -2547,12 +2559,12 @@ async fn schedule_sync(desktop: &Desktop) {
     #[cfg(target_os = "android")]
     let mut scheduled = None;
     loop {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
         let periodic = tokio::select! {
             _ = interval.tick() => true,
             _ = working_tree::changed() => false,
         };
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
         interval.tick().await;
         while tasks.try_join_next().is_some() {}
         #[cfg(target_os = "android")]
@@ -2588,10 +2600,13 @@ async fn schedule_sync(desktop: &Desktop) {
             if periodic {
                 cloud::schedule(&repository);
             }
-            #[cfg(windows)]
-            let due = repository.changes.lock().unwrap().notified()
-                || (periodic && repository.backoff.lock().unwrap().due());
-            #[cfg(not(windows))]
+            #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+            let due = repository.changes.lock().unwrap().due(
+                periodic,
+                repository.backoff.lock().unwrap().due(),
+                std::time::Instant::now(),
+            );
+            #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
             let due = repository.backoff.lock().unwrap().due();
             if due && repository.sync.try_lock().is_ok() {
                 tasks.spawn(async move {

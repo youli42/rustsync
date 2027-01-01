@@ -46,7 +46,7 @@ fn login_start(enabled: Option<bool>) -> Result<bool, String> {
         Ok(false)
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
 mod working_tree;
 
 #[derive(Default)]
@@ -440,6 +440,8 @@ fn handle_invoke(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
         library::prepare_reading,
         #[cfg(feature = "media-library")]
         library::media_record,
+        #[cfg(feature = "media-library")]
+        library::media_records,
         #[cfg(feature = "media-library")]
         library::reading_page,
         login_start,

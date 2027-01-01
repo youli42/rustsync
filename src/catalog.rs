@@ -1,5 +1,6 @@
 pub(crate) mod apply;
 mod batch;
+mod paths;
 mod reclaim;
 mod settings;
 use settings::read_storage;
@@ -748,6 +749,11 @@ impl Catalog {
             );
             CREATE TABLE IF NOT EXISTS packed_replacements(
                 path TEXT PRIMARY KEY, old_hash TEXT NOT NULL, identity BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS member_events (
+                path TEXT PRIMARY KEY NOT NULL, kind INTEGER NOT NULL,
+                event BLOB NOT NULL, seen BLOB
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS member_directories ON member_events(path) WHERE kind=2;
             CREATE TABLE IF NOT EXISTS member_view (
                 id INTEGER PRIMARY KEY CHECK (id=1), payload TEXT NOT NULL
             );
@@ -891,6 +897,7 @@ impl Catalog {
             );",
         )?;
         settings::migrate(&mut db)?;
+        paths::migrate(&mut db)?;
         apply::init(&db)?;
         Ok(Self(db, state.to_owned()))
     }
@@ -966,15 +973,7 @@ impl Catalog {
     }
 
     pub(crate) fn read_view(db: &Connection) -> Result<crate::changes::View> {
-        let json: Option<String> = db
-            .query_row("SELECT payload FROM member_view WHERE id=1", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        Ok(json
-            .map(|s| serde_json::from_str(&s))
-            .transpose()?
-            .unwrap_or_default())
+        paths::read(db)
     }
 
     pub fn save_index(
@@ -1049,7 +1048,20 @@ impl Catalog {
         } else {
             tx.execute("DELETE FROM replica", [])?;
         }
-        let mut view = if same_scope {
+        let affected = (repository && same_scope && paths::normalized(&tx)?).then(|| {
+            changes
+                .iter()
+                .map(|change| change.path.clone())
+                .collect::<BTreeSet<_>>()
+        });
+        // Ordinary RS3 updates are path-local. Journaled moves additionally
+        // verify the resulting tree and therefore need the complete view.
+        let partial = affected
+            .as_ref()
+            .filter(|_| matches!(operation, IndexWrite::Update(_)));
+        let mut view = if let Some(paths) = partial {
+            paths::load(&tx, Some(paths))?
+        } else if same_scope {
             Self::read_view(&tx)?
         } else {
             Default::default()
@@ -1076,7 +1088,7 @@ impl Catalog {
                 }
             }
         }
-        let (merged, conflicts) =
+        let (mut merged, conflicts) =
             view.merge(entries, replica.map_or(0, Replica::revision), changes);
         for (path, old) in prior {
             if let Some(new) = view
@@ -1092,37 +1104,17 @@ impl Catalog {
                 )?;
             }
         }
-        check_namespace(
-            merged.iter().map(|file| file.path.as_str()),
-            view.pending
-                .values()
-                .filter(|change| change.directory)
-                .map(|change| change.path.as_str()),
-        )?;
-        for file in conflicts {
-            if let Some(mut source) = local_body(&self.1, &file, read_config(&tx)?.kind)? {
-                let directory = self.1.parent().context("missing local root")?;
-                ensure!(
-                    self.1.file_name().is_some_and(|n| n == ".RustSync"),
-                    "not a folder replica"
-                );
-                let root = Dir::open_ambient_dir(directory, ambient_authority())?;
-                let (mut copy, slot) =
-                    crate::folder::temporary_slot(&root, directory, "conflicts")?;
-                io::copy(&mut source, copy.as_file_mut())?;
-                copy.as_file().sync_all()?;
-                let folder = slot.with_extension("conflict");
-                root.create_dir(&folder)?;
-                let name = Path::new(&file.path)
-                    .file_name()
-                    .context("invalid filename")?;
-                root.rename(slot, &root, folder.join(name))?;
+        if repository {
+            paths::store(&tx, &view, affected.as_ref())?;
+        } else {
+            if !same_scope {
+                tx.execute("DELETE FROM member_events", [])?;
             }
+            tx.execute(
+                "INSERT OR REPLACE INTO member_view VALUES (1,?1)",
+                [serde_json::to_string(&view)?],
+            )?;
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO member_view VALUES (1,?1)",
-            [serde_json::to_string(&view)?],
-        )?;
         let entries = merged.as_slice();
         if same_scope {
             let mut previous = tx.prepare(
@@ -1132,6 +1124,12 @@ impl Catalog {
             )?;
             let mut save = tx.prepare("INSERT OR REPLACE INTO delta_bases VALUES (?1, ?2)")?;
             for entry in entries {
+                if affected
+                    .as_ref()
+                    .is_some_and(|paths| !paths.contains(&entry.path))
+                {
+                    continue;
+                }
                 let basis = previous
                     .query_row(params![entry.path, entry.hash], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
@@ -1210,24 +1208,47 @@ impl Catalog {
                 }
             }
         }
-        tx.execute("DELETE FROM files", [])?;
-        tx.execute("DELETE FROM file_previews", [])?;
-        tx.execute("DELETE FROM file_times", [])?;
-        {
-            let mut insert = tx.prepare("INSERT INTO files VALUES (?1, ?2, ?3)")?;
-            let mut insert_preview = tx.prepare("INSERT INTO file_previews VALUES (?1, ?2)")?;
-            let mut insert_times = tx.prepare("INSERT INTO file_times VALUES (?1, ?2)")?;
-            for entry in entries {
-                entry.validate()?;
-                insert.execute(params![entry.path, i64::try_from(entry.size)?, entry.hash])?;
-                if let Some(hash) = &entry.preview_hash {
-                    insert_preview.execute(params![entry.path, hash])?;
-                }
-                if let Some(times) = &entry.times {
-                    insert_times.execute(params![entry.path, serde_json::to_string(times)?])?;
-                }
+        paths::write_files(&tx, entries, affected.as_ref())?;
+        if partial.is_some() {
+            merged = paths::files(&tx)?;
+            let dirs = tx
+                .prepare("SELECT path FROM member_events WHERE kind=2")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            check_namespace(
+                merged.iter().map(|f| f.path.as_str()),
+                dirs.iter().map(String::as_str),
+            )?;
+        } else {
+            check_namespace(
+                merged.iter().map(|file| file.path.as_str()),
+                view.pending
+                    .values()
+                    .filter(|change| change.directory)
+                    .map(|change| change.path.as_str()),
+            )?;
+        }
+        for file in conflicts {
+            if let Some(mut source) = local_body(&self.1, &file, read_config(&tx)?.kind)? {
+                let directory = self.1.parent().context("missing local root")?;
+                ensure!(
+                    self.1.file_name().is_some_and(|n| n == ".RustSync"),
+                    "not a folder replica"
+                );
+                let root = Dir::open_ambient_dir(directory, ambient_authority())?;
+                let (mut copy, slot) =
+                    crate::folder::temporary_slot(&root, directory, "conflicts")?;
+                io::copy(&mut source, copy.as_file_mut())?;
+                copy.as_file().sync_all()?;
+                let folder = slot.with_extension("conflict");
+                root.create_dir(&folder)?;
+                let name = Path::new(&file.path)
+                    .file_name()
+                    .context("invalid filename")?;
+                root.rename(slot, &root, folder.join(name))?;
             }
         }
+
         tx.execute(
             "DELETE FROM delta_bases WHERE NOT EXISTS (
                 SELECT 1 FROM files WHERE files.path = delta_bases.path AND files.hash <> delta_bases.hash
@@ -1505,14 +1526,7 @@ impl Catalog {
     fn read_directory(&self, share: ShareId, original: bool) -> Result<(Replica, Vec<FileEntry>)> {
         let tx = self.0.unchecked_transaction()?;
         let replica = require_replica(&tx, share)?;
-        let mut statement = tx.prepare(
-            "SELECT files.path, files.size, files.hash, file_previews.hash, file_times.payload
-             FROM files LEFT JOIN file_previews ON file_previews.path = files.path
-             LEFT JOIN file_times ON file_times.path = files.path ORDER BY files.path",
-        )?;
-        let entries: Vec<_> = statement
-            .query_map([], read_entry)?
-            .collect::<rusqlite::Result<_>>()?;
+        let entries = paths::files(&tx)?;
         check_namespace(
             entries.iter().map(|file| file.path.as_str()),
             std::iter::empty(),

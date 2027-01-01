@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 mod namespace;
 pub(crate) use namespace::FileCollision;
 
-type Clock = BTreeMap<EndpointId, u64>;
+pub(crate) type Clock = BTreeMap<EndpointId, u64>;
 
 // Optional, separately signed ancestry keeps the existing RS3 event format
 // verifiable by older peers. Losing this hint must never authorize a deletion.
@@ -30,7 +30,7 @@ pub(crate) struct Change {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub directory: bool,
     revision: i64,
-    clock: Clock,
+    pub(crate) clock: Clock,
     signature: Signature,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lineage: Option<Lineage>,
@@ -146,7 +146,7 @@ pub(crate) struct View {
     pub pending: BTreeMap<String, Change>,
     // Only paths shadowed by a pending edit require a saved base entry.
     original: BTreeMap<String, Option<FileEntry>>,
-    seen: BTreeMap<String, Clock>,
+    pub(crate) seen: BTreeMap<String, Clock>,
     pub offline: bool,
 }
 

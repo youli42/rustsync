@@ -1,5 +1,5 @@
-//! Windows working-tree discovery. Explorer projection has its own independent
-//! watcher: its notifications must never consume the replica's local edits.
+//! Local discovery for desktop, Android and the Linux service. Explorer
+//! projection has a separate watcher and never consumes replica events.
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
     path::Path,
@@ -20,8 +20,8 @@ pub(super) async fn changed() {
     tokio::time::sleep(Duration::from_millis(400)).await;
 }
 
-// Reattach periodically in case the root was replaced or Windows silently
-// discarded a notification buffer. While registration fails, scan every tick.
+// Reattach and reconcile even if a mount silently dropped notifications.
+// When registration fails, every scheduled exchange includes a local scan.
 const RECHECK: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(30);
 
@@ -37,11 +37,44 @@ pub(super) struct Changes {
     signal: Arc<Signal>,
     renew: Option<Instant>,
     retry_scan: bool,
+    idle: Idle,
+}
+
+#[derive(Default)]
+struct Idle {
+    last_files: Option<usize>,
+    rounds: u32,
+    next: Option<Instant>,
+}
+
+impl Idle {
+    fn record(&mut self, files: usize, bytes: u64, now: Instant) {
+        if self.last_files.replace(files) == Some(files) && bytes == 0 {
+            self.rounds = (self.rounds + 1).min(3);
+        } else {
+            self.rounds = 0;
+        }
+        self.next = Some(now + Duration::from_secs(3 << self.rounds));
+    }
+    fn due(&self, now: Instant) -> bool {
+        self.next.is_none_or(|at| now >= at)
+    }
 }
 
 fn relevant(root: &Path, event: &Event) -> bool {
-    event.need_rescan()
-        || event.paths.is_empty()
+    use notify::{
+        EventKind,
+        event::{AccessKind, AccessMode},
+    };
+    if event.need_rescan() {
+        return true;
+    }
+    // inotify also reports our own scans and file previews.
+    if matches!(event.kind,EventKind::Access(kind) if !matches!(kind,AccessKind::Close(AccessMode::Write)))
+    {
+        return false;
+    }
+    event.paths.is_empty()
         || event.paths.iter().any(|path| {
             let Ok(relative) = path.strip_prefix(root) else {
                 return true;
@@ -56,16 +89,22 @@ impl Changes {
     fn attach(&mut self, root: &Path) -> notify::Result<()> {
         let signal = self.signal.clone();
         let directory = root.to_owned();
-        let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-            match event {
-                Ok(event) if !relevant(&directory, &event) => return,
-                Err(_) => signal.failed.store(true, Ordering::Release),
-                _ => {}
-            }
-            if !signal.dirty.swap(true, Ordering::AcqRel) {
-                WAKE.notify_one();
-            }
-        })?;
+        let mut watcher = RecommendedWatcher::new(
+            move |event: notify::Result<Event>| {
+                match event {
+                    Ok(event) if !relevant(&directory, &event) => return,
+                    Ok(event) if event.need_rescan() => {
+                        signal.failed.store(true, Ordering::Release)
+                    }
+                    Err(_) => signal.failed.store(true, Ordering::Release),
+                    _ => {}
+                }
+                if !signal.dirty.swap(true, Ordering::AcqRel) {
+                    WAKE.notify_one();
+                }
+            },
+            notify::Config::default().with_follow_symlinks(false),
+        )?;
         watcher.watch(root, RecursiveMode::Recursive)?;
         self.watcher = Some(watcher);
         Ok(())
@@ -73,6 +112,18 @@ impl Changes {
 
     pub fn notified(&self) -> bool {
         self.signal.dirty.load(Ordering::Acquire)
+    }
+
+    pub fn due(&self, periodic: bool, peer_due: bool, now: Instant) -> bool {
+        self.notified()
+            || (periodic
+                && (self.renew.is_some_and(|at| now >= at) || (peer_due && self.idle.due(now))))
+    }
+
+    pub fn completed(&mut self, files: usize, bytes: u64, now: Instant) {
+        if !cfg!(windows) {
+            self.idle.record(files, bytes, now);
+        }
     }
 
     // Consume events before scanning, never after: edits during a scan must
@@ -96,6 +147,9 @@ impl Changes {
         }
         let dirty = self.signal.dirty.swap(false, Ordering::AcqRel);
         let retry = std::mem::take(&mut self.retry_scan);
+        if force || dirty || retry {
+            self.idle = Idle::default();
+        }
         force || renew || dirty || retry || self.watcher.is_none()
     }
 
@@ -114,7 +168,7 @@ mod tests {
         while !changes.notified() {
             assert!(
                 start.elapsed() < Duration::from_secs(5),
-                "no Windows notification"
+                "no working-tree notification"
             );
             thread::sleep(Duration::from_millis(10));
         }
@@ -153,6 +207,41 @@ mod tests {
         assert!(changes.begin(&root, false));
     }
 
+    #[test]
+    fn idle_deadlines_never_hide_edits_or_periodic_rechecks() {
+        let now = Instant::now();
+        let mut state = Changes::default();
+        for seconds in [3, 6, 12, 24, 24] {
+            state.idle.record(3, 0, now);
+            assert!(!state.due(true, true, now + Duration::from_secs(seconds - 1)));
+            assert!(state.due(true, true, now + Duration::from_secs(seconds)));
+        }
+        state.signal.dirty.store(true, Ordering::Release);
+        assert!(state.due(false, false, now));
+        state.signal.dirty.store(false, Ordering::Release);
+        state.renew = Some(now);
+        assert!(state.due(true, false, now));
+        state.renew = None;
+        state.idle.record(3, 12, now);
+        assert!(state.due(true, true, now + Duration::from_secs(3)));
+        state.idle.record(4, 0, now);
+        assert!(state.due(true, true, now + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn reading_a_file_does_not_reschedule_a_scan() {
+        use notify::{
+            EventKind,
+            event::{AccessKind, AccessMode},
+        };
+        let root = Path::new("work");
+        let event = |kind| Event::new(EventKind::Access(kind)).add_path(root.join("doc"));
+        assert!(!relevant(root, &event(AccessKind::Open(AccessMode::Read))));
+        assert!(!relevant(root, &event(AccessKind::Close(AccessMode::Read))));
+        assert!(relevant(root, &event(AccessKind::Close(AccessMode::Write))));
+    }
+
+    #[cfg(all(windows, desktop))]
     #[test]
     fn scheduled_edits_do_not_loop_on_index_writes() {
         use crate::{Desktop, FolderReplica, Receiver, Repository, RepositoryConfig};

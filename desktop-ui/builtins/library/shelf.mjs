@@ -6,6 +6,35 @@ import {libraryShell} from './library-shell.mjs';
 import {inlineReader,readerViewport} from './inline-reader.mjs';
 import {continuationPanel,prepareWork,refreshIdentities} from './continuation.mjs';
 export {shelfBooks};
+
+export async function loadShelfMetadata(books,index,id,invoke,active,apply) {
+  for(let start=0;start<books.length&&active();start+=16){
+    const batch=books.slice(start,start+16).filter(book=>{
+      if(index.get(book.fallback||book.side)?.availability==='local')return true;
+      book.error='请先下载资料';
+      return false;
+    });
+    if(!batch.length)continue;
+    const paths=batch.map(b=>b.fallback||b.side);
+    let results;
+    try{results=await invoke('media_records',{id,paths});}
+    catch(e){if(active())for(const b of batch)b.error=String(e);continue;}
+    if(!active())return;
+    batch.forEach((b,i)=>{
+      try{
+        const result=results[i];
+        if(result.error)throw Error(result.error);
+        if(b.fallback){
+          if(result.data?.type!==b.kind)return;
+          b.side=paths[i];
+        }else if(result.data?.type && result.data.type!==b.kind){
+          throw Error('资料类型与作品不符，已保留原文件');
+        }
+        b.shared=result.data;b.version=result.version;apply(b);
+      }catch(e){b.error=String(e);}
+    });
+  }
+}
 const order = new Intl.Collator('zh-CN',{numeric:true});
 const leaf = path => path.split('/').pop();
 
@@ -778,27 +807,9 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
   async function rebuild(){
     const ticket=generation;
     const queue=books.filter(b=>index.has(b.side)||b.fallback);
-    async function worker(){
-      while(queue.length&&ticket===generation){
-        const b=queue.shift();
-        try{
-          const path=b.fallback||b.side;
-          if(index.get(path).availability!=='local')throw Error('请先下载资料');
-          const result=await invoke('media_record',{id:repo.backendId,path});
-          if(b.fallback){
-            if(result.data?.type!==b.kind)continue;
-            b.side=path;
-          }else if(result.data?.type && result.data.type!==b.kind){
-            throw Error('资料类型与作品不符，已保留原文件');
-          }
-          if(ticket!==generation)return;
-          b.shared=result.data;b.version=result.version;apply(b);
-        }catch(e){b.error=String(e);}
-      }
-    }
     if(queue.length){
       body.append(el('p','正在读取本机资料…'));
-      await Promise.all([worker(),worker()]);
+      await loadShelfMetadata(queue,index,repo.backendId,invoke,()=>ticket===generation,apply);
       if(ticket!==generation)return;
     }
     refreshIdentities(books);
