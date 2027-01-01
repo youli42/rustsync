@@ -89,6 +89,23 @@ fn check_target(
 }
 
 impl FolderReplica {
+    #[cfg(feature = "media-library")]
+    pub(crate) async fn ensure_small_resource(&self, path: &str, limit: u64) -> Result<()> {
+        let catalog = Catalog::open(&self.receiver.state)?;
+        if catalog.sync_mode()? != SyncMode::Selective {
+            return Ok(());
+        }
+        let Some((peer, entry)) = catalog.find_file(path)? else {
+            return Ok(());
+        };
+        ensure!(peer.is_repository(), "需要 RS3 仓库");
+        ensure!(entry.size <= limit, "进度文件过大");
+        if !catalog.is_resident(&entry)? {
+            Box::pin(self.download_revision(path, false, Some((peer, &entry)))).await?;
+        }
+        Ok(())
+    }
+
     /// Import only into an existing repository directory. A stale selection
     /// or an existing local/remote file must never turn into an overwrite.
     pub fn import_file(&self, directory: &str, name: &str, file: File) -> Result<()> {

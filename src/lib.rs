@@ -195,6 +195,12 @@ impl SyncBackoff {
     }
 }
 
+struct PolledIndex {
+    entries: Vec<catalog::FileEntry>,
+    peers: PeerSync,
+    collisions: Vec<changes::FileCollision>,
+}
+
 /// Results of this index poll only. Offline edits remain valid without a reply.
 #[derive(Clone, Copy, Default, Serialize, Debug, PartialEq, Eq)]
 pub struct PeerSync {
@@ -1363,8 +1369,10 @@ impl Receiver {
         host_override: Option<&[String]>,
         force: bool,
     ) -> Result<(network::Peer, Vec<catalog::FileEntry>, PeerSync)> {
-        self.read_directory(connection, host_override, force, false)
-            .await
+        let (peer, index) = self
+            .read_directory(connection, host_override, force, false)
+            .await?;
+        Ok((peer, index.entries, index.peers))
     }
 
     async fn read_directory(
@@ -1373,7 +1381,7 @@ impl Receiver {
         host_override: Option<&[String]>,
         force: bool,
         directory_only: bool,
-    ) -> Result<(network::Peer, Vec<catalog::FileEntry>, PeerSync)> {
+    ) -> Result<(network::Peer, PolledIndex)> {
         let connection = connection.trim();
         let (peer, mut hosts, token) = if let Some(code) = share_code::decode(connection)? {
             if code.peer.is_repository() {
@@ -1397,7 +1405,7 @@ impl Receiver {
         }
         let hosts = hosts::normalize(&hosts)?;
         let save_hosts = host_override.is_some() || !hosts.is_empty();
-        let (entries, peers) = self
+        let index = self
             .refresh_index(
                 peer,
                 false,
@@ -1407,7 +1415,7 @@ impl Receiver {
                 directory_only,
             )
             .await?;
-        Ok((peer, entries, peers))
+        Ok((peer, index))
     }
 
     pub fn set_predefined_hosts(&self, pairing: &str, hosts: &[String]) -> Result<Vec<String>> {
@@ -1430,7 +1438,7 @@ impl Receiver {
         token: Option<[u8; 32]>,
         force: bool,
         directory_only: bool,
-    ) -> Result<(Vec<catalog::FileEntry>, PeerSync)> {
+    ) -> Result<PolledIndex> {
         // 串行化同一状态目录的索引同步，包括其他进程。缩略图从检查缓存到
         // 提交索引之间，不能被另一轮同步的垃圾回收删除。
         let state = self.state.clone();
@@ -1455,7 +1463,7 @@ impl Receiver {
                 peer.share.context("missing repository ID")?,
                 client.identity.public(),
             )?;
-            let (entries, peers) = Box::pin(client.repository_changes(
+            let index = Box::pin(client.repository_changes(
                 &predefined_hosts,
                 directory_only,
                 |changes| {
@@ -1470,7 +1478,7 @@ impl Receiver {
             if let Err(error) = Catalog::collect_in_background(&self.state, Some(sync_lock)).await {
                 eprintln!("Cache cleanup skipped: {error:#}");
             }
-            return Ok((entries, peers));
+            return Ok(index);
         }
         let origin = network::fetch_index(
             Catalog::open(&self.identity_state)?.identity()?,
@@ -1591,7 +1599,11 @@ impl Receiver {
         if let Err(error) = Catalog::collect_in_background(&self.state, Some(sync_lock)).await {
             eprintln!("Cache cleanup skipped: {error:#}");
         }
-        Ok((fetched.entries, peers))
+        Ok(PolledIndex {
+            entries: fetched.entries,
+            peers,
+            collisions: Vec::new(),
+        })
     }
 
     /// 下载时发现发布端内容和索引不一致，就刷新索引再试一次。

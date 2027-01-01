@@ -842,18 +842,40 @@ impl FolderReplica {
     /// Complete a plain download and its local policy update under the same
     /// replication lock. Inherited downloads never rewrite a folder policy.
     pub async fn download_for_user(&self, path: &str, keep: bool) -> Result<u64> {
+        self.download_revision(path, keep, None).await
+    }
+
+    // A caller fetching a bounded resource authorizes only the inspected entry.
+    // Do not follow a stale response to a different (possibly much larger) file.
+    async fn download_revision(
+        &self,
+        path: &str,
+        keep: bool,
+        expected: Option<(crate::network::Peer, &FileEntry)>,
+    ) -> Result<u64> {
         ensure!(self.pending_storage()?.is_none(), "请先在设置中继续重建");
         let job = self.downloads.begin(path, true).context("此文件正在下载")?;
         let ((cached, received), _guard) = job
             .fetch(async {
-                let body = self.receiver.get_with_stats(path).await?;
+                let body = if let Some((peer, entry)) = expected {
+                    let mut catalog = Catalog::open(&self.receiver.state)?;
+                    self.receiver.get_once(&mut catalog, peer, entry).await?
+                } else {
+                    self.receiver.get_with_stats(path).await?
+                };
                 Ok((body, self.lock().await?))
             })
             .await?
             .context("下载已停止")?;
         ensure!(self.pending_storage()?.is_none(), "请先在设置中继续重建");
         let catalog = Catalog::open(&self.receiver.state)?;
-        let (_, entry) = catalog.lookup(path)?;
+        let (peer, entry) = catalog.lookup(path)?;
+        if let Some((origin, selected)) = expected {
+            ensure!(
+                peer == origin && entry.size == selected.size && entry.hash == selected.hash,
+                "下载期间索引发生变化，请重试"
+            );
+        }
         ensure!(
             cached.file_name().and_then(|name| name.to_str()) == Some(entry.hash.as_str()),
             "file changed while downloading; rescan the folder"
@@ -861,7 +883,21 @@ impl FolderReplica {
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let manifest = catalog.materialized_files()?;
         let previous = manifest.get(path);
-        if hash_file(&root, path)?.as_ref() != Some(&entry.hash) {
+        let local = hash_file(&root, path)?;
+        if local.as_ref() != Some(&entry.hash) {
+            if expected.is_some() {
+                // install_file verifies a cloud placeholder under an exclusive
+                // handle. Do not open it here or displace an uncommitted edit.
+                let safe = match root.symlink_metadata(path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                    Err(e) => return Err(e.into()),
+                    Ok(meta) => {
+                        crate::catalog::needs_recall(&meta)
+                            || (meta.is_file() && local.is_some() && local.as_ref() == previous)
+                    }
+                };
+                ensure!(safe, "本机文件有未同步的修改");
+            }
             self.install_file(&root, &entry, &cached, previous)?;
         } else {
             apply_existing_times(&root, &entry)?;
@@ -1317,9 +1353,56 @@ impl FolderReplica {
         pairing: &str,
         force: bool,
         local: &[FileEntry],
+        deferred: &mut Option<anyhow::Error>,
     ) -> Result<(Vec<FileEntry>, crate::PeerSync)> {
-        let error = match self.receiver.sync_connection(pairing, None, force).await {
-            Ok((_, entries, peers)) => return Ok((entries, peers)),
+        let error = match self
+            .receiver
+            .read_directory(pairing, None, force, false)
+            .await
+        {
+            Ok((_, index)) => {
+                if index.collisions.is_empty() {
+                    return Ok((index.entries, index.peers));
+                }
+                // The poll released its sync lock. Recheck the exact local
+                // revision under both rename locks before moving any bytes.
+                let receiver = self.receiver.clone();
+                let directory = self.directory.clone();
+                let (changed, retry) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let mut changed = false;
+                    let mut retry = None;
+                    for collision in index.collisions {
+                        match crate::rename::resolve_file_collision(
+                            &receiver, &directory, &collision,
+                        ) {
+                            Ok(moved) => changed |= moved,
+                            Err(error) => {
+                                // A locked file can wait for another scan. Never
+                                // proceed past a move still requiring recovery.
+                                if Catalog::open(&receiver.state)?.pending_rename()?.is_some() {
+                                    return Err(error);
+                                }
+                                retry.get_or_insert_with(|| {
+                                    error.context(format!(
+                                        "「{}」文件与目录冲突，已保留原件，将重试改名",
+                                        collision.path
+                                    ))
+                                });
+                            }
+                        }
+                    }
+                    Ok((changed, retry))
+                })
+                .await??;
+                *deferred = retry;
+                if !changed {
+                    return Ok((index.entries, index.peers));
+                }
+                // Re-poll once to receive the children deferred by the first merge.
+                let (_, entries, peers) =
+                    self.receiver.sync_connection(pairing, None, force).await?;
+                return Ok((entries, peers));
+            }
             Err(error) => error,
         };
         let Some(conflicts) = error.downcast_ref::<crate::catalog::CaseConflicts>() else {
@@ -1407,10 +1490,13 @@ impl FolderReplica {
                 )
                 .await?;
         let prior_serial = catalog.apply_serial()?;
+        let mut conflict_error = None;
         if scan_first {
             catalog.accept_local_copies(&contributions)?;
             self.track_local(&contributions)?;
-            (entries, peers) = Box::pin(self.merge_repository(pairing, force, &entries)).await?;
+            (entries, peers) =
+                Box::pin(self.merge_repository(pairing, force, &entries, &mut conflict_error))
+                    .await?;
         } else if uploaded {
             (_, entries, peers) = self
                 .receiver
@@ -1747,7 +1833,7 @@ impl FolderReplica {
         if let Err(error) = self.report_inventory(peer, &entries).await {
             eprintln!("inventory refresh failed, keeping previous reports: {error:#}");
         }
-        if let Some(err) = release_error {
+        if let Some(err) = conflict_error.or(release_error) {
             return Err(err);
         }
         if unavailable > 0 {

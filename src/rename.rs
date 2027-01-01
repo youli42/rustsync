@@ -12,6 +12,8 @@ pub(crate) struct Pending {
     pub destination: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub projected: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    source_becomes_directory: bool,
     digest: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     more: Vec<Pending>,
@@ -25,6 +27,7 @@ impl Pending {
             source,
             destination,
             projected: false,
+            source_becomes_directory: false,
             digest: String::new(),
             more: Vec::new(),
         });
@@ -46,11 +49,12 @@ impl Pending {
         let mut files = BTreeMap::new();
         let old = format!("{}/", self.source);
         let new = format!("{}/", self.destination);
+        ensure!(
+            trees.contains_key(&self.source) == self.source_becomes_directory,
+            "源目录有并发更改"
+        );
         for path in trees.keys().map(String::as_str) {
-            ensure!(
-                path != self.source && !path.starts_with(&old),
-                "源目录有并发更改"
-            );
+            ensure!(!path.starts_with(&old), "源目录有并发更改");
             if path == self.destination || path.starts_with(&new) {
                 files.insert(
                     format!("{}/", &path[self.destination.len()..]),
@@ -347,6 +351,72 @@ pub(crate) fn execute_locked(
     directory: &Path,
     moves: &[(&str, &str, Option<&str>)],
 ) -> Result<()> {
+    execute_plan(receiver, directory, moves, false)
+}
+
+pub(crate) fn resolve_file_collision(
+    receiver: &Receiver,
+    directory: &Path,
+    conflict: &crate::changes::FileCollision,
+) -> Result<bool> {
+    let state = &receiver.state;
+    let _guard = Catalog::lock_replication(state)?;
+    let _sync = Catalog::lock_sync(state)?;
+    let catalog = Catalog::open(state)?;
+    recover(&catalog, state, directory)?;
+    let view = catalog.member_view()?;
+    let source = &conflict.path;
+    let Some(entry) = view
+        .pending
+        .get(source)
+        .filter(|e| e.fingerprint() == conflict.revision)
+        .and_then(|e| e.file.as_ref())
+    else {
+        return Ok(false);
+    };
+    // An index-only replica must not sign a rename on behalf of the holder.
+    if !catalog.is_resident(entry)? {
+        return Ok(false);
+    }
+    ensure!(
+        catalog.load_storage()?.rebuilding.is_none(),
+        "请先在设置中继续重建"
+    );
+    let root = Dir::open_ambient_dir(directory, ambient_authority())?;
+    let used: std::collections::BTreeSet<_> = view
+        .pending
+        .values()
+        .filter(|e| e.directory || e.file.is_some())
+        .map(|e| e.path.to_lowercase())
+        .chain(view.trees().into_keys().map(|p| p.to_lowercase()))
+        .collect();
+    let first = case_destination(source);
+    for n in 1..=100 {
+        let target = if n == 1 {
+            first.clone()
+        } else {
+            format!("{first} ({n})")
+        };
+        if used.contains(&target.to_lowercase()) || !absent(&root, &target)? {
+            continue;
+        }
+        execute_plan(
+            receiver,
+            directory,
+            &[(source, &target, None)],
+            source == &conflict.directory,
+        )?;
+        return Ok(true);
+    }
+    anyhow::bail!("无法为「{source}」分配可用的冲突副本名称")
+}
+
+fn execute_plan(
+    receiver: &Receiver,
+    directory: &Path,
+    moves: &[(&str, &str, Option<&str>)],
+    source_becomes_directory: bool,
+) -> Result<()> {
     let mut endpoints = std::collections::BTreeSet::new();
     for &(from, to, _) in moves {
         validate(from, to)?;
@@ -467,10 +537,21 @@ pub(crate) fn execute_locked(
             edits.insert(file.path.clone(), Some(file));
         }
         ensure!(!expected.is_empty(), "找不到源文件");
+        if source_becomes_directory {
+            // Publishing a tombstone here could beat a concurrent empty
+            // directory. Publish its replacement and the moved file together.
+            ensure!(
+                expected.len() == 1 && expected.contains_key(""),
+                "源文件已改变"
+            );
+            edits.remove(source);
+            dirs.insert(source.to_owned());
+        }
         plans.push(Pending {
             source: source.to_owned(),
             destination: destination.to_owned(),
             projected: expected_hash.is_some(),
+            source_becomes_directory,
             digest: digest(&expected)?,
             more: Vec::new(),
         });
@@ -543,6 +624,7 @@ mod tests {
                 destination: "new".into(),
                 digest: tree_digest(&root, "old")?,
                 projected: false,
+                source_becomes_directory: false,
                 more: Vec::new(),
             };
             catalog.begin_rename(&plan)?;
@@ -659,6 +741,7 @@ mod tests {
             destination: "new".into(),
             digest: tree_digest(&root, "old")?,
             projected: false,
+            source_becomes_directory: false,
             more: Vec::new(),
         };
         catalog.begin_rename(&plan)?;

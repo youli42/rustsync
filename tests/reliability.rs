@@ -139,6 +139,136 @@ async fn offline_overwrite_retains_version_identity_until_matching_content_retur
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_directory_conflicts_preserve_both_and_sync_unrelated_files() -> Result<()> {
+    verify_file_directory_conflicts(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packed_file_directory_conflicts_survive_rebuilding_as_files() -> Result<()> {
+    verify_file_directory_conflicts(true).await
+}
+
+async fn verify_file_directory_conflicts(packed: bool) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (a, fa) = device(temp.path(), "a")?;
+    let (b, fb) = device(temp.path(), "b")?;
+    let an = a.start_peer("127.0.0.1:0".parse()?).await?;
+    let bn = b.start_peer("127.0.0.1:0".parse()?).await?;
+    a.set_direct_hosts(&[bn.bound()])?;
+    b.set_direct_hosts(&[an.bound()])?;
+    let key = fa.create_repository().await?;
+    let _sa = fa.serve();
+    sync(&fb, &fa.share_code(ShareCodeKind::Temporary).await?, false).await?;
+    let _sb = fb.serve();
+
+    for name in ["shared", "empty"] {
+        fs::write(fa.directory.join(name), format!("file-{name}"))?;
+        fs::create_dir(fb.directory.join(name))?;
+    }
+    fs::write(fb.directory.join("shared/child.txt"), "child")?;
+    // The usual conflict name is already owned by a different file on B.
+    let suffix = blake3::hash(b"shared").to_string();
+    let occupied = format!("shared (冲突-{})", &suffix[..12]);
+    fs::write(fb.directory.join(&occupied), "keep me")?;
+    fs::write(fa.directory.join("other-a.txt"), "other A")?;
+    fs::write(fb.directory.join("other-b.txt"), "other B")?;
+    // Directory owner receives the concurrent file first.
+    sync(&fa, &key, true).await?;
+    if packed {
+        fa.rebuild_storage(rustsync::StorageKind::Blocks)?;
+    }
+    sync(&fb, &key, true).await?;
+    assert_eq!(fs::read(fb.directory.join("other-a.txt"))?, b"other A");
+    assert_eq!(fs::read(fb.directory.join("shared/child.txt"))?, b"child");
+    assert!(fb.directory.join("empty").is_dir());
+    sync(&fa, &key, true).await?;
+    assert_eq!(
+        std::io::read_to_string(fa.open_download("other-b.txt")?)?,
+        "other B"
+    );
+    for folder in [&fb, &fa, &fb] {
+        sync(folder, &key, true).await?;
+    }
+    if packed {
+        assert_eq!(blocks::verify(&fa.directory)?.damaged, 0);
+        fa.rebuild_storage(rustsync::StorageKind::Files)?;
+    }
+    let mut paths = Vec::new();
+    for folder in [&fa, &fb] {
+        assert!(folder.directory.join("empty").is_dir());
+        assert_eq!(
+            fs::read(folder.directory.join("shared/child.txt"))?,
+            b"child"
+        );
+        let index = folder.index()?.unwrap();
+        assert_eq!(index.files.len(), 6);
+        assert_eq!(fs::read(folder.directory.join(&occupied))?, b"keep me");
+        for name in ["shared", "empty"] {
+            let copy = index
+                .files
+                .iter()
+                .find(|f| f.path != occupied && f.path.starts_with(&format!("{name} (冲突-")))
+                .expect("missing conflict copy");
+            assert_eq!(
+                fs::read_to_string(folder.directory.join(&copy.path))?,
+                format!("file-{name}")
+            );
+        }
+        paths.push(index.files.into_iter().map(|f| f.path).collect::<Vec<_>>());
+    }
+    assert_eq!(paths[0], paths[1]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(windows)]
+async fn locked_file_directory_conflict_allows_other_downloads_then_retries() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let temp = tempfile::tempdir()?;
+    let (a, fa) = device(temp.path(), "a")?;
+    let (b, fb) = device(temp.path(), "b")?;
+    let an = a.start_peer("127.0.0.1:0".parse()?).await?;
+    let bn = b.start_peer("127.0.0.1:0".parse()?).await?;
+    a.set_direct_hosts(&[bn.bound()])?;
+    b.set_direct_hosts(&[an.bound()])?;
+    let key = fa.create_repository().await?;
+    let _sa = fa.serve();
+    sync(&fb, &fa.share_code(ShareCodeKind::Temporary).await?, false).await?;
+    let _sb = fb.serve();
+
+    fs::create_dir(fb.directory.join("locked"))?;
+    fs::write(fb.directory.join("locked/page"), "child")?;
+    fs::write(fb.directory.join("free.txt"), "free")?;
+    sync(&fb, &key, true).await?;
+    let source = fa.directory.join("locked");
+    fs::write(&source, "original")?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&source)?;
+    let error = sync(&fa, &key, true).await.unwrap_err();
+    assert!(format!("{error:#}").contains("文件与目录冲突"), "{error:#}");
+    assert_eq!(fs::read(&source)?, b"original");
+    assert_eq!(fs::read(fa.directory.join("free.txt"))?, b"free");
+    drop(lock);
+
+    sync(&fa, &key, true).await?;
+    sync(&fb, &key, true).await?;
+    for folder in [&fa, &fb] {
+        assert_eq!(fs::read(folder.directory.join("locked/page"))?, b"child");
+        let index = folder.index()?.unwrap();
+        assert_eq!(index.files.len(), 3);
+        let copy = index
+            .files
+            .iter()
+            .find(|f| f.path.starts_with("locked (冲突-"))
+            .expect("missing conflict copy after retry");
+        assert_eq!(fs::read(folder.directory.join(&copy.path))?, b"original");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn case_conflicts_keep_two_distinct_readable_files_on_both_peers() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (a, fa) = device(temp.path(), "a")?;

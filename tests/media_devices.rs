@@ -4,19 +4,121 @@ use rustsync::{FolderReplica, ReadingPosition, Receiver, ShareCodeKind};
 use serde_json::json;
 use std::fs;
 
+fn device(root: &std::path::Path, name: &str) -> Result<(Receiver, FolderReplica)> {
+    let d = Receiver::open_device(&root.join(name))?;
+    let root = root.join(format!("{name}-files"));
+    fs::create_dir_all(&root)?;
+    let f = FolderReplica::open(&d, &root)?;
+    f.initialize_files()?;
+    Ok((d, f))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selective_continuation_reads_new_and_updated_positions_only() -> Result<()> {
+    verify_selective_continuation(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packed_selective_continuation_reads_new_and_updated_positions_only() -> Result<()> {
+    verify_selective_continuation(true).await
+}
+
+async fn verify_selective_continuation(packed: bool) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (a, fa) = device(tmp.path(), "a")?;
+    let (b, fb) = device(tmp.path(), "b")?;
+    let an = a.start_peer("127.0.0.1:0".parse()?).await?;
+    let bn = b.start_peer("127.0.0.1:0".parse()?).await?;
+    a.set_direct_hosts(&[bn.bound()])?;
+    b.set_direct_hosts(&[an.bound()])?;
+    fs::write(fa.directory.join("unrelated.txt"), "leave online")?;
+    let large = "563bcda0-0000-4000-8000-000000000003";
+    let work = "563bcda0-0000-4000-8000-000000000000";
+    let oversized = format!("rs-read-{work}-{large}.json");
+    fs::write(fa.directory.join(&oversized), vec![b' '; 16385])?;
+    let key = fa.create_repository().await?;
+    let _sa = fa.serve();
+    fb.set_sync_mode(rustsync::SyncMode::Selective)?;
+    Box::pin(fb.sync(&fa.share_code(ShareCodeKind::Temporary).await?, true, false)).await?;
+    if packed {
+        fb.rebuild_storage(rustsync::StorageKind::Blocks)?;
+    }
+    assert!(
+        Box::pin(fb.ensure_reading_position(work, large))
+            .await
+            .is_err()
+    );
+    assert!(!fb.directory.join(&oversized).exists());
+    assert!(
+        Box::pin(fb.ensure_reading_position("../", large))
+            .await
+            .is_err()
+    );
+    let reader = "563bcda0-0000-4000-8000-000000000001";
+    let other = "563bcda0-0000-4000-8000-000000000002";
+    let path = format!("rs-read-{work}-{reader}.json");
+    let pos = |device: &str, page| ReadingPosition {
+        work: work.into(),
+        device: device.into(),
+        chapter: "01.txt".into(),
+        hash: "a".repeat(64),
+        page,
+        scroll: 70,
+        offset: None,
+        member: None,
+        time: u64::from(page),
+    };
+    fa.reading_position(work, other, None, Some(pos(other, 3)))?;
+    let mut version = None;
+    for page in [5, 10] {
+        let written =
+            fa.reading_position(work, reader, version.as_deref(), Some(pos(reader, page)))?;
+        version = Some(written["version"].as_str().unwrap().to_owned());
+        Box::pin(fb.sync(&key, true, false)).await?;
+        assert_eq!(fa.indexed_hash(&path)?, fb.indexed_hash(&path)?);
+        assert!(fb.reading_position(work, reader, None, None).is_err());
+        Box::pin(fb.ensure_reading_position(work, reader)).await?;
+        let read = fb.reading_position(work, reader, None, None)?;
+        assert_eq!(read, written);
+        assert_eq!(fb.sync_mode()?, rustsync::SyncMode::Selective);
+        let local: Vec<_> = fb
+            .index()?
+            .unwrap()
+            .files
+            .into_iter()
+            .filter(|f| f.local)
+            .map(|f| f.path)
+            .collect();
+        assert_eq!(local, [path.as_str()]);
+        assert!(!fb.directory.join("unrelated.txt").exists());
+        assert!(
+            !fb.directory
+                .join(format!("rs-read-{work}-{other}.json"))
+                .exists()
+        );
+    }
+    if packed {
+        assert_eq!(rustsync::blocks::verify(&fb.directory)?.damaged, 0);
+        return Ok(());
+    }
+    // An unsent local edit must never be replaced by a background fetch.
+    fa.reading_position(work, reader, version.as_deref(), Some(pos(reader, 11)))?;
+    Box::pin(fb.sync(&key, true, false)).await?;
+    fs::write(fb.directory.join(&path), "local change")?;
+    assert!(
+        Box::pin(fb.ensure_reading_position(work, reader))
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(fb.directory.join(&path))?, b"local change");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_devices_keep_separate_positions_and_detect_metadata_conflicts() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let device = |name: &str| -> Result<_> {
-        let d = Receiver::open_device(&tmp.path().join(name))?;
-        let root = tmp.path().join(format!("{name}-files"));
-        fs::create_dir_all(&root)?;
-        let f = FolderReplica::open(&d, &root)?;
-        f.initialize_files()?;
-        Ok((d, f))
-    };
-    let (a, fa) = device("a")?;
-    let (b, fb) = device("b")?;
+    let (a, fa) = device(tmp.path(), "a")?;
+    let (b, fb) = device(tmp.path(), "b")?;
     let addr = "127.0.0.1:0".parse()?;
     let an = a.start_peer(addr).await?;
     let bn = b.start_peer(addr).await?;

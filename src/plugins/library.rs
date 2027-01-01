@@ -186,7 +186,20 @@ pub struct ReadingPosition {
     pub time: u64,
 }
 
+const POSITION_LIMIT: u64 = 16384;
+
+fn position_path(work: &str, device: &str) -> Result<String> {
+    ensure!(reading_id(work) && reading_id(device), "无效的续读标识");
+    Ok(format!("rs-read-{work}-{device}.json"))
+}
+
 impl FolderReplica {
+    /// Only for an authorized continuation read. Never change repository or pin policies.
+    pub async fn ensure_reading_position(&self, work: &str, device: &str) -> Result<()> {
+        self.ensure_small_resource(&position_path(work, device)?, POSITION_LIMIT)
+            .await
+    }
+
     pub fn reading_position(
         &self,
         work: &str,
@@ -196,10 +209,7 @@ impl FolderReplica {
     ) -> Result<serde_json::Value> {
         use serde_json::json;
         use std::io::{Read, Seek, Write};
-        for id in [work, device] {
-            ensure!(reading_id(id), "无效的续读标识");
-        }
-        let path = format!("rs-read-{work}-{device}.json");
+        let path = position_path(work, device)?;
         let validate = |p: &ReadingPosition| -> Result<()> {
             ensure!(
                 p.work == work && p.device == device && p.time < 9007199254740991,
@@ -222,10 +232,10 @@ impl FolderReplica {
         let entry = self.resource_index()?.remove(&path);
         let tag = entry.as_ref().map(|e| e.tag.as_str());
         let current = if let Some(e) = entry.as_ref() {
-            ensure!(e.size <= 16384, "进度文件过大");
+            ensure!(e.size <= POSITION_LIMIT, "进度文件过大");
             let mut bytes = Vec::new();
             self.open_download(&path)?
-                .take(16385)
+                .take(POSITION_LIMIT + 1)
                 .read_to_end(&mut bytes)?;
             ensure!(
                 Some(blake3::hash(&bytes).to_string()) == e.hash,
@@ -243,7 +253,7 @@ impl FolderReplica {
         ensure!(tag == expected, "进度已变化，请重新加载");
         validate(&position)?;
         let bytes = serde_json::to_vec(&position)?;
-        ensure!(bytes.len() <= 16384, "进度文件过大");
+        ensure!(bytes.len() as u64 <= POSITION_LIMIT, "进度文件过大");
         let mut file = self.resource_temp()?;
         file.write_all(&bytes)?;
         file.rewind()?;

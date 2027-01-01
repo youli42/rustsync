@@ -8,6 +8,9 @@ use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod namespace;
+pub(crate) use namespace::FileCollision;
+
 type Clock = BTreeMap<EndpointId, u64>;
 
 // Optional, separately signed ancestry keeps the existing RS3 event format
@@ -316,6 +319,88 @@ mod tests {
             scan: None,
         }
     }
+
+    #[test]
+    fn type_collision_waits_for_the_holder_and_ignores_replayed_files() -> Result<()> {
+        let root = SecretKey::generate();
+        let share = *root.public().as_bytes();
+        let a = SecretKey::generate();
+        let b = SecretKey::generate();
+        let ta = Ticket::issue(&root, share, a.public())?;
+        let tb = Ticket::issue(&root, share, b.public())?;
+        let mut local = View::default();
+        let file = local.sign(&a, &ta, 0, "report".into(), None, Some(entry(b"v1")))?;
+        let dir = local.sign_directory(&b, &tb, "report".into())?;
+        local.merge(&[], 0, vec![file.clone()]);
+        let mut incoming = vec![dir.clone()];
+        let moves = local.defer_type_conflicts(&mut incoming);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].revision, file.fingerprint());
+        assert!(incoming.is_empty());
+        // Another holder already resolved the collision. Neither a stale
+        // member nor the order of the three replies should trigger a new move.
+        let repair = local.sign_directory(&a, &ta, "report".into())?;
+        for mut batch in [
+            vec![dir.clone(), file.clone(), repair.clone()],
+            vec![repair.clone(), file.clone(), dir.clone()],
+        ] {
+            let mut reopened: View = serde_json::from_slice(&serde_json::to_vec(&local)?)?;
+            assert!(reopened.defer_type_conflicts(&mut batch).is_empty());
+            reopened.merge(&[], 0, batch);
+            assert!(reopened.pending["report"].directory);
+            let mut replay = vec![file.clone()];
+            assert!(reopened.defer_type_conflicts(&mut replay).is_empty());
+            reopened.merge(&[], 0, replay);
+            assert!(reopened.pending["report"].directory);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn implicit_parent_collision_defers_the_corresponding_move_deletion() -> Result<()> {
+        let root = SecretKey::generate();
+        let share = *root.public().as_bytes();
+        let a = SecretKey::generate();
+        let b = SecretKey::generate();
+        let ta = Ticket::issue(&root, share, a.public())?;
+        let tb = Ticket::issue(&root, share, b.public())?;
+        let mut view = View::default();
+        let old = view.sign(&a, &ta, 0, "report".into(), None, Some(entry(b"v1")))?;
+        let file = |path: &str| FileEntry {
+            path: path.to_owned(),
+            ..entry(b"v1")
+        };
+        let name = "Books";
+        let parent = view.sign(&a, &ta, 0, name.into(), None, Some(file(name)))?;
+        view.merge(&[], 0, vec![old.clone(), parent]);
+        let deleted = view.sign(&b, &tb, 0, "report".into(), None, None)?;
+        let mut child = view.sign(
+            &b,
+            &tb,
+            0,
+            "books/page".into(),
+            None,
+            Some(file("books/page")),
+        )?;
+        child.inherit(&b, &old);
+        let other = view.sign(
+            &b,
+            &tb,
+            0,
+            "elsewhere".into(),
+            None,
+            Some(file("elsewhere")),
+        )?;
+        let mut batch = vec![deleted, child, other];
+        let moves = view.defer_type_conflicts(&mut batch);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].path, name);
+        assert_eq!(moves[0].directory, "books");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].path, "elsewhere");
+        Ok(())
+    }
+
     #[test]
     fn concurrent_edits_converge_then_deletion_survives_restart_and_replay() {
         let root = SecretKey::generate();

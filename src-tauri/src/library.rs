@@ -131,6 +131,11 @@ pub(super) async fn reading_position(
     authorize_pair()?;
     if writing {
         target.require_running()?;
+    } else if !target.paused() {
+        // Pausing stops network transfers but keeps offline positions readable.
+        Box::pin(target.folder.ensure_reading_position(&work, &device))
+            .await
+            .map_err(message)?;
     }
     let repo = target.clone();
     let origin = source.clone();

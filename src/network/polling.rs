@@ -148,7 +148,7 @@ impl ReplicaClient<'_> {
         hosts: &[String],
         directory_only: bool,
         merge: impl FnOnce(Vec<crate::changes::Change>) -> Result<Vec<FileEntry>>,
-    ) -> Result<(Vec<FileEntry>, crate::PeerSync)> {
+    ) -> Result<crate::PolledIndex> {
         let active = self.group()?.connected();
         let mut targets = self.presence_targets(hosts.to_vec())?;
         let share = self.replica.ticket.share;
@@ -171,7 +171,11 @@ impl ReplicaClient<'_> {
             ..Default::default()
         };
         if targets.is_empty() {
-            return Ok((merge(Vec::new())?, report));
+            return Ok(crate::PolledIndex {
+                entries: merge(Vec::new())?,
+                peers: report,
+                collisions: Vec::new(),
+            });
         }
         let offset = (crate::storage::now() / 3000) as usize % targets.len();
         targets.rotate_left(offset);
@@ -222,6 +226,7 @@ impl ReplicaClient<'_> {
         }
         // Use the merged, verified index, including paths first seen this poll.
         // Each subsequent source is asked only for details still missing.
+        let collisions = view.defer_type_conflicts(&mut changes);
         let entries = merge(changes);
         if !directory_only && let Ok(entries) = &entries {
             for conn in sources {
@@ -231,7 +236,11 @@ impl ReplicaClient<'_> {
         if !persistent {
             ep.close().await;
         }
-        Ok((entries?, report))
+        Ok(crate::PolledIndex {
+            entries: entries?,
+            peers: report,
+            collisions,
+        })
     }
 }
 
