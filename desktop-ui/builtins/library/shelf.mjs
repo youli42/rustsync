@@ -1,4 +1,6 @@
-import {readerFor,readerDevice,deviceKeys,remoteMark,queuePosition,positions,putPosition,pluginMark,loadInk,writeInk,inkPosition,exportPosition,uuid} from './reading.mjs';
+import {positions,putPosition,progressKey} from '../../plugin-progress.mjs';
+import {readerFor,pluginMark,inkKey,loadInk,writeInk,inkPosition} from './reading.mjs';
+import {readerDevice,latestPosition,queuePosition,exportPosition,uuid} from './progress.mjs';
 import {parent,inside,join,safe,split,words,identify} from './media.mjs';
 import {directoryTree,homeShelves,readingState,archiveBlock} from './library.mjs';
 import {shelfBooks,queryShelf} from './library-index.mjs';
@@ -40,8 +42,7 @@ const leaf = path => path.split('/').pop();
 
 export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cachedCover,createFolder,body,pick,repo,files,invoke,cardBlob,el,button,archiveFormats,openArchive,openWindow,inkPlugin,initialFolder,remount,locate,otherRepos=()=>[],bridgeInk=false,inkFolders=false}) {
   const prefix='rustsync.shelf.1.'+JSON.stringify(repo.backendId)+'.';
-  const progressStorage='rustsync.progress.1.'+JSON.stringify(repo.backendId);
-  const inkStorage='rustsync-js-v2:example.ink-reader';
+  const progressStorage=progressKey(repo.backendId);
   const storage=prefix+'library';
   let settings={};
   try{settings=JSON.parse(localStorage.getItem(storage))||{};}catch{}
@@ -224,18 +225,10 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
     const target=otherRepos().find(r=>r.id===id);
     if(!target)return;
     const work=b.shared.id,mark=marks.get(b),ticket=generation;
-    const keys=deviceKeys(target,work);
-    keys.delete(readerDevice(localStorage));
-    let latest;
-    for(const device of keys){
-      if(ticket!==generation||!canAccess(id)||binding(b)!==id)return;
-      try{
-        const {data}=await invoke('reading_position',{sourceId:repo.backendId,id,work,device});
-        const candidate=remoteMark(b,data);
-        if(candidate&&candidate.time>(latest?.time||0))latest=candidate;
-      }catch{warning.textContent='部分进度暂不可用，请在详情重新读取';}
-    }
-    if(ticket!==generation||!canAccess(id)||binding(b)!==id||!latest||latest.time<=(mark.time||0))return;
+    const active=()=>ticket===generation&&canAccess(id)&&b.shared?.id===work&&binding(b)===id;
+    const latest=await latestPosition({invoke,sourceId:repo.backendId,target,book:b,active},
+      ()=>{warning.textContent='部分进度暂不可用，请在详情重新读取';});
+    if(!active()||!latest||latest.time<=(mark.time||0))return;
     if(!initial&&!mark.received&&mark.time&&mark.sent!==mark.time){
       publish(b);
       return;
@@ -247,7 +240,7 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
   function devicePanel(book){
     const mark=marks.get(book);
     return continuationPanel({
-      book,mark,repo,otherRepos,invoke,el,btn,row,choice,binding,save,read,bridgeInk,addRepo,
+      book,mark,repo,otherRepos,canAccess,invoke,el,btn,row,choice,binding,save,read,bridgeInk,addRepo,
       stop(){
         pending.get(book)?.task.cancel();
         pending.delete(book);
@@ -840,27 +833,19 @@ export function mountShelf({menu,canAccess,download,addRepo,comicSettings,cached
     wall();
   }
   function refreshMarks(event){
-    if(event.key===progressStorage || (bridgeInk&&event.key===inkStorage)){
+    if(event.key===progressStorage || (bridgeInk&&event.key===inkKey)){
       mergeProgress({changedOnly:true});
-      if(body.querySelector('.media-main')){
-        wallY=body.scrollTop;
-        wall();
-      }else if(body.querySelector('.media-overview')&&returnDetail){
-        const y=body.scrollTop;
-        returnDetail();
-        body.scrollTop=y;
-      }
-      return;
+    }else{
+      if(!event.key?.startsWith(prefix) || event.key===storage)return;
+      const book=books.find(b=>prefix+b.key===event.key);
+      if(!book)return;
+      try{
+        const mark=marks.get(book),next=JSON.parse(event.newValue);
+        if(!next || (next.time||0)<(mark.time||0))return;
+        Object.assign(mark,next);
+        publish(book);
+      }catch{return;}
     }
-    if(!event.key?.startsWith(prefix) || event.key===storage)return;
-    const book=books.find(b=>prefix+b.key===event.key);
-    if(!book)return;
-    try{
-      const mark=marks.get(book),next=JSON.parse(event.newValue);
-      if(!next || (next.time||0)<(mark.time||0))return;
-      Object.assign(mark,next);
-      publish(book);
-    }catch{return;}
     if(body.querySelector('.media-main')){
       wallY=body.scrollTop;
       wall();

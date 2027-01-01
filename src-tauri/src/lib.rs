@@ -569,6 +569,7 @@ mod tests {
         for path in [
             "builtins/library/page.mjs",
             "builtins/library/adapter.mjs",
+            "builtins/library/progress.mjs",
             "builtins/library/reading.html",
             "builtins/library/pages.css",
             "builtins/library/library.css",

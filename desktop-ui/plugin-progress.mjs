@@ -1,7 +1,7 @@
 import {safe} from './plugin-paths.mjs';
 
 // Store only validated positions. Never expose repository paths or device IDs to a script.
-const progressKey=repo=>'rustsync.progress.1.'+JSON.stringify(repo);
+export const progressKey=repo=>'rustsync.progress.1.'+JSON.stringify(repo);
 export function positions(storage,repo){
   try{
     const entries=JSON.parse(storage.getItem(progressKey(repo))||'[]');

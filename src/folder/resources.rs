@@ -38,7 +38,7 @@ fn index(view: &View) -> BTreeMap<String, Entry> {
             entries.insert(
                 path.clone(),
                 Entry {
-                    tag: blake3::Hash::from_bytes(edit.fingerprint()).to_string(),
+                    tag: edit.version_tag(),
                     hash: Some(file.hash.clone()),
                     size: file.size,
                     modified: file
@@ -88,38 +88,40 @@ fn check_target(
     Ok(())
 }
 
-impl FolderReplica {
-    #[cfg(feature = "media-library")]
-    pub(crate) fn resource_catalog(&self) -> Result<Catalog> {
-        let catalog = Catalog::open(&self.receiver.state)?;
-        ensure!(
-            catalog
-                .replica_owner()?
-                .is_some_and(|(peer, _)| peer.is_repository()),
-            "需要 RS3 仓库"
-        );
-        Ok(catalog)
+/// Share one catalog across a bounded request. Local reads never fetch data.
+#[cfg(feature = "media-library")]
+pub(crate) struct ResourceReader<'a> {
+    folder: &'a FolderReplica,
+    catalog: Catalog,
+    peer: crate::network::Peer,
+}
+
+#[cfg(feature = "media-library")]
+impl ResourceReader<'_> {
+    fn stat(&self, path: &str, limit: u64) -> Result<Option<(String, FileEntry)>> {
+        crate::catalog::validate_path(path)?;
+        let head = self.catalog.signed_file(path)?;
+        if let Some((_, entry)) = &head {
+            ensure!(entry.size <= limit, "文件过大");
+        }
+        Ok(head)
     }
 
-    #[cfg(feature = "media-library")]
-    pub(crate) fn read_small_resource(
-        &self,
-        cat: &Catalog,
-        path: &str,
-        limit: u64,
-    ) -> Result<Option<(String, Vec<u8>)>> {
+    pub(crate) fn read(&self, path: &str, limit: u64) -> Result<Option<(String, Vec<u8>)>> {
         use std::io::Read;
-        let Some((tag, entry)) = cat.signed_file(path)? else {
+        let Some((tag, entry)) = self.stat(path, limit)? else {
             return Ok(None);
         };
-        ensure!(entry.size <= limit, "文件过大");
-        ensure!(cat.is_resident(&entry)?, "本机版本不一致，请先下载");
-        let file = if cat.storage_config()?.kind == Some(StorageKind::Blocks) {
-            blocks::cached(&self.receiver.state, &entry)?
+        ensure!(
+            self.catalog.is_resident(&entry)?,
+            "本机版本不一致，请先下载"
+        );
+        let file = if self.catalog.storage_config()?.kind == Some(StorageKind::Blocks) {
+            blocks::cached(&self.folder.receiver.state, &entry)?
                 .context("本地分块不可用")?
                 .into_file()
         } else {
-            let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
+            let root = Dir::open_ambient_dir(&self.folder.directory, ambient_authority())?;
             let meta = root.symlink_metadata(path)?;
             ensure!(
                 meta.is_file()
@@ -139,21 +141,52 @@ impl FolderReplica {
         Ok(Some((tag, bytes)))
     }
 
-    #[cfg(feature = "media-library")]
-    pub(crate) async fn ensure_small_resource(&self, path: &str, limit: u64) -> Result<()> {
-        let catalog = Catalog::open(&self.receiver.state)?;
-        if catalog.sync_mode()? != SyncMode::Selective {
-            return Ok(());
-        }
-        let Some((peer, entry)) = catalog.find_file(path)? else {
-            return Ok(());
-        };
-        ensure!(peer.is_repository(), "需要 RS3 仓库");
-        ensure!(entry.size <= limit, "进度文件过大");
-        if !catalog.is_resident(&entry)? {
-            Box::pin(self.download_revision(path, false, Some((peer, &entry)))).await?;
+    pub(crate) async fn ensure_local(self, path: &str, limit: u64) -> Result<()> {
+        if self.catalog.sync_mode()? == SyncMode::Selective
+            && let Some((tag, entry)) = self.stat(path, limit)?
+            && !self.catalog.is_resident(&entry)?
+        {
+            Box::pin(
+                self.folder
+                    .download_revision(path, false, Some((self.peer, &entry, &tag))),
+            )
+            .await?;
         }
         Ok(())
+    }
+}
+
+impl FolderReplica {
+    fn resource_catalog(&self) -> Result<(Catalog, crate::network::Peer)> {
+        let catalog = Catalog::open(&self.receiver.state)?;
+        let (peer, _) = catalog.replica_owner()?.context("需要 RS3 仓库")?;
+        ensure!(peer.is_repository(), "需要 RS3 仓库");
+        Ok((catalog, peer))
+    }
+
+    #[cfg(feature = "media-library")]
+    pub(crate) fn resource_reader(&self) -> Result<ResourceReader<'_>> {
+        let (catalog, peer) = self.resource_catalog()?;
+        Ok(ResourceReader {
+            folder: self,
+            catalog,
+            peer,
+        })
+    }
+
+    #[cfg(feature = "media-library")]
+    pub(crate) fn put_resource_bytes(
+        &self,
+        path: &str,
+        expected: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<String> {
+        use std::io::{Seek, Write};
+        let mut file = self.resource_temp()?;
+        file.write_all(bytes)?;
+        file.rewind()?;
+        self.resource_commit(path, expected, Mutation::Put(file))?
+            .context("缺少写入版本")
     }
 
     /// Import only into an existing repository directory. A stale selection
@@ -196,12 +229,7 @@ impl FolderReplica {
     }
 
     pub(crate) fn resource_index(&self) -> Result<BTreeMap<String, Entry>> {
-        let cat = Catalog::open(&self.receiver.state)?;
-        ensure!(
-            cat.replica_owner()?
-                .is_some_and(|(peer, _)| peer.is_repository()),
-            "需要 RS3 仓库"
-        );
+        let (cat, _) = self.resource_catalog()?;
         Ok(index(&cat.member_view()?))
     }
 
@@ -281,6 +309,7 @@ impl FolderReplica {
         }
         // Directory installation during a normal sync covers the entire repo.
         // Here only touch the subtree explicitly authorized by this request.
+        let put = matches!(&action, Mutation::Put(_));
         match action {
             Mutation::Put(file) => {
                 ensure!(dirs.is_empty(), "目标是文件夹");
@@ -352,6 +381,45 @@ impl FolderReplica {
             let files = cat.replica_index(replica.ticket.share)?.1;
             external::remember(&cat, &root, &files, false)?;
         }
+        if put {
+            return Ok(cat.signed_file(path)?.map(|(tag, _)| tag));
+        }
         Ok(index(&cat.member_view()?).remove(path).map(|e| e.tag))
+    }
+}
+
+#[cfg(all(test, feature = "media-library"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_download_rechecks_signed_head_even_for_matching_bytes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let receiver = Receiver::open_device(&tmp.path().join("device"))?;
+        let directory = tmp.path().join("files");
+        fs::create_dir(&directory)?;
+        let folder = FolderReplica::open(&receiver, &directory)?;
+        folder.initialize_files()?;
+        folder.create_repository().await?;
+        let path = "progress.json";
+        let original = folder.put_resource_bytes(path, None, b"{}")?;
+        let reader = folder.resource_reader()?;
+        let (tag, entry) = reader.stat(path, 2)?.unwrap();
+        assert_eq!(original, tag);
+        assert_eq!(folder.resource_index()?[path].tag, tag);
+        assert!(reader.stat(path, 1).is_err());
+        folder.resource_commit(path, Some(&tag), Mutation::Delete)?;
+        let current = folder.put_resource_bytes(path, None, b"{}")?;
+        assert_ne!(current, tag);
+        let error =
+            Box::pin(folder.download_revision(path, false, Some((reader.peer, &entry, &tag))))
+                .await
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("下载期间索引发生变化"),
+            "{error:#}"
+        );
+        assert_eq!(reader.read(path, 2)?, Some((current, b"{}".to_vec())));
+        Ok(())
     }
 }

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { prepareWork, refreshIdentities } from '../desktop-ui/builtins/library/continuation.mjs';
+import { continuationPanel, prepareWork, refreshIdentities } from '../desktop-ui/builtins/library/continuation.mjs';
 import {pluginProgress,pluginResume} from '../desktop-ui/plugin-progress.mjs';
-import { exportPosition, resolvePosition } from '../desktop-ui/builtins/library/reading.mjs';
+import { latestPosition, visitPositions, savePosition } from '../desktop-ui/builtins/library/progress.mjs';
+import { exportPosition, resolvePosition, queuePosition } from '../desktop-ui/builtins/library/reading.mjs';
 
 const novelFile = { path: 'book/chapter.txt', size: 12000, contentHash: 'novel-v1' };
 const comicFile = { path: 'comic/001.jpg', contentHash: 'comic-v1' };
@@ -173,6 +174,122 @@ test('leaving an inline chapter before it loads cannot overwrite progress',async
 const workId='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 const freshId='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
 const repoForSync={backendId:'media'};
+
+const localId='11111111-1111-1111-1111-111111111111';
+const deviceId=n=>'22222222-2222-2222-2222-22222222222'+n;
+const progressFile=device=>({type:'file',path:'rs-read-'+workId+'-'+device+'.json'});
+const readerStorage={getItem:key=>key==='rustsync.reader.device'?localId:null};
+const readingBook=()=>({...novelBook,shared:{id:workId}});
+const mark={path:novelFile.path,hash:novelFile.contentHash,time:30,page:1,offset:4100,y:88};
+
+test('automatic continuation ignores local, unrelated, stale and future records and isolates failed devices',async()=>{
+  const book=readingBook(),calls=[],errors=[];
+  const files=[localId,...[1,2,3,4,5,6,6].map(deviceId),'invalid'].map(progressFile);
+  files.push({...progressFile(deviceId(7)),type:'folder'},
+    {...progressFile(deviceId(8)),path:'rs-read-'+freshId+'-'+deviceId(8)+'.json'});
+  const latest=await latestPosition({book,target:{id:'personal',files},sourceId:'media',
+    storage:readerStorage,active:()=>true,invoke:async(command,args)=>{
+      calls.push([command,args]);
+      const {device}=args;
+      if(device===deviceId(2))throw Error('offline');
+      const data=exportPosition(book,mark,device);
+      if(device===deviceId(1))data.time=10;
+      if(device===deviceId(3))data.time=Date.now()+600000;
+      if(device===deviceId(4))Object.assign(data,{time:50,hash:'old'});
+      if(device===deviceId(6))data.time=20;
+      return {data};
+    }},e=>errors.push(e.message));
+  assert.deepEqual(errors,['offline']);
+  assert.deepEqual(calls,[1,2,3,4,5,6].map(n=>['reading_position',
+    {sourceId:'media',id:'personal',work:workId,device:deviceId(n)}]));
+  assert.deepEqual(latest,{...mark,member:null,done:false,received:true});
+});
+
+test('a late device response cannot update a closed view or a different work',async()=>{
+  for(const reason of ['closed','changed','rejected']){
+    const book=readingBook(),results=[],calls=[];
+    let active=true;
+    await visitPositions({book,sourceId:'media',target:{id:'personal',files:[1,2].map(n=>progressFile(deviceId(n)))},
+      storage:readerStorage,active:()=>active,invoke:async(_,args)=>{
+        calls.push(args.device);
+        if(reason==='changed')book.shared.id=freshId;
+        else active=false;
+        if(reason==='rejected')throw Error('late');
+        return {data:null};
+      }},args=>results.push(args),error=>results.push(error));
+    assert.deepEqual(calls,[deviceId(1)]);
+    assert.deepEqual(results,[]);
+  }
+});
+
+test('manual history starts with this device and sends against the displayed version only while authorized',async t=>{
+  const old=globalThis.localStorage;
+  globalThis.localStorage=readerStorage;
+  t.after(()=>{globalThis.localStorage=old;});
+  const book=readingBook(),buttons=[],calls=[],saved=[];
+  const target={id:'personal',files:[progressFile(deviceId(1)),progressFile(localId),progressFile(localId)]};
+  const second={id:'other',files:[]};
+  let allowed=true,select;
+  const el=(tag,textContent,className)=>Object.assign(element(),{tag,textContent,className,isConnected:true,
+    prepend(...items){this.children.unshift(...items);},replaceChildren(...items){this.children=items;}});
+  const panel=continuationPanel({book,repo:repoForSync,mark,otherRepos:()=>[target,second],canAccess:()=>allowed,
+    el,row:(...items)=>items,choice:(_,value,change)=>{select={value,change};return select;},
+    binding:()=>target.id,save:(_,patch)=>saved.push(patch),
+    btn:(label,onclick,disabled)=>{const button={label,onclick,disabled};buttons.push(button);return button;},
+    invoke:async(command,args)=>{
+      calls.push([command,args]);
+      return {version:'displayed',data:{...exportPosition(book,mark,args.device),hash:args.device===localId?mark.hash:'old'}};
+    }});
+  panel.open=true;
+  panel.ontoggle();
+  const history=panel.children.find(n=>n.className==='sync-history');
+  history.open=true;
+  const refresh=buttons.find(b=>b.label==='刷新进度');
+  await refresh.onclick();
+  assert.deepEqual(calls.map(([,args])=>args.device),[localId,deviceId(1)]);
+  assert.equal(buttons.find(b=>b.label==='文件版本不匹配').disabled,true);
+  const send=buttons.find(b=>b.label==='发送本机进度');
+  await send.onclick();
+  assert.deepEqual(calls[2],['reading_position',{sourceId:'media',id:'personal',device:localId,work:workId,
+    expected:'displayed',sourcePath:mark.path,update:exportPosition(book,mark,localId)}]);
+  assert.deepEqual(saved,[{sent:mark.time}]);
+  select.value=second.id;
+  select.change();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls[3][1].id,second.id);
+  assert.equal(calls[3][1].device,localId);
+  const fresh=buttons.filter(b=>b.label==='发送本机进度').at(-1);
+  assert.notEqual(fresh,send);
+  await send.onclick();
+  allowed=false;
+  await fresh.onclick();
+  assert.equal(calls.length,4);
+  assert.deepEqual(saved,[{sent:mark.time}]);
+});
+
+test('queued sends suppress equal timestamps, reject newer records and serialize across reader mounts',async()=>{
+  const writes=[],reports=[],args={sourceId:'media',id:'personal',work:workId,device:localId,sourcePath:mark.path};
+  const update=exportPosition(readingBook(),mark,localId);
+  let current={data:update,version:'v1'};
+  const invoke=async(_,request)=>{if(request.update)writes.push(request);return current;};
+  const enqueue=()=>queuePosition('shared',invoke,args,update,()=>true,error=>reports.push(error?.message));
+  await enqueue().flush();
+  current={data:{...update,time:31},version:'v2'};
+  await enqueue().flush();
+  await assert.rejects(savePosition(invoke,args,current,update,'manual'),/已有更新进度/);
+  assert.deepEqual(writes,[]);
+  assert.deepEqual(reports,[undefined,'本设备已有较新记录，请重新读取']);
+  let release;
+  current=new Promise(resolve=>{release=resolve;});
+  const superseded=enqueue().flush();
+  await Promise.resolve();
+  current={data:null,version:'v3'};
+  const latest=enqueue().flush();
+  release({data:null,version:'obsolete'});
+  await Promise.all([superseded,latest]);
+  assert.deepEqual(writes,[{...args,expected:'v3',update}]);
+  assert.deepEqual(reports,[undefined,'本设备已有较新记录，请重新读取',undefined]);
+});
 
 test('enabling continuation creates minimal metadata without publishing a draft',async()=>{
   const book={kind:'小说',side:'a.txt.media.json',meta:{id:workId}};

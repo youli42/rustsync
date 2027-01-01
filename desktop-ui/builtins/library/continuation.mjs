@@ -1,4 +1,5 @@
-import {uuid,readerDevice,deviceKeys,exportPosition,resolvePosition,writeInk} from './reading.mjs';
+import {writeInk} from './reading.mjs';
+import {uuid,exportPosition,resolvePosition,visitPositions,savePosition} from './progress.mjs';
 
 const normalize=id=>typeof id==='string'?id.toLowerCase():undefined;
 const keyOf=book=>normalize(book.shared?.id);
@@ -44,7 +45,7 @@ export async function prepareWork({book,books,mark,repo,invoke,generate=()=>cryp
   return patch;
 }
 
-export function continuationPanel({book,mark,repo,otherRepos,invoke,el,btn,row,choice,binding,stop,enable,save,read,bridgeInk,addRepo}){
+export function continuationPanel({book,mark,repo,otherRepos,canAccess,invoke,el,btn,row,choice,binding,stop,enable,save,read,bridgeInk,addRepo}){
   const panel=el('details',null,'reading-devices');
   const bound=binding(book);
   const summary=el('summary',bound?'跨设备续读':'开启跨设备续读');
@@ -78,43 +79,41 @@ export function continuationPanel({book,mark,repo,otherRepos,invoke,el,btn,row,c
       list.replaceChildren();status.textContent='';
       const target=targetFor(id);
       if(!target||!ready)return;
+      const work=book.shared.id;
+      const active=()=>ticket===request&&panel.isConnected&&panel.open&&history.open&&
+        book.shared?.id===work&&!needsIdentity(book)&&(canAccess?canAccess(id):!!targetFor(id));
       try{
-        const device=readerDevice(localStorage),work=book.shared.id;
-        const devices=new Set([device,...deviceKeys(target,work)]);
-        const args={sourceId:repo.backendId,id,work};
-        for(const key of devices){
-          if(ticket!==request||!panel.isConnected||!history.open)return;
-          try{
-            const {data,version}=await invoke('reading_position',{...args,device:key});
-            if(ticket!==request||!panel.isConnected||!history.open)return;
-            if(key===device){
-              const send=btn('发送本机进度',async()=>{
-                send.disabled=true;
-                try{
-                  const update=exportPosition(book,mark,device);
-                  if(data&&update.time<data.time)throw Error('已有更新进度，请刷新');
-                  await invoke('reading_position',{...args,device,sourcePath:mark.path,expected:version,update});
-                  if(binding(book)===id)save(book,{sent:update.time});
-                  status.textContent='已发送';
-                }catch(e){status.textContent=String(e);send.disabled=false;}
-              },!mark.path);
-              list.append(row(send,el('small',mark.path?mark.path.split('/').pop():'暂无进度')));
+        await visitPositions({invoke,sourceId:repo.backendId,target,book,active,includeLocal:true},(args,record,local)=>{
+          const {data}=record;
+          if(local){
+            const send=btn('发送本机进度',async()=>{
+              if(!active())return;
+              send.disabled=true;
+              try{
+                const update=exportPosition(book,mark,args.device);
+                await savePosition(invoke,{...args,sourcePath:mark.path},record,update,'manual');
+                if(!active())return;
+                if(binding(book)===id&&mark.time===update.time)save(book,{sent:update.time});
+                status.textContent='已发送';
+              }catch(e){if(active()){status.textContent=String(e);send.disabled=false;}}
+            },!mark.path);
+            list.append(row(send,el('small',mark.path?mark.path.split('/').pop():'暂无进度')));
+          }
+          if(!data)return;
+          const index=resolvePosition(book,data);
+          const label=(local?'本机':'其他设备')+' · '+new Date(data.time).toLocaleString()+' · '+(data.member||data.chapter+' · 第 '+(data.page+1)+' 页');
+          list.append(row(el('span',label),btn(index<0?'文件版本不匹配':'接着读',()=>{
+            if(!active())return;
+            const p=book.pages[index];
+            if(p.archive){
+              if(!bridgeInk)return;
+              const next={path:p.file.path,hash:data.hash,member:data.member,time:Date.now(),page:0,y:0,done:false};
+              writeInk(localStorage,repo.backendId,p,next);save(book,next);
             }
-            if(!data)continue;
-            const index=resolvePosition(book,data);
-            const label=(key===device?'本机':'其他设备')+' · '+new Date(data.time).toLocaleString()+' · '+(data.member||data.chapter+' · 第 '+(data.page+1)+' 页');
-            list.append(row(el('span',label),btn(index<0?'文件版本不匹配':'接着读',()=>{
-              const p=book.pages[index];
-              if(p.archive){
-                if(!bridgeInk)return;
-                const next={path:p.file.path,hash:data.hash,member:data.member,time:Date.now(),page:0,y:0,done:false};
-                writeInk(localStorage,repo.backendId,p,next);save(book,next);
-              }
-              read(book,index,data.page,data.scroll,data.offset);
-            },index<0||(book.pages[index]?.archive&&!bridgeInk))));
-          }catch(e){if(ticket===request)list.append(el('p',String(e)));}
-        }
-      }catch(e){status.textContent=String(e);}
+            read(book,index,data.page,data.scroll,data.offset);
+          },index<0||(book.pages[index]?.archive&&!bridgeInk))));
+        },error=>list.append(el('p',String(error))));
+      }catch(e){if(active())status.textContent=String(e);}
     };
     const select=choice([['','选择个人仓库'],...options.map(r=>[r.id,r.name])],
       bound||(options.length===1?options[0].id:''),()=>{

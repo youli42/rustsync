@@ -32,6 +32,7 @@ async fn verify_selective_continuation(packed: bool) -> Result<()> {
     a.set_direct_hosts(&[bn.bound()])?;
     b.set_direct_hosts(&[an.bound()])?;
     fs::write(fa.directory.join("unrelated.txt"), "leave online")?;
+    fs::write(fa.directory.join("media.json"), br#"{"schemaVersion":1}"#)?;
     let large = "563bcda0-0000-4000-8000-000000000003";
     let work = "563bcda0-0000-4000-8000-000000000000";
     let oversized = format!("rs-read-{work}-{large}.json");
@@ -49,6 +50,8 @@ async fn verify_selective_continuation(packed: bool) -> Result<()> {
             .is_err()
     );
     assert!(!fb.directory.join(&oversized).exists());
+    assert!(fb.media_record("media.json", None, None).is_err());
+    assert!(fb.media_records(&["media.json".into()])?[0]["error"].is_string());
     assert!(
         Box::pin(fb.ensure_reading_position("../", large))
             .await
@@ -293,6 +296,106 @@ async fn preparing_reading_preserves_metadata_and_requires_a_current_duplicate()
         )
         .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn media_and_positions_preserve_formats_limits_and_signed_versions() -> Result<()> {
+    for packed in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let (_device, folder) = device(tmp.path(), "local")?;
+        folder.create_repository().await?;
+        if packed {
+            folder.rebuild_storage(rustsync::StorageKind::Blocks)?;
+        }
+        let work = "563bcda0-0000-4000-8000-000000000000";
+        let reader = "563bcda0-0000-4000-8000-000000000001";
+        let path = format!("rs-read-{work}-{reader}.json");
+        let side = "book.media.json";
+        let patch = json!({"id":work,"title":"海风"});
+        let media = folder.media_record(side, None, Some(patch))?;
+        assert_eq!(
+            folder.media_records(&[side.into()])?,
+            std::slice::from_ref(&media)
+        );
+        let pos = || ReadingPosition {
+            work: work.into(),
+            device: reader.into(),
+            chapter: "01.txt".into(),
+            hash: "a".repeat(64),
+            page: 1,
+            scroll: 31,
+            offset: Some(4100),
+            member: None,
+            time: 500,
+        };
+        let saved = folder.reading_position(work, reader, None, Some(pos()))?;
+        let version = saved["version"].as_str().unwrap();
+        assert_eq!(saved, folder.reading_position(work, reader, None, None)?);
+        assert_ne!(version, folder.indexed_hash(&path)?);
+        assert_eq!(saved["data"], serde_json::to_value(pos())?);
+        if !packed {
+            assert_eq!(
+                fs::read(folder.directory.join(&path))?,
+                serde_json::to_vec(&pos())?
+            );
+            assert_eq!(
+                fs::read(folder.directory.join(side))?,
+                serde_json::to_vec_pretty(&media["data"])?
+            );
+        }
+        // Invalid writes use the current version, so a stale tag cannot mask a validation failure.
+        for invalid in [
+            ReadingPosition {
+                offset: Some(1),
+                ..pos()
+            },
+            ReadingPosition {
+                device: work.into(),
+                ..pos()
+            },
+            ReadingPosition {
+                chapter: "a".repeat(16384),
+                ..pos()
+            },
+        ] {
+            assert!(
+                folder
+                    .reading_position(work, reader, Some(version), Some(invalid))
+                    .is_err()
+            );
+        }
+        let huge = json!({"id":work,"title":"a".repeat(262144)});
+        assert!(
+            folder
+                .media_record(side, media["version"].as_str(), Some(huge))
+                .is_err()
+        );
+        assert_eq!(folder.media_record(side, None, None)?, media);
+        assert_eq!(folder.reading_position(work, reader, None, None)?, saved);
+        let hash = folder.indexed_hash(&path)?;
+        let expected = std::collections::BTreeMap::from([(path.clone(), hash.clone())]);
+        Box::pin(folder.delete_everywhere(&path, &expected)).await?;
+        assert_eq!(
+            folder.reading_position(work, reader, None, None)?,
+            json!({"version":null,"data":null})
+        );
+        let recreated = folder.reading_position(work, reader, None, Some(pos()))?;
+        assert_eq!(folder.indexed_hash(&path)?, hash);
+        assert_ne!(recreated["version"], saved["version"]);
+        assert!(
+            folder
+                .reading_position(work, reader, Some(version), Some(pos()))
+                .is_err()
+        );
+        // Unrelated event bodies must stay outside a single-position read.
+        let db = rusqlite::Connection::open(folder.directory.join(".RustSync/index.sqlite3"))?;
+        db.execute("UPDATE member_events SET event=x'00' WHERE path=?1", [side])?;
+        assert_eq!(
+            folder.reading_position(work, reader, None, None)?,
+            recreated
+        );
+    }
     Ok(())
 }
 

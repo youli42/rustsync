@@ -1,5 +1,5 @@
 //! Local sidecar metadata and personal positions for the bundled library.
-use crate::{FolderReplica, folder::resources::Mutation};
+use crate::{FolderReplica, folder::resources::ResourceReader};
 use anyhow::{Context, Result, ensure};
 
 fn reading_id(id: &str) -> bool {
@@ -26,16 +26,15 @@ pub(crate) struct MediaCache {
 impl FolderReplica {
     fn read_media(
         &self,
-        cat: &crate::catalog::Catalog,
+        reader: &ResourceReader<'_>,
         path: &str,
     ) -> Result<(Option<String>, serde_json::Value)> {
-        crate::catalog::validate_path(path)?;
         let name = path.rsplit('/').next().unwrap();
         ensure!(
             name == "media.json" || name.ends_with(".media.json"),
             "资料文件名无效"
         );
-        let Some((tag, bytes)) = self.read_small_resource(cat, path, MEDIA_LIMIT)? else {
+        let Some((tag, bytes)) = reader.read(path, MEDIA_LIMIT)? else {
             return Ok((None, serde_json::Value::Null));
         };
         if let Some(data) = self.media_cache.lock().unwrap().records.get(&tag).cloned() {
@@ -60,10 +59,10 @@ impl FolderReplica {
     pub fn media_records(&self, paths: &[String]) -> Result<Vec<serde_json::Value>> {
         use serde_json::json;
         ensure!(paths.len() <= 16, "一次最多读取 16 份资料");
-        let cat = self.resource_catalog()?;
+        let reader = self.resource_reader()?;
         Ok(paths
             .iter()
-            .map(|path| match self.read_media(&cat, path) {
+            .map(|path| match self.read_media(&reader, path) {
                 Ok((version, data)) => json!({"version":version,"data":data}),
                 Err(e) => json!({"error":e.to_string()}),
             })
@@ -77,7 +76,7 @@ impl FolderReplica {
         patch: Option<serde_json::Value>,
     ) -> Result<serde_json::Value> {
         use serde_json::json;
-        let (version, mut data) = self.read_media(&self.resource_catalog()?, path)?;
+        let (version, mut data) = self.read_media(&self.resource_reader()?, path)?;
         let tag = version.as_deref();
         let Some(patch) = patch else {
             return Ok(json!({"data":data,"version":tag}));
@@ -189,13 +188,9 @@ impl FolderReplica {
         data: serde_json::Value,
     ) -> Result<serde_json::Value> {
         use serde_json::json;
-        use std::io::{Seek, Write};
         let bytes = serde_json::to_vec_pretty(&data)?;
         ensure!(bytes.len() as u64 <= MEDIA_LIMIT, "资料过大");
-        let mut file = self.resource_temp()?;
-        file.write_all(&bytes)?;
-        file.rewind()?;
-        let version = self.resource_commit(path, expected, Mutation::Put(file))?;
+        let version = self.put_resource_bytes(path, expected, &bytes)?;
         Ok(json!({"data":data,"version":version}))
     }
 }
@@ -226,7 +221,9 @@ fn position_path(work: &str, device: &str) -> Result<String> {
 impl FolderReplica {
     /// Only for an authorized continuation read. Never change repository or pin policies.
     pub async fn ensure_reading_position(&self, work: &str, device: &str) -> Result<()> {
-        self.ensure_small_resource(&position_path(work, device)?, POSITION_LIMIT)
+        let path = position_path(work, device)?;
+        self.resource_reader()?
+            .ensure_local(&path, POSITION_LIMIT)
             .await
     }
 
@@ -238,7 +235,6 @@ impl FolderReplica {
         update: Option<ReadingPosition>,
     ) -> Result<serde_json::Value> {
         use serde_json::json;
-        use std::io::{Seek, Write};
         let path = position_path(work, device)?;
         let validate = |p: &ReadingPosition| -> Result<()> {
             ensure!(
@@ -259,7 +255,7 @@ impl FolderReplica {
             }
             Ok(())
         };
-        let current = self.read_small_resource(&self.resource_catalog()?, &path, POSITION_LIMIT)?;
+        let current = self.resource_reader()?.read(&path, POSITION_LIMIT)?;
         let tag = current.as_ref().map(|(version, _)| version.as_str());
         let current = if let Some((_, bytes)) = current.as_ref() {
             let saved: ReadingPosition = serde_json::from_slice(bytes)?;
@@ -275,10 +271,7 @@ impl FolderReplica {
         validate(&position)?;
         let bytes = serde_json::to_vec(&position)?;
         ensure!(bytes.len() as u64 <= POSITION_LIMIT, "进度文件过大");
-        let mut file = self.resource_temp()?;
-        file.write_all(&bytes)?;
-        file.rewind()?;
-        let version = self.resource_commit(&path, expected, Mutation::Put(file))?;
+        let version = self.put_resource_bytes(&path, expected, &bytes)?;
         Ok(json!({"version":version,"data":position}))
     }
 }

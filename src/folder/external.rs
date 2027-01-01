@@ -111,7 +111,7 @@ pub(super) fn remember_download(cat: &Catalog, root: &Dir, entry: &FileEntry) ->
     if object(root, "", true).as_ref() != Some(&prior.root) {
         return Ok(());
     }
-    let view = cat.member_view()?;
+    let view = cat.member_paths(&BTreeSet::from([entry.path.clone()]))?;
     if let Some(change) = view.pending.get(&entry.path)
         && change.file.as_ref().is_some_and(|f| f.hash == entry.hash)
         && let Some(id) = object(root, &entry.path, false)
@@ -120,7 +120,7 @@ pub(super) fn remember_download(cat: &Catalog, root: &Dir, entry: &FileEntry) ->
             entry.path.clone(),
             Observed {
                 object: id,
-                version: hex(change.fingerprint()),
+                version: change.version_tag(),
                 family: Some(hex(change.identity())),
             },
         );
@@ -193,11 +193,7 @@ pub(super) fn remember(cat: &Catalog, root: &Dir, entries: &[FileEntry], scan: b
             && let Some(edit) = view.pending.get(&entry.path)
             && edit.file.as_ref().is_some_and(|f| f.hash == entry.hash)
         {
-            observe(
-                &entry.path,
-                hex(edit.fingerprint()),
-                Some(hex(edit.identity())),
-            );
+            observe(&entry.path, edit.version_tag(), Some(hex(edit.identity())));
         }
     }
     for (path, version) in view.trees() {
@@ -282,7 +278,7 @@ impl Plan {
                         && let Some(file) = view.pending.get(&path).and_then(|c| c.file.as_ref())
                         && hash == file.hash
                         && prior.paths.get(&path).is_some_and(|old| {
-                            old.version == hex(view.pending[&path].fingerprint())
+                            old.version == view.pending[&path].version_tag()
                                 && old.family == Some(hex(view.pending[&path].identity()))
                         })
                         && absent(root, &path, &prior)?
@@ -341,7 +337,7 @@ impl Plan {
             } else {
                 let Some(file) = file else { continue };
                 if resident.get(path) != Some(&file.hash)
-                    || hex(view.pending[path].fingerprint()) != old.version
+                    || view.pending[path].version_tag() != old.version
                 {
                     continue;
                 }

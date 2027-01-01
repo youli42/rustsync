@@ -730,7 +730,7 @@ impl FolderReplica {
         let catalog = Catalog::open(&self.receiver.state)?;
         let (_, entry) = catalog.lookup(path)?;
         ensure!(
-            catalog.materialized_files()?.get(path) == Some(&entry.hash),
+            catalog.materialized_hash(path)?.as_ref() == Some(&entry.hash),
             "the local file is not up to date"
         );
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
@@ -855,13 +855,13 @@ impl FolderReplica {
         &self,
         path: &str,
         keep: bool,
-        expected: Option<(crate::network::Peer, &FileEntry)>,
+        expected: Option<(crate::network::Peer, &FileEntry, &str)>,
     ) -> Result<u64> {
         ensure!(self.pending_storage()?.is_none(), "请先在设置中继续重建");
         let job = self.downloads.begin(path, true).context("此文件正在下载")?;
         let ((cached, received), _guard) = job
             .fetch(async {
-                let body = if let Some((peer, entry)) = expected {
+                let body = if let Some((peer, entry, _)) = expected {
                     let mut catalog = Catalog::open(&self.receiver.state)?;
                     self.receiver.get_once(&mut catalog, peer, entry).await?
                 } else {
@@ -874,9 +874,14 @@ impl FolderReplica {
         ensure!(self.pending_storage()?.is_none(), "请先在设置中继续重建");
         let catalog = Catalog::open(&self.receiver.state)?;
         let (peer, entry) = catalog.lookup(path)?;
-        if let Some((origin, selected)) = expected {
+        if let Some((origin, selected, version)) = expected {
             ensure!(
-                peer == origin && entry.size == selected.size && entry.hash == selected.hash,
+                peer == origin
+                    && entry.size == selected.size
+                    && entry.hash == selected.hash
+                    && catalog
+                        .signed_file(path)?
+                        .is_some_and(|(tag, _)| tag == version),
                 "下载期间索引发生变化，请重试"
             );
         }
@@ -885,8 +890,8 @@ impl FolderReplica {
             "file changed while downloading; rescan the folder"
         );
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
-        let manifest = catalog.materialized_files()?;
-        let previous = manifest.get(path);
+        let previous = catalog.materialized_hash(path)?;
+        let previous = previous.as_ref();
         let local = hash_file(&root, path)?;
         if local.as_ref() != Some(&entry.hash) {
             if expected.is_some() {

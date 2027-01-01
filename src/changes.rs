@@ -59,6 +59,10 @@ impl Change {
         *blake3::hash(&self.signature.to_bytes()).as_bytes()
     }
 
+    pub(crate) fn version_tag(&self) -> String {
+        blake3::Hash::from_bytes(self.fingerprint()).to_string()
+    }
+
     pub fn needs_upload(&self) -> bool {
         self.revision > 0
     }

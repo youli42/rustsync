@@ -7,9 +7,10 @@ export function readerFor(page){
   return ['txt','md'].includes(page.file.ext)?'text':'image';
 }
 
-import {parent,join,safe} from './media.mjs';
+import {parent} from './media.mjs';
+export {uuid,exportPosition,resolvePosition,readerDevice,deviceKeys,remoteMark,queuePosition} from './progress.mjs';
 
-const inkKey='rustsync-js-v2:example.ink-reader';
+export const inkKey='rustsync-js-v2:example.ink-reader';
 const scope=(repo,page)=>JSON.stringify([repo,page.archive?page.file.path:parent(page.file.path)]);
 export function loadInk(storage){
   try{return JSON.parse(storage.getItem(inkKey))||{};}catch{return {};}
@@ -37,20 +38,6 @@ export function inkPosition(records,repo,book,mark){
     best={path:p.file.path,time,hash:p.file.contentHash,page:0,y:0,done:false,member:p.archive?rec.name:null};
   }
   return best;
-}
-
-export const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-export function exportPosition(book,mark,device){
-  const p=book.pages.find(p=>p.file.path===mark.path);
-  if(!p||!mark.hash||p.file.contentHash!==mark.hash||!mark.time)throw Error('先打开本机当前版本，再发送进度。');
-  const chapter=mark.path.slice(book.root?book.root.length+1:0);
-  return {...(book.kind==='小说'&&mark.offset!=null?{offset:mark.offset}:{}),work:book.shared.id,device,chapter,hash:mark.hash,page:mark.page||0,scroll:Math.max(0,Math.round(mark.y||0)),member:p.archive?mark.member:null,time:mark.time};
-}
-export function resolvePosition(book,position){
-  if(!position||position.work!==book.shared?.id||!safe(position.chapter)||book.duplicate)return -1;
-  return book.pages.findIndex(p=>p.file.path===join(book.root,position.chapter)&&p.file.contentHash===position.hash&&
-    (p.archive?safe(position.member):!position.member)&&
-    (book.kind==='小说'?position.page*4096<Math.max(1,p.file.size):!position.page));
 }
 
 export function pluginMark(book,list,mark){
@@ -93,64 +80,6 @@ export function textAnchor(body,paragraph,start){
       return true;
     }
   };
-}
-
-export function readerDevice(storage){
-  let id=storage.getItem('rustsync.reader.device');
-  if(!uuid.test(id)){id=crypto.randomUUID();storage.setItem('rustsync.reader.device',id);}
-  return id;
-}
-export function deviceKeys(target,work){
-  const prefix='rs-read-'+work+'-',keys=new Set();
-  for(const f of target.files){
-    if(f.type!=='file'||!f.path.startsWith(prefix)||!f.path.endsWith('.json'))continue;
-    const key=f.path.slice(prefix.length,-5);
-    if(uuid.test(key))keys.add(key);
-  }
-  return keys;
-}
-export function remoteMark(book,data){
-  const index=resolvePosition(book,data);
-  if(index<0||!data.time||data.time>Date.now()+300000)return;
-  return {path:book.pages[index].file.path,hash:data.hash,member:data.member,page:data.page,
-    offset:data.offset,y:data.scroll,time:data.time,done:false,received:true};
-}
-
-// A second mount may supersede a pending read. Keep writes serialized across mounts.
-const sending=new Map();
-export function queuePosition(key,invoke,args,update,allowed,report,delay=750){
-  const state=sending.get(key) || {chain:Promise.resolve()};
-  sending.set(key,state);
-  state.current?.cancel();
-  let cancelled=false,started=false;
-  const valid=()=>!cancelled && allowed();
-  const task={cancel,flush};
-  state.current=task;
-  const timer=setTimeout(flush,delay);
-  function cleanup(){
-    if(state.current===task)sending.delete(key);
-  }
-  function cancel(){
-    cancelled=true;
-    clearTimeout(timer);
-    if(!started)void state.chain.then(cleanup);
-  }
-  function flush(){
-    if(started||cancelled)return state.chain;
-    started=true;
-    clearTimeout(timer);
-    state.chain=state.chain.then(async()=>{
-      if(!valid())return;
-      const {version,data}=await invoke('reading_position',args);
-      if(!valid())return;
-      if(data&&data.time>=update.time){
-        if(data.time>update.time)throw Error('本设备已有较新记录，请重新读取');
-      }else await invoke('reading_position',{...args,expected:version,update});
-      if(valid())report(null);
-    }).catch(error=>{if(valid())report(error);}).finally(cleanup);
-    return state.chain;
-  }
-  return task;
 }
 
 // Ink opens one image directory or one archive, even when the shelf groups

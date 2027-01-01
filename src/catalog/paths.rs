@@ -106,10 +106,7 @@ impl Catalog {
             read(&tx)
         }
     }
-}
 
-#[cfg(feature = "media-library")]
-impl Catalog {
     /// A content hash cannot distinguish deletion followed by recreation.
     /// Return the exact signed head that guards resource_commit.
     pub(crate) fn signed_file(&self, path: &str) -> Result<Option<(String, FileEntry)>> {
@@ -133,7 +130,7 @@ impl Catalog {
         };
         ensure!(kind == 1, "不能读取目录");
         let edit: Change = serde_json::from_slice(&raw)?;
-        let tag = blake3::Hash::from_bytes(edit.fingerprint()).to_string();
+        let tag = edit.version_tag();
         let file = edit.file.context("缺少签名文件")?;
         ensure!(file.path == path && edit.path == path, "签名路径不一致");
         file.validate()?;

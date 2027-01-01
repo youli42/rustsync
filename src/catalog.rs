@@ -1495,11 +1495,6 @@ impl Catalog {
         lookup(&self.0, path)
     }
 
-    #[cfg(feature = "media-library")]
-    pub(crate) fn find_file(&self, path: &str) -> Result<Option<(Peer, FileEntry)>> {
-        find_file(&self.0, path)
-    }
-
     pub fn replica(&self, origin: Peer) -> Result<Option<Replica>> {
         let tx = self.0.unchecked_transaction()?;
         let source = tx
@@ -2343,6 +2338,17 @@ impl Catalog {
         Ok(())
     }
 
+    pub(crate) fn materialized_hash(&self, path: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT hash FROM materialized_files WHERE path=?1",
+                [path],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn materialized_files(&self) -> Result<BTreeMap<String, String>> {
         read_materialized(&self.0)
     }
@@ -2646,12 +2652,8 @@ fn persist_identity(path: &Path, bytes: &[u8; 32]) -> io::Result<()> {
 }
 
 fn lookup(db: &Connection, path: &str) -> Result<(Peer, FileEntry)> {
-    find_file(db, path)?.with_context(|| format!("file not found in the local index: {path:?}"))
-}
-
-fn find_file(db: &Connection, path: &str) -> Result<Option<(Peer, FileEntry)>> {
     let path = path.replace('\\', "/");
-    let Some((peer, entry)) = db
+    let (peer, entry) = db
         .query_row(
             "SELECT files.path, files.size, files.hash, file_previews.hash, file_times.payload, source.peer
              FROM files CROSS JOIN source LEFT JOIN file_previews ON file_previews.path = files.path
@@ -2659,9 +2661,10 @@ fn find_file(db: &Connection, path: &str) -> Result<Option<(Peer, FileEntry)>> {
             [&path],
             |row| Ok((row.get::<_, String>(5)?, read_entry(row)?)),
         )
-        .optional()? else { return Ok(None) };
+        .optional()?
+        .with_context(|| format!("file not found in the local index: {path:?}"))?;
     entry.validate()?;
-    Ok(Some((peer.parse()?, entry)))
+    Ok((peer.parse()?, entry))
 }
 
 fn read_materialized(db: &Connection) -> Result<BTreeMap<String, String>> {
