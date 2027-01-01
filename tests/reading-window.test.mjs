@@ -40,19 +40,35 @@ test('独立阅读页引用的样式随页面一起打包，长正文由阅读�
   assert.match(styles.join('\n'),/\.page-reader \.reader-stage\s*\{[^}]*overflow:\s*auto/);
 });
 
-test('原生关闭等待在途校验，只确认一次，并保存最后的滚动位置',async t=>{
+for(const [scenario,title] of [
+  ['scroll','原生关闭等待在途校验，只确认一次，并保存最后的滚动位置'],
+  ['resize','窗口放大后滚动位置不变，关闭时仍保存已读状态'],
+  ['shrink','窗口缩小后滚动位置不变，关闭时恢复在读状态'],
+  ['reflow','窗口换行变化后滚动位置和已读状态不变，关闭时更新正文锚点'],
+])test(title,async t=>{
   const saved=new Map(),nodes={};
   const context=minimalReadingContext({repo:{backendId:'A'},book:{key:'test',kind:'小说',
-    pages:[{file:{path:'书/a.txt',name:'a.txt',ext:'txt',contentHash:'hash'}}]}});
+    pages:[{file:{path:'书/a.txt',name:'a.txt',ext:'txt',contentHash:'hash'}}]},
+    y:scenario==='reflow'?20:0});
+  let columns=2;
+  function createRange(){
+    let index;
+    return {setStart(_,i){index=i;},setEnd(){},getBoundingClientRect(){
+      const top=Math.floor(index/columns)*20-nodes.main.scrollTop;
+      return {top,bottom:top+20};
+    }};
+  }
   const createElement=tag=>nodes[tag]=Object.assign(new EventTarget(),{
     append(){},replaceChildren(){},setAttribute(){},style:{setProperty(){}},
-    classList:{add(){},toggle(){},remove(){}},scrollTop:0,clientHeight:100,scrollHeight:725,
+    clientTop:0,getBoundingClientRect:()=>({top:0}),
+    firstChild:tag==='p'&&scenario==='reflow'?{data:'一二三四五六'}:null,
+    classList:{add(){},toggle(){},remove(){}},scrollTop:0,clientHeight:scenario==='shrink'?725:100,scrollHeight:725,
   });
   const win=new EventTarget(),acknowledged=[];
   let resume,checks=0;
   win.__TAURI__={core:{async invoke(command){
     if(command==='reader_context')return JSON.stringify(context);
-    if(command==='reading_page')return {content:'page',truncated:false};
+    if(command==='reading_page')return {content:'一二三四五六',start:0,truncated:false};
     if(command==='reader_verify'){
       if(++checks>1)await new Promise(resolve=>{resume=resolve;});
       return;
@@ -63,29 +79,35 @@ test('原生关闭等待在途校验，只确认一次，并保存最后的滚�
     }
     throw Error(command);
   }}};
-  for(const [key,value] of Object.entries({window:win,document:{createElement,querySelector:createElement},
+  for(const [key,value] of Object.entries({window:win,document:{createElement,createRange,querySelector:createElement},
     localStorage:{getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)}})){
     const previous=Object.getOwnPropertyDescriptor(globalThis,key);
     t.after(()=>previous?Object.defineProperty(globalThis,key,previous):delete globalThis[key]);
     Object.defineProperty(globalThis,key,{configurable:true,value});
   }
   const tick=()=>new Promise(resolve=>setImmediate(resolve));
-  await import('../desktop-ui/builtins/library/reading-window.mjs?close');
+  await import('../desktop-ui/builtins/library/reading-window.mjs?close='+scenario);
   await tick();
-  nodes.main.scrollTop=347;
-  const saving=nodes.main.onscroll();
-  nodes.main.scrollTop=625;
+  assert.equal(JSON.parse(saved.get(context.storageKey)).done,scenario==='shrink');
+  if(scenario==='scroll'){
+    nodes.main.scrollTop=347;
+    void nodes.main.onscroll();
+    nodes.main.scrollTop=625;
+  }else if(scenario==='reflow'){
+    assert.equal(JSON.parse(saved.get(context.storageKey)).offset,6);
+    columns=3;
+  }else nodes.main.clientHeight=scenario==='resize'?725:100;
   win.dispatchEvent(new Event('rustsync-reader-close'));
   win.dispatchEvent(new Event('rustsync-reader-close'));
   await tick();
   assert.equal(checks,2);
   assert.deepEqual(acknowledged,[]);
   resume();
-  await saving;
   await tick();
   assert.equal(acknowledged.length,1);
-  assert.equal(acknowledged[0].y,625);
-  assert.equal(acknowledged[0].done,true);
+  assert.equal(acknowledged[0].y,scenario==='scroll'?625:context.start.y);
+  assert.equal(acknowledged[0].done,scenario==='scroll'||scenario==='resize');
+  if(scenario==='reflow')assert.equal(acknowledged[0].offset,9);
   nodes.main.scrollTop=0;
   win.dispatchEvent(new Event('pagehide'));
   assert.equal(checks,2);

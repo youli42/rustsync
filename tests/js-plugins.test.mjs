@@ -526,6 +526,34 @@ function nativeHost(t){
   return {doc,byId,storage};
 }
 
+test('第三方图片插件可独立保存任意 JSON，无需声明进度或图片名',async t=>{
+  const {doc,byId,storage}=nativeHost(t);
+  const oldWorker=globalThis.Worker;
+  t.after(()=>{globalThis.Worker=oldWorker;});
+  const save={page:5,options:{zoom:2}};
+  globalThis.Worker=class {
+    postMessage(){this.onmessage({data:{frame:{ui:{tag:'img',file:0},save}}});}
+    terminate(){}
+  };
+  const file={type:'file',path:'书/1.png',name:'1.png',ext:'png',previewType:'image/png',
+    availability:'local',contentHash:'hash',size:123};
+  const repo={id:'one',backendId:'A',files:[file]};
+  const create=doc.createElement;
+  doc.createElement=tag=>tag==='select'?Object.assign(create(tag),{value:'0'}):create(tag);
+  for(const app of [{id:'test.images',api_version:2},
+    {id:'test.gallery',api_version:3,access:'gallery',extensions:['png']}]){
+    const calls=[];
+    const stop=launchScript({app,body:byId('pluginBody'),pick:Object.assign(create('select'),{value:'one'}),
+      repos:()=>[repo],files:items=>items,invoke:async cmd=>{calls.push(cmd);return new Uint8Array([1]);},message(){}});
+    await new Promise(resolve=>setImmediate(resolve));
+    stop();
+    assert.deepEqual(calls,[app.access==='gallery'?'card_thumbnail':'preview_file']);
+    const records=JSON.parse(storage.get('rustsync-js-v2:'+app.id)||'{}');
+    assert.deepEqual(records[JSON.stringify(['A','书'])],save);
+    assert.equal(storage.has('rustsync.progress.1."A"'),false);
+  }
+});
+
 test('独立墨页只在正文解码成功且来源版本仍有效时写进度',async t=>{
   const {doc,byId,storage}=nativeHost(t);
   const oldWorker=globalThis.Worker;

@@ -296,7 +296,7 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,
       stage.scrollTop=0;
       stage.focus({preventScroll:true});
       const progressIndex=Number.isInteger(frame.progress?.index)?frame.progress.index:null;
-      const savedIndex=frame.save?.name==null?null:items.findIndex(item=>item.name===frame.save.name);
+      const savedIndex=!adapter||frame.save?.name==null?null:items.findIndex(item=>item.name===frame.save.name);
       const needsImage=access==='images'||access==='comic'||access==='gallery';
       const hasQueuedImages=queue.length>0;
       let committed=false;
@@ -310,6 +310,9 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,
           if(mark)try{putPosition(localStorage,repo.backendId,mark);}
           catch{message('无法保存共享进度',true);}
         }
+        if(adapter)saveRecord();
+      }
+      function saveRecord(){
         if (frame.save !== undefined) {
           if (JSON.stringify(frame.save).length>8192) throw Error('插件保存记录超过 8 KiB。');
           // Other reader windows may have saved different works since launch.
@@ -320,6 +323,9 @@ export function launchScript({cardBlob,app,body,repos,pick,files,invoke,message,
           try {localStorage.setItem(key,JSON.stringify(records));} catch {message('本机存储不可用，无法保存进度。',true);}
         }
       }
+      // Only Ink ties its private record to a displayed page. SDK save is
+      // opaque JSON, independent of image loading and shared progress.
+      if(!adapter)saveRecord();
       if(!queue.length&&!(direct&&verifyFile))commit();
       async function pump() {while (queue.length && ticket===revision) await queue.shift()();}
       void pump(); void pump(); void pump();

@@ -222,34 +222,38 @@ async fn accept_requests(
     let mut mesh = JoinSet::new();
     mesh.spawn(probe_members(service.clone(), direct_peers.clone()));
     let mut cleanup = tokio::time::interval(Duration::from_millis(300));
-    let (bind_tx, mut bind_rx) = mpsc::unbounded_channel();
-    let mut binding = false;
+    let mut binding = JoinSet::new();
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
-            _ = cleanup.tick(), if !binding => {
+            _ = cleanup.tick(), if binding.is_empty() => {
                 direct_peers.presence.maintain();
                 #[cfg(test)]
                 if direct_peers.defer_mesh.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
                 }
-                binding = true;
                 let presence = direct_peers.presence.clone();
-                let tx = bind_tx.clone();
-                tokio::spawn(async move {
-                    let _ = tx.send(presence.bind_mesh().await);
+                #[cfg(test)]
+                let gate = direct_peers.mesh_bind_gate.clone();
+                binding.spawn(async move {
+                    #[cfg(test)]
+                    if let Some(gate) = gate {
+                        let (resume, wait) = oneshot::channel();
+                        let _ = gate.send(resume);
+                        let _ = wait.await;
+                    }
+                    presence.bind_mesh().await
                 });
             },
-            result = bind_rx.recv(), if binding => {
-                binding = false;
+            Some(result) = binding.join_next(), if !binding.is_empty() => {
                 match result {
-                    Some(Ok(ready)) => for (share, ep) in ready {
+                    Ok(Ok(ready)) => for (share, ep) in ready {
                         mesh.spawn(mesh_service(
                             ep, share, service.clone(), direct_peers.clone(), identity.clone(),
                         ));
                     },
-                    Some(Err(err)) => eprintln!("Mesh endpoint: {err:#}"),
-                    None => break,
+                    Ok(Err(err)) => eprintln!("Mesh endpoint: {err:#}"),
+                    Err(err) => eprintln!("Mesh binding task: {err}"),
                 }
             },
             _ = requests.join_next(), if !requests.is_empty() => {}
@@ -277,9 +281,12 @@ async fn accept_requests(
             }
         }
     }
-    direct_peers.listener.write().unwrap().take();
+    // bind_mesh publishes endpoints into the shared hub. Stop it before
+    // clearing that hub or letting another listener reuse it.
+    binding.shutdown().await;
     mesh.shutdown().await;
     direct_peers.presence.unbind_mesh();
+    direct_peers.listener.write().unwrap().take();
     endpoint.close().await;
     requests.shutdown().await;
 }
@@ -543,10 +550,37 @@ pub(crate) async fn follow_presence(
     result
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn listener_stop_cancels_pending_mesh_bind_before_restart() -> Result<()> {
+        let (gate, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let peers = DirectPeers {
+            mesh_bind_gate: Some(gate),
+            ..Default::default()
+        };
+        let identity = SecretKey::generate();
+        for _ in 0..2 {
+            let listener = start_replica(
+                identity.clone(),
+                "127.0.0.1:0".parse()?,
+                Router::default(),
+                peers.clone(),
+            )
+            .await?;
+            let resume = timeout(Duration::from_secs(5), started.recv())
+                .await?
+                .unwrap();
+            assert!(!resume.is_closed());
+            timeout(Duration::from_secs(5), listener.stop()).await??;
+            assert!(resume.is_closed(), "bind task outlived its listener");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
     #[tokio::test(flavor = "current_thread")]
     async fn slow_binding_allows_other_network_tasks_to_make_progress() -> Result<()> {
         // Model a synchronous Windows adapter query. Only the runtime thread

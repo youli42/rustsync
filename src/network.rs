@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    sync::{broadcast, mpsc, oneshot, watch},
+    sync::{broadcast, oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -79,6 +79,8 @@ pub(crate) struct DirectPeers {
     allowed: Arc<RwLock<Option<BTreeSet<EndpointId>>>>,
     #[cfg(test)]
     defer_mesh: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    mesh_bind_gate: Option<tokio::sync::mpsc::UnboundedSender<oneshot::Sender<()>>>,
     #[cfg(test)]
     discovery_override: Arc<RwLock<Option<Vec<Route>>>>,
 }

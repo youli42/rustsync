@@ -157,7 +157,7 @@ async function mountBook() {
     list.children[index].scrollIntoView({block:'center'});
   }
 
-  let lastWrittenTime=0, lastY, checking, pendingSave;
+  let lastWrittenTime=0, lastPosition, checking, pendingSave;
   const paths=new Set(pages.map(p=>p.file.path));
   function latestTime(mark){
     const shared=positions(localStorage,context.repo.backendId).find(p=>paths.has(p.path));
@@ -165,6 +165,9 @@ async function mountBook() {
   }
   function readMark(){
     try{return JSON.parse(localStorage.getItem(context.storageKey))||{};}catch{return {};}
+  }
+  function atEnd(){
+    return next.disabled && stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 10;
   }
   function record() {
     if (retired || !ready || !context.storageKey) return;
@@ -174,19 +177,21 @@ async function mountBook() {
       if (latestTime(previousMark)>lastWrittenTime) return;
       const time=Math.max(Date.now(),lastWrittenTime+1);
       const mark = {...previousMark, path:file.path, hash:file.contentHash, page, y:stage.scrollTop,
-        offset:anchor?.capture(), member:null, received:false, time,
-        done:next.disabled && stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 10};
+        offset:anchor?.capture(), member:null, received:false, time, done:atEnd()};
       localStorage.setItem(context.storageKey, JSON.stringify(mark));
       putPosition(localStorage, context.repo.backendId, mark);
       lastWrittenTime=time;
-      lastY=mark.y;
+      lastPosition=mark;
     } catch { message('无法保存阅读进度', true); }
   }
   // A retire event is best effort. Even pagehide must prove this document is
   // still live. Coalesce scroll events while one index check is in flight.
   function saveScroll(){
-    if(retired||!ready||lastY===stage.scrollTop)return;
+    if(retired||!ready)return;
     if(checking===ticket)return pendingSave;
+    // Reflow can change the visible text or completion without scrolling.
+    if(lastPosition?.y===stage.scrollTop && lastPosition.done===atEnd()
+      && lastPosition.offset===anchor?.capture())return;
     const current=ticket;
     checking=current;
     pendingSave=verifyFile(pages[index].file).then(()=>{
