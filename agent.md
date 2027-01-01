@@ -13,6 +13,10 @@ RustSync 通过 RS3 对等仓库跨设备同步文件。Windows 和 Android 共�
 
 ## 构建
 在项目根目录使用 PowerShell。首次运行 `npm ci`，桌面构建需要 Rust 1.92+。
+
+用 `python scripts/test-service-features.py` 回归验证仅启用 WebDAV、仅启用 SFTP、仅启用媒体库和全部关闭四种精简构建。
+
+核心包 `rustsync` 和桌面包 `rustsync-desktop` 默认启用 `media-library`、`webdav`、`sftp`。Windows 和 Linux 可用 `cargo build --locked -j 2 -p rustsync-desktop --no-default-features --features "media-library,webdav"` 保留媒体库和 WebDAV。按需调整列表，省略 `--features` 可关闭全部三项。精简构建时只选择目标包，避免工作区特性合并。Linux 管理端 HTTPS 独立保留。
 - Windows x64：先运行 `npm run build:ui`，再运行 `cargo build --locked --release -j 2 -p rustsync-desktop`。
   单文件为 `target/release/rustsync-desktop.exe`，运行需要 WebView2。
 - Android ARM64：首次运行 `rustup target add aarch64-linux-android`。本机使用以下配置，构建脚本会重建前端。

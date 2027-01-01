@@ -5,8 +5,10 @@ edition = "2024"
 rust-version = "1.92"
 
 [features]
-default = ["media-library"]
+default = ["media-library", "webdav", "sftp"]
 media-library = ["rustsync/media-library"]
+webdav = ["rustsync/webdav"]
+sftp = ["rustsync/sftp"]
 portable = []
 
 [lib]

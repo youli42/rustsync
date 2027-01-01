@@ -15,13 +15,13 @@ pub mod plugins;
 mod presence;
 mod rename;
 pub mod services;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(all(feature = "sftp", any(windows, target_os = "linux")))]
 mod sftp;
 mod share_code;
 pub mod snapshots;
 mod storage;
 mod thumbnail;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(all(feature = "webdav", any(windows, target_os = "linux")))]
 pub mod webdav;
 pub use storage::{Availability, IndexQuality, StorageKind, StorageLayout, StorageOptions};
 mod index_task;

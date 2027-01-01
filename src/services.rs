@@ -46,9 +46,9 @@ pub struct Services<H: Host>(Vec<Box<dyn Service<H>>>);
 impl<H: Host> Default for Services<H> {
     fn default() -> Self {
         Self(vec![
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(all(feature = "webdav", any(windows, target_os = "linux")))]
             Box::new(crate::webdav::Plugin::default()),
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(all(feature = "sftp", any(windows, target_os = "linux")))]
             Box::new(crate::sftp::Plugin::default()),
         ])
     }
@@ -127,5 +127,64 @@ impl<H: Host> Services<H> {
             }
         }
         errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct UnusedHost;
+
+    impl Host for UnusedHost {
+        fn folder(&self) -> &FolderReplica {
+            unreachable!()
+        }
+        fn sync_lock(&self) -> &Mutex<()> {
+            unreachable!()
+        }
+        fn available(&self) -> bool {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn catalog_matches_compiled_services_and_ignores_unavailable_settings() {
+        let host = Arc::new(UnusedHost);
+        let mut services = Services::<UnusedHost>::default();
+        let supported = cfg!(any(windows, target_os = "linux"));
+        let mut expected = Vec::new();
+        let mut saved = Settings::new();
+        for (id, enabled) in [
+            ("org.rustsync.webdav", cfg!(feature = "webdav")),
+            ("org.rustsync.sftp", cfg!(feature = "sftp")),
+        ] {
+            assert!(!services.running(id));
+            if supported && enabled {
+                expected.push((id, 1));
+                continue;
+            }
+            // Persisted settings can outlive an installation with this plugin.
+            let config = serde_json::json!({"enabled":true, "legacy":"keep"});
+            assert!(!services.configured(id, &config));
+            assert!(services.switch(&host, id, true, Some(&config)).is_err());
+            assert!(
+                services
+                    .command(&host, id, Some(&config), Value::Null, |_| panic!(
+                        "unavailable plugin must not rewrite settings"
+                    ))
+                    .is_err()
+            );
+            saved.insert(id.into(), config);
+        }
+        assert_eq!(
+            services
+                .catalog()
+                .iter()
+                .map(|d| (d.id, d.api_version))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(services.restore(&host, Some(&saved)).is_empty());
     }
 }

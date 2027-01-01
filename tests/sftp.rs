@@ -1,4 +1,4 @@
-#![cfg(any(windows, target_os = "linux"))]
+#![cfg(all(feature = "sftp", any(windows, target_os = "linux")))]
 use anyhow::Result;
 use russh::keys::{Algorithm, PrivateKey, ssh_key::LineEnding};
 use rustsync::{

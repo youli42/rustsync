@@ -571,7 +571,9 @@ async fn plugin_manager(
     }
     let bundled: Vec<_> = rustsync::plugins::bundled()
         .iter()
-        .filter(|app| cfg!(all(any(desktop, mobile), feature = "media-library")) || app.api_version != 4)
+        .filter(|app| {
+            cfg!(all(any(desktop, mobile), feature = "media-library")) || app.api_version != 4
+        })
         .collect();
     Ok(
         serde_json::json!({"services":services,"registry":registry,"bundled":bundled,"warnings":warnings}),

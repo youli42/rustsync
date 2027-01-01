@@ -9,8 +9,10 @@ members = ["src-tauri", "crates/media-library"]
 default-members = ["."]
 
 [features]
-default = ["media-library"]
+default = ["media-library", "webdav", "sftp"]
 media-library = ["dep:rustsync-media-library"]
+webdav = ["dep:bytes", "dep:dav-server", "dep:percent-encoding", "dep:axum", "dep:axum-server", "dep:rustls", "dep:rcgen"]
+sftp = ["dep:russh", "dep:russh-sftp", "dep:rand"]
 
 [dependencies]
 rustsync-media-library = { path = "crates/media-library", optional = true }
@@ -43,25 +45,30 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi
 tokio-stream = "0.1"
 
 [target.'cfg(windows)'.dependencies]
+axum = { version = "0.8", optional = true }
+axum-server = { version = "0.8", features = ["tls-rustls-no-provider"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
+rcgen = { version = "0.14", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Storage_CloudFilters"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
-bytes = "1"
-dav-server = { version = "0.12.1", default-features = false }
-russh = { version = "0.66.2", default-features = false, features = ["ring", "cipher-aes-gcm"] }
-russh-sftp = "4.0"
-rand = "0.10"
-percent-encoding = "2"
+bytes = { version = "1", optional = true }
+dav-server = { version = "0.12.1", default-features = false, optional = true }
+russh = { version = "0.66.2", default-features = false, features = ["ring", "cipher-aes-gcm"], optional = true }
+russh-sftp = { version = "4.0", optional = true }
+rand = { version = "0.10", optional = true }
+percent-encoding = { version = "2", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The Linux management server uses HTTPS even without WebDAV.
 axum = "0.8"
 tokio-util = { version = "0.7", features = ["io"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 rcgen = "0.14"
-
-[target.'cfg(target_os = "linux")'.dependencies]
 notify = { version = "8.2", default-features = false }
 include_dir = "0.7"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }

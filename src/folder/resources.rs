@@ -3,20 +3,25 @@
 #![cfg_attr(target_os = "android", allow(dead_code))]
 use super::*;
 use crate::{blocks, changes::View, rename};
+#[cfg(any(feature = "webdav", feature = "sftp"))]
 use std::time::SystemTime;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub tag: String,
     pub hash: Option<String>,
+    #[cfg(any(feature = "webdav", feature = "sftp"))]
     pub size: u64,
+    #[cfg(any(feature = "webdav", feature = "sftp"))]
     pub modified: Option<SystemTime>,
 }
 
 pub(crate) enum Mutation {
     Put(File),
     Mkdir,
+    #[cfg(feature = "webdav")]
     Move(String),
+    #[cfg(any(feature = "webdav", all(test, feature = "media-library")))]
     Delete,
 }
 
@@ -28,7 +33,9 @@ fn index(view: &View) -> BTreeMap<String, Entry> {
             Entry {
                 tag,
                 hash: None,
+                #[cfg(any(feature = "webdav", feature = "sftp"))]
                 size: 0,
+                #[cfg(any(feature = "webdav", feature = "sftp"))]
                 modified: None,
             },
         );
@@ -40,7 +47,9 @@ fn index(view: &View) -> BTreeMap<String, Entry> {
                 Entry {
                     tag: edit.version_tag(),
                     hash: Some(file.hash.clone()),
+                    #[cfg(any(feature = "webdav", feature = "sftp"))]
                     size: file.size,
+                    #[cfg(any(feature = "webdav", feature = "sftp"))]
                     modified: file
                         .times
                         .as_ref()
@@ -201,6 +210,7 @@ impl ResourceDocuments<'_> {
 }
 
 impl FolderReplica {
+    #[cfg(any(feature = "webdav", feature = "sftp", feature = "media-library"))]
     fn resource_catalog(&self) -> Result<(Catalog, crate::network::Peer)> {
         let catalog = Catalog::open(&self.receiver.state)?;
         let (peer, _) = catalog.replica_owner()?.context("需要 RS3 仓库")?;
@@ -257,11 +267,17 @@ impl FolderReplica {
         Catalog::read_only(&self.receiver.state)?.verify_files(files)
     }
 
+    #[cfg(any(
+        feature = "webdav",
+        feature = "sftp",
+        all(test, feature = "media-library")
+    ))]
     pub(crate) fn resource_index(&self) -> Result<BTreeMap<String, Entry>> {
         let (cat, _) = self.resource_catalog()?;
         Ok(index(&cat.member_view()?))
     }
 
+    #[cfg(any(feature = "webdav", feature = "media-library"))]
     pub(crate) fn resource_temp(&self) -> Result<File> {
         Ok(tempfile::tempfile_in(&self.receiver.state)?)
     }
@@ -364,6 +380,7 @@ impl FolderReplica {
                     s.managed_dirs.insert(path.to_owned());
                 })?;
             }
+            #[cfg(feature = "webdav")]
             Mutation::Move(target) => {
                 ensure!(
                     current.is_some() && !entries.contains_key(&target),
@@ -381,6 +398,7 @@ impl FolderReplica {
                     })?;
                 }
             }
+            #[cfg(any(feature = "webdav", all(test, feature = "media-library")))]
             Mutation::Delete => {
                 ensure!(current.is_some(), "路径不存在");
                 if packed {
