@@ -465,7 +465,7 @@ impl Plan {
                 backup_body(folder, &root, old, body.try_clone()?)?;
             }
             if history && crate::blocks::recover_plain(&mut db, old, body, true)? {
-                layout::retire_cache(state, &db, old)?;
+                storage::cache::retire_plain(state, &db, old)?;
             }
         }
         Ok(())

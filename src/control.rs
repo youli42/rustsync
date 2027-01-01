@@ -1830,10 +1830,11 @@ async fn storage_options(
     id: String,
 ) -> Result<StorageSettings, String> {
     let repo = desktop.repository(&id).await?;
+    let layout = repo.folder.storage_layout().map_err(message)?;
     Ok(StorageSettings {
-        options: repo.folder.storage_options().map_err(message)?,
-        kind: repo.folder.storage_kind().map_err(message)?,
-        rebuilding: repo.folder.pending_storage().map_err(message)?,
+        options: layout.options,
+        kind: layout.kind,
+        rebuilding: layout.rebuilding,
         supports_blocks: cfg!(any(windows, all(target_os = "linux", not(desktop)))),
     })
 }

@@ -623,8 +623,11 @@ impl Connection {
         let working_tree = root == repo.folder.directory;
         if working_tree
             && (new
-                || repo.folder.storage_kind().map_err(message)? != Some(StorageKind::Files)
-                || repo.folder.pending_storage().map_err(message)?.is_some())
+                || !repo
+                    .folder
+                    .storage_layout()
+                    .map_err(message)?
+                    .ready(StorageKind::Files))
         {
             return Err("工作目录仅限普通文件仓库自动连接".into());
         }
@@ -1090,11 +1093,11 @@ impl Connection {
         if self.root.canonicalize().map_err(message)? != self.root {
             return Err("浏览目录已被重定向".into());
         }
-        if repo.folder.pending_storage().map_err(message)?.is_some() {
+        let layout = repo.folder.storage_layout().map_err(message)?;
+        if layout.rebuilding.is_some() {
             return Err("存储重建尚未完成，请在设置中继续".into());
         }
-        let writable =
-            repo.folder.storage_kind().map_err(message)? == Some(rustsync::StorageKind::Blocks);
+        let writable = layout.kind == Some(StorageKind::Blocks);
         if self.ctx.working_tree && writable {
             return Err("仓库存储方式已变化，请重连".into());
         }
@@ -1279,9 +1282,10 @@ fn root_for(
 }
 
 fn configured_root(repo: &Repository, saved: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    let layout = repo.folder.storage_layout().map_err(message)?;
     Ok(root_for(
-        repo.folder.storage_kind().map_err(message)?,
-        repo.folder.pending_storage().map_err(message)?,
+        layout.kind,
+        layout.rebuilding,
         &repo.folder.directory,
         saved,
     ))
@@ -1289,8 +1293,11 @@ fn configured_root(repo: &Repository, saved: Option<PathBuf>) -> Result<Option<P
 
 fn cleanup_pending(repo: &Repository, marked: bool) -> Result<bool> {
     Ok(marked
-        && repo.folder.storage_kind().map_err(message)? == Some(StorageKind::Files)
-        && repo.folder.pending_storage().map_err(message)?.is_none())
+        && repo
+            .folder
+            .storage_layout()
+            .map_err(message)?
+            .ready(StorageKind::Files))
 }
 
 pub(super) async fn restore_saved_root(
@@ -1551,9 +1558,8 @@ pub(super) async fn stop(
         flush_mount(repo, &dir).await?;
         return unregister(repo, &dir).await;
     }
-    if repo.folder.storage_kind().map_err(message)? == Some(StorageKind::Blocks)
-        || repo.folder.pending_storage().map_err(message)?.is_some()
-    {
+    let layout = repo.folder.storage_layout().map_err(message)?;
+    if layout.kind == Some(StorageKind::Blocks) || layout.rebuilding.is_some() {
         return Ok(());
     }
     let disconnected = repo.cloud.connection.lock().unwrap().is_none();
@@ -1624,8 +1630,9 @@ pub(super) async fn switch(desktop: &Desktop, id: &str, target: StorageKind) -> 
     let _policy = repo.policy_changes.lock().await;
     let gate = repo.cloud.gate.lock().await;
     repo.require_running()?;
-    let current = repo.folder.storage_kind().map_err(message)?;
-    let pending = repo.folder.pending_storage().map_err(message)?;
+    let layout = repo.folder.storage_layout().map_err(message)?;
+    let current = layout.kind;
+    let pending = layout.rebuilding;
     if pending.is_some_and(|p| p != target) {
         return Err("请先完成上一次重建".into());
     }

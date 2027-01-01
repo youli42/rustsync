@@ -23,7 +23,7 @@ mod storage;
 mod thumbnail;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod webdav;
-pub use storage::{Availability, IndexQuality, StorageKind, StorageOptions};
+pub use storage::{Availability, IndexQuality, StorageKind, StorageLayout, StorageOptions};
 mod index_task;
 pub use index_task::IndexProgress;
 pub use thumbnail::{browser_thumbnail, normalize_cover};

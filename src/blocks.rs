@@ -1040,8 +1040,9 @@ impl crate::FolderReplica {
     }
 
     pub fn restore_version_at(&self, id: i64, expected: &str, head: Option<i64>) -> Result<()> {
-        ensure!(self.pending_storage()?.is_none(), "请先完成重建");
-        if self.storage_kind()? != Some(crate::StorageKind::Blocks) {
+        let layout = self.storage_layout()?;
+        ensure!(layout.rebuilding.is_none(), "请先完成重建");
+        if layout.kind != Some(crate::StorageKind::Blocks) {
             return restore_file(&self.directory, id, Some(expected), head);
         }
         let state = folder::metadata_directory(&self.directory)?;

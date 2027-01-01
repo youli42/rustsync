@@ -130,10 +130,7 @@ impl FolderReplica {
                         continue;
                     }
                     let settings = catalog.storage_config()?;
-                    ensure!(
-                        settings.kind == Some(StorageKind::Blocks) && settings.rebuilding.is_none(),
-                        "存储布局已变化"
-                    );
+                    ensure!(settings.ready(StorageKind::Blocks), "存储布局已变化");
                     if catalog.skip_download(entry)? {
                         continue;
                     }

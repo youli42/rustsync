@@ -1,6 +1,6 @@
 //! 仓库配置与按路径增长的状态分离。迁移、版本号和原记录替换在同一事务提交。
 use super::*;
-use crate::storage::{Availability, Storage};
+use crate::storage::{Availability, Storage, StorageLayout};
 
 fn migrated(db: &Connection) -> Result<bool> {
     if !db.table_exists(None, "storage_schema")? {
@@ -106,6 +106,10 @@ pub(super) fn write(db: &Connection, old: &Storage, new: &Storage) -> Result<()>
     for path in new.managed_dirs.difference(&old.managed_dirs) {
         db.execute("INSERT INTO storage_managed_dirs VALUES(?1)", [path])?;
     }
+    write_layout(db, new.layout())
+}
+
+fn write_layout(db: &Connection, new: StorageLayout) -> Result<()> {
     let payload =
         serde_json::json!({"options":new.options,"kind":new.kind,"rebuilding":new.rebuilding});
     db.execute("INSERT INTO storage_settings VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload<>excluded.payload",[payload.to_string()])?;
@@ -113,8 +117,39 @@ pub(super) fn write(db: &Connection, old: &Storage, new: &Storage) -> Result<()>
 }
 
 impl Catalog {
-    pub fn storage_config(&self) -> Result<Storage> {
-        read_config(&self.0)
+    pub fn storage_config(&self) -> Result<StorageLayout> {
+        Ok(read_config(&self.0)?.layout())
+    }
+
+    // Compare the snapshot under the writer lock. A long scan must not overwrite
+    // newer options. Keep the baseline and projection journal in the same commit
+    // as the marker, without loading every per-path policy or access time.
+    pub fn replace_layout(&mut self, expected: StorageLayout, next: StorageLayout) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = read_config(&tx)?.layout();
+        // Two openers may try to upgrade the same untyped repository.
+        if current == next && expected.rebuilding.is_none() && next.rebuilding.is_none() {
+            return Ok(());
+        }
+        ensure!(current == expected, "存储配置已变化，请重试");
+        if next.rebuilding.is_some() {
+            ensure!(
+                !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM storage_view_deletes)",
+                    [],
+                    |row| row.get::<_, bool>(0)
+                )?,
+                "请先处理挂载目录中的待确认删除"
+            );
+            tx.execute("DELETE FROM working_copy", [])?;
+        } else if expected.rebuilding.is_some() {
+            tx.execute("DELETE FROM storage_view_moves", [])?;
+        }
+        write_layout(&tx, next)?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn touch(&self, path: &str) -> Result<()> {
         self.0.execute(
@@ -207,6 +242,42 @@ mod tests {
         assert_eq!(cat.current_policy("a/file")?, Some(Availability::Offline));
         Ok(())
     }
+    #[test]
+    fn stale_layout_cannot_start_or_finish_a_rebuild() -> Result<()> {
+        use crate::StorageKind::{Blocks, Files};
+
+        let tmp = tempfile::tempdir()?;
+        let mut catalog = Catalog::open(tmp.path())?;
+        let initial = catalog.storage_config()?;
+        let files = StorageLayout {
+            kind: Some(Files),
+            ..initial
+        };
+        catalog.replace_layout(initial, files)?;
+        catalog.replace_layout(initial, files)?;
+        catalog.remember_working_copy("baseline")?;
+        let mut edited = files;
+        edited.options.history_limit = 9;
+        Catalog::open(tmp.path())?.replace_layout(files, edited)?;
+        let pending = StorageLayout {
+            rebuilding: Some(Blocks),
+            ..files
+        };
+        assert!(catalog.replace_layout(files, pending).is_err());
+        assert_eq!(catalog.working_copy()?.as_deref(), Some("baseline"));
+        assert_eq!(catalog.storage_config()?, edited);
+
+        let active = StorageLayout {
+            rebuilding: Some(Blocks),
+            ..edited
+        };
+        catalog.replace_layout(edited, active)?;
+        assert!(catalog.working_copy()?.is_none());
+        assert!(catalog.replace_layout(pending, files).is_err());
+        assert_eq!(catalog.storage_config()?, active);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "十万路径对照"]
     fn benchmark_access() -> Result<()> {

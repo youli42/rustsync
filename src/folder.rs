@@ -513,9 +513,7 @@ impl FolderReplica {
     }
 
     pub fn storage_options(&self) -> Result<StorageOptions> {
-        Ok(Catalog::open(&self.receiver.state)?
-            .storage_config()?
-            .options)
+        Ok(self.storage_layout()?.options)
     }
 
     pub fn set_storage_options(&self, options: StorageOptions) -> Result<()> {
@@ -1054,9 +1052,17 @@ impl FolderReplica {
         let manifest = catalog.materialized_files()?;
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let state = self.receiver.state.clone();
-        self.seed_history(entries, &manifest, &root)?;
         let storage = catalog.load_storage()?;
         let plain = storage.kind == Some(StorageKind::Files);
+        if plain && !manifest.is_empty() {
+            storage::compat::seed_history(
+                &state,
+                &catalog,
+                entries,
+                &root,
+                storage.options.history_limit,
+            )?;
+        }
         let (local, complete) = self.scan_local(&root, force).await?;
         let mut uploaded = false;
         let mut view = catalog.member_view()?;
@@ -1558,7 +1564,7 @@ impl FolderReplica {
         {
             crate::blocks::online::follow_moves(&self.receiver.state, &catalog)?;
             external::follow_history(self, &catalog, &manifest)?;
-            if config.kind == Some(StorageKind::Files) && config.rebuilding.is_none() {
+            if config.ready(StorageKind::Files) {
                 // 删除旧路径之前保留同内容新路径所需的正文，不合并两者的版本链。
                 let removed: BTreeSet<_> = manifest
                     .iter()
@@ -1774,11 +1780,7 @@ impl FolderReplica {
                         batch::Body::Manifest(plan, transfer) => {
                             catalog.download_sources(peer, entry)?;
                             let config = catalog.storage_config()?;
-                            ensure!(
-                                config.kind == Some(StorageKind::Blocks)
-                                    && config.rebuilding.is_none(),
-                                "存储布局已变化"
-                            );
+                            ensure!(config.ready(StorageKind::Blocks), "存储布局已变化");
                             let mut db = crate::blocks::open(&self.receiver.state)?;
                             match crate::blocks::record_manifest(
                                 &mut db,

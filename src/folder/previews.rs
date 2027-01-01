@@ -35,7 +35,8 @@ impl FolderReplica {
                 .collect();
             let progress = crate::index_task::Task::new(&state, "补充本地图片索引", files.len());
             for entry in files {
-                let current = catalog.storage_config()?.options;
+                let layout = catalog.storage_config()?;
+                let current = layout.options;
                 if current.quality != options.quality || (!current.thumbnails && !current.metadata)
                 {
                     break;
@@ -49,8 +50,7 @@ impl FolderReplica {
                 if (preview || dimensions) && entry.size <= crate::thumbnail::MAX_INPUT_BYTES {
                     // No network fallback. Never hydrate an Explorer placeholder
                     // or assemble a large unsupported file just for a card.
-                    let body = crate::storage::backend(catalog.storage_config()?.kind)
-                        .open_body(&state, &entry)?;
+                    let body = crate::storage::backend(layout.kind).open_body(&state, &entry)?;
                     if let Some((size, jpeg)) = body
                         .and_then(|f| crate::thumbnail::derive(f, &entry, preview, current.quality))
                     {

@@ -2300,6 +2300,37 @@ impl Catalog {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Conversion and repository removal need every resident head, including
+    /// its timestamps. A stale manifest row must fail the whole operation,
+    /// so keep unmatched rows in the result and check them explicitly.
+    pub(crate) fn resident_entries(&self) -> Result<Vec<FileEntry>> {
+        let mut query = self.0.prepare(
+            "SELECT m.path, f.size, m.hash, p.hash, t.payload, f.path IS NOT NULL
+             FROM materialized_files m
+             LEFT JOIN files f ON f.path=m.path AND f.hash=m.hash
+             LEFT JOIN file_previews p ON p.path=m.path
+             LEFT JOIN file_times t ON t.path=m.path
+             WHERE NOT EXISTS (SELECT 1 FROM released_files WHERE path=m.path AND hash=m.hash)
+             ORDER BY m.path",
+        )?;
+        let mut rows = query.query([])?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            if entries.is_empty() {
+                self.source()?.context("没有可用的仓库")?;
+            }
+            ensure!(
+                row.get::<_, bool>(5)?,
+                "{} 仍有待同步版本，请先完成同步",
+                row.get::<_, String>(0)?
+            );
+            let entry = read_entry(row)?;
+            entry.validate()?;
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
     // Only edit ancestry, never evidence of an offline or recoverable copy.
     #[cfg(windows)]
     pub fn explorer_bases(&self) -> Result<BTreeMap<String, String>> {

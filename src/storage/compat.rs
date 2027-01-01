@@ -2,15 +2,24 @@
 //! recorded explicitly. New code should use `storage::backend` and should not
 //! inspect the legacy cache directly.
 
-use std::{fs::File, path::Path};
+use std::{collections::BTreeMap, fs::File, path::Path};
 
 use anyhow::Result;
+use cap_std::fs::Dir;
+use rusqlite::OptionalExtension;
 
-use super::{Storage, StorageBackend, StorageKind, verified_cached_body};
-use crate::{blocks, catalog::FileEntry};
+use super::{
+    DEFAULT_HISTORY_LIMIT, StorageBackend, StorageKind, StorageLayout, StorageOptions, cache,
+    verified_cached_body,
+};
+use crate::{
+    blocks,
+    catalog::{Catalog, FileEntry},
+    folder::hash_file,
+};
 use tempfile::NamedTempFile;
 
-pub(crate) struct LegacyBackend;
+struct LegacyBackend;
 
 static LEGACY_BACKEND: LegacyBackend = LegacyBackend;
 
@@ -31,26 +40,130 @@ impl StorageBackend for LegacyBackend {
     }
 }
 
-/// Upgrade the implicit ordinary-file layout used by older repositories.
-///
-/// This is deliberately a narrow migration. It only fills the missing layout
-/// marker and default history limit, and never changes an explicit block store.
+// Untyped mirror stores and explicit stores may intentionally disable history.
+// Only implicit ordinary-file stores get the default on upgrade or conversion.
+pub(super) fn upgraded_options(layout: StorageLayout) -> StorageOptions {
+    let mut options = layout.options;
+    if layout.kind.is_none() && !options.block_store && options.history_limit == 0 {
+        options.history_limit = DEFAULT_HISTORY_LIMIT;
+    }
+    options
+}
+
 pub(crate) fn enable_file_history(state: &Path) -> Result<()> {
-    let saved = Storage::load(state)?;
+    let mut catalog = Catalog::open(state)?;
+    let saved = catalog.storage_config()?;
     if saved.kind.is_none() && !saved.options.block_store && saved.rebuilding.is_none() {
-        Storage::update(state, |storage| {
-            storage.kind = Some(StorageKind::Files);
-            if storage.options.history_limit == 0 {
-                storage.options.history_limit = 5;
-            }
-        })?;
+        let files = StorageLayout {
+            kind: Some(StorageKind::Files),
+            options: upgraded_options(saved),
+            rebuilding: None,
+        };
+        catalog.replace_layout(saved, files)?;
     }
     Ok(())
+}
+
+// Also repairs interrupted acceptance of a local edit. Seed every plain head
+// before retiring any shared content address.
+pub(crate) fn seed_history(
+    state: &Path,
+    catalog: &Catalog,
+    entries: &[FileEntry],
+    root: &Dir,
+    limit: u32,
+) -> Result<()> {
+    let resident = catalog.resident_files()?;
+    let mut db = blocks::open(state)?;
+    let heads = db
+        .prepare("SELECT path, hash FROM versions WHERE current=1")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    let mut cached = Vec::new();
+    for entry in entries {
+        if resident.get(&entry.path) != Some(&entry.hash) {
+            continue;
+        }
+        let current = heads.get(&entry.path) == Some(&entry.hash);
+        let cache = state.join("cache").join(&entry.hash);
+        let has_cache = cache.try_exists()?;
+        if !current
+            && (hash_file(root, &entry.path)?.as_ref() == Some(&entry.hash)
+                || (has_cache && crate::catalog::body_is_valid(&cache, entry)?))
+        {
+            blocks::save_head(&mut db, entry, None, limit)?;
+        }
+        if has_cache {
+            cached.push(entry);
+        }
+    }
+    for entry in cached {
+        if hash_file(root, &entry.path)?.as_ref() == Some(&entry.hash) {
+            cache::retire_plain(state, &db, entry)?;
+        }
+    }
+    Ok(())
+}
+
+// A retired unarchived plain version can still have a valid pre-layout
+// cache body. Only ask a peer for a genuinely missing revision.
+pub(crate) fn missing_history_body(state: &Path, id: i64) -> Result<Option<FileEntry>> {
+    if !state.join("blocks.sqlite3").is_file() {
+        return Ok(None);
+    }
+    let Some(entry) = blocks::open(state)?
+        .query_row(
+            "SELECT path,hash,size FROM versions JOIN plain_versions ON version=id
+             WHERE id=?1 AND current=0 AND name IS NULL",
+            [id],
+            |row| {
+                Ok(FileEntry {
+                    path: row.get(0)?,
+                    hash: row.get(1)?,
+                    size: row.get::<_, i64>(2)? as u64,
+                    preview_hash: None,
+                    times: None,
+                    scan: None,
+                })
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    entry.validate()?;
+    let cached = state.join("cache").join(&entry.hash);
+    Ok((!crate::catalog::body_is_valid(&cached, &entry)?).then_some(entry))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::Storage;
+
+    #[test]
+    fn upgrade_preserves_opt_in_mirrors_and_explicit_history_limits() {
+        for (kind, block_store, limit) in [
+            (None, true, 0),
+            (None, false, 17),
+            (Some(StorageKind::Files), false, 0),
+            (Some(StorageKind::Blocks), true, 0),
+        ] {
+            let layout = StorageLayout {
+                kind,
+                rebuilding: None,
+                options: StorageOptions {
+                    block_store,
+                    history_limit: limit,
+                    history_days: 30,
+                    ..Default::default()
+                },
+            };
+            assert_eq!(upgraded_options(layout), layout.options);
+        }
+    }
 
     #[test]
     fn migration_only_marks_an_untyped_file_store() -> Result<()> {

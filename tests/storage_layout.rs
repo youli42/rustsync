@@ -1,5 +1,182 @@
 use rustsync::{FolderReplica, Receiver, StorageKind, blocks};
 use std::fs;
+
+#[tokio::test]
+async fn preflight_rejects_stale_heads_and_incomplete_scans_before_changing_layout()
+-> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("repo");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("doc"), b"local")?;
+    let device = Receiver::open_device(&tmp.path().join("device"))?;
+    let folder = FolderReplica::open(&device, &dir)?;
+    folder.initialize_files()?;
+    folder.create_repository().await?;
+    let original = folder.storage_layout()?;
+    let db = rusqlite::Connection::open(dir.join(".RustSync/index.sqlite3"))?;
+    db.execute(
+        "INSERT INTO materialized_files(path,hash) VALUES('missing',?1)",
+        [blake3::hash(b"missing").to_string()],
+    )?;
+    let error = folder.rebuild_storage(StorageKind::Blocks).unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error:#}");
+    assert_eq!(folder.storage_layout()?, original);
+    db.execute("DELETE FROM materialized_files WHERE path='missing'", [])?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join("doc"))?;
+        let error = folder.rebuild_storage(StorageKind::Blocks).unwrap_err();
+        assert!(error.to_string().contains("无法完整扫描"), "{error:#}");
+        assert_eq!(folder.storage_layout()?, original);
+    }
+    assert_eq!(fs::read(dir.join("doc"))?, b"local");
+    folder.rebuild_storage(StorageKind::Blocks)?;
+    assert!(folder.storage_layout()?.ready(StorageKind::Blocks));
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversion_keeps_a_cache_body_reserved_for_delta_transfer() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("repo");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("doc"), b"old")?;
+    fs::write(dir.join("other"), b"new")?;
+    let device = Receiver::open_device(&tmp.path().join("device"))?;
+    let folder = FolderReplica::open(&device, &dir)?;
+    folder.initialize_files()?;
+    folder.create_repository().await?;
+    let state = dir.join(".RustSync");
+    let db = rusqlite::Connection::open(state.join("index.sqlite3"))?;
+    let hash = blake3::hash(b"old").to_string();
+    fs::create_dir_all(state.join("cache"))?;
+    let cached = state.join("cache").join(&hash);
+    fs::write(&cached, b"old")?;
+    db.execute("INSERT INTO delta_bases VALUES ('other',?1)", [&hash])?;
+    folder.rebuild_storage(StorageKind::Blocks)?;
+    assert_eq!(fs::read(&cached)?, b"old");
+    db.execute("DELETE FROM delta_bases WHERE path='other'", [])?;
+    folder.rebuild_storage(StorageKind::Files)?;
+    assert!(!cached.exists());
+    assert_eq!(fs::read(dir.join("doc"))?, b"old");
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_rebuild_start_keeps_the_working_baseline_and_pending_deletes() -> anyhow::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("repo");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("doc"), b"local")?;
+    let device = Receiver::open_device(&tmp.path().join("device"))?;
+    let folder = FolderReplica::open(&device, &dir)?;
+    folder.initialize_files()?;
+    folder.create_repository().await?;
+    let db = rusqlite::Connection::open(dir.join(".RustSync/index.sqlite3"))?;
+    let baseline = || {
+        db.query_row("SELECT payload FROM working_copy WHERE id=1", [], |row| {
+            row.get::<_, String>(0)
+        })
+    };
+    let original = baseline()?;
+    let layout = folder.storage_layout()?;
+    db.execute_batch(r#"INSERT INTO storage_view_deletes VALUES('doc','"pending"');"#)?;
+    assert!(
+        folder
+            .rebuild_storage(StorageKind::Blocks)
+            .unwrap_err()
+            .to_string()
+            .contains("待确认删除")
+    );
+    assert_eq!(folder.view_deletes()?["doc"], "pending");
+    assert_eq!(baseline()?, original);
+    db.execute_batch(
+        "DELETE FROM storage_view_deletes;
+         CREATE TRIGGER fail_start BEFORE UPDATE ON storage_settings
+         WHEN json_extract(NEW.payload, '$.rebuilding') = 'blocks'
+         BEGIN SELECT RAISE(ABORT, 'failed marker'); END;",
+    )?;
+    let error = folder.rebuild_storage(StorageKind::Blocks).unwrap_err();
+    assert!(error.to_string().contains("failed marker"), "{error:#}");
+    assert_eq!(baseline()?, original);
+    assert_eq!(folder.storage_layout()?, layout);
+    assert_eq!(fs::read(dir.join("doc"))?, b"local");
+    db.execute("DROP TRIGGER fail_start", [])?;
+    folder.rebuild_storage(StorageKind::Blocks)?;
+    assert!(folder.storage_layout()?.ready(StorageKind::Blocks));
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_final_commit_resumes_both_directions_without_losing_state()
+-> anyhow::Result<()> {
+    use rustsync::{
+        Availability,
+        StorageKind::{Blocks, Files},
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("repo");
+    fs::create_dir_all(dir.join("empty"))?;
+    let device = Receiver::open_device(&tmp.path().join("device"))?;
+    let mut folder = FolderReplica::open(&device, &dir)?;
+    folder.initialize_files()?;
+    let mut options = folder.storage_options()?;
+    options.history_limit = 0;
+    options.history_days = 7;
+    options.idle_days = 2;
+    folder.set_storage_options(options)?;
+    fs::write(dir.join("doc"), b"original")?;
+    folder.create_repository().await?;
+    folder.set_policy("doc", Availability::Pinned)?;
+    let db = rusqlite::Connection::open(dir.join(".RustSync/index.sqlite3"))?;
+    for (source, target) in [(Files, Blocks), (Blocks, Files)] {
+        let original = folder.storage_layout()?;
+        assert!(original.ready(source));
+        db.execute_batch(
+            r#"
+            INSERT INTO storage_view_moves VALUES('doc','["old","new"]');
+            CREATE TRIGGER fail_finish BEFORE UPDATE ON storage_settings
+            WHEN json_extract(OLD.payload, '$.rebuilding') IS NOT NULL
+             AND json_extract(NEW.payload, '$.rebuilding') IS NULL
+            BEGIN SELECT RAISE(ABORT, 'failed finish'); END;"#,
+        )?;
+        let error = folder.rebuild_storage(target).unwrap_err();
+        assert!(error.to_string().contains("failed finish"), "{error:#}");
+        assert_eq!(dir.join("doc").exists(), target == Files);
+        drop(folder);
+        folder = FolderReplica::open(&device, &dir)?;
+        folder.enable_file_history()?;
+        let pending = folder.storage_layout()?;
+        assert_eq!(pending.kind, Some(source));
+        assert_eq!(pending.rebuilding, Some(target));
+        assert_eq!(pending.options, original.options);
+        assert!(!pending.ready(source) && !pending.ready(target));
+        assert_eq!(folder.view_moves()?["doc"].1, "new");
+        assert!(folder.rebuild_storage(source).is_err());
+        assert!(folder.set_storage_options(original.options).is_err());
+        assert_eq!(folder.storage_layout()?, pending);
+        db.execute("DROP TRIGGER fail_finish", [])?;
+        folder.rebuild_storage(target)?;
+        let complete = folder.storage_layout()?;
+        assert!(complete.ready(target));
+        options.block_store = target == Blocks;
+        assert_eq!(complete.options, options);
+        assert!(folder.view_moves()?.is_empty());
+        let entry = folder.index()?.unwrap().files.remove(0);
+        assert!(entry.pinned && entry.local);
+        assert_eq!(blocks::verify(&dir)?.damaged, 0);
+    }
+    assert_eq!(fs::read(dir.join("doc"))?, b"original");
+    assert!(dir.join("empty").is_dir());
+    Ok(())
+}
+
 #[tokio::test]
 async fn files_blocks_files_preserves_versions_without_a_working_mirror() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;

@@ -1,19 +1,9 @@
-//! Layout conversion is deliberately two-phase. The durable target is recorded
-//! before re-encoding, then every file can be retried by content and path.
+//! Repository layout management and operations on local and projected files.
 use super::*;
+use crate::storage::{cache, compat, rebuild};
 use crate::{StorageKind, blocks};
 use rusqlite::OptionalExtension;
-use std::io::{Seek, Write};
-
-fn restore_resident(root: &Dir, directory: &Path, entry: &FileEntry, source: File) -> Result<()> {
-    crate::network::prepare_target(root, Path::new(&entry.path))?;
-    let (mut tmp, _) = temporary_slot(root, directory, "staging")?;
-    blocks::copy_checked(source, tmp.as_file_mut(), &entry.hash, entry.size)?;
-    apply_times(tmp.as_file(), entry)?;
-    tmp.as_file_mut().sync_all()?;
-    tmp.persist_noclobber(directory.join(&entry.path))?;
-    Ok(())
-}
+use std::io::Seek;
 
 fn check_slot(directory: &Path, slot: &Path) -> Result<()> {
     ensure!(
@@ -127,17 +117,16 @@ impl FolderReplica {
             for path in cat.member_view()?.trees().keys() {
                 directories_sync::ensure_directory(&root, path)?;
             }
-            for (path, hash) in cat.resident_files()? {
-                let (_, entry) = cat.lookup(&path)?;
-                ensure!(hash == entry.hash, "「{path}」本机版本与索引不一致");
-                if hash_file(&root, &path)?.is_none() {
+            for entry in cat.resident_entries()? {
+                let path = &entry.path;
+                if hash_file(&root, path)?.is_none() {
                     let source =
                         crate::catalog::local_body(state, &entry, Some(StorageKind::Blocks))?
                             .with_context(|| format!("无法还原「{path}」"))?;
-                    restore_resident(&root, &self.directory, &entry, source)?;
+                    rebuild::restore_resident(&root, &self.directory, &entry, source)?;
                 }
                 ensure!(
-                    hash_file(&root, &path)?.as_ref() == Some(&hash),
+                    hash_file(&root, path)?.as_ref() == Some(&entry.hash),
                     "「{path}」与本机分块版本冲突，已保留双方"
                 );
             }
@@ -185,98 +174,31 @@ impl FolderReplica {
         Ok(())
     }
 
-    pub fn storage_kind(&self) -> Result<Option<StorageKind>> {
-        Ok(Catalog::open(&self.receiver.state)?.storage_config()?.kind)
+    pub fn storage_layout(&self) -> Result<storage::StorageLayout> {
+        Catalog::open(&self.receiver.state)?.storage_config()
     }
+
+    pub fn storage_kind(&self) -> Result<Option<StorageKind>> {
+        Ok(self.storage_layout()?.kind)
+    }
+
     pub fn pending_storage(&self) -> Result<Option<StorageKind>> {
-        Ok(Catalog::open(&self.receiver.state)?
-            .storage_config()?
-            .rebuilding)
+        Ok(self.storage_layout()?.rebuilding)
     }
 
     /// Enable ordinary-file history for pre-layout desktop repositories.
     /// Existing opt-in mirror stores stay untouched until explicit conversion.
     pub fn enable_file_history(&self) -> Result<()> {
-        crate::storage::compat::enable_file_history(&self.receiver.state)
-    }
-
-    // Also covers an interrupted acceptance of a previous local edit.
-    pub(super) fn seed_history(
-        &self,
-        entries: &[FileEntry],
-        manifest: &BTreeMap<String, String>,
-        root: &Dir,
-    ) -> Result<()> {
-        let state = &self.receiver.state;
-        let saved = Storage::load(state)?;
-        if saved.kind != Some(StorageKind::Files) || manifest.is_empty() {
-            return Ok(());
-        }
-        let resident = Catalog::open(state)?.resident_files()?;
-        let mut db = blocks::open(state)?;
-        let heads = db
-            .prepare("SELECT path, hash FROM versions WHERE current=1")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-        // A legacy cache body may be the only record of several paths.
-        // Seed every head before retiring any shared content address.
-        let mut cached = Vec::new();
-        for e in entries {
-            if resident.get(&e.path) != Some(&e.hash) {
-                continue;
-            }
-            let current = heads.get(&e.path) == Some(&e.hash);
-            let cache = state.join("cache").join(&e.hash);
-            let has_cache = cache.try_exists()?;
-            if !current
-                && (hash_file(root, &e.path)?.as_ref() == Some(&e.hash)
-                    || (has_cache && crate::catalog::body_is_valid(&cache, e)?))
-            {
-                blocks::save_head(&mut db, e, None, saved.options.history_limit)?;
-            }
-            if has_cache {
-                cached.push(e);
-            }
-        }
-        for e in cached {
-            if hash_file(root, &e.path)?.as_ref() == Some(&e.hash) {
-                retire_cache(state, &db, e)?;
-            }
-        }
-        Ok(())
+        compat::enable_file_history(&self.receiver.state)
     }
 
     /// Retry an offline overwrite without exposing private history over the
     /// network. Peers still enforce their own live, signed path and hash.
     pub async fn ensure_history_body(&self, id: i64) -> Result<()> {
         let state = &self.receiver.state;
-        if !state.join("blocks.sqlite3").is_file() {
-            return Ok(());
-        }
-        let Some(entry) = blocks::open(state)?
-            .query_row(
-                "SELECT path,hash,size FROM versions JOIN plain_versions ON version=id
-             WHERE id=?1 AND current=0 AND name IS NULL",
-                [id],
-                |r| {
-                    Ok(FileEntry {
-                        path: r.get(0)?,
-                        hash: r.get(1)?,
-                        size: r.get::<_, i64>(2)? as u64,
-                        preview_hash: None,
-                        times: None,
-                        scan: None,
-                    })
-                },
-            )
-            .optional()?
-        else {
+        let Some(entry) = compat::missing_history_body(state, id)? else {
             return Ok(());
         };
-        entry.validate()?;
-        if crate::catalog::body_is_valid(&state.join("cache").join(&entry.hash), &entry)? {
-            return Ok(());
-        }
         let catalog = Catalog::open(state)?;
         let (peer, replica) = catalog.replica_owner()?.context("仓库未连接")?;
         let client = self.receiver.replica_client(peer, replica)?;
@@ -298,11 +220,14 @@ impl FolderReplica {
             self.repository_pairing()?.is_none(),
             "已有仓库需通过重建切换类型"
         );
-        Storage::update(&self.receiver.state, |s| {
-            s.kind = Some(StorageKind::Files);
-            s.options.block_store = false;
-            s.options.history_limit = 5;
-        })
+        let mut catalog = Catalog::open(&self.receiver.state)?;
+        let saved = catalog.storage_config()?;
+        ensure!(saved.rebuilding.is_none(), "请先完成上一次重建");
+        let mut files = saved;
+        files.kind = Some(StorageKind::Files);
+        files.options.block_store = false;
+        files.options.history_limit = storage::DEFAULT_HISTORY_LIMIT;
+        catalog.replace_layout(saved, files)
     }
 
     // Caller serializes with synchronization. The database locks also cover
@@ -312,78 +237,9 @@ impl FolderReplica {
         let _replication = Catalog::lock_replication(state)?;
         let _sync = Catalog::lock_sync(state)?;
         let mut cat = Catalog::open(state)?;
-        let saved = cat.load_storage()?;
-        ensure!(
-            saved.rebuilding.is_none_or(|k| k == target),
-            "请先完成上一次重建"
-        );
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
-        ensure!(
-            saved.view_deletes.is_empty(),
-            "请先处理挂载目录中的待确认删除"
-        );
-        let manifest = cat.resident_files()?;
-        let mut entries = Vec::new();
-        for (path, hash) in &manifest {
-            let (_, entry) = cat.lookup(path)?;
-            ensure!(entry.hash == *hash, "{path} 仍有待同步版本，请先完成同步");
-            entries.push(entry);
-        }
-        let scan = crate::catalog::scan_tree(&root, None, true)?;
-        for f in scan.values() {
-            ensure!(
-                manifest.get(&f.path) == Some(&f.hash),
-                "「{}」有未同步的内容，请先同步",
-                f.path
-            );
-        }
-        let mut options = saved.options;
-        options.block_store = target == StorageKind::Blocks;
-        if saved.kind.is_none() && options.history_limit == 0 && !saved.options.block_store {
-            options.history_limit = 5;
-        }
-        let task = crate::index_task::Task::new(state, "重建仓库存储", entries.len());
-        cat.clear_working_copy()?;
-        cat.update_storage(|s| s.rebuilding = Some(target))?;
-        let mut db = blocks::open(state)?;
-        for entry in &entries {
-            let file = scan.get(&entry.path);
-            let source = if file.is_some() {
-                root.open(&entry.path)?.into_std()
-            } else {
-                crate::catalog::local_body(state, entry, saved.kind)?
-                    .with_context(|| format!("「{}」缺少可验证的本地内容", entry.path))?
-            };
-            match target {
-                StorageKind::Blocks => {
-                    blocks::record(&mut db, entry, source, options.history_limit)?;
-                    verify_block_head(&db, entry)?;
-                }
-                StorageKind::Files => {
-                    if file.is_none() {
-                        restore_resident(&root, &self.directory, entry, source)?;
-                    }
-                    ensure!(
-                        hash_file(&root, &entry.path)?.as_ref() == Some(&entry.hash),
-                        "恢复时文件已改变"
-                    );
-                    blocks::save_head(&mut db, entry, None, options.history_limit)?;
-                    retire_cache(state, &db, entry)?;
-                }
-            }
-            task.advance(1);
-        }
-        drop(task);
-        blocks::convert_history(&mut db, options.block_store)?;
-        if target == StorageKind::Blocks {
-            // No removal until every file has been read back from committed
-            // chunks. The final check also catches late edits and open writers.
-            for entry in &entries {
-                if scan.contains_key(&entry.path) {
-                    remove_verified(&root, state, &entry.path, &entry.hash)?;
-                }
-            }
-        }
+        let plan = rebuild::Plan::begin(&mut cat, &root, target)?;
+        plan.convert(state, &root, &self.directory)?;
         // Only signed directories are safe to remove when compacting.
         // Plain storage also needs the directories with no resident files.
         let dirs = cat.member_view()?.trees();
@@ -398,12 +254,7 @@ impl FolderReplica {
                 directories_sync::ensure_directory(&root, path)?;
             }
         }
-        cat.update_storage(|s| {
-            s.view_moves.clear();
-            s.kind = Some(target);
-            s.options = options;
-            s.rebuilding = None;
-        })?;
+        plan.finish(&mut cat)?;
         self.local_index.lock().unwrap().clear();
         cat.collect_garbage(state)?;
         Ok(())
@@ -414,7 +265,7 @@ impl FolderReplica {
             return Ok(());
         }
         let state = &self.receiver.state;
-        let saved = Storage::load(state)?;
+        let saved = self.storage_layout()?;
         let Some(kind) = saved.kind else {
             return Ok(());
         };
@@ -429,12 +280,11 @@ impl FolderReplica {
                     if state.join("cache").join(&entry.hash).try_exists()?
                         && hash_file(&root, &entry.path)?.as_ref() == Some(&entry.hash)
                     {
-                        retire_cache(state, &db, entry)?;
+                        cache::retire_plain(state, &db, entry)?;
                     }
                 }
                 StorageKind::Blocks => {
-                    blocks::record(&mut db, entry, file, saved.options.history_limit)?;
-                    verify_block_head(&db, entry)?;
+                    cache::record_packed(state, &mut db, entry, file, saved.options.history_limit)?;
                     remove_verified(&root, state, &entry.path, &entry.hash)?;
                 }
             }
@@ -442,19 +292,19 @@ impl FolderReplica {
         Ok(())
     }
 
-    pub(super) fn track_download(&self, entry: &FileEntry, cache: &Path) -> Result<bool> {
+    pub(super) fn track_download(&self, entry: &FileEntry, cached: &Path) -> Result<bool> {
         let state = &self.receiver.state;
         let saved = Catalog::open(state)?.storage_config()?;
         match saved.kind {
             Some(StorageKind::Blocks) => {
                 let mut db = blocks::open(state)?;
-                blocks::record(
+                cache::record_packed(
+                    state,
                     &mut db,
                     entry,
-                    File::open(cache)?,
+                    File::open(cached)?,
                     saved.options.history_limit,
                 )?;
-                verify_block_head(&db, entry)?;
                 Ok(true)
             }
             Some(StorageKind::Files) => {
@@ -466,100 +316,6 @@ impl FolderReplica {
     }
 }
 
-// The caller has verified the working copy or archived the previous
-// revision. Another path sharing this hash may still need migration.
-pub(super) fn retire_cache(
-    state: &Path,
-    db: &rusqlite::Connection,
-    entry: &FileEntry,
-) -> Result<()> {
-    let cached = state.join("cache").join(&entry.hash);
-    if cached.try_exists()?
-        && cached.symlink_metadata()?.is_file()
-        && cached.canonicalize()? == cached
-        && !blocks::needed_by_plain_history(db, &entry.hash)?
-        && !Catalog::open(state)?.cache_reserved(&entry.hash)?
-    {
-        let mut stmt = db.prepare(
-            "SELECT path FROM versions JOIN plain_versions ON version=id
-            WHERE current=1 AND name IS NULL AND hash=?1 AND path<>?2",
-        )?;
-        for other in stmt.query_map(rusqlite::params![entry.hash, entry.path], |row| {
-            row.get::<_, String>(0)
-        })? {
-            if crate::catalog::working_body(state, &other?, &entry.hash, entry.size)?.is_none() {
-                return Ok(());
-            }
-        }
-        if let Err(e) = fs::remove_file(cached)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            eprintln!("缓存将在下次扫描重试清理: {e}");
-        }
-    }
-    Ok(())
-}
-
-fn verify_block_head(db: &rusqlite::Connection, entry: &FileEntry) -> Result<()> {
-    blocks::verify_packed_head(db, entry)?;
-    // Retire only this already-verified content address. Other downloads,
-    // delta bases and in-flight cache entries retain their normal GC grace.
-    let state = Path::new(db.path().context("缺少分块库路径")?)
-        .parent()
-        .context("分块库路径无效")?
-        .canonicalize()?;
-    let path = state.join("cache").join(&entry.hash);
-    if path.try_exists()? && path.symlink_metadata()?.is_file() && path.canonicalize()? == path {
-        let mut hash = blake3::Hasher::new();
-        hash.update_reader(File::open(&path)?)?;
-        if hash.finalize().to_hex().as_str() == entry.hash
-            && !Catalog::open(&state)?.is_held(&entry.hash)?
-            && !blocks::needed_by_plain_history(db, &entry.hash)?
-        {
-            let _ = fs::remove_file(&path);
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn ensure_body(state: &Path, entry: &FileEntry, mut file: File) -> Result<()> {
-    let cache = state.join("cache");
-    fs::create_dir_all(&cache)?;
-    ensure!(cache.canonicalize()? == cache, "缓存目录路径异常");
-    let target = cache.join(&entry.hash);
-    if target.try_exists()? {
-        ensure!(
-            target.canonicalize()? == target && target.symlink_metadata()?.is_file(),
-            "缓存路径异常"
-        );
-        let mut hash = blake3::Hasher::new();
-        hash.update_reader(File::open(&target)?)?;
-        if hash.finalize().to_hex().as_str() == entry.hash {
-            return Ok(());
-        }
-    }
-    let mut tmp = NamedTempFile::new_in(cache)?;
-    file.rewind()?;
-    let mut buf = vec![0; 128 * 1024];
-    let mut hash = blake3::Hasher::new();
-    loop {
-        use std::io::Read;
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-        tmp.write_all(&buf[..n])?;
-    }
-    ensure!(
-        hash.finalize().to_hex().as_str() == entry.hash,
-        "文件在重建期间发生变化"
-    );
-    tmp.as_file().sync_all()?;
-    tmp.persist(target)?;
-    Ok(())
-}
-
 // The caller holds a stable, exclusive file handle until Windows accepts
 // the new placeholder identity. A retry after publication is idempotent.
 impl FolderReplica {
@@ -567,11 +323,8 @@ impl FolderReplica {
     /// revision before accepting the first edit so it remains recoverable.
     pub async fn prepare_edit_base(&self, path: &str, expected: &str) -> Result<()> {
         let state = &self.receiver.state;
-        let options = Storage::load(state)?;
-        ensure!(
-            options.kind == Some(StorageKind::Blocks) && options.rebuilding.is_none(),
-            "分块存储尚未就绪"
-        );
+        let options = self.storage_layout()?;
+        ensure!(options.ready(StorageKind::Blocks), "分块存储尚未就绪");
         if options.options.history_limit == 0
             || blocks::open(state)?.query_row(
                 "SELECT EXISTS(SELECT 1 FROM versions WHERE path=?1 AND hash=?2 AND current=1)",
@@ -592,11 +345,8 @@ impl FolderReplica {
             Catalog::open(state)?.lookup(path)?.1.hash == expected,
             "文件版本已变化，请保留本机编辑"
         );
-        let current = Storage::load(state)?;
-        ensure!(
-            current.kind == Some(StorageKind::Blocks) && current.rebuilding.is_none(),
-            "分块存储尚未就绪"
-        );
+        let current = self.storage_layout()?;
+        ensure!(current.ready(StorageKind::Blocks), "分块存储尚未就绪");
         body.rewind()?;
         blocks::record(
             &mut blocks::open(state)?,
@@ -657,7 +407,7 @@ impl FolderReplica {
         use crate::catalog::{FileTimestamp, FileTimestamps};
         let state = &self.receiver.state;
         let mut cat = Catalog::open(state)?;
-        let saved = cat.load_storage()?;
+        let saved = cat.storage_config()?;
         let (peer, replica) = cat.replica_owner()?.context("未连接本机仓库")?;
         ensure!(peer.is_repository(), "需要 RS3 仓库");
         directories_sync::check_file_path(&cat.member_view()?, path)?;
@@ -709,7 +459,7 @@ impl FolderReplica {
         if old != Some(&hash) {
             // Publish only after a verified body exists; a crash before
             // compaction can recover from the serving cache.
-            ensure_body(state, &entry, file.try_clone()?)?;
+            cache::ensure_body(state, &entry, file.try_clone()?)?;
             if let Some(root) = plain {
                 ensure!(hash_file(root, path)?.as_deref() == old, "本机文件已变化");
                 blocks::preserve_before_replace(state, path, Some(&entry.hash))?;
@@ -730,10 +480,9 @@ impl FolderReplica {
                 temp.persist_noclobber(self.directory.join(path))?;
             }
             blocks::save_head(&mut db, &entry, None, saved.options.history_limit)?;
-            retire_cache(state, &db, &entry)?;
+            cache::retire_plain(state, &db, &entry)?;
         } else {
-            blocks::record(&mut db, &entry, file, saved.options.history_limit)?;
-            verify_block_head(&db, &entry)?;
+            cache::record_packed(state, &mut db, &entry, file, saved.options.history_limit)?;
         }
         cat.accept_local_copies(std::slice::from_ref(&entry))?;
         Ok(hash)

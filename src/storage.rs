@@ -12,7 +12,11 @@ use tempfile::NamedTempFile;
 
 use crate::catalog::{Catalog, FileEntry, validate_path};
 
+pub(crate) mod cache;
 pub(crate) mod compat;
+pub(crate) mod rebuild;
+
+pub(crate) const DEFAULT_HISTORY_LIMIT: u32 = 5;
 
 /// The storage boundary used by readers that need a verified body.
 ///
@@ -43,7 +47,7 @@ pub(crate) fn is_packed(kind: Option<StorageKind>) -> bool {
     backend(kind).packed()
 }
 
-fn verified_file(path: &Path, entry: &FileEntry) -> Result<Option<File>> {
+pub(crate) fn verified_cached_body(path: &Path, entry: &FileEntry) -> Result<Option<File>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -73,10 +77,8 @@ impl StorageBackend for FilesBackend {
         {
             return Ok(Some(file));
         }
-        if let Some(file) = verified_file(&state.join("cache").join(&entry.hash), entry)? {
-            return Ok(Some(file));
-        }
-        Ok(crate::blocks::cached(state, entry)?.map(NamedTempFile::into_file))
+        // Conversion may have already moved this head out of the working tree.
+        compat::backend().open_body(state, entry)
     }
 }
 
@@ -88,10 +90,6 @@ impl StorageBackend for BlocksBackend {
     fn open_body(&self, state: &Path, entry: &FileEntry) -> Result<Option<File>> {
         Ok(crate::blocks::cached(state, entry)?.map(NamedTempFile::into_file))
     }
-}
-
-pub(crate) fn verified_cached_body(path: &Path, entry: &FileEntry) -> Result<Option<File>> {
-    verified_file(path, entry)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -112,7 +110,7 @@ pub enum IndexQuality {
     High,
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageOptions {
     pub block_store: bool,
@@ -133,6 +131,21 @@ pub enum StorageKind {
     Blocks,
 }
 
+/// A single catalog snapshot. During conversion, `kind` and `options` still
+/// describe the source until the last head and history entry are committed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StorageLayout {
+    pub kind: Option<StorageKind>,
+    pub rebuilding: Option<StorageKind>,
+    pub options: StorageOptions,
+}
+
+impl StorageLayout {
+    pub fn ready(&self, kind: StorageKind) -> bool {
+        self.kind == Some(kind) && self.rebuilding.is_none()
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Storage {
@@ -149,6 +162,14 @@ pub(crate) struct Storage {
 }
 
 impl Storage {
+    pub fn layout(&self) -> StorageLayout {
+        StorageLayout {
+            kind: self.kind,
+            rebuilding: self.rebuilding,
+            options: self.options,
+        }
+    }
+
     pub fn load(state: &Path) -> Result<Self> {
         Catalog::open(state)?.load_storage()
     }
@@ -238,7 +259,8 @@ pub(crate) fn set_options(state: &Path, options: StorageOptions) -> Result<()> {
         options.idle_days <= 3650,
         "retention must be within 3650 days"
     );
-    let layout = Storage::load(state)?;
+    let mut catalog = Catalog::open(state)?;
+    let layout = catalog.storage_config()?;
     ensure!(layout.rebuilding.is_none(), "正在重建存储");
     if let Some(kind) = layout.kind {
         ensure!(
@@ -247,18 +269,19 @@ pub(crate) fn set_options(state: &Path, options: StorageOptions) -> Result<()> {
         );
     }
     let previous = layout.options;
-    Storage::update(state, |storage| storage.options = options)?;
+    let next = StorageLayout { options, ..layout };
+    catalog.replace_layout(layout, next)?;
     if (options.block_store || layout.kind.is_some())
         && (options.block_store != previous.block_store
             || previous.history_limit != options.history_limit
             || previous.history_days != options.history_days)
         && let Err(error) = crate::blocks::apply_retention(state, options)
     {
-        Storage::update(state, |storage| storage.options = previous)?;
+        catalog.replace_layout(next, layout)?;
         return Err(error);
     }
     if !options.metadata {
-        Catalog::open(state)?.clear_image_metadata()?;
+        catalog.clear_image_metadata()?;
     }
     let caches: &[&str] = if !options.thumbnails {
         &["offline-previews", "previews", "share-previews"]
