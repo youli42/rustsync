@@ -5,14 +5,15 @@ edition = "2024"
 rust-version = "1.91"
 
 [workspace]
-members = ["src-tauri"]
+members = ["src-tauri", "crates/media-library"]
 default-members = ["."]
 
 [features]
 default = ["media-library"]
-media-library = []
+media-library = ["dep:rustsync-media-library"]
 
 [dependencies]
+rustsync-media-library = { path = "crates/media-library", optional = true }
 anyhow = "1"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 http = "1"

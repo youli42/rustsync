@@ -101,7 +101,7 @@ pub struct FolderReplica {
     range_reads: tokio::sync::Mutex<()>,
     local_index: Arc<Mutex<BTreeMap<String, FileEntry>>>,
     #[cfg(feature = "media-library")]
-    pub(crate) media_cache: Mutex<crate::plugins::library::MediaCache>,
+    document_cache: Mutex<resources::JsonCache>,
 }
 
 impl FolderReplica {
@@ -266,7 +266,7 @@ impl FolderReplica {
             range_reads: Default::default(),
             local_index: Default::default(),
             #[cfg(feature = "media-library")]
-            media_cache: Default::default(),
+            document_cache: Default::default(),
         })
     }
 

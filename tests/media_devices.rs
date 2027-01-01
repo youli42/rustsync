@@ -400,6 +400,59 @@ async fn media_and_positions_preserve_formats_limits_and_signed_versions() -> Re
 }
 
 #[tokio::test]
+async fn library_references_obey_the_same_rules_as_repository_files() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_device, folder) = device(tmp.path(), "rules")?;
+    folder.create_repository().await?;
+    let work = "563bcda0-0000-4000-8000-000000000001";
+    let reader = "563bcda0-0000-4000-8000-000000000002";
+    let saved = folder.media_record(
+        "media.json",
+        None,
+        Some(json!({
+            "id":work,"illustrations":{"chapter.txt":["art/01.jpg"]}
+        })),
+    )?;
+    for invalid in [
+        json!({"cover":"art/.rustsync/index.sqlite3"}),
+        json!({"illustrations":{"chapter.txt":["../secret"]}}),
+        json!({"illustrations":{"C:/chapter.txt":["art/01.jpg"]}}),
+        json!({"chapterFile":"chapter.txt."}),
+    ] {
+        let mut patch = invalid;
+        patch["id"] = json!(work);
+        assert!(
+            folder
+                .media_record("media.json", saved["version"].as_str(), Some(patch))
+                .is_err()
+        );
+    }
+    assert_eq!(folder.media_record("media.json", None, None)?, saved);
+    let position = json!({
+        "work":work,"device":reader,"hash":"a".repeat(64),
+        "chapter":"book.cbz","page":0,"scroll":0,"time":1,"member":"01.jpg"
+    });
+    for (key, invalid) in [
+        ("hash", "A".repeat(64)),
+        ("member", ".RustSync/cache".into()),
+        ("chapter", "dir/../file".into()),
+    ] {
+        let mut value = position.clone();
+        value[key] = json!(invalid);
+        assert!(
+            folder
+                .reading_position(work, reader, None, Some(serde_json::from_value(value)?))
+                .is_err()
+        );
+    }
+    assert_eq!(
+        folder.reading_position(work, reader, None, None)?,
+        json!({"version":null,"data":null})
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn media_batch_is_path_scoped_and_validates_cached_versions() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let (_device, folder) = device(tmp.path(), "batch")?;

@@ -88,16 +88,24 @@ fn check_target(
     Ok(())
 }
 
+/// Parsed JSON is scoped to one replica and keyed by signed revision.
+#[cfg(feature = "media-library")]
+#[derive(Default)]
+pub(super) struct JsonCache {
+    records: BTreeMap<String, serde_json::Value>,
+    bytes: usize,
+}
+
 /// Share one catalog across a bounded request. Local reads never fetch data.
 #[cfg(feature = "media-library")]
-pub(crate) struct ResourceReader<'a> {
+pub(crate) struct ResourceDocuments<'a> {
     folder: &'a FolderReplica,
     catalog: Catalog,
     peer: crate::network::Peer,
 }
 
 #[cfg(feature = "media-library")]
-impl ResourceReader<'_> {
+impl ResourceDocuments<'_> {
     fn stat(&self, path: &str, limit: u64) -> Result<Option<(String, FileEntry)>> {
         crate::catalog::validate_path(path)?;
         let head = self.catalog.signed_file(path)?;
@@ -129,6 +137,50 @@ impl ResourceReader<'_> {
         Ok(Some((tag, bytes)))
     }
 
+    pub(crate) fn read_cached_json(
+        &self,
+        path: &str,
+        limit: u64,
+    ) -> Result<Option<(String, serde_json::Value)>> {
+        // Even on cache hits, verify residency and bytes first. A local editor
+        // may have changed the working copy since the last scan.
+        let Some((tag, bytes)) = self.read(path, limit)? else {
+            return Ok(None);
+        };
+        let cache = &self.folder.document_cache;
+        if let Some(data) = cache.lock().unwrap().records.get(&tag).cloned() {
+            return Ok(Some((tag, data)));
+        }
+        let data: serde_json::Value = serde_json::from_slice(&bytes)?;
+        const MAX_BYTES: usize = 2 * 1024 * 1024;
+        if bytes.len() <= MAX_BYTES {
+            let mut cache = cache.lock().unwrap();
+            if !cache.records.contains_key(&tag) {
+                if cache.records.len() >= 1024 || cache.bytes + bytes.len() > MAX_BYTES {
+                    *cache = JsonCache::default();
+                }
+                cache.bytes += bytes.len();
+                cache.records.insert(tag.clone(), data.clone());
+            }
+        }
+        Ok(Some((tag, data)))
+    }
+
+    pub(crate) fn put_bytes(
+        &self,
+        path: &str,
+        expected: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<String> {
+        use std::io::{Seek, Write};
+        let mut file = self.folder.resource_temp()?;
+        file.write_all(bytes)?;
+        file.rewind()?;
+        self.folder
+            .resource_commit(path, expected, Mutation::Put(file))?
+            .context("缺少写入版本")
+    }
+
     pub(crate) async fn ensure_local(self, path: &str, limit: u64) -> Result<()> {
         if self.catalog.sync_mode()? == SyncMode::Selective
             && let Some((tag, entry)) = self.stat(path, limit)?
@@ -153,28 +205,13 @@ impl FolderReplica {
     }
 
     #[cfg(feature = "media-library")]
-    pub(crate) fn resource_reader(&self) -> Result<ResourceReader<'_>> {
+    pub(crate) fn resource_documents(&self) -> Result<ResourceDocuments<'_>> {
         let (catalog, peer) = self.resource_catalog()?;
-        Ok(ResourceReader {
+        Ok(ResourceDocuments {
             folder: self,
             catalog,
             peer,
         })
-    }
-
-    #[cfg(feature = "media-library")]
-    pub(crate) fn put_resource_bytes(
-        &self,
-        path: &str,
-        expected: Option<&str>,
-        bytes: &[u8],
-    ) -> Result<String> {
-        use std::io::{Seek, Write};
-        let mut file = self.resource_temp()?;
-        file.write_all(bytes)?;
-        file.rewind()?;
-        self.resource_commit(path, expected, Mutation::Put(file))?
-            .context("缺少写入版本")
     }
 
     /// Import only into an existing repository directory. A stale selection
@@ -390,14 +427,14 @@ mod tests {
         folder.initialize_files()?;
         folder.create_repository().await?;
         let path = "progress.json";
-        let original = folder.put_resource_bytes(path, None, b"{}")?;
-        let reader = folder.resource_reader()?;
+        let reader = folder.resource_documents()?;
+        let original = reader.put_bytes(path, None, b"{}")?;
         let (tag, entry) = reader.stat(path, 2)?.unwrap();
         assert_eq!(original, tag);
         assert_eq!(folder.resource_index()?[path].tag, tag);
         assert!(reader.stat(path, 1).is_err());
         folder.resource_commit(path, Some(&tag), Mutation::Delete)?;
-        let current = folder.put_resource_bytes(path, None, b"{}")?;
+        let current = reader.put_bytes(path, None, b"{}")?;
         assert_ne!(current, tag);
         let error =
             Box::pin(folder.download_revision(path, false, Some((reader.peer, &entry, &tag))))

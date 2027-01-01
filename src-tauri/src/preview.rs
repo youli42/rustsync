@@ -13,7 +13,7 @@ pub struct Text {
 // Align both edges to the same UTF-8 boundary for forward and backward paging.
 #[cfg(all(feature = "media-library", any(desktop, mobile, test)))]
 pub fn reading_page(mut reader: impl Read + Seek, page: u32) -> Result<Text, String> {
-    const BLOCK: u64 = 4096;
+    use rustsync::plugins::library::PAGE_BYTES as BLOCK;
     let start = u64::from(page) * BLOCK;
     let prefix = start.min(3) as usize;
     reader
