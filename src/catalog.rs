@@ -1579,7 +1579,7 @@ impl Catalog {
         );
         let cache = self.1.join("cache");
         let body = cache.join(hash);
-        if verified_body(&body, &entry)?.is_none() {
+        if crate::storage::verified_cached_body(&body, &entry)?.is_none() {
             ensure!(
                 self.1.file_name().is_some_and(|name| name == ".RustSync"),
                 "the cached copy is missing"
@@ -1602,7 +1602,7 @@ impl Catalog {
             use std::io::Read;
             io::copy(&mut file.take(entry.size + 1), staged.as_file_mut())?;
             ensure!(
-                verified_body(staged.path(), &entry)?.is_some(),
+                crate::storage::verified_cached_body(staged.path(), &entry)?.is_some(),
                 "the replica differs from the requested version"
             );
             staged.as_file().sync_all()?;
@@ -2814,7 +2814,7 @@ fn require_replica(db: &Connection, share: ShareId) -> Result<Replica> {
 }
 
 pub(crate) fn body_is_valid(path: &Path, entry: &FileEntry) -> Result<bool> {
-    Ok(verified_body(path, entry)?.is_some())
+    Ok(crate::storage::verified_cached_body(path, entry)?.is_some())
 }
 
 pub(crate) fn local_body(
@@ -2822,15 +2822,7 @@ pub(crate) fn local_body(
     entry: &FileEntry,
     kind: Option<crate::StorageKind>,
 ) -> Result<Option<File>> {
-    if kind == Some(crate::StorageKind::Files)
-        && let Some(file) = working_body(state, &entry.path, &entry.hash, entry.size)?
-    {
-        return Ok(Some(file));
-    }
-    if let Some(file) = verified_body(&state.join("cache").join(&entry.hash), entry)? {
-        return Ok(Some(file));
-    }
-    Ok(crate::blocks::cached(state, entry)?.map(NamedTempFile::into_file))
+    crate::storage::backend(kind).open_body(state, entry)
 }
 
 // Only reuse a hash verified during this registration. A restored mtime
@@ -2941,25 +2933,6 @@ pub(crate) fn working_body(
     let mut digest = blake3::Hasher::new();
     digest.update_reader(&mut file)?;
     if digest.finalize().to_hex().as_str() != hash {
-        return Ok(None);
-    }
-    file.rewind()?;
-    Ok(Some(file))
-}
-
-fn verified_body(path: &Path, entry: &FileEntry) -> Result<Option<File>> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("open cached file"),
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() != entry.size {
-        return Ok(None);
-    }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(&mut file)?;
-    if hasher.finalize().to_hex().as_str() != entry.hash {
         return Ok(None);
     }
     file.rewind()?;

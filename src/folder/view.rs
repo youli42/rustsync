@@ -7,7 +7,7 @@ type Requests = BTreeMap<String, String>;
 pub(super) fn packed(catalog: &Catalog) -> Result<Storage> {
     let s = catalog.load_storage()?;
     ensure!(
-        s.kind == Some(StorageKind::Blocks) && s.rebuilding.is_none(),
+        crate::storage::is_packed(s.kind) && s.rebuilding.is_none(),
         "分块仓库尚未就绪"
     );
     Ok(s)

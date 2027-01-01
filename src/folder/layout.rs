@@ -197,17 +197,7 @@ impl FolderReplica {
     /// Enable ordinary-file history for pre-layout desktop repositories.
     /// Existing opt-in mirror stores stay untouched until explicit conversion.
     pub fn enable_file_history(&self) -> Result<()> {
-        let state = &self.receiver.state;
-        let saved = Storage::load(state)?;
-        if saved.kind.is_none() && !saved.options.block_store && saved.rebuilding.is_none() {
-            Storage::update(state, |s| {
-                s.kind = Some(StorageKind::Files);
-                if s.options.history_limit == 0 {
-                    s.options.history_limit = 5;
-                }
-            })?;
-        }
-        Ok(())
+        crate::storage::compat::enable_file_history(&self.receiver.state)
     }
 
     // Also covers an interrupted acceptance of a previous local edit.

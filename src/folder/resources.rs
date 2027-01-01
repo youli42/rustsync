@@ -116,21 +116,9 @@ impl ResourceReader<'_> {
             self.catalog.is_resident(&entry)?,
             "本机版本不一致，请先下载"
         );
-        let file = if self.catalog.storage_config()?.kind == Some(StorageKind::Blocks) {
-            blocks::cached(&self.folder.receiver.state, &entry)?
-                .context("本地分块不可用")?
-                .into_file()
-        } else {
-            let root = Dir::open_ambient_dir(&self.folder.directory, ambient_authority())?;
-            let meta = root.symlink_metadata(path)?;
-            ensure!(
-                meta.is_file()
-                    && !crate::catalog::needs_recall(&meta)
-                    && root.canonicalize(path)? == Path::new(path),
-                "本机文件不可用"
-            );
-            root.open(path)?.into_std()
-        };
+        let file = crate::storage::backend(self.catalog.storage_config()?.kind)
+            .open_body(&self.folder.receiver.state, &entry)?
+            .context("本地文件正文不可用")?;
         let mut bytes = Vec::new();
         file.take(limit + 1).read_to_end(&mut bytes)?;
         ensure!(
@@ -255,7 +243,7 @@ impl FolderReplica {
             saved.rebuilding.is_none() && saved.kind.is_some() && saved.view_deletes.is_empty(),
             "本机仓库尚未就绪"
         );
-        let packed = saved.kind == Some(StorageKind::Blocks);
+        let packed = storage::is_packed(saved.kind);
         let (peer, replica) = cat.replica_owner()?.context("仓库已移除")?;
         ensure!(peer.is_repository(), "需要 RS3 仓库");
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;

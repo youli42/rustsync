@@ -26,12 +26,9 @@ impl FolderReplica {
             return Ok(());
         }
         let state = self.receiver.state.clone();
-        let directory = self.directory.clone();
         tokio::task::spawn_blocking(move || {
-            let root = Dir::open_ambient_dir(&directory, ambient_authority())?;
             let catalog = Catalog::open(&state)?;
             let local = catalog.resident_files()?;
-            let packed = catalog.storage_config()?.kind == Some(StorageKind::Blocks);
             let files: Vec<_> = files
                 .into_iter()
                 .filter(|entry| local.get(&entry.path) == Some(&entry.hash))
@@ -52,19 +49,8 @@ impl FolderReplica {
                 if (preview || dimensions) && entry.size <= crate::thumbnail::MAX_INPUT_BYTES {
                     // No network fallback. Never hydrate an Explorer placeholder
                     // or assemble a large unsupported file just for a card.
-                    let body = if packed {
-                        crate::blocks::cached(&state, &entry)?.map(|f| f.into_file())
-                    } else {
-                        root.symlink_metadata(&entry.path)
-                            .ok()
-                            .filter(|m| m.is_file() && !crate::catalog::needs_recall(m))
-                            .filter(|_| {
-                                root.canonicalize(&entry.path)
-                                    .is_ok_and(|p| p == Path::new(&entry.path))
-                            })
-                            .and_then(|_| root.open(&entry.path).ok())
-                            .map(|file| file.into_std())
-                    };
+                    let body = crate::storage::backend(catalog.storage_config()?.kind)
+                        .open_body(&state, &entry)?;
                     if let Some((size, jpeg)) = body
                         .and_then(|f| crate::thumbnail::derive(f, &entry, preview, current.quality))
                     {

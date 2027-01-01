@@ -72,7 +72,7 @@ impl FolderReplica {
 
         let root = Dir::open_ambient_dir(&self.directory, ambient_authority())?;
         let manifest = catalog.materialized_files()?;
-        let packed = storage.kind == Some(StorageKind::Blocks);
+        let packed = crate::storage::is_packed(storage.kind);
         let backup = catalog.backup_deleted()?;
         // Reject untracked children and links. Never recursively unlink a
         // directory, even if a child was created during the confirmation.

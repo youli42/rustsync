@@ -1,13 +1,98 @@
 use std::{
     collections::BTreeMap,
+    fs::File,
+    io::{self, Seek},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
-use crate::catalog::{Catalog, validate_path};
+use crate::catalog::{Catalog, FileEntry, validate_path};
+
+pub(crate) mod compat;
+
+/// The storage boundary used by readers that need a verified body.
+///
+/// A repository can keep its current body in the working tree, in the packed
+/// block store, or in a legacy cache while it is being upgraded. Callers do
+/// not need to know which layout is active, and the compatibility fallback is
+/// kept behind this interface.
+pub(crate) trait StorageBackend: Sync {
+    fn packed(&self) -> bool;
+    fn open_body(&self, state: &Path, entry: &FileEntry) -> Result<Option<File>>;
+}
+
+struct FilesBackend;
+struct BlocksBackend;
+
+static FILES_BACKEND: FilesBackend = FilesBackend;
+static BLOCKS_BACKEND: BlocksBackend = BlocksBackend;
+
+pub(crate) fn backend(kind: Option<StorageKind>) -> &'static dyn StorageBackend {
+    match kind {
+        Some(StorageKind::Blocks) => &BLOCKS_BACKEND,
+        Some(StorageKind::Files) => &FILES_BACKEND,
+        None => compat::backend(),
+    }
+}
+
+pub(crate) fn is_packed(kind: Option<StorageKind>) -> bool {
+    backend(kind).packed()
+}
+
+fn verified_file(path: &Path, entry: &FileEntry) -> Result<Option<File>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("open cached file"),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != entry.size {
+        return Ok(None);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut file)?;
+    if hasher.finalize().to_hex().as_str() != entry.hash {
+        return Ok(None);
+    }
+    file.rewind()?;
+    Ok(Some(file))
+}
+
+impl StorageBackend for FilesBackend {
+    fn packed(&self) -> bool {
+        false
+    }
+
+    fn open_body(&self, state: &Path, entry: &FileEntry) -> Result<Option<File>> {
+        if let Some(file) =
+            crate::catalog::working_body(state, &entry.path, &entry.hash, entry.size)?
+        {
+            return Ok(Some(file));
+        }
+        if let Some(file) = verified_file(&state.join("cache").join(&entry.hash), entry)? {
+            return Ok(Some(file));
+        }
+        Ok(crate::blocks::cached(state, entry)?.map(NamedTempFile::into_file))
+    }
+}
+
+impl StorageBackend for BlocksBackend {
+    fn packed(&self) -> bool {
+        true
+    }
+
+    fn open_body(&self, state: &Path, entry: &FileEntry) -> Result<Option<File>> {
+        Ok(crate::blocks::cached(state, entry)?.map(NamedTempFile::into_file))
+    }
+}
+
+pub(crate) fn verified_cached_body(path: &Path, entry: &FileEntry) -> Result<Option<File>> {
+    verified_file(path, entry)
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,4 +289,63 @@ pub(crate) fn set_options(state: &Path, options: StorageOptions) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, body: &[u8]) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            size: body.len() as u64,
+            hash: blake3::hash(body).to_string(),
+            preview_hash: None,
+            times: None,
+            scan: None,
+        }
+    }
+
+    #[test]
+    fn backend_selection_keeps_packed_and_compatibility_modes_distinct() {
+        assert!(!is_packed(None));
+        assert!(!is_packed(Some(StorageKind::Files)));
+        assert!(is_packed(Some(StorageKind::Blocks)));
+        assert!(!backend(None).packed());
+        assert!(backend(Some(StorageKind::Blocks)).packed());
+    }
+
+    #[test]
+    fn file_backend_reads_a_verified_working_copy() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let directory = tmp.path().join("repo");
+        let state = directory.join(".RustSync");
+        std::fs::create_dir_all(&state)?;
+        let body = b"working body";
+        std::fs::write(directory.join("note.txt"), body)?;
+
+        let mut file = backend(Some(StorageKind::Files))
+            .open_body(&state, &entry("note.txt", body))?
+            .expect("working body");
+        let mut read = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut read)?;
+        assert_eq!(read, body);
+        Ok(())
+    }
+
+    #[test]
+    fn file_backend_rejects_a_changed_working_copy() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let directory = tmp.path().join("repo");
+        let state = directory.join(".RustSync");
+        std::fs::create_dir_all(&state)?;
+        std::fs::write(directory.join("note.txt"), b"changed")?;
+
+        assert!(
+            backend(Some(StorageKind::Files))
+                .open_body(&state, &entry("note.txt", b"original"))?
+                .is_none()
+        );
+        Ok(())
+    }
 }
