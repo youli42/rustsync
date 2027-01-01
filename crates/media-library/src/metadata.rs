@@ -4,6 +4,14 @@ use serde_json::{Value, json};
 
 const MEDIA_LIMIT: u64 = 256 * 1024;
 
+fn validate_metadata(data: &Value) -> Result<()> {
+    ensure!(
+        data["schemaVersion"] == 1 && (data["id"].is_null() || data["id"].is_string()),
+        "未知资料格式，保留原文件"
+    );
+    Ok(())
+}
+
 /// Validate the generated name and input limit before invoking an image decoder.
 pub fn validate_cover(name: &str, size: usize) -> Result<()> {
     let suffix = name
@@ -26,13 +34,12 @@ impl<D: Documents> Library<D> {
             name == "media.json" || name.ends_with(".media.json"),
             "资料文件名无效"
         );
-        let Some((tag, data)) = self.documents.read_json(path, MEDIA_LIMIT)? else {
+        let Some((tag, data)) =
+            self.documents
+                .read_validated_json(path, MEDIA_LIMIT, validate_metadata)?
+        else {
             return Ok((None, Value::Null));
         };
-        ensure!(
-            data["schemaVersion"] == 1 && (data["id"].is_null() || data["id"].is_string()),
-            "未知资料格式，保留原文件"
-        );
         Ok((Some(tag), data))
     }
 
@@ -64,7 +71,7 @@ impl<D: Documents> Library<D> {
         );
         if data.is_null() {
             let id = patch["id"].as_str().context("缺少 ID")?;
-            ensure!(id.len() == 36, "无效 ID");
+            ensure!(reading_id(id), "无效 ID");
             data = json!({"schemaVersion":1,"id":id});
         }
         if data["id"].as_str().unwrap_or_default().is_empty() {

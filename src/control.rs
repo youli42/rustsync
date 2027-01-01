@@ -279,6 +279,8 @@ struct Repository {
     folder: FolderReplica,
     sync: async_runtime::Mutex<()>,
     policy_changes: async_runtime::Mutex<()>,
+    #[cfg(all(feature = "media-library", any(desktop, mobile)))]
+    library_writes: Arc<tokio::sync::Mutex<()>>,
     registration: Mutex<Option<ReplicaRegistration>>,
     backoff: Mutex<rustsync::SyncBackoff>,
     last_run: Mutex<Option<SyncOutcome>>,
@@ -301,6 +303,8 @@ impl Repository {
             folder,
             sync: async_runtime::Mutex::new(()),
             policy_changes: async_runtime::Mutex::new(()),
+            #[cfg(all(feature = "media-library", any(desktop, mobile)))]
+            library_writes: Default::default(),
             registration,
             backoff: Mutex::default(),
             last_run: Mutex::default(),
@@ -458,6 +462,9 @@ async fn plugin_manager(
             .resolve(plugin, repo, version)
             .map_err(message);
     }
+    #[cfg(all(feature = "media-library", any(desktop, mobile)))]
+    let _guard = library::plugin_change(&desktop, &request).await;
+    #[cfg(not(all(feature = "media-library", any(desktop, mobile))))]
     let _guard = desktop.folder_changes.lock().await;
     let builtins = services::Services::<Repository>::default();
     let catalog = builtins.catalog();
@@ -1049,6 +1056,9 @@ async fn set_sync_paused(
 }
 
 async fn change_pause(desktop: &Desktop, id: &str, paused: bool) -> Result<(), String> {
+    #[cfg(all(feature = "media-library", any(desktop, mobile)))]
+    let _change = library::repository_change(desktop, id).await;
+    #[cfg(not(all(feature = "media-library", any(desktop, mobile))))]
     let _change = desktop.folder_changes.lock().await;
     let pending = desktop.preferences.lock().unwrap().pending.get(id).cloned();
     if let Some(join) = pending {
@@ -1849,6 +1859,9 @@ async fn rebuild_storage(
     if !confirmed {
         return Err("需要确认耗时的存储重建操作".into());
     }
+    #[cfg(all(feature = "media-library", any(desktop, mobile)))]
+    let _guard = library::repository_change(&desktop, &id).await;
+    #[cfg(not(all(feature = "media-library", any(desktop, mobile))))]
     let _guard = desktop.folder_changes.lock().await;
     #[cfg(windows)]
     {
@@ -2093,6 +2106,9 @@ async fn remove_local(
     delete: Option<PathBuf>,
     on_unregister: impl Fn(&str),
 ) -> Result<(), String> {
+    #[cfg(all(feature = "media-library", any(desktop, mobile)))]
+    let _guard = library::repository_change(desktop, &id).await;
+    #[cfg(not(all(feature = "media-library", any(desktop, mobile))))]
     let _guard = desktop.folder_changes.lock().await;
     let pending = desktop
         .preferences

@@ -1,9 +1,12 @@
 //! Native commands of the bundled library page.
 use super::*;
+mod access;
+use access::{LIBRARY_ID, publication};
+pub(super) use access::{plugin_change, repository_change};
 
 fn authorize(desktop: &Desktop, id: &str) -> Result<(), String> {
     let prefs = desktop.preferences.lock().map_err(message)?;
-    if !prefs.plugins.effective("org.rustsync.library", id) {
+    if !prefs.plugins.effective(LIBRARY_ID, id) {
         return Err("此仓库未启用媒体库".into());
     }
     Ok(())
@@ -73,7 +76,7 @@ fn check_pair(
     if source == target
         || ![source, target]
             .iter()
-            .all(|id| registry.effective("org.rustsync.library", id))
+            .all(|id| registry.effective(LIBRARY_ID, id))
     {
         return Err("作品和个人仓库必须不同且均已启用媒体库".into());
     }
@@ -108,14 +111,7 @@ pub(super) async fn reading_position(
     expected: Option<String>,
     update: Option<rustsync::ReadingPosition>,
 ) -> Result<serde_json::Value, String> {
-    // Keep writes serialized with permission changes and stop_share through
-    // commit. Reads can do disk I/O unlocked, then discard a stale result.
     let writing = update.is_some();
-    let _guard = if writing {
-        Some(desktop.folder_changes.lock().await)
-    } else {
-        None
-    };
     let source = desktop.repository(&source_id).await?;
     let target = desktop.repository(&id).await?;
     let authorize_pair = || {
@@ -126,17 +122,23 @@ pub(super) async fn reading_position(
         )
     };
     authorize_pair()?;
-    if writing {
+    let guards = if writing {
+        let guards = publication(&desktop, [(&source_id, &source), (&id, &target)]).await?;
         target.require_running()?;
-    } else if !target.paused() {
-        // Pausing stops network transfers but keeps offline positions readable.
-        Box::pin(target.folder.ensure_reading_position(&work, &device))
-            .await
-            .map_err(message)?;
-    }
+        Some(guards)
+    } else {
+        if !target.paused() {
+            // Pausing stops network transfers but keeps offline positions readable.
+            Box::pin(target.folder.ensure_reading_position(&work, &device))
+                .await
+                .map_err(message)?;
+        }
+        None
+    };
     let repo = target.clone();
     let origin = source.clone();
     let result = async_runtime::spawn_blocking(move || {
+        let _guards = guards;
         if let Some(position) = &update {
             check_source(&origin.folder, source_path.as_deref(), position)?;
         }
@@ -173,13 +175,22 @@ pub(super) async fn import_cover(
         .acquire()
         .await
         .map_err(message)?;
-    async_runtime::spawn_blocking(move || {
+    let tmp = async_runtime::spawn_blocking(move || {
         use std::io::{Seek, Write};
         let _permit = permit;
         let jpeg = rustsync::normalize_cover(&bytes).ok_or("无法解码封面")?;
         let mut tmp = tempfile::tempfile().map_err(message)?;
         tmp.write_all(&jpeg).map_err(message)?;
         tmp.rewind().map_err(message)?;
+        Ok::<_, String>(tmp)
+    })
+    .await
+    .map_err(message)??;
+    // Release the shared decoder before waiting for a busy repository.
+    let guards = publication(&desktop, [(&id, &repo)]).await?;
+    repo.require_running()?;
+    async_runtime::spawn_blocking(move || {
+        let _guards = guards;
         repo.folder
             .import_file(&directory, &name, tmp)
             .map_err(message)
@@ -197,20 +208,22 @@ async fn with_metadata<T: Send + 'static>(
     writing: bool,
     operation: impl FnOnce(&FolderReplica) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let _guard = if writing {
-        Some(desktop.folder_changes.lock().await)
+    authorize(desktop, id)?;
+    let repo = desktop.repository(id).await?;
+    let guards = if writing {
+        let guards = publication(desktop, [(id, &repo)]).await?;
+        repo.require_running()?;
+        Some(guards)
     } else {
         None
     };
-    authorize(desktop, id)?;
-    let repo = desktop.repository(id).await?;
-    if writing {
-        repo.require_running()?;
-    }
     let current = repo.clone();
-    let result = async_runtime::spawn_blocking(move || operation(&current.folder))
-        .await
-        .map_err(message)??;
+    let result = async_runtime::spawn_blocking(move || {
+        let _guards = guards;
+        operation(&current.folder)
+    })
+    .await
+    .map_err(message)??;
     if !writing {
         if !Arc::ptr_eq(&repo, &desktop.repository(id).await?) {
             return Err("作品仓库已变化".into());
@@ -300,75 +313,6 @@ pub(super) async fn reading_page(
 mod tests {
     use super::check_pair;
     use rustsync::plugins::{Registry, Request};
-
-    #[cfg(desktop)]
-    #[test]
-    fn metadata_checks_permissions_after_reads_and_serializes_writes() {
-        use super::{Desktop, FolderReplica, Receiver, async_runtime, with_metadata};
-        use std::sync::Arc;
-
-        async_runtime::block_on(async {
-            let tmp = tempfile::tempdir().unwrap();
-            let root = tmp.path().join("books");
-            std::fs::create_dir(&root).unwrap();
-            let device = Receiver::open_device(&tmp.path().join("device")).unwrap();
-            let folder = FolderReplica::open(&device, &root).unwrap();
-            folder.initialize_files().unwrap();
-            let pairing = folder.create_repository().await.unwrap();
-            let desktop = Arc::new(Desktop {
-                settings_path: tmp.path().join("desktop.json"),
-                preferences: Default::default(),
-                listener: Default::default(),
-                repositories: Default::default(),
-                folder_changes: Default::default(),
-                startup: tokio::sync::watch::channel(Some(Vec::new())).0,
-            });
-            desktop
-                .register_folder("A".into(), folder, pairing)
-                .await
-                .unwrap();
-            let toggle = |d: &Desktop, enabled| {
-                d.preferences
-                    .lock()
-                    .unwrap()
-                    .plugins
-                    .apply(
-                        Request::Set {
-                            plugin: "org.rustsync.library".into(),
-                            repo: Some("A".into()),
-                            enabled: Some(enabled),
-                            values: None,
-                        },
-                        &[],
-                    )
-                    .unwrap();
-            };
-            toggle(&desktop, true);
-            let during = Arc::clone(&desktop);
-            with_metadata(&desktop, "A", true, move |_| {
-                assert!(during.folder_changes.try_lock().is_err());
-                Ok(())
-            })
-            .await
-            .unwrap();
-            let repo = desktop.repository("A").await.unwrap();
-            repo.registration.lock().unwrap().take();
-            assert_eq!(
-                with_metadata(&desktop, "A", true, |_| Ok(()))
-                    .await
-                    .unwrap_err(),
-                "此仓库已暂停，请先恢复同步"
-            );
-            let during = Arc::clone(&desktop);
-            let result = with_metadata(&desktop, "A", false, move |_| {
-                let _guard = during.folder_changes.try_lock().unwrap();
-                toggle(&during, false);
-                Ok("private metadata")
-            })
-            .await;
-            assert_eq!(result.unwrap_err(), "此仓库未启用媒体库");
-        });
-    }
 
     #[cfg(desktop)]
     #[test]

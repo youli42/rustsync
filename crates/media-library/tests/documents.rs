@@ -43,6 +43,32 @@ impl Documents for &Store {
 }
 
 #[test]
+fn creation_requires_a_readable_id_but_legacy_ids_can_still_be_repaired() -> Result<()> {
+    let store = Store::default();
+    let library = Library::new(&store);
+    let path = "media.json";
+    for id in ["x".repeat(36), "0".repeat(36), WORK.replace('-', "_")] {
+        assert!(
+            library
+                .media_record(path, None, Some(json!({"id":id})))
+                .is_err()
+        );
+        assert!(store.0.borrow().is_empty());
+    }
+    let created = library.media_record(path, None, Some(json!({"id":WORK})))?;
+    position_path(created["data"]["id"].as_str().unwrap(), DEVICE)?;
+
+    let legacy = "old.media.json";
+    let original = json!({"schemaVersion":1,"id":"x".repeat(36),"title":"原题"});
+    let tag = (&store).put(legacy, None, &serde_json::to_vec(&original)?)?;
+    assert_eq!(library.media_record(legacy, None, None)?["data"], original);
+    let repaired = library.prepare_reading(legacy, Some(&tag), "小说", DEVICE, None)?;
+    assert_eq!(repaired["data"]["id"], DEVICE);
+    assert_eq!(repaired["data"]["title"], "原题");
+    Ok(())
+}
+
+#[test]
 fn locked_and_unknown_fields_survive_edits_and_rekeying() -> Result<()> {
     let store = Store::default();
     let library = Library::new(&store);

@@ -11,8 +11,13 @@ impl Documents for ResourceDocuments<'_> {
         ResourceDocuments::read(self, path, limit)
     }
 
-    fn read_json(&self, path: &str, limit: u64) -> Result<Option<(String, Value)>> {
-        self.read_cached_json(path, limit)
+    fn read_validated_json(
+        &self,
+        path: &str,
+        limit: u64,
+        validate: fn(&Value) -> Result<()>,
+    ) -> Result<Option<(String, Value)>> {
+        self.read_cached_json(path, limit, validate)
     }
 
     fn put(&self, path: &str, expected: Option<&str>, bytes: &[u8]) -> Result<String> {

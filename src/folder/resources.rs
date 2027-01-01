@@ -141,6 +141,7 @@ impl ResourceDocuments<'_> {
         &self,
         path: &str,
         limit: u64,
+        validate: fn(&serde_json::Value) -> Result<()>,
     ) -> Result<Option<(String, serde_json::Value)>> {
         // Even on cache hits, verify residency and bytes first. A local editor
         // may have changed the working copy since the last scan.
@@ -148,10 +149,13 @@ impl ResourceDocuments<'_> {
             return Ok(None);
         };
         let cache = &self.folder.document_cache;
-        if let Some(data) = cache.lock().unwrap().records.get(&tag).cloned() {
+        let cached = cache.lock().unwrap().records.get(&tag).cloned();
+        if let Some(data) = cached {
+            validate(&data)?;
             return Ok(Some((tag, data)));
         }
         let data: serde_json::Value = serde_json::from_slice(&bytes)?;
+        validate(&data)?;
         const MAX_BYTES: usize = 2 * 1024 * 1024;
         if bytes.len() <= MAX_BYTES {
             let mut cache = cache.lock().unwrap();
@@ -416,6 +420,47 @@ impl FolderReplica {
 #[cfg(all(test, feature = "media-library"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_sidecars_never_occupy_or_evict_the_verified_json_cache() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let receiver = Receiver::open_device(&tmp.path().join("device"))?;
+        let directory = tmp.path().join("files");
+        fs::create_dir(&directory)?;
+        let valid = br#"{"schemaVersion":1,"title":"book"}"#;
+        fs::write(directory.join("media.json"), valid)?;
+        fs::write(
+            directory.join("wrong.media.json"),
+            br#"{"schemaVersion":2}"#,
+        )?;
+        fs::write(
+            directory.join("id.media.json"),
+            br#"{"schemaVersion":1,"id":42}"#,
+        )?;
+        let array = format!("[{}0]", "0,".repeat(131_070));
+        fs::write(directory.join("array.media.json"), array)?;
+        let folder = FolderReplica::open(&receiver, &directory)?;
+        folder.initialize_files()?;
+        folder.create_repository().await?;
+        let book = folder.media_record("media.json", None, None)?;
+        let tag = book["version"].as_str().unwrap();
+        let paths = ["wrong.media.json", "id.media.json", "array.media.json"].map(str::to_owned);
+        for result in folder.media_records(&paths)? {
+            assert_eq!(result["error"], "未知资料格式，保留原文件");
+        }
+        // A cached parse still has to meet the next caller's schema.
+        let docs = folder.resource_documents()?;
+        assert!(
+            docs.read_cached_json("media.json", 1024, |_| anyhow::bail!("wrong schema"))
+                .is_err()
+        );
+        assert_eq!(folder.media_record("media.json", None, None)?, book);
+        let cache = folder.document_cache.lock().unwrap();
+        assert_eq!(cache.records.len(), 1);
+        assert_eq!(cache.records[tag], book["data"]);
+        assert_eq!(cache.bytes, valid.len());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn bounded_download_rechecks_signed_head_even_for_matching_bytes() -> Result<()> {

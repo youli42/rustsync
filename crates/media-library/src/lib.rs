@@ -16,11 +16,24 @@ pub trait Documents {
     /// Reject invalid paths, non-resident documents and oversized revisions.
     fn read(&self, path: &str, limit: u64) -> Result<Option<(String, Vec<u8>)>>;
 
-    /// Same checks as read. A host can reuse a verified parse of a shared sidecar.
     fn read_json(&self, path: &str, limit: u64) -> Result<Option<(String, Value)>> {
         self.read(path, limit)?
             .map(|(tag, bytes)| Ok((tag, serde_json::from_slice(&bytes)?)))
             .transpose()
+    }
+
+    /// Validate before caching a parse, and apply the caller's rules on hits too.
+    fn read_validated_json(
+        &self,
+        path: &str,
+        limit: u64,
+        validate: fn(&Value) -> Result<()>,
+    ) -> Result<Option<(String, Value)>> {
+        let document = self.read_json(path, limit)?;
+        if let Some((_, data)) = &document {
+            validate(data)?;
+        }
+        Ok(document)
     }
 
     /// Recheck the version at commit time. None means create only.
